@@ -21,7 +21,7 @@ jobs:
     name: Build IPA
     # The Xcode 27 image bibbys86/BitChord-iOS's IPA builds on; the .icon app icons need Xcode 26+.
     runs-on: xcode-27
-    timeout-minutes: 150
+    timeout-minutes: 240
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
     steps:
@@ -42,6 +42,20 @@ jobs:
       - name: XcodeGen
         run: command -v xcodegen >/dev/null || brew install xcodegen
 
+      # Kotlin/Native's compiler and LLVM (~1 GB), downloaded on every cold run otherwise.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ hashFiles('build.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
+
+      # Before Xcode: the link force_loads this archive, and on a clean checkout Xcode checks the
+      # input before its own script phase has made it. The phase rebuilds it (same inputs).
+      - name: Build app-local WireGuard
+        run: |
+          cd WireGuard
+          SDK_NAME=iphoneos bash build-ios.sh
+          ls -la build/libytmuwg.a
+
       - name: Kotlin tests for the changed resolver code
         run: |
           chmod +x gradlew
@@ -49,6 +63,10 @@ jobs:
 
       - name: Build and package the IPA
         run: bash iosApp/scripts/make-ipa.sh
+
+      - name: What the link saw, when it failed
+        if: failure()
+        run: ls -la WireGuard/build || echo "WireGuard/build is missing"
 
       - name: Checksum
         run: |
