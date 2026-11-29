@@ -83,6 +83,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     override init() {
         super.init()
+        // AirPlay as audio from this iPhone, never as a URL the receiver fetches itself (#26). With external playback
+        // on, an Apple TV or a Mac is handed the item to load on its own, and ours come through a resource loader or
+        // this phone's proxy that it cannot reach, so it sat loading; a HomePod only ever takes the audio, and played.
+        for deck in [player, idle] { deck.allowsExternalPlayback = false }
         configureSession()
         observeDeck(player)
         observeDeck(idle)
