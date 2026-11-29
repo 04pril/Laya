@@ -59,7 +59,6 @@ internal object IosRegularYouTube {
         install(HttpTimeout) { requestTimeoutMillis = 12_000 }
     }
     private val playerProfile = YouTubeClient.VISIONOS_0_1.copy(useMusicPlayerEndpoint = false)
-    val audioHeaders = mapOf(HttpHeaders.UserAgent to playerProfile.userAgent)
     private val visitorLock = Mutex()
     private val playback = InnerTube(observedIosHttpClient(catalog = false, onRoute = { path, route ->
         val operation = when (path) {
@@ -79,7 +78,11 @@ internal object IosRegularYouTube {
         locale = YouTubeLocale(gl = deviceLocale.countryCode.orEmpty(), hl = deviceLocale.languageCode)
     }
 
-    data class Audio(val url: String, val length: Long, val kbps: Int)
+    data class Audio(
+        val url: String, val length: Long, val kbps: Int, val mime: String, val profile: YouTubeClient,
+    ) {
+        val headers get() = mapOf(HttpHeaders.UserAgent to profile.userAgent)
+    }
 
     private data class Recording(val title: String, val author: String, val channel: String, val seconds: Int)
 
@@ -140,33 +143,54 @@ internal object IosRegularYouTube {
                 initial
             }
         } else initial
-        if (response.playability() != "OK") {
-            throw StreamResolver.PermanentlyUnplayableException(
+        val picked = if (response.playability() == "OK") {
+            val formats = response.obj("streamingData")?.array("adaptiveFormats").orEmpty()
+                .mapNotNull { it as? JsonObject }
+                .mapNotNull { readAudio(it, "audio/mp4", playerProfile) }
+            (if (lowQuality) formats.minByOrNull { it.kbps } else formats.maxByOrNull { it.kbps })
+                ?: throw StreamResolver.PermanentlyUnplayableException("This video has no available AAC audio stream")
+        } else {
+            val progressive = if (state == "UNPLAYABLE" && initial.recording()?.author?.endsWith(" - Topic") == true) {
+                withTimeoutOrNull(4_000) { progressiveAudio(videoId, visitor) }
+            } else null
+            progressive ?: throw StreamResolver.PermanentlyUnplayableException(
                 response.obj("playabilityStatus")?.text("reason")?.take(160)
                     ?: "This video is unavailable on YouTube",
             )
         }
-        val candidates = response.obj("streamingData")?.array("adaptiveFormats").orEmpty().mapNotNull {
-            val format = it as? JsonObject ?: return@mapNotNull null
-            val mime = format.text("mimeType") ?: return@mapNotNull null
-            if (!mime.startsWith("audio/mp4;") || "mp4a" !in mime) return@mapNotNull null
-            val raw = format.text("url") ?: return@mapNotNull null
-            val url = runCatching { Url(raw) }.getOrNull() ?: return@mapNotNull null
-            if (url.protocol != URLProtocol.HTTPS || !url.host.endsWith(".googlevideo.com")) return@mapNotNull null
-            val bitrate = format.text("averageBitrate")?.toIntOrNull() ?: format.text("bitrate")?.toIntOrNull() ?: 0
-            val length = format.text("contentLength")?.toLongOrNull() ?: url.parameters["clen"]?.toLongOrNull() ?: -1L
-            Audio(raw, length, bitrate / 1_000)
-        }
-        val picked = (if (lowQuality) candidates.minByOrNull { it.kbps } else candidates.maxByOrNull { it.kbps })
-            ?: throw StreamResolver.PermanentlyUnplayableException("This video has no available AAC audio stream")
-        if (!StreamResolver.probePlaybackUrl(picked.url, videoId, audioHeaders)) {
+        if (!StreamResolver.probePlaybackUrl(picked.url, videoId, picked.headers, allowProgressiveMp4 = picked.mime == "video/mp4")) {
             throw StreamResolver.PermanentlyUnplayableException("YouTube did not serve a playable audio range")
         }
         return picked
     }
 
-    private suspend fun playerResponse(videoId: String, visitor: String): JsonObject =
-        parseResponse(playback.player(playerProfile, videoId, requestVisitorData = visitor))
+    private fun readAudio(format: JsonObject, mime: String, profile: YouTubeClient): Audio? {
+        val declared = format.text("mimeType") ?: return null
+        if (declared.substringBefore(';') != mime || "mp4a" !in declared) return null
+        val raw = format.text("url") ?: return null
+        val url = runCatching { Url(raw) }.getOrNull() ?: return null
+        if (url.protocol != URLProtocol.HTTPS || !url.host.endsWith(".googlevideo.com")) return null
+        val bitrate = if (mime == "audio/mp4") {
+            format.text("averageBitrate")?.toIntOrNull() ?: format.text("bitrate")?.toIntOrNull() ?: 0
+        } else 0 // The MP4's advertised bitrate includes video.
+        val length = format.text("contentLength")?.toLongOrNull() ?: url.parameters["clen"]?.toLongOrNull() ?: -1L
+        return Audio(raw, length, bitrate / 1_000, mime, profile)
+    }
+
+    private suspend fun progressiveAudio(videoId: String, visitor: String): Audio? {
+        val profile = YouTubeClient.IOS_PRODUCER
+        TrackLog.d("Laya", "Regular YouTube: trying the same video as progressive MP4", about = videoId)
+        val response = playerResponse(videoId, visitor, profile)
+        if (response.playability() != "OK" || response.obj("videoDetails")?.text("videoId") != videoId) return null
+        return response.obj("streamingData")?.array("formats").orEmpty()
+            .mapNotNull { it as? JsonObject }
+            .firstOrNull { it.text("itag") == "18" }
+            ?.let { readAudio(it, "video/mp4", profile) }
+    }
+
+    private suspend fun playerResponse(
+        videoId: String, visitor: String, profile: YouTubeClient = playerProfile,
+    ): JsonObject = parseResponse(playback.player(profile, videoId, requestVisitorData = visitor))
 
     /** A catalogued recording may have a new public video ID on the same official channel. */
     private suspend fun findCurrentRecording(original: JsonObject, id: String, visitor: String): JsonObject? {

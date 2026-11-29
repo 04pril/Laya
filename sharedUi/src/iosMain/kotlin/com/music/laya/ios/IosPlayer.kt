@@ -745,9 +745,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 TrackLog.w("Laya", "Regular YouTube: ${unavailable.message}", about = song.videoId)
                 throw unavailable
             }
+            val encoding = if (audio.mime == "video/mp4") "AAC in MP4" else "AAC at ${audio.kbps} kbps"
             NerdStats.onStreamPicked(song.videoId, audio.kbps, "YouTube")
-            TrackLog.d("Laya", "Regular YouTube: resolved AAC at ${audio.kbps} kbps (www.youtube.com player, visionOS)", about = song.videoId)
-            return Opened(audio.url, IosRegularYouTube.audioHeaders, "audio/mp4", audio.length, "YouTube")
+            TrackLog.d("Laya", "Regular YouTube: resolved $encoding (www.youtube.com player, ${audio.profile.clientName})", about = song.videoId)
+            return Opened(audio.url, audio.headers, audio.mime, audio.length, "YouTube")
         }
         // A downloaded copy always wins: no lookup, no network (a bad file falls back to the stream like any failed source).
         IosDownloads.fileUrl(song.videoId)?.let { url ->
