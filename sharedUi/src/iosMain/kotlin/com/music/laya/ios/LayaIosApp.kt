@@ -45,6 +45,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material3.CircularProgressIndicator
+import com.music.laya.ui.components.MessageState
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
@@ -220,6 +224,7 @@ import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.recognize_title
 import com.music.laya.sharedui.resources.history_empty
 import com.music.laya.sharedui.resources.library_empty
+import com.music.laya.sharedui.resources.retry
 import com.music.laya.ui.screens.HistoryScreen
 import org.jetbrains.compose.resources.getString
 
@@ -437,8 +442,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     }
     // Keyed on the identity too: switching account or profile keeps signedIn true but changes whose library this is.
     LaunchedEffect(signedIn, sessionVersion) {
-        if (signedIn) { library = UiState.Loading; loadLibrary(); loadHome() }
-        else { library = UiState.Loading; stack = stack.filterNot { it is IosPage.Account || it is IosPage.History } }
+        stack = stack.filterNot { page ->
+            page is IosPage.YouTubePlaylists || (page is IosPage.Detail && IosRegularYouTube.isLibraryPlaylist(page.page.browseId)) ||
+                (!signedIn && (page is IosPage.Account || page is IosPage.History))
+        }
+        library = UiState.Loading
+        if (signedIn) { loadLibrary(); loadHome() }
     }
     fun openHistory() {
         val loading = IosPage.History(UiState.Loading)
@@ -651,7 +660,40 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
 
     fun openDetail(id: String, title: String, subtitle: String = "", thumb: String? = null, type: BrowseType = BrowseType.OTHER) {
         val base = loadingPage(id, title, subtitle, thumb, type)
-        stack = stack + IosPage.Detail(base)
+        val opening = IosPage.Detail(base)
+        stack = stack + opening
+        if (IosRegularYouTube.isLibraryPlaylist(id)) {
+            scope.launch {
+                val session = IosAuth.sessionVersion.value
+                var page = opening
+                fun update(songs: UiState<List<Song>>) {
+                    val updated = IosPage.Detail(page.page.copy(songs = songs))
+                    stack = stack.map { if (it === page) updated else it }
+                    page = updated
+                }
+                try {
+                    val account = IosRegularYouTube.libraryAccount()
+                    val songs = mutableListOf<Song>()
+                    val seen = mutableSetOf<String>()
+                    var token: String? = null
+                    do {
+                        val next = IosRegularYouTube.accountPlaylistTracks(account, id, token)
+                        if (IosAuth.sessionVersion.value != session || page !in stack) return@launch
+                        songs += next.songs
+                        token = next.next?.takeIf(seen::add)
+                        if (songs.isNotEmpty()) update(UiState.Success(songs.toList()))
+                    } while (token != null)
+                    if (songs.isEmpty()) update(UiState.Error(getString(Res.string.library_empty)))
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (IosAuth.sessionVersion.value == session && page.page.songs !is UiState.Success) {
+                        update(UiState.Error(friendly(failure)))
+                    }
+                }
+            }
+            return
+        }
         if (id.startsWith(SPOTIFY_PAGE_PREFIX)) {
             scope.launch {
                 loadSpotifyPage(id) { change ->
@@ -695,7 +737,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         }
     }
     fun openShelfItem(item: ShelfItem) {
-        item.browseId?.let { openDetail(it, item.title, item.subtitle, item.thumbnailUrl) }
+        item.browseId?.let {
+            val type = if (IosRegularYouTube.isLibraryPlaylist(it)) BrowseType.PLAYLIST else BrowseType.OTHER
+            openDetail(it, item.title, item.subtitle, item.thumbnailUrl, type)
+        }
     }
     fun swipe(song: Song) = if (swipeNext) player.playNext(song) else player.addToQueue(song)
 
@@ -1273,6 +1318,40 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             (platform.UIKit.UIDevice.currentDevice.systemVersion.substringBefore('.').toIntOrNull() ?: 0) >= 18
                                         },
                                     )
+                                    IosPage.YouTubePlaylists -> {
+                                        val title = iosText("YouTube 재생목록", "YouTube playlists")
+                                        var playlists by remember(sessionVersion) { mutableStateOf<UiState<List<ShelfItem>>>(UiState.Loading) }
+                                        var retry by remember { mutableIntStateOf(0) }
+                                        LaunchedEffect(sessionVersion, retry) {
+                                            playlists = UiState.Loading
+                                            try {
+                                                playlists = UiState.Success(IosRegularYouTube.accountPlaylists())
+                                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                                throw cancelled
+                                            } catch (failure: Exception) {
+                                                playlists = UiState.Error(friendly(failure))
+                                            }
+                                        }
+                                        when (val state = playlists) {
+                                            is UiState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                CircularProgressIndicator()
+                                            }
+                                            is UiState.Error -> Box(Modifier.fillMaxSize().padding(top = 64.dp), contentAlignment = Alignment.TopCenter) {
+                                                MessageState(state.message, actionLabel = stringResource(Res.string.retry), onAction = { retry++ })
+                                            }
+                                            is UiState.Success -> if (state.data.isEmpty()) {
+                                                Box(Modifier.fillMaxSize().padding(top = 64.dp), contentAlignment = Alignment.TopCenter) {
+                                                    MessageState(stringResource(Res.string.library_empty))
+                                                }
+                                            } else LibraryGridPage(
+                                                shelf = HomeShelf(title, state.data),
+                                                gridState = rememberLazyGridState(),
+                                                onItemClick = ::openShelfItem,
+                                                onItemLongPress = {},
+                                                contentPadding = PaddingValues(top = 56.dp, bottom = barHeight),
+                                            )
+                                        }
+                                    }
                                     is IosPage.ShowAll -> LibraryGridPage(
                                         shelf = top.shelf,
                                         gridState = rememberLazyGridState(),
@@ -1331,6 +1410,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 onShelfItemClick = {
                                     if (it.browseId == SPOTIFY_BROWSE_ID) stack = stack + IosPage.Spotify
                                     else if (it.browseId == DOWNLOADS_BROWSE_ID) stack = stack + IosPage.Detail(IosDownloads.page())
+                                    else if (it.browseId == IosRegularYouTube.LIBRARY_PLAYLISTS) stack = stack + IosPage.YouTubePlaylists
                                     else it.toSong()?.let { s -> playSelection(listOf(s), 0) } ?: openShelfItem(it)
                                 },
                                 onShelfItemLongPress = { it.toSong()?.let { s -> menuSong = s } },
@@ -1353,6 +1433,26 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 contentPadding = noPadding,
                                 onImportSpotifyPlaylist = { if (signedIn) showSpotifyImport = true else loginGate = true },
                                 links = listOfNotNull(
+                                    if (signedIn) LibraryLink(
+                                        item = ShelfItem(
+                                            title = iosText("YouTube 재생목록", "YouTube playlists"),
+                                            subtitle = iosText("일반 YouTube에서 직접 불러오기", "Load directly from YouTube"),
+                                            thumbnailUrl = null,
+                                            videoId = null,
+                                            browseId = IosRegularYouTube.LIBRARY_PLAYLISTS,
+                                        ),
+                                        icon = Icons.Rounded.SmartDisplay,
+                                    ) else null,
+                                    if (signedIn) LibraryLink(
+                                        item = ShelfItem(
+                                            title = iosText("YouTube에서 좋아요 표시한 음악", "Music liked on YouTube"),
+                                            subtitle = iosText("일반 YouTube에서 직접 불러오기", "Load directly from YouTube"),
+                                            thumbnailUrl = null,
+                                            videoId = null,
+                                            browseId = IosRegularYouTube.LIKED_MUSIC,
+                                        ),
+                                        icon = Icons.Rounded.Favorite,
+                                    ) else null,
                                     LibraryLink(
                                         item = ShelfItem(
                                             title = stringResource(Res.string.downloads),

@@ -44,6 +44,10 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         let state = YTMUWGStateDescription(YTMUWGCurrentState())
         return "App proxy: saved=\(stored) launch=\(effective) state=\(state)"
     }
+    func regularYouTubeLibraryDirect() -> Bool {
+        !YTMUWGActiveThisLaunch() || YTMUWGCatalogOnlyThisLaunch()
+    }
+
     func nowPlayingDiagnostics() -> String { LayaNowPlayingDiagnostics() }
 
     private func proxySettingsMatchLaunch() -> Bool {

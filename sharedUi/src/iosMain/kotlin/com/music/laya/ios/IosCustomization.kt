@@ -29,6 +29,7 @@ interface IosCustomizationNative {
     fun proxyReady(): Boolean
     fun syncYouTubeCatalogProxy(enabled: Boolean): IosCatalogProxyChange
     fun proxyRoutingDiagnostics(): String
+    fun regularYouTubeLibraryDirect(): Boolean
     fun showProxy()
     fun configureBrowser(store: WKWebsiteDataStore): Boolean
     fun applyLanguage(language: String)

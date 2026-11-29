@@ -162,6 +162,7 @@ internal sealed interface IosPage {
     data object HomeLayout : IosPage
     data object Account : IosPage
     data object Spotify : IosPage
+    data object YouTubePlaylists : IosPage
     data object Equalizer : IosPage
     data object Sources : IosPage
     data object ListenTogether : IosPage
