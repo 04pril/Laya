@@ -68,8 +68,8 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
             : !(YTMUWGSettingExternalProxy()["host"] as? String ?? "").isEmpty
         let needsSetup = enabled && (!YTMUWGIsSupportedOS() || !savedConnection)
         YTMUWGSetCatalogProxyMode(enabled && !needsSetup, enabled)
-        if needsSetup { return .needsSetup }
-        return proxySettingsMatchLaunch() ? .unchanged : .restartRequired
+        if needsSetup { return .needssetup }
+        return proxySettingsMatchLaunch() ? .unchanged : .restartrequired
     }
     func showProxy() {
         DispatchQueue.main.async {
