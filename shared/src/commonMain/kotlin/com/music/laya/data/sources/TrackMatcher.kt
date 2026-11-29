@@ -96,15 +96,25 @@ object TrackMatcher {
         val otherScript = latin.takeIf { it.isNotBlank() && it != title && it.all { c -> c in LATIN_QUERY_CHARS } }
             ?: scriptMates(target.title).firstOrNull { it.isNotBlank() && it != title }
         otherScript?.let { out += it }
+        // A Korean/CJK title in brackets ("Through the Night (밤편지)") is what a Korean catalogue
+        // files the track under; asked once, without the artist, whose romanisation rarely agrees.
+        if (otherScript == null) cjkAlias(target.title)?.takeIf { it != title }?.let { out += it }
         return out.distinct()
     }
 
+    /** The first bracketed aside written in a CJK script, as a query; null when there is none. */
+    internal fun cjkAlias(raw: String): String? = BRACKETED.findAll(normalize(raw))
+        .map { it.groupValues[1] }
+        .filter { segment -> segment.any { it in '\uAC00'..'\uD7AF' || it in '\u3040'..'\u30FF' || it in '\u4E00'..'\u9FFF' } }
+        .map { segment -> searchableTitle(segment) }
+        .firstOrNull { alias -> alias.isNotBlank() && alias.split(' ').first() !in ALIAS_SKIP }
+
     /** The title with the packaging taken off, version markers kept. */
-    internal fun searchableTitle(title: String, artist: String = ""): String =
+    fun searchableTitle(title: String, artist: String = ""): String =
         parseTitle(title, artist).let { (it.words + it.versions).joinToString(" ") }
 
     /** The first credited artist — who a catalogue is most likely to file the track under. */
-    internal fun primaryArtist(artist: String): String =
+    fun primaryArtist(artist: String): String =
         normalize(artist).split(ARTIST_SEPARATORS).firstOrNull()?.trim().orEmpty()
 
     /** Whether both credits name at least one of the same artists. */
@@ -214,6 +224,9 @@ object TrackMatcher {
         val isTitleMatch = when {
             wanted.core == got.core -> true
             romajiOf(wanted.core) == romajiOf(got.core) -> true
+            // The same song titled in two languages, each side keeping the other in brackets
+            // ("Good day (좋은 날)" against "좋은 날"), or one side only carrying the bracket.
+            wanted.core in got.aliases || got.core in wanted.aliases -> true
             wanted.core.length <= 3 || got.core.length <= 3 -> false
             else -> wanted.core.contains(got.core) || got.core.contains(wanted.core)
         }
@@ -366,11 +379,18 @@ object TrackMatcher {
         val versions: Set<String>,
         /** Words dropped with the packaging. A hint for scoring, never a veto. */
         val context: Set<String>,
+        /**
+         * Each dropped aside joined like [core]: the same title in another script or language.
+         * "Good day (좋은 날)" carries "좋은날"; a catalogue filing the track as "좋은 날 (Good day)"
+         * carries "goodday". Never searched on alone, only compared core-to-alias.
+         */
+        val aliases: Set<String> = emptySet(),
     )
 
     internal fun parseTitle(raw: String, artist: String = ""): TitleParts {
         val versions = mutableSetOf<String>()
         val context = mutableSetOf<String>()
+        val aliases = mutableSetOf<String>()
         var text = normalize(raw)
 
         // Bracketed asides, innermost first: "(From "Satyamev Jayate")",
@@ -378,14 +398,14 @@ object TrackMatcher {
         repeat(BRACKET_PASSES) {
             if (!BRACKETED.containsMatchIn(text)) return@repeat
             text = BRACKETED.replace(text) { match ->
-                classify(match.groupValues[1], versions, context)
+                classify(match.groupValues[1], versions, context, aliases)
                 " "
             }
         }
         // An unbalanced bracket — a title truncated mid-aside — takes the rest
         // of the line with it rather than leaving half an aside in the core.
         text.indexOfFirst { it == '(' || it == '[' }.takeIf { it >= 0 }?.let { open ->
-            classify(text.substring(open), versions, context)
+            classify(text.substring(open), versions, context, aliases)
             text = text.substring(0, open)
         }
 
@@ -402,16 +422,16 @@ object TrackMatcher {
             val head = text.substring(0, dash.range.first)
             val tail = text.substring(dash.range.last + 1)
             text = if (isArtistName(head, artist)) {
-                classify(head, versions, context)
+                classify(head, versions, context, aliases)
                 tail
             } else if (!hasFilingLatin(head) && hasFilingLatin(tail) && !isArtistName(tail, artist)) {
                 // "紅蓮華 - LiSA" is the title and its artist, not a
                 // transliteration: the Latin tail only takes over when it
                 // isn't just the credit.
-                classify(head, versions, context)
+                classify(head, versions, context, aliases)
                 tail
             } else {
-                classify(tail, versions, context)
+                classify(tail, versions, context, aliases)
                 head
             }
         }
@@ -461,6 +481,7 @@ object TrackMatcher {
             core = coreString,
             versions = versions.sorted().toSet(),
             context = context,
+            aliases = aliases - coreString,
         )
     }
 
@@ -479,6 +500,7 @@ object TrackMatcher {
         segment: String,
         versions: MutableSet<String>,
         context: MutableSet<String>,
+        aliases: MutableSet<String>? = null,
     ) {
         val words = segment.split(WORD_SPLIT)
             .map { it.replace(NON_ALNUM, "") }
@@ -491,7 +513,14 @@ object TrackMatcher {
             return
         }
         context += words.filter { it.length > 2 && it !in NOISE_WORDS }
+        // A credit is not a title; anything else in the aside may be the title in another script.
+        if (aliases != null && words.first() !in ALIAS_SKIP) {
+            words.joinToString("").takeIf { it.length >= 2 }?.let { aliases += it }
+        }
     }
+
+    /** Asides that open with these are credits or packaging, never the title in other words. */
+    private val ALIAS_SKIP = setOf("feat", "ft", "featuring", "with", "prod", "from", "official", "mv", "ost")
 
     /** Whether [text] is nothing but (part of) [artist] — the "Artist - Title" upload shape. */
     private fun isArtistName(text: String, artist: String): Boolean {
@@ -664,7 +693,58 @@ object TrackMatcher {
         .filter { it.isNotEmpty() }
         .toSet()
 
-    private fun sameArtist(a: List<String>, b: List<String>) = runOf(a, b) || runOf(b, a)
+    private fun sameArtist(a: List<String>, b: List<String>) =
+        runOf(a, b) || runOf(b, a) || romanizedSame(a, b) || romanizedSame(b, a)
+
+    /**
+     * A Korean name against its romanisation: 임재현 / "Lim Jae Hyun" / "Jaehyun Lim", 문성욱 /
+     * "Moon Seong Wook". YouTube Music credits Korean artists in Hangul for a Korean listener while
+     * Tidal and Qobuz file them romanised, and the romanisations are informal (Lim/Im, Hyun/Hyeon,
+     * Moon/Mun, Park/Bak), so both sides are folded to a loose skeleton before comparing. Only whole
+     * Hangul names of two or more syllables qualify, given name first or last.
+     */
+    private fun romanizedSame(hangul: List<String>, latin: List<String>): Boolean {
+        val name = hangul.joinToString("")
+        if (name.length < 2 || !name.all { it in '\uAC00'..'\uD7A3' }) return false
+        val other = latin.joinToString("")
+        if (other.isEmpty() || !other.all { it in 'a'..'z' }) return false
+        val target = nameSkeleton(other)
+        if (target.length < 3) return false
+        val syllables = name.map(::romanizeSyllable)
+        if (target == nameSkeleton(syllables.joinToString(""))) return true
+        return syllables.size in 2..4 &&
+            target == nameSkeleton((syllables.drop(1) + syllables.first()).joinToString(""))
+    }
+
+    /** Revised Romanization of one Hangul syllable. */
+    private fun romanizeSyllable(c: Char): String {
+        val index = c.code - 0xAC00
+        return HANGUL_INITIALS[index / 588] + HANGUL_MEDIALS[(index % 588) / 28] + HANGUL_FINALS[index % 28]
+    }
+
+    /** Folds the spelling choices romanised Korean names vary in. Never shown, only compared. */
+    private fun nameSkeleton(romanized: String): String {
+        var t = romanized
+        for ((from, to) in SKELETON_CONSONANTS) t = t.replace(from, to)
+        t = t.replace("r", "").replace("l", "")
+        t = t.map { when (it) { 'g' -> 'k'; 'd' -> 't'; 'b', 'f', 'v' -> 'p'; 'z' -> 'j'; else -> it } }.joinToString("")
+        for ((from, to) in SKELETON_VOWELS) t = t.replace(from, to)
+        return t.replace(REPEATS, "$1")
+    }
+
+    private val SKELETON_CONSONANTS = listOf("ch" to "j", "sh" to "s", "kk" to "k", "tt" to "t", "pp" to "p", "ss" to "s", "jj" to "j")
+    private val SKELETON_VOWELS = listOf(
+        "ee" to "i", "ea" to "i", "ui" to "i", "yi" to "i", "oo" to "o", "ou" to "o", "eo" to "o",
+        "eu" to "o", "wo" to "o", "ae" to "e", "ai" to "e", "u" to "o",
+    )
+    private val REPEATS = Regex("(.)\\1+")
+    private val HANGUL_INITIALS = listOf("g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h")
+    private val HANGUL_MEDIALS = listOf(
+        "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i",
+    )
+    private val HANGUL_FINALS = listOf(
+        "", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "p", "l", "l", "p", "l", "m", "p", "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t",
+    )
 
     /** Whether [outer] contains [inner] as a run of whole words. */
     private fun runOf(outer: List<String>, inner: List<String>): Boolean {
