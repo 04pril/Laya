@@ -348,8 +348,13 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import dev.chrisbanes.haze.materials.HazeMaterials
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
 import java.util.Locale
+
+/** How long an automatic audio switch keeps a video paused while it searches the catalogue. */
+private const val AUDIO_SWITCH_HOLD_MS = 4_000L
 
 /** A full first screen of a native YouTube Music radio before AutoPlay tops it up. */
 /** How much of an artist page's header scrolls away before the top fade begins. */
@@ -1080,6 +1085,9 @@ private fun LayaApp(
     var convertedFromVideo by remember { mutableStateOf<Song?>(null) }
     var convertedAudioId by remember { mutableStateOf<String?>(null) }
     var switchingAudioVersion by remember { mutableStateOf(false) }
+    // True while an automatic audio switch holds playback paused that the listener wanted playing.
+    // Read by the next switch too: a hold carried across a track change is still a hold, not a pause.
+    var audioSwitchHeldPlayback by remember { mutableStateOf(false) }
     // Revert is an explicit choice for this occurrence of the track. Without
     // remembering it, the automatic preference would see the restored video
     // as a fresh item and immediately convert it again.
@@ -1292,15 +1300,41 @@ private fun LayaApp(
             switchingAudioVersion
         ) return
 
-        val resumeAfterResolution = pauseWhileResolving && c.playWhenReady
+        // A pause left by the previous track's switch (the queue moved on while it searched) is
+        // that switch's hold, not the listener's choice, so it counts as "wanted playing" here.
+        val resumeAfterResolution = pauseWhileResolving && (c.playWhenReady || audioSwitchHeldPlayback)
         switchingAudioVersion = true
         keepVideoId = null
         val holdUntilAligned = AppSettings.smartVersionAlignment.value
         if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = true
-        if (pauseWhileResolving) c.pause()
+        var holding = false
+        // Every way out of here lets go of the hold exactly once. Missing one used to leave the
+        // player paused with nothing left to resume it ("loading, then just stops").
+        fun releaseHold(play: Boolean) {
+            if (!holding) return
+            holding = false
+            audioSwitchHeldPlayback = false
+            if (play) c.play()
+        }
+        if (pauseWhileResolving) {
+            c.pause()
+            if (resumeAfterResolution) {
+                holding = true
+                audioSwitchHeldPlayback = true
+            }
+        }
         try {
             TrackLog.d("Player", "audio switch requested for '${song.title}'", song.videoId)
-            val audio = runCatching { YtMusicRepository.resolveAudio(song) }.getOrNull()
+            val lookup = scope.async { runCatching { YtMusicRepository.resolveAudio(song) }.getOrNull() }
+            // A catalogue search that finds nothing walks every query first (observed: 11 s for a
+            // video credited in Hangul), all of it in silence. Past the hold window the video plays
+            // and the search carries on; a match still swaps in, as a manual switch does.
+            if (pauseWhileResolving && withTimeoutOrNull(AUDIO_SWITCH_HOLD_MS) { lookup.join() } == null) {
+                TrackLog.d("Player", "audio switch still searching after ${AUDIO_SWITCH_HOLD_MS}ms; playing the video meanwhile", song.videoId)
+                if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = false
+                releaseHold(play = true)
+            }
+            val audio = lookup.await()
             val stillCurrent = c.currentMediaItemIndex == index &&
                 c.currentMediaItem?.mediaId == song.videoId
 
@@ -1309,11 +1343,13 @@ private fun LayaApp(
             if (audio == null || audio.videoId == song.videoId) {
                 TrackLog.w("Player", "audio switch found no distinct official song", song.videoId)
                 if (stillCurrent && !pauseWhileResolving) showQueueNotice(context.getString(R.string.no_audio_version))
-                if (stillCurrent && resumeAfterResolution) c.play()
+                releaseHold(play = true)
                 return
             }
             if (!stillCurrent) {
+                // The track the listener moved to inherited this pause; it must not keep it.
                 TrackLog.d("Player", "audio switch discarded; listener changed track", song.videoId)
+                releaseHold(play = true)
                 return
             }
 
@@ -1340,10 +1376,16 @@ private fun LayaApp(
             // that never got this far, where nothing else would release it.
             if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = false
             // Paused above while resolving; the swap keeps that state, so it has to be told to resume.
-            c.swapToVersion(target, play = resumeAfterResolution)
+            // Past the hold window the video is already playing (or the listener paused it since).
+            val playAfterSwap = if (holding) resumeAfterResolution else c.playWhenReady
+            releaseHold(play = false)
+            c.swapToVersion(target, play = playAfterSwap)
         } finally {
             if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = false
             switchingAudioVersion = false
+            // Cancelled (the effect left with its track) or failed: whatever track is current now
+            // was paused by this call, not by the listener.
+            releaseHold(play = true)
         }
     }
 
