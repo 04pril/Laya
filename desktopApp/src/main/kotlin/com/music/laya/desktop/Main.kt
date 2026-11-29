@@ -29,6 +29,17 @@ import okio.Path.Companion.toOkioPath
 import org.jetbrains.compose.resources.painterResource
 
 fun main() {
+    // First: the app-local WireGuard route is latched before any client or WebView exists.
+    DesktopWireGuard.startAtLaunch()
+    // Coil's own default OkHttp client follows the JVM ProxySelector but cannot answer the
+    // WireGuard proxy's login, so every cover failed with 407. Images share the app's client.
+    if (DesktopWireGuard.activeAtLaunch) {
+        coil3.SingletonImageLoader.setSafe { context ->
+            coil3.ImageLoader.Builder(context)
+                .components { add(coil3.network.okhttp.OkHttpNetworkFetcherFactory(callFactory = { com.music.laya.data.Http.client })) }
+                .build()
+        }
+    }
     // Before any WebView exists, so the sign-in window can start over with an empty jar.
     DesktopWebCookies.install()
     DesktopLossless.install()

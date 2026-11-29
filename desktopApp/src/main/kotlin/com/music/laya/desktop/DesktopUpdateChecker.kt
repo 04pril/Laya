@@ -41,7 +41,7 @@ internal object DesktopUpdateChecker {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val http = HttpClient(CIO) {
+    private val http = DesktopWireGuard.ktorClient {
         install(HttpTimeout) {
             requestTimeoutMillis = 15_000
             connectTimeoutMillis = 10_000

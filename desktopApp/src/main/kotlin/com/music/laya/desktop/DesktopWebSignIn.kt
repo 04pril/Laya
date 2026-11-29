@@ -100,7 +100,15 @@ internal object DesktopWebSignIn {
         init {
             stage.title = service.title
             val startOver = Button("Start over").apply { setOnAction { load() } }
-            val bar = HBox(8.0, startOver, Region().also { HBox.setHgrow(it, Priority.ALWAYS) }, where)
+            // Which way this window's traffic goes, so a page in the wrong country is explained.
+            val route = Label(
+                when (DesktopWireGuard.state) {
+                    is DesktopWireGuard.State.Running -> "WireGuard"
+                    is DesktopWireGuard.State.Blocked -> "WireGuard ✕"
+                    DesktopWireGuard.State.Off -> "Direct"
+                },
+            ).apply { style = "-fx-text-fill: #888888;" }
+            val bar = HBox(8.0, startOver, route, Region().also { HBox.setHgrow(it, Priority.ALWAYS) }, where)
             bar.padding = Insets(8.0)
             if (service == Service.YOUTUBE_MUSIC) {
                 confirm.isDefaultButton = true
