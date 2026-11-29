@@ -22,8 +22,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.consumeWindowInsets
 import com.music.laya.ui.components.GlassTabRail
 import com.music.laya.ui.components.GlassMiniPlayer
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -1575,31 +1573,31 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             }
                         }
                         // iOS's back swipe: a drag rightwards from the left edge leaves the page, as UINavigationController's
-                        // would. Pages are a Compose stack here, so there was no back gesture at all (#18).
-                        if (stack.isNotEmpty()) Box(
-                            Modifier.align(Alignment.CenterStart).fillMaxHeight().width(20.dp)
-                                .pointerInput(stack.size) {
-                                    var dragged = 0f
-                                    fun settleBack() { scope.launch { pageShift.animateTo(0f, spring(dampingRatio = 1f, stiffness = 600f)) } }
-                                    detectHorizontalDragGestures(
-                                        onDragStart = { dragged = 0f },
-                                        onDragEnd = {
-                                            if (dragged > 72.dp.toPx()) scope.launch {
-                                                // Off to the right with the finger's momentum, then the page under it.
-                                                pageShift.animateTo(pageWidth, tween(160))
-                                                focusManager.clearFocus()
-                                                swipedOff = true
-                                                stack = stack.dropLast(1)
-                                                pageShift.snapTo(0f) // the page under it is already in place
-                                            } else settleBack()
-                                        },
-                                        onDragCancel = { dragged = 0f; settleBack() },
-                                    ) { change, amount ->
-                                        change.consume()
-                                        dragged += amount
-                                        scope.launch { pageShift.snapTo(dragged.coerceAtLeast(0f)) }
-                                    }
-                                },
+                        // would, the page following the finger with the one under it in view (#18).
+                        //
+                        // Driven by UIKit's own screen-edge recognizer through Compose's back input (IosBackSwipe) rather
+                        // than a 20 dp Compose strip, which saw only a finger that landed inside those 20 dp and judged the
+                        // release on distance alone (72 dp), so a short flick came back without leaving. UIKit now decides
+                        // as it does in other apps: a flick, or a drag past 30% of the width. The same recognizer serves
+                        // every other back handler, so there is one gesture rather than two competing for the edge.
+                        // Overlays (dialogs, sheets) and the player's own layers register above this handler or after it,
+                        // so they close first.
+                        val backSwipeEnabled = stack.isNotEmpty() && !nowPlayingOpen && menuSong == null &&
+                            !showLogin && !showSpotifyLogin && replayStory == null && !showReplayShare
+                        com.music.laya.ui.IosBackSwipe(
+                            enabled = backSwipeEnabled,
+                            onProgress = { progress -> pageShift.snapTo(progress * pageWidth) },
+                            onCancelled = { pageShift.animateTo(0f, spring(dampingRatio = 1f, stiffness = 600f)) },
+                            onCompleted = {
+                                // Off to the right, then the page under it, which is already in place.
+                                pageShift.animateTo(pageWidth, tween(160))
+                                focusManager.clearFocus()
+                                if (stack.isNotEmpty()) {
+                                    swipedOff = true
+                                    stack = stack.dropLast(1)
+                                }
+                                pageShift.snapTo(0f)
+                            },
                         )
                     }
                     if (duo.active) song?.let { current ->
