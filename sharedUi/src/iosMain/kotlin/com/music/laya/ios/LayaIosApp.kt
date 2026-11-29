@@ -987,7 +987,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             when (if (top == null) tabIndex else -1) {
                             -1 -> {
                                 when (top) {
-                                    is IosPage.Detail -> key(top) {
+                                    // By the page's id, not the object: more songs arriving replaced the object each time,
+                                    // and the playlist jumped back to its top while it was being scrolled.
+                                    is IosPage.Detail -> key(top.page.browseId) {
                                         var activeShelf by remember { mutableStateOf<HomeShelf?>(null) }
                                         // The Downloads page is rebuilt as songs are saved or deleted.
                                         val downloaded by IosDownloads.savedIds.collectAsState()
@@ -1493,7 +1495,17 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         }
                         // The key a page keeps its scroll and other saved state under, so the page under the top one,
                         // and a page Back returns to, come back where they were left.
-                        fun stateKey(page: IosPage?, tabIndex: Int, index: Int) = "$tabIndex/$index/${page?.hashCode() ?: 0}"
+                        // What the page is, not which object: Detail, Mood and History are replaced by new objects as
+                        // they load (and a playlist again for every further page of songs), and keyed by the object
+                        // each replacement rebuilt the page and threw its scroll back to the top.
+                        fun stateKey(page: IosPage?, tabIndex: Int, index: Int) = "$tabIndex/$index/" + when (page) {
+                            null -> "root"
+                            is IosPage.Detail -> "detail:" + page.page.browseId
+                            is IosPage.Mood -> "mood:" + page.item.title
+                            is IosPage.History -> "history"
+                            is IosPage.ShowAll -> "all:" + page.shelf.title
+                            else -> page.toString()
+                        }
                         val moving by remember { derivedStateOf { pageShift.value > 0.5f || pageShift.value < -0.5f } }
                         // Every page on screen is one keyed layer of the same list, bottom first. A page that goes from
                         // being the one shown to the one under a push (or back) keeps its place in the composition and
