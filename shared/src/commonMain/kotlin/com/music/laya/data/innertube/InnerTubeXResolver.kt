@@ -263,6 +263,43 @@ object InnerTubeXResolver {
         return extracted
     }
 
+    /**
+     * One ask as [IosProducerFallback]'s client, outside InnerTubeX's catalog walk: the
+     * "made for kids" fallback [StreamResolver] reaches when the walk found nothing.
+     *
+     * @return the stream, or null when the client did not answer OK with a direct audio URL.
+     * @throws Exception when the request itself failed (non-2xx, transport).
+     */
+    suspend fun extractIosProducer(videoId: String, maxKbps: Int, requireM4a: Boolean): Extracted? {
+        innerTube.cookie = Innertube.cookie
+        innerTube.visitorData = Innertube.ensureVisitorData()
+        innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
+        val body = innerTube.player(IosProducerFallback.client, videoId).bodyAsText()
+        val answer = IosProducerFallback.read(Json.parseToJsonElement(body).jsonObject)
+        if (answer.status != "OK") {
+            TrackLog.w(TAG, "IOS_PRODUCER: ${answer.status} ${answer.reason.orEmpty()}", about = videoId)
+            return null
+        }
+        val format = IosProducerFallback.pick(answer.formats, maxKbps, requireM4a)
+        if (format == null) {
+            TrackLog.w(TAG, "IOS_PRODUCER: OK but no direct audio format (of ${answer.formats.size})", about = videoId)
+            return null
+        }
+        val extracted = Extracted(
+            videoId = videoId,
+            url = format.url,
+            kbps = format.kbps,
+            mimeType = format.mimeType,
+            loudnessDb = answer.loudnessDb,
+            clientName = IosProducerFallback.CLIENT_NAME,
+            profileId = IosProducerFallback.CLIENT_NAME,
+            headers = IosProducerFallback.mediaHeaders,
+        )
+        if (minted.size >= MAX_REMEMBERED) minted.clear()
+        minted[extracted.url] = extracted
+        return extracted
+    }
+
     /** A music video's picture: a video-only stream, and the identity its fetch has to wear. */
     class VideoStream(
         val videoId: String,

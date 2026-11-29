@@ -225,6 +225,11 @@ object StreamResolver {
             timed("$videoId InnerTubeX") {
                 innerTubeXStreamAllowingUploads(videoId, requireM4a = StreamPlatform.playbackRequiresM4a)
             }
+                // "Made for kids" videos: refused by every identity InnerTubeX walks without a
+                // PoToken, which on iOS (no BotGuard minter, no NewPipe) is all of them.
+                ?: timed("$videoId IOS_PRODUCER") {
+                    iosProducerStream(videoId, requireM4a = StreamPlatform.playbackRequiresM4a)
+                }
                 ?: run {
                     TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
                     timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
@@ -377,6 +382,35 @@ object StreamResolver {
     fun mediaHeadersFor(url: String): Map<String, String> =
         InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
 
+    /**
+     * A probed stream from [IosProducerFallback]'s client, or null — the "made for kids" fallback.
+     *
+     * Asked only once InnerTubeX found nothing, so ordinary tracks never wait on it; it is one
+     * signed-out request with direct URLs (no player script, no PoToken), so a miss costs about
+     * one round trip before the extraction fallback gets its turn.
+     */
+    private suspend fun iosProducerStream(
+        videoId: String,
+        maxKbps: Int = maxKbps(),
+        requireM4a: Boolean = false,
+    ): Stream? {
+        val found = try {
+            InnerTubeXResolver.extractIosProducer(videoId, maxKbps, requireM4a)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            TrackLog.w(TAG, "IOS_PRODUCER failed for $videoId: ${e::class.simpleName}: ${e.message}")
+            return null
+        } ?: return null
+        val verdict = timed("$videoId IOS_PRODUCER probe") { probe(found.url) }
+        if (verdict != Probe.OK) {
+            TrackLog.w(TAG, "IOS_PRODUCER minted an unusable URL for $videoId: $verdict")
+            return null
+        }
+        TrackLog.d(TAG, "resolved $videoId via IOS_PRODUCER (made-for-kids fallback) @ ${found.kbps}kbps")
+        return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+    }
+
     private const val INNERTUBEX_ATTEMPTS = 3
 
     /** Logs how long [block] took, whatever it returns — a timing probe, not a control flow change. */
@@ -524,6 +558,10 @@ object StreamResolver {
 
             // A rung above the ceiling beats no download at all; extraction does the same.
             found?.let { return@withContext it }
+            // A "made for kids" video: nothing above could reach it. This client offers AAC in
+            // MP4 only, which every destination accepts (resolveForDownload allows m4a for both),
+            // so a private download of one is AAC rather than no download at all.
+            iosProducerStream(videoId, maxKbps, requireM4a = true)?.let { return@withContext it }
             if (offered) error("Couldn't reach a downloadable copy just now — try again")
             error("No downloadable audio for this track")
         }

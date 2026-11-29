@@ -60,6 +60,13 @@ data class PlayerClient(
             userAgent = "com.google.ios.youtube/21.29.1 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X;)",
         )
 
+        /** The made-for-kids fallback's identity; see [IosProducerFallback]. */
+        private val IOS_PRODUCER = PlayerClient(
+            clientName = IosProducerFallback.CLIENT_NAME,
+            clientVersion = IosProducerFallback.CLIENT_VERSION,
+            userAgent = IosProducerFallback.USER_AGENT,
+        )
+
         private val ANDROID = PlayerClient(
             clientName = "ANDROID",
             clientVersion = "21.26.364",
@@ -122,6 +129,8 @@ data class PlayerClient(
             val name = parsed.parameters["c"]?.uppercase() ?: return IOS
             val version = parsed.parameters["cver"]
             return when {
+                // Before the IOS prefix below: YouTube Studio's iPhone app has its own agent.
+                name == IosProducerFallback.CLIENT_NAME -> IOS_PRODUCER
                 name.startsWith("IOS") ->
                     if (version == IOS_RECENT.clientVersion) IOS_RECENT else IOS
                 name == "ANDROID_VR" ->
