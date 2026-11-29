@@ -210,7 +210,7 @@ private val BLOCKED = Regex("automated queries|unusual traffic|/sorry/", RegexOp
  * Fills a [loadingPage] — the same two calls MainViewModel.openDetail makes.
  * ponytail: first page of tracks only (openDetail follows the continuation), no device-local or Spotify pages.
  */
-internal suspend fun loadDetail(base: DetailPage): DetailPage {
+internal suspend fun loadDetail(base: DetailPage, onPlaylistOwnership: (Boolean) -> Unit): DetailPage {
     val fallback = base.thumbnailUrl
     fun List<Song>.withArt(art: String?) = if (art == null) this else map { if (it.thumbnailUrl == null) it.copy(thumbnailUrl = art) else it }
     return if (base.type == BrowseType.ARTIST) {
@@ -229,6 +229,7 @@ internal suspend fun loadDetail(base: DetailPage): DetailPage {
         }, { base.copy(songs = UiState.Error(friendly(it))) })
     } else {
         YtMusicRepository.browseSongs(base.browseId).fold({ p ->
+            p.owned?.let(onPlaylistOwnership)
             val header = p.header
             base.copy(
                 songs = if (p.songs.isEmpty()) UiState.Error("No tracks here") else UiState.Success(p.songs.withArt(fallback ?: header?.thumbnailUrl)),
@@ -322,14 +323,19 @@ internal fun IosSongMenu(
     /** Greys the row out while the lookup runs; the player's seekbar label says "Upgrading quality". */
     upgradeInProgress: Boolean = false,
     onCollectionChanged: () -> Unit = {},
+    playlistOwned: Boolean? = null,
 ) {
     @Composable
-    fun Action(icon: ImageVector, label: String, onClick: () -> Unit) = ListItem(
+    fun ActionRow(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) = ListItem(
         headlineContent = { Text(label) },
         leadingContent = { Icon(icon, null) },
         colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
-        modifier = Modifier.clickable { onDismiss(); onClick() },
+        modifier = Modifier.clickable(enabled = enabled, onClick = onClick),
     )
+    @Composable
+    fun Action(icon: ImageVector, label: String, onClick: () -> Unit) =
+        ActionRow(icon, label) { onDismiss(); onClick() }
+
     val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
     // No sheet insets (the Column pads the home indicator itself). Material3 1.10 pads by the top safe area less the
     // sheet's offset, so a tall menu reaching the status bar grew, rose, grew again up to the top, and jumped under a drag.
@@ -364,7 +370,9 @@ internal fun IosSongMenu(
             liked?.let { Action(if (it) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, if (it) iosText("좋아요 취소", "Remove from liked") else iosText("좋아요", "Like"), onToggleLike) }
             disliked?.let { Action(if (it) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt, if (it) iosText("싫어요 취소", "Undo dislike") else iosText("싫어요", "Dislike"), onToggleDislike) }
             onAddToPlaylist?.let { Action(Icons.AutoMirrored.Rounded.PlaylistAdd, iosText("플레이리스트에 추가", "Add to playlist"), it) }
-            IosRemovalActions(song, onCollectionChanged, onDismiss)
+            IosRemovalActions(song, playlistOwned, onCollectionChanged, onDismiss) { icon, label, enabled, onClick ->
+                ActionRow(icon, label, enabled, onClick)
+            }
             if (!song.isRegularYouTube) DownloadRow(song)
             Action(Icons.AutoMirrored.Rounded.PlaylistPlay, iosText("다음에 재생", "Play next"), onPlayNext)
             Action(Icons.AutoMirrored.Rounded.QueueMusic, iosText("재생 대기 목록에 추가", "Add to queue"), onAddToQueue)
