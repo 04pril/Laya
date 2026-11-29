@@ -1196,7 +1196,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 onRefresh = { scope.launch { loadHome() } },
                                 pullState = homePull,
                                 contentPadding = noPadding,
-                                title = "Listen now",
+                                title = iosText("지금 듣기", "Listen now"),
                                 signedIn = signedIn,
                                 onSignIn = { loginGate = true },
                                 currentSong = song,
@@ -1247,7 +1247,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     LibraryLink(
                                         item = ShelfItem(
                                             title = stringResource(Res.string.downloads),
-                                            subtitle = "Downloaded songs",
+                                            subtitle = iosText("다운로드한 곡", "Downloaded songs"),
                                             thumbnailUrl = null,
                                             videoId = null,
                                             browseId = DOWNLOADS_BROWSE_ID,
