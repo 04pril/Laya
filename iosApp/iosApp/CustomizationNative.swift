@@ -40,6 +40,30 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
     func proxyConfiguredReady() -> Bool { YTMUWGSettingEnabled() && proxyReady() }
     func nowPlayingDiagnostics() -> String { LayaNowPlayingDiagnostics() }
 
+    func remuxPremiumOpus(path: String, completion: @escaping (String?) -> Void) {
+        Task.detached(priority: .userInitiated) {
+            let source = URL(fileURLWithPath: path)
+            let directory = source.deletingLastPathComponent()
+            let destination = directory.appendingPathComponent("laya-premium-opus-\(UUID().uuidString).mp4")
+            let expired = Date().addingTimeInterval(-24 * 60 * 60)
+            let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
+            for file in files ?? [] where file.lastPathComponent.hasPrefix("laya-premium-opus-") && file != source {
+                if let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                   date < expired {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+            defer { try? FileManager.default.removeItem(at: source) }
+            do {
+                try await PremiumOpus.remux(source, to: destination)
+                completion(destination.absoluteString)
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                completion(nil)
+            }
+        }
+    }
+
     func proxyReady() -> Bool {
         let current = UserDefaults.standard.dictionary(forKey: "LayaWireGuard") ?? [:]
         guard NSDictionary(dictionary: current).isEqual(to: launchProxySettings) else { return false }

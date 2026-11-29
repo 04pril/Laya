@@ -31,10 +31,26 @@ interface IosCustomizationNative {
     fun setCarScreenOn(enabled: Boolean)
     /** The Now Playing to app association's state, appended to Copy log (#27). */
     fun nowPlayingDiagnostics(): String
+    fun remuxPremiumOpus(path: String, completion: (String?) -> Unit)
 }
 
 object IosNative {
     var host: IosCustomizationNative? = null
+}
+
+@Composable
+internal fun IosPremiumAudioSettings() {
+    val enabled by AppSettings.youtubePremiumAudio.collectAsState()
+    SettingsGroup(header = "YouTube", footer = iosText(
+        "Premium 계정으로 로그인하고 음질을 높음으로 설정한 뒤, YouTube가 우선인 상태에서 곡을 직접 선택하세요. Opus를 준비하지 못하면 AAC로 재생합니다.",
+        "Sign in with a Premium account and choose High quality. Pick a track with YouTube first in the source order. Playback uses AAC if Opus cannot be prepared.",
+    )) {
+        SettingsRow(
+            title = iosText("YouTube Premium 오디오 (실험적)", "YouTube Premium audio (experimental)"),
+            onClick = { AppSettings.setYoutubePremiumAudio(!enabled) },
+            trailing = { Switch(checked = enabled, onCheckedChange = AppSettings::setYoutubePremiumAudio) },
+        )
+    }
 }
 
 @Composable

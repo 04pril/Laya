@@ -772,7 +772,14 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 ?: error("No enabled source could serve ${song.title}")
             return fromSource(stream, late.takeIf { !it.isCompleted })
         }
-        if (!SourceResolver.canSubstituteForYouTube()) return youtube(song.videoId)
+        if (!SourceResolver.canSubstituteForYouTube()) {
+            if (!patient && opusFailedFor != song.videoId) {
+                IosPremiumOpus.prepare(song.videoId)?.let { (url, kbps) ->
+                    return Opened(url, emptyMap(), "audio/mp4", -1L, "YouTube", format = StreamFormat(codec = "opus", kbps = kbps))
+                }
+            }
+            return youtube(song.videoId)
+        }
         if (patient) {
             val warmed = runCatching { SourceResolver.prefetchSubstitute(target, patient = true) }.getOrNull()
             return warmed?.let { fromSource(it) } ?: youtube(song.videoId)
@@ -1353,6 +1360,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     override fun onError(message: String, httpStatus: Int) {
         println("IosPlayer: $message ($httpStatus)")
         val failed = song ?: run { isLoading = false; return }
+        val opened = playingOpened?.takeIf { it.first == failed.videoId }?.second
+        if (opened != null && IosPremiumOpus.isPrepared(opened.url)) {
+            opusFailedFor = failed.videoId
+            TrackLog.w("Laya", "Premium Opus playback failed; retrying on YouTube AAC", about = failed.videoId)
+            NerdStats.clearDeclared(failed.videoId)
+            return recover(failed, message, 0)
+        }
         // A source that failed after being picked is not asked again (Android's PlaybackFallback). The next enabled
         // source that has the track is, in the user's order, before YouTube: a picked Qobuz row whose file would not
         // download went straight to YouTube even with the track on Tidal, and to silence when YouTube had none.
@@ -1404,6 +1418,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     private var recoverFor: String? = null
+    @Volatile private var opusFailedFor: String? = null
     private var recoverCount = 0
     private var recoverAt = 0.0
 

@@ -74,6 +74,7 @@ fun SourcesPage(
     modifier: Modifier = Modifier,
     /** Opens the platform's verification page for a built-in Tidal/Qobuz source, row id alongside. */
     onVerify: (LosslessProvider, String) -> Unit = { _, _ -> },
+    youtubeSettings: (@Composable () -> Unit)? = null,
 ) {
     val tidalVerified by LosslessProvider.Tidal.session.verified.collectAsStateWithLifecycle()
     val qobuzVerified by LosslessProvider.Qobuz.session.verified.collectAsStateWithLifecycle()
@@ -229,6 +230,7 @@ fun SourcesPage(
                 trailing = {},
             )
         }
+        youtubeSettings?.invoke()
         Spacer(Modifier.height(32.dp))
     }
 
