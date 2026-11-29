@@ -250,7 +250,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Kotlin calls from its IO threads as well as main, and a deck's queue and the fade state below are main-only.
     /// Every call goes through main's FIFO, so their order is kept.
     private func onMain(_ body: @escaping () -> Void) {
-        let run = { [self] in
+        let run: () -> Void = { [self] in
             // While the playing track's item is built off main, later calls wait for it, so their order still holds.
             if heldCalls != nil { heldCalls?.append(body) } else { body() }
         }
