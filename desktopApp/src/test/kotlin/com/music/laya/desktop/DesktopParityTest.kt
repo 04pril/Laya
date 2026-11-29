@@ -48,7 +48,9 @@ class DesktopParityTest {
     @Test
     fun sourceMatcherRejectsAConflictingArtist() {
         val target = Song("youtube-id", "Tera Mera Rishta", "Mithoon", null, durationText = "6:05")
-        val cover = Song("jiosaavn:cover", "Tera Mera Rishta", "Different Artist", null, durationText = "6:05")
+        // The shared matcher (the phone's) lets a runtime within 2 s vouch for credits that name
+        // different people; a different artist at a different runtime is still refused.
+        val cover = Song("jiosaavn:cover", "Tera Mera Rishta", "Different Artist", null, durationText = "5:40")
 
         assertEquals(null, DesktopTrackMatcher.best(listOf(cover), target))
     }
