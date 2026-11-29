@@ -15,6 +15,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okio.IOException
@@ -222,14 +225,7 @@ object StreamResolver {
     private suspend fun resolveUncached(videoId: String): Stream {
         val resolveStart = MonotonicClock.nowMs()
         val stream = try {
-            timed("$videoId InnerTubeX") {
-                innerTubeXStreamAllowingUploads(videoId, requireM4a = StreamPlatform.playbackRequiresM4a)
-            }
-                // "Made for kids" videos: refused by every identity InnerTubeX walks without a
-                // PoToken, which on iOS (no BotGuard minter, no NewPipe) is all of them.
-                ?: timed("$videoId IOS_PRODUCER") {
-                    iosProducerStream(videoId, requireM4a = StreamPlatform.playbackRequiresM4a)
-                }
+            innerTubeXHedgedWithIosProducer(videoId, requireM4a = StreamPlatform.playbackRequiresM4a)
                 ?: run {
                     TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
                     timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
@@ -284,6 +280,48 @@ object StreamResolver {
         TrackLog.d(TAG, "TIMING $videoId total resolve: ${MonotonicClock.nowMs() - resolveStart}ms")
         return stream
     }
+
+    /**
+     * InnerTubeX first, with IOS_PRODUCER started alongside it once InnerTubeX has
+     * taken longer than [IOS_PRODUCER_HEDGE_MS]; whichever finds a usable stream first plays.
+     *
+     * "Made for kids" videos are refused by InnerTubeX's fast no-PoToken head
+     * (VISIONOS, WEB_EMBEDDED_PLAYER). On Android its walk then goes on to the PoToken
+     * clients and does find a stream, but only after 5–10 s (measured: e_04ZrNroTo
+     * WEB_REMIX__po 5.3 s, XqZsoesa55w TVHTML5_SIMPLY__po 10.1 s), so a fallback placed
+     * after InnerTubeX was never reached. IOS_PRODUCER answers kids videos in well under
+     * a second. The catalog order is internal to InnerTubeX, so instead of inserting the
+     * client after its head (as BitChord iOS does), the head gets a head start: ordinary
+     * tracks resolve on VISIONOS in under a second and never start the second request.
+     */
+    private suspend fun innerTubeXHedgedWithIosProducer(videoId: String, requireM4a: Boolean): Stream? =
+        coroutineScope {
+            val itx = async {
+                timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId, requireM4a = requireM4a) }
+            }
+            val early = withTimeoutOrNull(IOS_PRODUCER_HEDGE_MS) { itx.await() }
+            if (early != null) return@coroutineScope early
+            if (itx.isCompleted) {
+                // InnerTubeX already gave up inside the head start: plain fallback.
+                return@coroutineScope timed("$videoId IOS_PRODUCER") { iosProducerStream(videoId, requireM4a = requireM4a) }
+            }
+            TrackLog.d(TAG, "InnerTubeX still walking for $videoId after ${IOS_PRODUCER_HEDGE_MS}ms; asking IOS_PRODUCER alongside")
+            val ios = async {
+                timed("$videoId IOS_PRODUCER (hedged)") { iosProducerStream(videoId, requireM4a = requireM4a) }
+            }
+            val first = select<Pair<String, Stream?>> {
+                itx.onAwait { "InnerTubeX" to it }
+                ios.onAwait { "IOS_PRODUCER" to it }
+            }
+            val (winner, stream) = first
+            if (stream != null) {
+                TrackLog.d(TAG, "$videoId: $winner answered first")
+                if (winner == "InnerTubeX") ios.cancel() else itx.cancel()
+                return@coroutineScope stream
+            }
+            // The first to finish had nothing; the other one is the last chance.
+            if (winner == "InnerTubeX") ios.await() else itx.await()
+        }
 
     /**
      * A probed stream from [InnerTubeXResolver], or null to fall through to extraction.
@@ -412,6 +450,9 @@ object StreamResolver {
     }
 
     private const val INNERTUBEX_ATTEMPTS = 3
+
+    /** InnerTubeX's head start before IOS_PRODUCER is asked too. Ordinary tracks resolve in ~0.3–0.7 s. */
+    private const val IOS_PRODUCER_HEDGE_MS = 1_500L
 
     /** Logs how long [block] took, whatever it returns — a timing probe, not a control flow change. */
     private suspend inline fun <T> timed(label: String, block: suspend () -> T): T {
