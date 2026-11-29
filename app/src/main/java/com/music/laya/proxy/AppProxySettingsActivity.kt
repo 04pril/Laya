@@ -9,9 +9,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.ui.unit.dp
 import com.music.laya.data.AppProxyKind
 import com.music.laya.data.AppProxyRoute
+import com.music.laya.data.Http
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.music.laya.ui.androidText
 import com.music.laya.ui.screens.SettingsGroup
 import com.music.laya.ui.screens.SettingsRow
@@ -34,12 +40,27 @@ class AppProxySettingsActivity : AppCompatActivity() {
                 port.toIntOrNull() == initial.port && username.trim() == initial.username
             var error by remember { mutableStateOf(false) }
             var restart by remember { mutableStateOf(false) }
+            var testing by remember { mutableStateOf(false) }
+            var testResult by remember { mutableStateOf<String?>(null) }
+            val scope = rememberCoroutineScope()
+            // androidText is @Composable: resolve the strings here, not inside click callbacks.
+            val textCheckInput = androidText("주소·포트와 로그인 정보를 확인해 주세요.", "Check the endpoint and credentials.")
+            val textConnected = androidText("연결 성공", "Connected")
+            val textFailed = androidText("연결 실패: 서버 또는 로그인을 확인해 주세요.", "Connection failed: check the server or login.")
             val importer = rememberWireGuardImportUiState()
             WireGuardImportRestartDialog(importer)
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 Column(Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
-                    TextButton(onClick = { finish() }) { Text(androidText("뒤로", "Back")) }
+                    // Same back affordance as the app's pushed pages (FrostedTopBar).
+                    IconButton(onClick = { finish() }, modifier = Modifier.padding(start = 4.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = androidText("뒤로", "Back"),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                     Text(androidText("WireGuard / 프록시", "WireGuard / proxy"), style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(24.dp))
+                    ConnectionStatusSection(initial)
                     SettingsGroup(header = androidText("연결 방식", "Connection")) {
                         AppProxyKind.entries.forEachIndexed { index, option ->
                             if (index > 0) RowDivider()
@@ -61,6 +82,7 @@ class AppProxySettingsActivity : AppCompatActivity() {
                                 value = if (WireGuardProfileStore.hasProfile(this@AppProxySettingsActivity)) androidText("저장됨", "Saved") else null,
                                 onClick = importer.openConf)
                         }
+                        WireGuardProfileCard(WireGuardProfileStore.hasProfile(this@AppProxySettingsActivity))
                     } else if (kind != AppProxyKind.DIRECT) {
                         Column(Modifier.padding(horizontal = 24.dp)) {
                             OutlinedTextField(host, { host = it; error = false }, label = { Text(androidText("서버 주소", "Server host")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -78,6 +100,37 @@ class AppProxySettingsActivity : AppCompatActivity() {
                                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
                                 singleLine = true, modifier = Modifier.fillMaxWidth())
                         }
+                    }
+                    if (kind == AppProxyKind.HTTP || kind == AppProxyKind.HTTPS || kind == AppProxyKind.SOCKS5) {
+                        OutlinedButton(
+                            onClick = {
+                                testResult = null
+                                val pass = when {
+                                    password.isNotEmpty() -> password
+                                    sameLogin -> initial.password
+                                    else -> ""
+                                }
+                                val candidate = runCatching {
+                                    AppProxyRoute(kind, host.trim(), port.toIntOrNull() ?: 0, username = username.trim(), password = pass).validated()
+                                }.getOrNull()
+                                if (candidate == null) {
+                                    testResult = textCheckInput
+                                } else {
+                                    testing = true
+                                    scope.launch {
+                                        val result = withContext(Dispatchers.IO) { Http.probeRoute(candidate) }
+                                        testing = false
+                                        testResult = result.fold(
+                                            onSuccess = { "$textConnected (HTTP $it)" },
+                                            onFailure = { textFailed },
+                                        )
+                                    }
+                                }
+                            },
+                            enabled = !testing,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(48.dp),
+                        ) { Text(if (testing) androidText("테스트 중…", "Testing…") else androidText("입력한 설정으로 연결 테스트", "Test these settings")) }
+                        testResult?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(24.dp)) }
                     }
                     importer.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp)) }
                     if (error) Text(androidText("주소·포트와 로그인 정보를 확인해 주세요. WireGuard는 먼저 .conf를 가져와 주세요.", "Check the endpoint and credentials. Import a .conf before enabling WireGuard."), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp))

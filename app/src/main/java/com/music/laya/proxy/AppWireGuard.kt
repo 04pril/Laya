@@ -68,6 +68,7 @@ object AppWireGuard {
             )
             credentials = Credentials(USER, password)
             started = true
+            WireGuardProfileInfo.runningFingerprint = WireGuardProfileInfo.fingerprint(profile)
             Startup(
                 route = AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, LOCAL, port),
                 proxyAuthorization = "Basic $token",
