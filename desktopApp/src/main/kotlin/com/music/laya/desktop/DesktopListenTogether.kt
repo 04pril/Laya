@@ -127,7 +127,7 @@ internal object DesktopListenTogether {
             .orEmpty()
     }
 
-    private val http = HttpClient(CIO) {
+    private val http = DesktopWireGuard.ktorClient {
         install(ContentNegotiation) { json(json) }
         install(WebSockets)
         install(HttpTimeout) {

@@ -46,7 +46,7 @@ object DesktopScrobbling {
     private const val LAST_FM_ENDPOINT = "https://ws.audioscrobbler.com/2.0/"
     private const val LISTENBRAINZ_ENDPOINT = "https://api.listenbrainz.org/1/submit-listens"
 
-    private val client = HttpClient(CIO) {
+    private val client = DesktopWireGuard.ktorClient {
         install(ContentNegotiation) { json(LAST_FM_JSON) }
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
