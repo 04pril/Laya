@@ -267,6 +267,31 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         player.play(entries, at, mixContinuation)
         if (com.music.laya.data.settings.IosCustomization.openPlayer.value) sheetMotion.open()
     }
+    /**
+     * The song's radio (#29), as Android's startRadio: YouTube Music's related tracks after it. Loaded before the
+     * player is touched, so a failed request leaves the queue that is playing alone. A track from another source
+     * seeds the radio with its YouTube match.
+     */
+    fun startRadio(song: Song) {
+        if (com.music.laya.data.listentogether.ListenTogether.state.value.controlsLocked) return
+        scope.launch {
+            val seed = com.music.laya.playback.youtubeSeedFor(song)
+            val related = seed?.let { YtMusicRepository.radio(it).getOrNull() }.orEmpty()
+                .filter { it.videoId != seed && it.videoId != song.videoId }
+                .distinctBy { it.videoId }
+            if (related.isEmpty()) {
+                val ko = com.music.laya.data.settings.IosCustomization.language.value == "ko"
+                IosPlayerHost.showMessage(if (ko) "라디오를 불러오지 못했습니다" else "Couldn't load the radio")
+                return@launch
+            }
+            val queue = (listOf(song) + related).map {
+                it.copy(radioName = song.title, playbackSource = song.title, playbackSourceId = song.videoId,
+                    playbackSourceType = com.music.laya.data.model.PlaybackSourceType.SHARED_LINK)
+            }
+            player.play(queue, 0)
+            if (com.music.laya.data.settings.IosCustomization.openPlayer.value) sheetMotion.open()
+        }
+    }
     sheetMotion.windowInfo = LocalWindowInfo.current
     sheetMotion.flingVelocity = with(LocalDensity.current) { PLAYER_PULL_FLING_VELOCITY.toPx() }
     val signedIn by IosAuth.signedIn.collectAsState()
@@ -1702,6 +1727,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             },
                             onPlayNext = { player.playNext(m) },
                             onAddToQueue = { player.addToQueue(m) },
+                            onStartRadio = { startRadio(m) },
                             // Pushed over whatever is under the player, which closes so the page is seen.
                             onOpenAlbum = { sheetMotion.close(); openDetail(it, m.albumName ?: m.title, m.artist, m.thumbnailUrl, BrowseType.ALBUM) },
                             onOpenArtist = { sheetMotion.close(); openDetail(it, m.artist, "Artist", null, BrowseType.ARTIST) },
