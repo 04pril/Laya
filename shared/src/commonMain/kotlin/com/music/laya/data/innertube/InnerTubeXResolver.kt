@@ -154,6 +154,31 @@ object InnerTubeXResolver {
         }
     }
 
+    /**
+     * A PoToken provider used only for a track every ordinary ask failed on (#45), on a platform whose main
+     * extractor runs without one: iOS. Its web BotGuard tokens open WEB and MWEB, which answer a kids' label's songs
+     * that VISIONOS refuses, while every other track keeps the fast tokenless route. Android installs its provider as
+     * [poTokens] instead and never sets this.
+     */
+    private var fallbackPoTokens: TokenProvider? = null
+
+    fun setFallbackPoTokenProvider(provider: TokenProvider?) { fallbackPoTokens = provider }
+
+    /** Whether [extract] with `withWebPoToken` can do anything here. */
+    val hasFallbackPoTokens: Boolean get() = fallbackPoTokens != null
+
+    private val fallbackTokenProvider = object : TokenProvider {
+        override val capabilities: TokenProviderCapabilities
+            get() = fallbackPoTokens?.capabilities ?: TokenProviderCapabilities(providers = emptySet(), usesWebView = false)
+
+        override suspend fun getPoToken(videoId: String, visitorData: String, cookie: String?): PoTokenResult? =
+            fallbackPoTokens?.getPoToken(videoId, visitorData, cookie)
+
+        override suspend fun close() {
+            fallbackPoTokens?.close()
+        }
+    }
+
     private val http = ktorClient {
         install(ContentNegotiation) {
             json(Json { ignoreUnknownKeys = true; explicitNulls = false; encodeDefaults = true })
@@ -202,6 +227,15 @@ object InnerTubeXResolver {
         logger = logger,
     )
 
+    /** The same extractor with [fallbackTokenProvider]: see [fallbackPoTokens]. */
+    private val fallbackExtractor = InnerTubeExtractor(
+        configParser = YtConfigParserImpl(http, innerTube, remoteStore, logger),
+        cipherService = cipherService,
+        innerTube = innerTube,
+        tokenProvider = fallbackTokenProvider,
+        logger = logger,
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     /** What each minted URL was, so its fetch can be dressed and its refusal attributed. */
@@ -238,13 +272,15 @@ object InnerTubeXResolver {
          * As BitChord's (25841a57).
          */
         premium: Boolean = false,
+        /** Ask with [fallbackPoTokens], for a track the ordinary ask could not play (#45). */
+        withWebPoToken: Boolean = false,
     ): Extracted? {
         innerTube.cookie = Innertube.cookie
         innerTube.visitorData = Innertube.ensureVisitorData()
         innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
         // Premium's rung is ~256kbps; a ceiling under that couldn't keep it. iOS asks for M4A, so never.
         val premiumOpus = premium && !requireM4a && maxKbps >= PREMIUM_OPUS_KBPS
-        val stream = extractor.extract(
+        val stream = (if (withWebPoToken) fallbackExtractor else extractor).extract(
             videoId = videoId,
             hints = ContentHints(isUploaded = true.takeIf { uploaded })
                 .withPremium(premiumOpus)
