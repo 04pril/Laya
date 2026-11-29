@@ -329,6 +329,7 @@
     <string name="clear_song_cache_subtitle">다운로드된 오디오에 사용된 공간을 확보합니다</string>
     <string name="clear_song_cache_title">음악 캐시를 삭제할까요?</string>
     <string name="clear_song_cache_warning">캐시된 모든 곡이 삭제되고 캐시된 곡 폴더가 비워집니다. 다음에 재생할 때 다시 스트리밍됩니다.</string>
+    <string name="clear_song_cache_warning_no_folder">캐시된 곡이 삭제되며 다음에 재생할 때 다시 스트리밍됩니다. 다운로드한 곡은 유지됩니다.</string>
     <string name="connected">연결됨</string>
     <string name="crossfade">크로스페이드</string>
     <string name="crossfade_subtitle">현재 곡과 다음 곡을 자연스럽게 연결합니다</string>
