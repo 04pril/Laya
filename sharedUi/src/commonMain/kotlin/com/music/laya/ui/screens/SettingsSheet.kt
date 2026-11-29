@@ -238,6 +238,7 @@ fun SettingsScreen(
     val syncedLyrics by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
     val translationLanguage by AppSettings.translationLanguage.collectAsStateWithLifecycle()
+    val retainedLyricsMode by AppSettings.retainedLyricsMode.collectAsStateWithLifecycle()
     val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
     val outputPcmMode by AppSettings.outputPcmMode.collectAsStateWithLifecycle()
     val preferUsbDac by AppSettings.preferUsbDac.collectAsStateWithLifecycle()
@@ -1146,6 +1147,25 @@ fun SettingsScreen(
                             onClick = onLyricsSources,
                         )
                     }
+                }
+                val retainLyricsModeTitle = stringResource(Res.string.retain_lyrics_mode)
+                row(retainLyricsModeTitle, "lyrics", "translation", "romanization") {
+                    SettingsRow(
+                        icon = Icons.Rounded.Translate,
+                        title = retainLyricsModeTitle,
+                        subtitle = stringResource(Res.string.retain_lyrics_mode_subtitle),
+                        trailing = {
+                            Switch(
+                                checked = retainedLyricsMode != null,
+                                onCheckedChange = AppSettings::setRetainLyricsMode,
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                    checkedBorderColor = MaterialTheme.colorScheme.primary,
+                                ),
+                            )
+                        },
+                        onClick = { AppSettings.setRetainLyricsMode(retainedLyricsMode == null) },
+                    )
                 }
                 if (onTranslationLanguage != null) {
                     val translationLanguageTitle = stringResource(Res.string.translation_language)

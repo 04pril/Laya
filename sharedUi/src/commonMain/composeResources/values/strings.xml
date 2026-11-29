@@ -454,6 +454,8 @@
     <string name="tap_to_sign_in_google">Tap to sign in with Google</string>
     <string name="theme">Theme</string>
     <string name="translation_language">Translation language</string>
+    <string name="retain_lyrics_mode">Keep lyrics translation or romanization</string>
+    <string name="retain_lyrics_mode_subtitle">Carry the selected lyrics display over to the next song.</string>
     <string name="translation_language_subtitle">Follows the app language</string>
     <string name="use_all_audio_folders">Use all audio folders</string>
     <string name="use_all_audio_folders_subtitle">Remove the folder limit and scan music across the device</string>

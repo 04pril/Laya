@@ -20,6 +20,7 @@ import com.music.laya.data.settings.SmartAnalysis
 import com.music.laya.data.settings.MixBlend
 import com.music.laya.data.settings.TransitionWindow
 import dev.chrisbanes.haze.HazeState
+import com.music.laya.data.settings.LyricsDisplayMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -328,8 +329,10 @@ interface PlayerSettingsSource {
     val spotifyCanvasAutoHide: StateFlow<Boolean>
     val syncedLyrics: StateFlow<Boolean>
     val translationLanguage: StateFlow<String>
+    val retainedLyricsMode: StateFlow<LyricsDisplayMode?>
     val versionAlignmentInProgress: StateFlow<Boolean>
 
+    fun retainLyricsMode(mode: LyricsDisplayMode)
     fun setLastPlayerScreen(value: LastPlayerScreen)
     fun setLyricsOffsetMs(value: Int)
     fun setReverbEnabled(value: Boolean)
