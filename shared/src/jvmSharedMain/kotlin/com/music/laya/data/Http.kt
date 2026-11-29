@@ -171,6 +171,44 @@ object Http {
             preparedClient ?: newClient().also { preparedClient = it }
         }
 
+    /**
+     * Settings "연결 테스트": sends one request through the route being edited, on a throwaway client.
+     * The process-frozen [configuredRoute] and the shared [client] are not touched. Returns the HTTP status.
+     * SOCKS5 logins go through the platform Authenticator, which answers only for this route's host and port.
+     */
+    fun probeRoute(route: AppProxyRoute): Result<Int> = runCatching {
+        val candidate = route.validated()
+        require(candidate.kind != AppProxyKind.DIRECT && candidate.kind != AppProxyKind.WIREGUARD_LOCAL) {
+            "Test supports HTTP, HTTPS and SOCKS5 only"
+        }
+        if (candidate.kind == AppProxyKind.SOCKS5 && candidate.hasCredentials) {
+            java.net.Authenticator.setDefault(socksLogin(candidate))
+        }
+        val probe = OkHttpClient.Builder()
+            .proxy(candidate.javaProxy())
+            .apply {
+                if (candidate.kind == AppProxyKind.HTTPS) socketFactory(TlsProxySocketFactory(candidate.host))
+                if ((candidate.kind == AppProxyKind.HTTP || candidate.kind == AppProxyKind.HTTPS) && candidate.hasCredentials) {
+                    val secret = okhttp3.Credentials.basic(candidate.username, candidate.password)
+                    proxyAuthenticator(okhttp3.Authenticator { _, response ->
+                        if (response.request.header("Proxy-Authorization") == secret) null
+                        else response.request.newBuilder().header("Proxy-Authorization", secret).build()
+                    })
+                }
+            }
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+        val request = okhttp3.Request.Builder().url(PROBE_URL).get().build()
+        probe.newCall(request).execute().use { response ->
+            check(response.code in 200..299) { "Probe answered ${response.code}" }
+            response.code
+        }
+    }
+
+    private const val PROBE_URL = "https://www.gstatic.com/generate_204"
+
     private fun newClient(): OkHttpClient = OkHttpClient.Builder()
         .apply {
             if (startupRoute.kind != AppProxyKind.DIRECT) proxy(startupRoute.javaProxy())
