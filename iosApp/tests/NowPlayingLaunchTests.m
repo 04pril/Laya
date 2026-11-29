@@ -31,5 +31,11 @@ int main(void) { @autoreleasepool {
     NSCAssert(LayaAssociationFailed, @"Isolate native API exceptions");
     LayaSetParent = associate; LayaBindNowPlayingApplication();
     NSCAssert(calls == 3, @"Do not retry a failed SPI every metadata update");
-    puts("PASS: Now Playing identities, missing API/origin and exception isolation (mock transport)");
+    NSString *report = LayaNowPlayingDiagnostics();
+    NSCAssert([report containsString:@"Installed bundle ID: com.music.layatest"], @"Report the installed identity");
+    NSCAssert([report containsString:@"Association requests sent: 3"], @"Report the requests sent");
+    NSCAssert([report containsString:@"failed (exception"], @"Report an SPI that threw");
+    LayaInstalledBundleID = nil;
+    NSCAssert([LayaNowPlayingDiagnostics() containsString:@"Installed bundle ID: unavailable"], @"Report a missing identity");
+    puts("PASS: Now Playing identities, missing API/origin, exception isolation and diagnostics (mock transport)");
 } return 0; }

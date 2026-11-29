@@ -9,8 +9,10 @@ static void *(*LayaLocalOrigin)(void);
 static void (*LayaSetParent)(void *, CFStringRef);
 static NSString *LayaInstalledBundleID;
 static BOOL LayaAssociationFailed;
+static NSUInteger LayaAssociationRequests;
+static BOOL LayaOriginMissing;
 
-void LayaBindNowPlayingApplication(void) {
+static void LayaLoadAssociation(void) {
 #ifndef LAYA_NOW_PLAYING_TEST
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -25,12 +27,59 @@ void LayaBindNowPlayingApplication(void) {
         }
     });
 #endif
+}
+
+void LayaBindNowPlayingApplication(void) {
+    LayaLoadAssociation();
     if (!LayaInstalledBundleID.length || !LayaLocalOrigin || !LayaSetParent || LayaAssociationFailed) return;
     @try {
         void *origin = LayaLocalOrigin();
-        if (origin) LayaSetParent(origin, (__bridge CFStringRef)LayaInstalledBundleID);
+        LayaOriginMissing = origin == NULL;
+        if (origin) {
+            LayaSetParent(origin, (__bridge CFStringRef)LayaInstalledBundleID);
+            LayaAssociationRequests++;
+        }
     } @catch (NSException *exception) {
         // An OS-specific failure must never interrupt audio or metadata updates.
         LayaAssociationFailed = YES;
     }
+}
+
+/// The application-identifier this process was signed with (TEAMID.bundle), as BitChord's NPSignedAppID. The
+/// Security calls are not public SDK API, so they are looked up at run time; nil when they or the value are absent.
+static NSString *LayaSignedAppID(void) {
+    CFTypeRef (*create)(CFAllocatorRef) = dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf");
+    CFTypeRef (*copy)(CFTypeRef, CFStringRef, CFErrorRef *) = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    if (!create || !copy) return nil;
+    CFTypeRef task = create(kCFAllocatorDefault);
+    if (!task) return nil;
+    CFTypeRef value = copy(task, CFSTR("application-identifier"), NULL);
+    CFRelease(task);
+    if (!value) return nil;
+    NSString *result = CFGetTypeID(value) == CFStringGetTypeID() ? [(__bridge NSString *)value copy] : nil;
+    CFRelease(value);
+    return result;
+}
+
+NSString *LayaNowPlayingDiagnostics(void) {
+    LayaLoadAssociation();
+    NSString *installed = LayaInstalledBundleID.length ? LayaInstalledBundleID : @"unavailable";
+    NSString *signedID = LayaSignedAppID();
+    // A signer that changed the bundle ID without the App ID (or the reverse) leaves iOS with no app to open; the
+    // association cannot repair that. Matching is TEAMID.<installed bundle ID>.
+    NSString *match = !signedID.length ? @"unknown (signed App ID unavailable)"
+        : [signedID hasSuffix:[@"." stringByAppendingString:installed]] ? @"yes" : @"NO, check the signer or profile";
+    NSString *api = LayaAssociationFailed ? @"failed (exception; off until relaunch)"
+        : (LayaLocalOrigin && LayaSetParent) ? @"available" : @"unavailable";
+    return [NSString stringWithFormat:
+        @"--- Now Playing -> open app (#27) ---\n"
+        @"iOS: %@\n"
+        @"Installed bundle ID: %@\n"
+        @"Signed App ID: %@\n"
+        @"Signed App ID matches: %@\n"
+        @"MediaRemote association API: %@\n"
+        @"Local origin: %@\n"
+        @"Association requests sent: %lu (sent is not accepted by iOS)",
+        NSProcessInfo.processInfo.operatingSystemVersionString, installed, signedID ?: @"unavailable", match, api,
+        LayaOriginMissing ? @"missing at last request" : @"present", (unsigned long)LayaAssociationRequests];
 }
