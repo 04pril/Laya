@@ -29,6 +29,8 @@ interface IosCustomizationNative {
     fun configureBrowser(store: WKWebsiteDataStore): Boolean
     fun applyLanguage(language: String)
     fun setCarScreenOn(enabled: Boolean)
+    /** The Now Playing to app association's state, appended to Copy log (#27). */
+    fun nowPlayingDiagnostics(): String
 }
 
 object IosNative {
