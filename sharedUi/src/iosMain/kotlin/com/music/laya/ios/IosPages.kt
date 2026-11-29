@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.ThumbDownOffAlt
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -279,6 +280,8 @@ internal fun IosSongMenu(
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
     onOpenAlbum: (String) -> Unit,
+    /** Null hides the row. */
+    onStartRadio: (() -> Unit)? = null,
     onOpenArtist: (String) -> Unit,
     /** Null hides the row (signed out). */
     liked: Boolean? = null,
@@ -345,6 +348,7 @@ internal fun IosSongMenu(
             DownloadRow(song)
             Action(Icons.AutoMirrored.Rounded.PlaylistPlay, iosText("다음에 재생", "Play next"), onPlayNext)
             Action(Icons.AutoMirrored.Rounded.QueueMusic, iosText("재생 대기 목록에 추가", "Add to queue"), onAddToQueue)
+            onStartRadio?.let { Action(Icons.Rounded.Radio, iosText("라디오 시작", "Start radio"), it) }
             song.albumId?.let { id -> Action(Icons.Rounded.Album, iosText("앨범 보기", "Open album")) { onOpenAlbum(id) } }
             song.artistId?.let { id -> Action(Icons.Rounded.Person, iosText("아티스트 보기", "Open artist")) { onOpenArtist(id) } }
             onSongInfo?.let { Action(Icons.Rounded.Info, iosText("곡 정보", "Song info"), it) }
