@@ -7,6 +7,7 @@ import com.music.laya.data.TrackLog
 import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.Song
 import com.music.laya.data.sources.TrackMatcher
+import com.music.laya.platform.normalizeNfkc
 import com.music.laya.platform.observedIosHttpClient
 import com.metrolist.innertubex.InnerTube
 import com.metrolist.innertubex.models.YouTubeClient
@@ -85,7 +86,19 @@ internal object IosRegularYouTube {
         val headers get() = mapOf(HttpHeaders.UserAgent to profile.userAgent)
     }
 
-    private data class Recording(val title: String, val author: String, val channel: String, val seconds: Int)
+    private data class Recording(val title: String, val author: String, val channel: String, val seconds: Int) {
+        fun isSameRelease(other: Recording, expectedTitle: Set<String>): Boolean =
+            channel == other.channel && author == other.author && seconds == other.seconds &&
+                titleAliases(other.title) == expectedTitle
+    }
+
+    // The same official title can list the Korean and English names in either order, with either name repeated.
+    // Retain every distinct part, including edition marks such as "(Inst.)".
+    private fun titleParts(title: String): List<String> =
+        normalizeNfkc(title).split('(', ')', '[', ']').map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun titleAliases(title: String): Set<String> =
+        titleParts(title).map { it.lowercase() }.toSet()
 
     suspend fun search(query: String): List<SearchResult> = searchRows(searchResponse(query))
 
@@ -214,22 +227,28 @@ internal object IosRegularYouTube {
             return null
         }
         val artist = recording.author.removeSuffix(" - Topic")
+        val title = normalizeNfkc(recording.title)
+        val aliases = titleAliases(title)
+        if (aliases.isEmpty()) return null
         val checked = mutableSetOf(id)
         // Look up the current ID with the guest session that will have to play it.
         // The catalog proxy can have a different regional index of the same release.
-        for (query in listOf("${recording.title} $artist", "${recording.title} ${recording.author}")) {
+        val queries = (listOf("$title $artist") + titleParts(title).map { "$it $artist" } +
+            "$title ${recording.author}").distinct().take(4)
+        for (query in queries) {
             val results = parseResponse(playback.search(YouTubeClient.WEB, query = query, setLogin = false))
             val candidates = searchRows(results).filterIsInstance<SearchResult.Track>()
                 .map { it.song }
-                .filter { it.videoId !in checked && it.title.equals(recording.title, ignoreCase = true) }
+                .filter { it.videoId !in checked && titleAliases(it.title) == aliases }
                 .sortedByDescending { it.artist.removeSuffix(" - Topic").equals(artist, ignoreCase = true) }
                 .take(MAX_RECORDING_CANDIDATES)
             TrackLog.d("Laya", "Regular YouTube: direct current video lookup, ${candidates.size} title matches", about = id)
             for (candidate in candidates) {
                 checked.add(candidate.videoId)
                 val latest = playerResponse(candidate.videoId, visitor)
+                val details = latest.recording()
                 if (latest.playability() == "OK" && latest.obj("videoDetails")?.text("videoId") == candidate.videoId &&
-                    latest.recording() == recording
+                    details != null && recording.isSameRelease(details, aliases)
                 ) {
                     TrackLog.d("Laya", "Regular YouTube: current public video ID ${candidate.videoId}", about = id)
                     return latest
