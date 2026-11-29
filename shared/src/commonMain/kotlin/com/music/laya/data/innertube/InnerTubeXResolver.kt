@@ -364,6 +364,29 @@ object InnerTubeXResolver {
         return root["streamingData"]?.jsonObject?.get("hlsManifestUrl")?.jsonPrimitive?.content
     }
 
+    /** YouTube's answer to whether [videoId] plays: its status and, when refused, its own reason. */
+    class Playability(val status: String, val reason: String?) {
+        val refused: Boolean get() = status != "OK"
+    }
+
+    /**
+     * Asks YouTube once whether [videoId] plays, for a track every stream path already failed on (#45). Its own
+     * words say why, which the client walk does not: "Music Premium members only" for a kids' label's songs, where
+     * the walk only logged that each client had a failure. Null when the request itself fails.
+     */
+    suspend fun playability(videoId: String): Playability? = runCatching {
+        warmup?.join()
+        innerTube.cookie = Innertube.cookie
+        innerTube.visitorData = Innertube.ensureVisitorData()
+        innerTube.locale = YouTubeLocale(gl = Innertube.currentRegion, hl = Innertube.currentLanguage)
+        val root = Json.parseToJsonElement(innerTube.player(YouTubeClient.VISIONOS_0_1, videoId).bodyAsText()).jsonObject
+        val status = root["playabilityStatus"]?.jsonObject ?: return@runCatching null
+        Playability(
+            status = status["status"]?.jsonPrimitive?.content ?: return@runCatching null,
+            reason = status["reason"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
+        )
+    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+
     /** Headers the media fetch for [url] must carry, when InnerTubeX minted it. */
     fun headersFor(url: String): Map<String, String>? = minted[url]?.headers
 
