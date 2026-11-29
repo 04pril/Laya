@@ -738,10 +738,19 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      */
     private suspend fun open(song: Song, patient: Boolean): Opened {
         if (song.isRegularYouTube) {
-            val audio = IosRegularYouTube.resolve(song.videoId, AppSettings.effectiveAudioQuality == AudioQuality.LOW)
+            TrackLog.d("Laya", "Regular YouTube: resolving", about = song.videoId)
+            val audio = try {
+                IosRegularYouTube.resolve(song.videoId, AppSettings.effectiveAudioQuality == AudioQuality.LOW)
+            } catch (unavailable: IosRegularYouTube.AudioUnavailable) {
+                TrackLog.w("Laya", "Regular YouTube: ${unavailable.message}; trying the existing YouTube resolver", about = song.videoId)
+                return youtube(song.videoId)
+            } catch (unavailable: StreamResolver.PermanentlyUnplayableException) {
+                TrackLog.w("Laya", "Regular YouTube: ${unavailable.message}", about = song.videoId)
+                throw unavailable
+            }
             NerdStats.onStreamPicked(song.videoId, audio.kbps, "YouTube")
             TrackLog.d("Laya", "Regular YouTube: resolved AAC at ${audio.kbps} kbps", about = song.videoId)
-            return Opened(audio.url, emptyMap(), "audio/mp4", audio.length, "YouTube")
+            return Opened(audio.url, StreamResolver.mediaHeadersFor(audio.url), "audio/mp4", audio.length, "YouTube")
         }
         // A downloaded copy always wins: no lookup, no network (a bad file falls back to the stream like any failed source).
         IosDownloads.fileUrl(song.videoId)?.let { url ->
@@ -1426,7 +1435,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * URL when the old one was refused. It is never skipped: after [MAX_RECOVERIES] it waits, paused, for Play.
      */
     private fun recover(failed: Song, reason: String, httpStatus: Int) {
-        streams[failed.videoId]?.url?.takeUnless { failed.isRegularYouTube }?.let {
+        streams[failed.videoId]?.url?.let {
             if (httpStatus > 0) StreamResolver.onPlaybackRefused(it, httpStatus) else StreamResolver.onPlaybackStalled(it)
         }
         val now = NSDate().timeIntervalSinceReferenceDate

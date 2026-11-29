@@ -1,6 +1,5 @@
 @file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
 
-
 package com.music.laya.ios
 
 import com.music.laya.data.innertube.StreamResolver
@@ -49,6 +48,8 @@ internal object IosRegularYouTube {
 
     data class Audio(val url: String, val length: Long, val kbps: Int)
 
+    class AudioUnavailable(reason: String) : Exception(reason)
+
     suspend fun search(query: String): List<SearchResult> {
         val response = request(catalogHttp, "search", "WEB", WEB_VERSION, 1) { put("query", query) }
         val contents = response["contents"] ?: error("YouTube search did not return results")
@@ -88,10 +89,13 @@ internal object IosRegularYouTube {
         require(videoIdPattern.matches(videoId))
         val response = request(playbackHttp, "player", "IOS", IOS_VERSION, 5) { put("videoId", videoId) }
         val status = response.obj("playabilityStatus") ?: error("YouTube did not report playback availability")
-        if (status.text("status") != "OK") {
-            throw StreamResolver.PermanentlyUnplayableException(
-                status.text("reason")?.take(160) ?: "This video is unavailable on YouTube",
-            )
+        val state = status.text("status")
+        if (state != "OK") {
+            val reason = status.text("reason")?.take(160) ?: "This video is unavailable on YouTube"
+            if (state == "UNPLAYABLE" && response.obj("videoDetails")?.text("videoId") == videoId) {
+                throw AudioUnavailable(reason)
+            }
+            throw StreamResolver.PermanentlyUnplayableException(reason)
         }
         val candidates = response.obj("streamingData")?.array("adaptiveFormats").orEmpty().mapNotNull {
             val format = it as? JsonObject ?: return@mapNotNull null
@@ -104,8 +108,12 @@ internal object IosRegularYouTube {
             val length = format.text("contentLength")?.toLongOrNull() ?: url.parameters["clen"]?.toLongOrNull() ?: -1L
             Audio(raw, length, bitrate / 1_000)
         }
-        val picked = if (lowQuality) candidates.minByOrNull { it.kbps } else candidates.maxByOrNull { it.kbps }
-        return picked ?: throw StreamResolver.PermanentlyUnplayableException("This video has no available AAC audio stream")
+        val picked = (if (lowQuality) candidates.minByOrNull { it.kbps } else candidates.maxByOrNull { it.kbps })
+            ?: throw AudioUnavailable("This video has no available AAC audio stream")
+        if (!StreamResolver.probePlaybackUrl(picked.url, videoId)) {
+            throw AudioUnavailable("the CDN did not serve a playable audio range")
+        }
+        return picked
     }
 
     private suspend fun request(

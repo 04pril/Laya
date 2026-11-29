@@ -382,6 +382,10 @@ object StreamResolver {
         return innerTubeXStream(videoId, maxKbps, requireM4a)
     }
 
+    /** Checks a YouTube media URL obtained outside this resolver before handing it to the player. */
+    suspend fun probePlaybackUrl(url: String, videoId: String): Boolean =
+        withContext(ioDispatcher + TrackLog.about(videoId)) { probe(url) == Probe.OK }
+
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
     fun mediaHeadersFor(url: String): Map<String, String> =
         InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
