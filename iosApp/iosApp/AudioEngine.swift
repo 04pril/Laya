@@ -497,6 +497,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         EqualizerTuning.fades = false
         updateFadeTimer()
         statusObservation = nil
+        resetAudioFormatRetry()
         currentItem = nil
         nextItem = nil
         loaders.values.forEach { $0.cancelAll() }
@@ -1025,6 +1026,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         EqualizerTuning.dspKey = UnsafeRawPointer(Unmanaged.passUnretained(item).toOpaque())
         IosDsp.shared.setCurrent(key: Self.key(of: item))
         seekingToMs = nil
+        resetAudioFormatRetry()
         // .initial: a queued item is usually ready before it becomes current.
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             DispatchQueue.main.async {
@@ -1047,11 +1049,82 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
     }
 
+    /// Retries of [reportAudioFormat] for one item whose format was not readable when it became ready.
+    private var formatRetryItem: ObjectIdentifier?
+    private var formatAttempts = 0
+    private var formatRetry: DispatchWorkItem?
+    private var formatObservation: NSKeyValueObservation?
+
+    private func resetAudioFormatRetry() {
+        formatRetry?.cancel()
+        formatRetry = nil
+        formatObservation?.invalidate()
+        formatObservation = nil
+        formatRetryItem = nil
+        formatAttempts = 0
+    }
+
     /// What the decoder was handed, for the player's nerd stats (codec, rate, channels, bitrate).
+    ///
+    /// `.readyToPlay` can arrive before the item lists its audio track or that track its format description
+    /// (seen on rewritten YouTube AAC headers). That used to return silently and never come back, so the player
+    /// showed no quality line at all for the whole track. Now it retries until the format is readable.
     private func reportAudioFormat(_ item: AVPlayerItem) {
-        guard let track = item.tracks.first(where: { $0.assetTrack?.mediaType == .audio })?.assetTrack,
-              let desc = (track.formatDescriptions as? [CMFormatDescription])?.first,
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee else { return }
+        if let track = item.tracks.first(where: { $0.assetTrack?.mediaType == .audio })?.assetTrack,
+           let desc = (track.formatDescriptions as? [CMFormatDescription])?.first,
+           CMAudioFormatDescriptionGetStreamBasicDescription(desc) != nil {
+            return reportAudioFormat(item, track: track, desc: desc)
+        }
+        let reason = item.tracks.isEmpty ? "no tracks yet" : "no audio format description yet (tracks=\(item.tracks.count))"
+        retryAudioFormat(item, reason: reason)
+    }
+
+    private func retryAudioFormat(_ item: AVPlayerItem, reason: String) {
+        guard item === currentItem else { return }
+        let key = ObjectIdentifier(item)
+        if formatRetryItem != key {
+            resetAudioFormatRetry()
+            formatRetryItem = key
+            nativeLog("AudioEngine: audio format not readable when ready (\(reason)); retrying")
+            // The item's track list filling in later.
+            formatObservation = item.observe(\.tracks, options: [.new]) { [weak self] item, _ in
+                DispatchQueue.main.async {
+                    guard let self, item === self.currentItem, self.formatRetryItem == ObjectIdentifier(item) else { return }
+                    self.reportAudioFormat(item)
+                }
+            }
+            // The asset's own audio track, loaded explicitly, in case the item's list stays empty.
+            item.asset.loadTracks(withMediaType: .audio) { [weak self, weak item] tracks, _ in
+                DispatchQueue.main.async {
+                    guard let self, let item, item === self.currentItem, self.formatRetryItem == key,
+                          let track = tracks?.first,
+                          let desc = (track.formatDescriptions as? [CMFormatDescription])?.first,
+                          CMAudioFormatDescriptionGetStreamBasicDescription(desc) != nil else { return }
+                    self.reportAudioFormat(item, track: track, desc: desc)
+                }
+            }
+        }
+        formatAttempts += 1
+        formatRetry?.cancel()
+        guard formatAttempts <= 8 else {
+            nativeLog("AudioEngine: audio format still not readable after \(formatAttempts - 1) tries (\(reason))", warn: true)
+            return
+        }
+        let work = DispatchWorkItem { [weak self, weak item] in
+            guard let self, let item, item === self.currentItem, self.formatRetryItem == key else { return }
+            self.reportAudioFormat(item)
+        }
+        formatRetry = work
+        // 0.25 s doubling to 32 s: covers the whole first half-minute of a slow start.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25 * pow(2, Double(formatAttempts - 1)), execute: work)
+    }
+
+    private func reportAudioFormat(_ item: AVPlayerItem, track: AVAssetTrack, desc: CMFormatDescription) {
+        guard let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee else { return }
+        if formatRetryItem == ObjectIdentifier(item) {
+            nativeLog("AudioEngine: audio format read after \(formatAttempts) retr\(formatAttempts == 1 ? "y" : "ies")")
+            resetAudioFormatRetry()
+        }
         let mime: String?
         switch CMFormatDescriptionGetMediaSubType(desc) {
         case kAudioFormatMPEG4AAC: mime = "audio/mp4a-latm"
