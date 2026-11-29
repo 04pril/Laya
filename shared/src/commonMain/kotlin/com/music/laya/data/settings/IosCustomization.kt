@@ -12,6 +12,7 @@ object IosCustomization {
     val hideParty = MutableStateFlow(false)
     val hideVideo = MutableStateFlow(false)
     val openPlayer = MutableStateFlow(true)
+    val regularYouTubeOnly = MutableStateFlow(false)
     val downloadLikes = MutableStateFlow(false)
     val keepCarScreenOn = MutableStateFlow(false)
     val showLyricsProvider = MutableStateFlow(true)
@@ -34,7 +35,7 @@ object IosCustomization {
         language.value = settings.getString("app_language_override", defaultLanguage).let { if (it == "ko") "ko" else "en" }
         listOf("hide_party" to hideParty, "hide_video" to hideVideo,
             "open_player" to openPlayer, "download_likes" to downloadLikes, "keep_car_screen_on" to keepCarScreenOn,
-            "separate_fonts" to separateFonts).forEach { (key, flow) ->
+            "separate_fonts" to separateFonts, "regular_youtube_only" to regularYouTubeOnly).forEach { (key, flow) ->
             flow.value = settings.getBoolean("$prefix$key", key in setOf("hide_party", "hide_video", "open_player"))
         }
         // Preserve an older decision to hide either part when merging the two switches.

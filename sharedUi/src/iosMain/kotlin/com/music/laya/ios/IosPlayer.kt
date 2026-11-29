@@ -22,6 +22,7 @@ import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.SmartAnalysis
 import com.music.laya.data.settings.TrackAnalysisState
@@ -573,6 +574,50 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         },
     )
 
+    private fun usesRegularYouTube(song: Song): Boolean =
+        song.isRegularYouTube || IosCustomization.regularYouTubeOnly.value
+
+    fun setRegularYouTubeOnly(enabled: Boolean) {
+        if (IosCustomization.regularYouTubeOnly.value == enabled) return
+        IosCustomization.set("regular_youtube_only", IosCustomization.regularYouTubeOnly, enabled)
+        val current = song ?: return
+        val at = pendingMs ?: position.positionMs
+        val resume = isPlaying || isLoading
+        dismissalGeneration++
+        startJob?.cancel()
+        nextJob?.cancel()
+        upgradeJob?.cancel()
+        autoplayJob?.cancel()
+        alignJob?.cancel()
+        castReconcileJob?.cancel()
+        versionSwitching = false
+        playingFromSource = false
+        playingOpened = null
+        swapFrom = null
+        queuedOpened = null
+        versionOpened.clear()
+        streams.clear()
+        offSite.clear()
+        failedSources.clear()
+        unproven = null
+        preloaded = -1
+        PlaybackTracker.onTrackChanged(trackedSec)
+        trackedSec = 0
+        IosMusicVideo.stopAndDismiss()
+        engine.stop()
+        isPlaying = false
+        isLoading = false
+        handing = false
+        pendingMs = at
+        if (IosCast.active) {
+            IosCast.native?.pause()
+            IosCast.native?.trimAhead(0)
+            castLoad(current, at, play = resume, reuseQueued = false)
+        } else if (resume) {
+            start(index, at)
+        }
+    }
+
     fun setAutoplay(on: Boolean) {
         if (ListenTogether.state.value.inParty) return ListenTogether.setAutoplay(on)
         AppSettings.setAutoplay(on)
@@ -662,7 +707,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     /** AutoPlay: on the last track, append the radio for it (Android's loadAutoplayTracks, minus party and module sources). */
     private fun topUpAutoplay() {
-        val seed = song?.takeUnless { it.isRegularYouTube } ?: return
+        val seed = song?.takeUnless(::usesRegularYouTube) ?: return
         val inParty = ListenTogether.state.value
         if (mixContinuation != null && !inParty.inParty) {
             if (queue.lastIndex - index <= 1) loadMixPage()
@@ -737,10 +782,11 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * time and the lossless answer is preferred over the quick one.
      */
     private suspend fun open(song: Song, patient: Boolean): Opened {
-        if (song.isRegularYouTube) {
-            TrackLog.d("Laya", "Regular YouTube: resolving", about = song.videoId)
+        if (usesRegularYouTube(song)) {
+            val mode = if (IosCustomization.regularYouTubeOnly.value) " (YouTube-only mode)" else ""
+            TrackLog.d("Laya", "Regular YouTube: resolving$mode", about = song.videoId)
             val audio = try {
-                IosRegularYouTube.resolve(song.videoId, AppSettings.effectiveAudioQuality == AudioQuality.LOW)
+                IosRegularYouTube.resolve(song, AppSettings.effectiveAudioQuality == AudioQuality.LOW)
             } catch (unavailable: StreamResolver.PermanentlyUnplayableException) {
                 TrackLog.w("Laya", "Regular YouTube: ${unavailable.message}", about = song.videoId)
                 throw unavailable
@@ -954,6 +1000,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      */
     fun swapVersion(target: Song, onDone: (Boolean) -> Unit = {}) {
         val s = song ?: return onDone(false)
+        if (usesRegularYouTube(s)) return onDone(false)
         if (versionSwitching || target.videoId == s.videoId) return onDone(false)
         versionSwitching = true
         val generation = dismissalGeneration
@@ -1006,14 +1053,15 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     /** The player menu's "Revert to original": YouTube's own audio for this track from now on, swapped in without a break. */
     fun revertToOriginal() {
         val s = song ?: return
-        if (!playingFromSource) return
+        if (usesRegularYouTube(s) || !playingFromSource) return
+        val generation = dismissalGeneration
         IosOriginalVersion.pin(s.videoId)
         upgradeJob?.cancel()
         scope.launch {
             runCatching {
                 val id = withContext(ioDispatcher) { youtubeSeedFor(s) } ?: error("no YouTube match for ${s.title}")
                 val o = withContext(ioDispatcher) { youtube(id) }
-                if (song?.videoId != s.videoId) return@launch
+                if (dismissalGeneration != generation || song?.videoId != s.videoId) return@launch
                 NerdStats.clearDeclared(s.videoId)
                 hand(s, o, next = false, swap = true)
                 preResolveNext()
@@ -1027,7 +1075,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     /** The menu's "Upgrade quality": lifts a revert and asks the sources again now, swapping the copy in if one has the track. */
     fun upgradeQuality() {
-        val s = song?.takeUnless { it.isRegularYouTube } ?: return
+        val s = song?.takeUnless(::usesRegularYouTube) ?: return
         if (upgrading) return
         IosOriginalVersion.unpin(s.videoId)
         SourceRegistry.clearCompletedAddonTrackCalls() // a manual retry wants the addon's answer now, not a cached miss
@@ -1088,6 +1136,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     if (it is kotlinx.coroutines.CancellationException) return@onFailure
                     println("IosPlayer: ${it.message ?: it}")
                     if (it is StreamResolver.PermanentlyUnplayableException) {
+                        if (usesRegularYouTube(song)) {
+                            engine.stop()
+                            isPlaying = false
+                            pendingMs = fromMs
+                            handing = false
+                        }
                         isLoading = false
                         // Nothing will play it: no "upgrading quality" left on the screen while the other sources' lookup ends.
                         NerdStats.onLosslessRaceEnd(song.videoId)
@@ -1152,13 +1206,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         return CastItem(o.url, o.mime, s.videoId, s.title, s.artist, s.albumName, s.thumbnailUrl?.takeIf { it.startsWith("http") })
     }
 
-    private fun castLoad(s: Song, at: Long, play: Boolean) {
+    private fun castLoad(s: Song, at: Long, play: Boolean, reuseQueued: Boolean = true) {
         val native = IosCast.native ?: return
         castLoading = s.videoId
         isLoading = true
         position.report(at)
         pendingMs = null
-        if (play && at == 0L && native.jumpTo(s.videoId)) { announce(); castReconcile(); return } // already queued there: instant
+        if (reuseQueued && play && at == 0L && native.jumpTo(s.videoId)) { announce(); castReconcile(); return } // already queued there: instant
         startJob = scope.launch {
             val item = castItem(s, patient = false)
             if (item == null || !IosCast.active || song?.videoId != s.videoId) {
@@ -1293,7 +1347,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         lastListenTickAt = now
         song?.let { ListeningRecorder.onSample(it, durationMs) }
         // The account's history (PlaybackService's sampler): registers the play once audible, then reports watch time.
-        song?.takeUnless { it.isRegularYouTube }?.let { s ->
+        song?.takeUnless(::usesRegularYouTube)?.let { s ->
             trackedSec = position.positionMs / 1000
             PlaybackTracker.onPlaying(s)
             PlaybackTracker.onProgress(s.videoId, trackedSec)
@@ -1345,7 +1399,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     override fun onAdvancedToNext() {
-        if (IosCast.active) return
+        if (IosCast.active || preloaded !in queue.indices) return
         failedSources.clear()
         unproven = null
         swapFrom = null
@@ -1377,7 +1431,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         // A source that failed after being picked is not asked again (Android's PlaybackFallback). The next enabled
         // source that has the track is, in the user's order, before YouTube: a picked Qobuz row whose file would not
         // download went straight to YouTube even with the track on Tidal, and to silence when YouTube had none.
-        if (!offSite.remove(failed.videoId)) return recover(failed, "$message ($httpStatus)", httpStatus)
+        if (usesRegularYouTube(failed) || !offSite.remove(failed.videoId)) return recover(failed, "$message ($httpStatus)", httpStatus)
         val via = NerdStats.exactSourceFor(failed.videoId) ?: "source"
         playingOpened?.takeIf { it.first == failed.videoId }?.second?.configId?.let { config ->
             failedSources.add(config)
@@ -1455,9 +1509,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         TrackLog.w("Laya", "playback broke ($reason); retry $recoverCount at ${at} ms", about = failed.videoId)
         isLoading = true
         val failedEntry = song?.queueEntryId
+        val generation = dismissalGeneration
         scope.launch {
             delay(recoverCount * 1000L)
-            if (song?.queueEntryId == failedEntry && song?.videoId == failed.videoId) start(index, at)
+            if (generation == dismissalGeneration && song?.queueEntryId == failedEntry && song?.videoId == failed.videoId) start(index, at)
         }
     }
 

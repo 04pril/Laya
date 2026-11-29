@@ -162,6 +162,7 @@ import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.MoodGenre
 import com.music.laya.data.model.withoutRepeatsOf
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.MusicVideoChoice
 import com.music.laya.ui.screens.HomeScreen
 import com.music.laya.ui.screens.LibraryGridPage
@@ -241,6 +242,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val repeat by AppSettings.repeatMode.collectAsState()
     val shuffle by AppSettings.shuffleEnabled.collectAsState()
     val autoplay by AppSettings.autoplay.collectAsState()
+    val regularYouTubeOnly by IosCustomization.regularYouTubeOnly.collectAsState()
     val onboardingComplete by AppSettings.onboardingComplete.collectAsState()
     var proxyWelcomeDone by remember { mutableStateOf(platform.Foundation.NSUserDefaults.standardUserDefaults.boolForKey("ios_proxy_welcome_done")) }
     LaunchedEffect(Unit) { IosLikedDownloads.install() }
@@ -572,13 +574,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // to just now is [MusicVideoChoice.watching], playing on, picture up, until the track changes.
     val switchedToVideo = remember { mutableSetOf<String>() }
     val inParty = com.music.laya.data.listentogether.ListenTogether.state.collectAsState().value.inParty
-    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, inParty) {
+    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, inParty, regularYouTubeOnly) {
         val song = player.song
         alternateVersion = null
-        MusicVideoChoice.onTrackChanged(song?.videoId)
+        MusicVideoChoice.onTrackChanged(song?.videoId.takeUnless { regularYouTubeOnly })
         // A saved song still offers its music video, streamed; a saved video is never swapped away
         // from the file for a stream of its audio.
-        if (song == null || song.isRegularYouTube || inParty || (song.localUri != null && song.isVideo)) return@LaunchedEffect
+        if (song == null || song.isRegularYouTube || regularYouTubeOnly || inParty || (song.localUri != null && song.isVideo)) return@LaunchedEffect
         val other = versionPairs[song.videoId] ?: withContext(ioDispatcher) {
             runCatching {
                 if (song.isVideo) YtMusicRepository.resolveAudio(song).takeIf { it.videoId != song.videoId }
@@ -601,7 +603,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         }
     }
     val toggleVersion: (() -> Unit)? = alternateVersion
-        ?.takeIf { (id, _) -> id == player.song?.videoId && player.song?.isRegularYouTube == false }
+        ?.takeIf { (id, _) -> id == player.song?.videoId && player.song?.isRegularYouTube == false && !regularYouTubeOnly }
         ?.let { (_, other) ->
             {
                 val from = player.song
@@ -813,7 +815,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         if (nowPlayingOpen && current.needsLinks()) links = YtMusicRepository.trackLinks(current.videoId).getOrNull()
     }
     // Lyrics for the playing song, once its duration is known.
-    val song = remember(player.song, links) { player.song?.withLinks(links) }
+    val song = remember(player.song, links, regularYouTubeOnly) {
+        player.song?.withLinks(links)?.let { if (regularYouTubeOnly && it.isVideo) it.copy(isVideo = false) else it }
+    }
     var lyrics by remember(song?.videoId) { mutableStateOf<List<LyricLine>?>(null) }
     var lyricsSource by remember(song?.videoId) { mutableStateOf<LyricsSource?>(null) }
     var lyricsChecked by remember(song?.videoId) { mutableStateOf(false) }
@@ -1171,6 +1175,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                 onHomeLayout = { stack = stack + IosPage.HomeLayout },
                                                 onProxySettings = { IosNative.host?.showProxy() },
                                                 category = category,
+                                                regularYouTubeOnly = regularYouTubeOnly,
+                                                onRegularYouTubeOnlyChange = player::setRegularYouTubeOnly,
                                                 onOpenCategory = { stack = stack + IosPage.SettingsSection(it) },
                                             )
                                         }
@@ -1790,10 +1796,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             // Android: sleep timer and Copy log are the player menu's own rows.
                             sleepStatus = player.sleepMinutes?.let { "$it min" } ?: if (player.sleepAfterTrack) "End of track" else null,
                             onSleepTimer = if (nowPlayingOpen) ({ sleepPicker = true }) else null,
-                            onRevertToOriginal = if (nowPlayingOpen && m.videoId == song?.videoId && player.playingFromSource &&
+                            onRevertToOriginal = if (!regularYouTubeOnly && nowPlayingOpen && m.videoId == song?.videoId && player.playingFromSource &&
                                 m.videoId !in pinnedOriginals && IosDownloads.fileUrl(m.videoId) == null
                             ) ({ player.revertToOriginal() }) else null,
-                            onUpgradeQuality = if (!m.isRegularYouTube && nowPlayingOpen && m.videoId == song?.videoId && IosDownloads.fileUrl(m.videoId) == null &&
+                            onUpgradeQuality = if (!regularYouTubeOnly && !m.isRegularYouTube && nowPlayingOpen && m.videoId == song?.videoId && IosDownloads.fileUrl(m.videoId) == null &&
                                 (m.videoId in pinnedOriginals || (!player.playingFromSource && SourceResolver.canSubstituteForYouTube()))
                             ) ({ player.upgradeQuality() }) else null,
                             upgradeInProgress = player.upgrading,

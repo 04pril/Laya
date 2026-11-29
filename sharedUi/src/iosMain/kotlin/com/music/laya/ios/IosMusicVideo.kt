@@ -1,6 +1,7 @@
 package com.music.laya.ios
 
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.VideoCropSettler
 import com.music.laya.data.settings.VideoCrop
 import com.music.laya.data.settings.BlackBars
@@ -176,6 +177,7 @@ internal object IosMusicVideo {
     private val manifests = mutableMapOf<String, Pair<Long, String>>()
 
     suspend fun manifest(videoId: String): String? {
+        if (IosCustomization.regularYouTubeOnly.value) return null
         manifests[videoId]?.takeIf { currentTimeMillis() - it.first < MANIFEST_TTL_MS }?.let { return it.second }
         val url = try {
             InnerTubeXResolver.videoHlsManifest(videoId)
@@ -260,6 +262,7 @@ internal object IosMusicVideo {
 
     /** [want]'s picture, loaded unless it is the one in hand — and the one the floating window plays. */
     private fun load(want: String) {
+        if (IosCustomization.regularYouTubeOnly.value) return
         if (want == pictureId) return applyCap()
         // Another video while the window floats — the next track, the previous one, a video
         // ending into the next: under "Prefer music-only" it starts as music, as on Android, so

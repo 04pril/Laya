@@ -6,6 +6,7 @@ import com.music.laya.data.innertube.StreamResolver
 import com.music.laya.data.TrackLog
 import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.Song
+import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.platform.observedIosHttpClient
 import com.metrolist.innertubex.InnerTube
 import com.metrolist.innertubex.models.YouTubeClient
@@ -122,9 +123,12 @@ internal object IosRegularYouTube {
         return tracks.values.toList()
     }
 
-    suspend fun resolve(videoId: String, lowQuality: Boolean): Audio {
-        require(videoIdPattern.matches(videoId))
-        lastSearchRoute?.let { TrackLog.d("Laya", "Regular YouTube route: last catalog search network=$it", about = videoId) }
+    suspend fun resolve(song: Song, lowQuality: Boolean): Audio {
+        val videoId = song.videoId.takeIf(videoIdPattern::matches) ?: matchVideo(song)
+            ?: throw StreamResolver.PermanentlyUnplayableException("This track has no verified match on YouTube")
+        if (song.isRegularYouTube) {
+            lastSearchRoute?.let { TrackLog.d("Laya", "Regular YouTube route: last catalog search network=$it", about = song.videoId) }
+        }
         val visitor = visitorLock.withLock {
             playback.visitorData ?: playback.fetchFreshVisitorData()
         } ?: error("YouTube did not start a guest playback session")
@@ -162,6 +166,16 @@ internal object IosRegularYouTube {
             throw StreamResolver.PermanentlyUnplayableException("YouTube did not serve a playable audio range")
         }
         return picked
+    }
+
+    private suspend fun matchVideo(song: Song): String? {
+        val target = TrackMatcher.targetOf(song)
+        if (target.artist.isBlank()) return null
+        val query = TrackMatcher.queries(target).firstOrNull() ?: return null
+        val candidates = search(query).filterIsInstance<SearchResult.Track>().map { it.song }
+        val match = TrackMatcher.best(candidates, target) ?: return null
+        TrackLog.d("Laya", "Regular YouTube: matched catalog track to ${match.videoId}", about = song.videoId)
+        return match.videoId
     }
 
     private fun readAudio(format: JsonObject, mime: String, profile: YouTubeClient): Audio? {

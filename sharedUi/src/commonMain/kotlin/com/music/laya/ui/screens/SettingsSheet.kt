@@ -195,6 +195,8 @@ fun SettingsScreen(
     onHomeLayout: (() -> Unit)? = null,
     onProxySettings: (() -> Unit)? = null,
     category: SettingsCategory? = null,
+    regularYouTubeOnly: Boolean = false,
+    onRegularYouTubeOnlyChange: ((Boolean) -> Unit)? = null,
     onOpenCategory: (SettingsCategory) -> Unit,
 ) {
     val host = SettingsExtras.host
@@ -547,6 +549,18 @@ fun SettingsScreen(
         }
 
         if (show(SettingsCategory.PLAYBACK)) SearchableSettingsGroup(search, header = if (searching) stringResource(Res.string.playback) else null) {
+            if (onRegularYouTubeOnlyChange != null) {
+                val title = stringResource(Res.string.regular_youtube_only)
+                row(title, "youtube", "source", "proxy") {
+                    SettingsRow(
+                        icon = Icons.Rounded.SmartDisplay,
+                        title = title,
+                        subtitle = stringResource(Res.string.regular_youtube_only_subtitle),
+                        trailing = { Switch(checked = regularYouTubeOnly, onCheckedChange = onRegularYouTubeOnlyChange) },
+                        onClick = { onRegularYouTubeOnlyChange(!regularYouTubeOnly) },
+                    )
+                }
+            }
             val preferMusicOnlyTitle = stringResource(Res.string.prefer_music_only)
             // Not an engine option: both phones' players decide a music video's picture by it.
             row(preferMusicOnlyTitle, "video", "audio", "music video") {
