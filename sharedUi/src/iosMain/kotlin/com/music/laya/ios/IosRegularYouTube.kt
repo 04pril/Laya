@@ -46,6 +46,7 @@ import platform.Foundation.languageCode
 internal object IosRegularYouTube {
     private const val ORIGIN = "https://www.youtube.com"
     private const val MAX_RESULTS = 30
+    private const val MAX_RECORDING_CANDIDATES = 3
     private val videoIdPattern = Regex("[A-Za-z0-9_-]{11}")
 
     private val catalogHttp = catalogKtorClient {
@@ -68,8 +69,9 @@ internal object IosRegularYouTube {
 
     private data class Recording(val title: String, val author: String, val channel: String, val seconds: Int)
 
-    suspend fun search(query: String): List<SearchResult> {
-        val response = searchResponse(query)
+    suspend fun search(query: String): List<SearchResult> = searchRows(searchResponse(query))
+
+    private fun searchRows(response: JsonObject): List<SearchResult> {
         val contents = response["contents"] ?: error("YouTube search did not return results")
         val tracks = linkedMapOf<String, SearchResult>()
         fun collect(element: JsonElement, depth: Int) {
@@ -109,9 +111,13 @@ internal object IosRegularYouTube {
             playback.visitorData ?: playback.fetchFreshVisitorData()
         } ?: error("YouTube did not start a guest playback session")
         val initial = playerResponse(videoId, visitor)
-        val response = if (initial.playability() == "UNPLAYABLE") {
+        val state = initial.playability()
+        if (state != "OK") TrackLog.d("Laya", "Regular YouTube: player status=${state ?: "missing"}", about = videoId)
+        val response = if (state == "UNPLAYABLE") {
             try {
-                withTimeoutOrNull(4_000) { findCurrentRecording(initial, videoId, visitor) } ?: initial
+                val replacement = withTimeoutOrNull(4_000) { findCurrentRecording(initial, videoId, visitor) }
+                if (replacement == null) TrackLog.d("Laya", "Regular YouTube: no verified current video", about = videoId)
+                replacement ?: initial
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -149,23 +155,33 @@ internal object IosRegularYouTube {
 
     /** A catalogued recording may have a new public video ID on the same official channel. */
     private suspend fun findCurrentRecording(original: JsonObject, id: String, visitor: String): JsonObject? {
-        val recording = original.recording()?.takeIf { it.author.endsWith(" - Topic") } ?: return null
+        val recording = original.recording()?.takeIf { it.author.endsWith(" - Topic") }
+        if (recording == null) {
+            TrackLog.d("Laya", "Regular YouTube: missing official recording metadata for current video lookup", about = id)
+            return null
+        }
         val artist = recording.author.removeSuffix(" - Topic")
-        val candidates = search("${recording.title} $artist")
-            .filterIsInstance<SearchResult.Track>()
-            .map { it.song }
-            .filter {
-                it.videoId != id && it.title.equals(recording.title, ignoreCase = true) &&
-                    it.artist.removeSuffix(" - Topic").equals(artist, ignoreCase = true)
-            }
-            .take(2)
-        for (candidate in candidates) {
-            val latest = playerResponse(candidate.videoId, visitor)
-            if (latest.playability() == "OK" && latest.obj("videoDetails")?.text("videoId") == candidate.videoId &&
-                latest.recording() == recording
-            ) {
-                TrackLog.d("Laya", "Regular YouTube: current public video ID ${candidate.videoId}", about = id)
-                return latest
+        val checked = mutableSetOf(id)
+        // Look up the current ID with the guest session that will have to play it.
+        // The catalog proxy can have a different regional index of the same release.
+        for (query in listOf("${recording.title} $artist", "${recording.title} ${recording.author}")) {
+            val results = parseResponse(playback.search(YouTubeClient.WEB, query = query, setLogin = false))
+            val candidates = searchRows(results).filterIsInstance<SearchResult.Track>()
+                .map { it.song }
+                .filter { it.videoId !in checked && it.title.equals(recording.title, ignoreCase = true) }
+                .sortedByDescending { it.artist.removeSuffix(" - Topic").equals(artist, ignoreCase = true) }
+                .take(MAX_RECORDING_CANDIDATES)
+            TrackLog.d("Laya", "Regular YouTube: direct current video lookup, ${candidates.size} title matches", about = id)
+            for (candidate in candidates) {
+                checked.add(candidate.videoId)
+                val latest = playerResponse(candidate.videoId, visitor)
+                if (latest.playability() == "OK" && latest.obj("videoDetails")?.text("videoId") == candidate.videoId &&
+                    latest.recording() == recording
+                ) {
+                    TrackLog.d("Laya", "Regular YouTube: current public video ID ${candidate.videoId}", about = id)
+                    return latest
+                }
+                TrackLog.d("Laya", "Regular YouTube: rejected current video candidate status=${latest.playability() ?: "missing"}", about = id)
             }
         }
         return null
