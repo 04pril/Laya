@@ -479,7 +479,7 @@ internal class DesktopAddonClient(rawBaseUrl: String, userAgent: String = "") {
         }
 
         /** A ceiling on the whole call: the spec asks addons to answer in seconds, not minutes. */
-        private val http = HttpClient(CIO) {
+        private val http = DesktopWireGuard.ktorClient {
             install(HttpTimeout) { requestTimeoutMillis = CALL_TIMEOUT_MS }
         }
 
@@ -932,7 +932,7 @@ internal object DesktopSourceFormats {
         }
     }
 
-    private val http = HttpClient(CIO) {
+    private val http = DesktopWireGuard.ktorClient {
         install(HttpTimeout) { requestTimeoutMillis = DesktopAddonClient.CALL_TIMEOUT_MS }
     }
 }

@@ -410,7 +410,7 @@ internal class DesktopCanvasDecoder(
         /** Plenty for a sleeve, and a quarter of the pixels of the source. */
         const val MAX_EDGE = 540
 
-        private val http = java.net.http.HttpClient.newBuilder()
+        private val http = DesktopWireGuard.httpClientBuilder()
             .connectTimeout(java.time.Duration.ofSeconds(10))
             .followRedirects(java.net.http.HttpClient.Redirect.NORMAL)
             .build()

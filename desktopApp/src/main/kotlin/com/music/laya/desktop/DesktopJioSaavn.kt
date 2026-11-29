@@ -70,7 +70,7 @@ internal object DesktopJioSaavn {
         explicitNulls = false
     }
 
-    private val client = HttpClient(CIO) {
+    private val client = DesktopWireGuard.ktorClient {
         install(ContentNegotiation) { json(json) }
     }
 

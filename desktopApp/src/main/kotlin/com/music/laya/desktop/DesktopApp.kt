@@ -130,6 +130,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.AccountCircle
@@ -7253,6 +7258,7 @@ private fun DesktopSettingsScreen(
                         onShowNerdStatsChange,
                     )
                 }
+                if (DesktopWireGuard.available) DesktopWireGuardSettings()
             }
             }
             item {
@@ -8807,4 +8813,151 @@ private fun UpdateNotes(message: String, notes: String?, maxHeight: Dp = 320.dp)
 internal object DesktopShortcuts {
     @Volatile
     var handler: ((androidx.compose.ui.input.key.KeyEvent) -> Boolean)? = null
+}
+
+
+private fun wgText(ko: String, en: String): String {
+    val tag = DesktopStrings.resolvedTag().ifBlank { java.util.Locale.getDefault().language }
+    return if (tag.startsWith("ko", ignoreCase = true) || java.util.Locale.getDefault().language == "ko") ko else en
+}
+
+/**
+ * App-local WireGuard: import a .conf, switch it on for the next launch, test it now. The engine is
+ * the iOS/Android one; see [DesktopWireGuard].
+ */
+@Composable
+private fun DesktopWireGuardSettings() {
+    val scope = rememberCoroutineScope()
+    var hasProfile by remember { mutableStateOf(DesktopWireGuard.hasProfile()) }
+    var endpoint by remember { mutableStateOf<String?>(null) }
+    var enabled by remember { mutableStateOf(DesktopWireGuard.enabled) }
+    var message by remember { mutableStateOf<Pair<String, Color>?>(null) }
+    var testing by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<Pair<String, Color>?>(null) }
+    LaunchedEffect(hasProfile) {
+        endpoint = if (hasProfile) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { DesktopWireGuard.profileEndpoint() }
+        } else null
+    }
+    val ok = Color(0xFF5BD68A)
+    val bad = Color(0xFFFF6B6B)
+    val launchState = DesktopWireGuard.state
+    val pendingRestart = enabled != DesktopWireGuard.activeAtLaunch
+    val stateLine: Pair<String, Color> = when {
+        launchState is DesktopWireGuard.State.Running ->
+            wgText("실행 중 · 이 앱의 모든 통신이 WireGuard로 나갑니다", "Running · all of Laya's traffic goes through WireGuard") to ok
+        launchState is DesktopWireGuard.State.Blocked ->
+            wgText("시작 실패 · 직접 연결 없이 차단 중: ", "Failed to start · blocked, not going direct: ") + launchState.reason to bad
+        else -> wgText("꺼짐 · 직접 연결", "Off · direct connection") to DesktopSecondary
+    }
+
+    SettingsGroup(wgText("WireGuard 프록시", "WireGuard proxy")) {
+        SettingsRow(
+            androidx.compose.material.icons.Icons.Rounded.Lock,
+            wgText("앱 전용 WireGuard", "App-only WireGuard"),
+            if (hasProfile) {
+                wgText("프로필: ", "Profile: ") + (endpoint ?: "…")
+            } else {
+                wgText("가져온 .conf 없음. 시스템 VPN 없이 Laya만 터널을 사용합니다.", "No .conf imported. Only Laya uses the tunnel; no system VPN.")
+            },
+            status = stateLine,
+        )
+        SettingsToggle(
+            wgText("WireGuard 사용", "Use WireGuard"),
+            if (pendingRestart) {
+                wgText("다시 시작하면 적용됩니다", "Applies after restarting Laya")
+            } else {
+                wgText("켜면 실패 시에도 직접 연결로 새지 않습니다", "When on, a failed tunnel blocks rather than going direct")
+            },
+            enabled,
+        ) { want ->
+            if (want && !hasProfile) {
+                message = wgText("먼저 WireGuard .conf를 가져와 주세요.", "Import a WireGuard .conf first.") to bad
+            } else {
+                DesktopWireGuard.enabled = want
+                enabled = want
+                message = null
+            }
+        }
+        SettingsRow(
+            androidx.compose.material.icons.Icons.Rounded.Add,
+            wgText("WireGuard .conf 가져오기", "Import WireGuard .conf"),
+            wgText("Proton VPN 등에서 받은 설정 파일. 이 Mac의 사용자만 읽을 수 있게 저장됩니다.", "A config file from your provider, e.g. Proton VPN. Stored readable by your user only."),
+            status = message,
+        ) {
+            val dialog = java.awt.FileDialog(null as java.awt.Frame?, wgText("WireGuard 설정 선택", "Choose a WireGuard config"), java.awt.FileDialog.LOAD)
+            dialog.setFilenameFilter { _, name -> name.endsWith(".conf", ignoreCase = true) }
+            dialog.isVisible = true
+            val file = dialog.file
+            val dir = dialog.directory
+            if (file != null && dir != null) {
+                DesktopWireGuard.importProfile(java.nio.file.Path.of(dir, file)).fold(
+                    onSuccess = {
+                        hasProfile = true
+                        endpoint = it
+                        // Importing is the intent to use it; the toggle stays there to turn it off.
+                        DesktopWireGuard.enabled = true
+                        enabled = true
+                        testResult = null
+                        message = (wgText("가져왔습니다: ", "Imported: ") + it +
+                            if (DesktopWireGuard.activeAtLaunch) wgText(" · 다시 시작하면 새 프로필이 적용됩니다", " · restart to use it")
+                            else wgText(" · 다시 시작하면 WireGuard가 켜집니다", " · restart Laya to turn it on")) to ok
+                    },
+                    onFailure = {
+                        message = wgText("가져오지 못했습니다: ", "Could not import: ") + (it.message ?: it.javaClass.simpleName) to bad
+                    },
+                )
+            }
+        }
+        if (hasProfile) {
+            SettingsRow(
+                androidx.compose.material.icons.Icons.Rounded.Refresh,
+                if (testing) wgText("연결 테스트 중…", "Testing…") else wgText("연결 테스트", "Test connection"),
+                wgText("터널을 통해 접속해 출구 IP와 국가를 확인합니다", "Connects through the tunnel and shows the exit IP and country"),
+                status = testResult,
+                onClick = if (testing) null else {
+                    {
+                        testing = true
+                        testResult = null
+                        scope.launch {
+                            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { DesktopWireGuard.test() }
+                            testing = false
+                            testResult = result.fold(
+                                onSuccess = { r ->
+                                    val handshake = when (val age = r.handshakeAge) {
+                                        null, -1L -> ""
+                                        else -> wgText(" · 핸드셰이크 ${age}초 전", " · handshake ${age}s ago")
+                                    }
+                                    wgText("연결 성공", "Connected") + " · ${r.ip ?: "?"} (${r.country ?: "?"}) · ${r.millis} ms$handshake" to ok
+                                },
+                                onFailure = {
+                                    wgText("연결 실패: ", "Failed: ") + (it.message?.take(300) ?: it.javaClass.simpleName) to bad
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+            SettingsRow(
+                androidx.compose.material.icons.Icons.Rounded.Delete,
+                wgText("프로필 삭제", "Remove profile"),
+                wgText("저장된 .conf를 지우고 WireGuard를 끕니다", "Deletes the stored .conf and turns WireGuard off"),
+            ) {
+                runCatching { DesktopWireGuard.removeProfile() }
+                hasProfile = false
+                enabled = false
+                testResult = null
+                message = null
+            }
+        }
+        if (pendingRestart && DesktopWireGuard.canRelaunch) {
+            SettingsRow(
+                androidx.compose.material.icons.Icons.Rounded.PlayArrow,
+                wgText("지금 다시 시작", "Restart now"),
+                wgText("WireGuard 설정을 적용하려면 Laya를 다시 엽니다", "Reopens Laya to apply the WireGuard setting"),
+            ) {
+                DesktopWireGuard.relaunch { exitProcess(0) }
+            }
+        }
+    }
 }
