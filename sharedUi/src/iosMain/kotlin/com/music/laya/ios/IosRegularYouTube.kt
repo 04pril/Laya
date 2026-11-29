@@ -66,6 +66,7 @@ internal object IosRegularYouTube {
         val operation = when (path) {
             "/youtubei/v1/player" -> "player URL"
             "/youtubei/v1/search" -> "current video lookup"
+            "/youtubei/v1/browse" -> "official channel lookup"
             "/sw.js_data" -> "guest session"
             else -> null
         }
@@ -150,7 +151,7 @@ internal object IosRegularYouTube {
         if (state != "OK") TrackLog.d("Laya", "Regular YouTube: player status=${state ?: "missing"}", about = videoId)
         val response = if (state == "UNPLAYABLE") {
             try {
-                val replacement = withTimeoutOrNull(4_000) { findCurrentRecording(initial, videoId, visitor) }
+                val replacement = withTimeoutOrNull(4_000) { findCurrentRecording(initial, videoId, visitor, song.albumName) }
                 if (replacement == null) TrackLog.d("Laya", "Regular YouTube: no verified current video", about = videoId)
                 replacement ?: initial
             } catch (cancelled: CancellationException) {
@@ -220,7 +221,9 @@ internal object IosRegularYouTube {
     ): JsonObject = parseResponse(playback.player(profile, videoId, requestVisitorData = visitor))
 
     /** A catalogued recording may have a new public video ID on the same official channel. */
-    private suspend fun findCurrentRecording(original: JsonObject, id: String, visitor: String): JsonObject? {
+    private suspend fun findCurrentRecording(
+        original: JsonObject, id: String, visitor: String, albumName: String?,
+    ): JsonObject? {
         val recording = original.recording()?.takeIf { it.author.endsWith(" - Topic") }
         if (recording == null) {
             TrackLog.d("Laya", "Regular YouTube: missing official recording metadata for current video lookup", about = id)
@@ -231,8 +234,21 @@ internal object IosRegularYouTube {
         val aliases = titleAliases(title)
         if (aliases.isEmpty()) return null
         val checked = mutableSetOf(id)
-        // Look up the current ID with the guest session that will have to play it.
-        // The catalog proxy can have a different regional index of the same release.
+        suspend fun verify(candidates: Sequence<String>): JsonObject? {
+            for (candidate in candidates.filter { checked.add(it) }.take(MAX_RECORDING_CANDIDATES)) {
+                val latest = playerResponse(candidate, visitor)
+                val details = latest.recording()
+                if (latest.playability() == "OK" && latest.obj("videoDetails")?.text("videoId") == candidate &&
+                    details != null && recording.isSameRelease(details, aliases)
+                ) {
+                    TrackLog.d("Laya", "Regular YouTube: current public video ID $candidate", about = id)
+                    return latest
+                }
+                TrackLog.d("Laya", "Regular YouTube: rejected current video candidate status=${latest.playability() ?: "missing"}", about = id)
+            }
+            return null
+        }
+        // Use the same guest session that will play the resulting ID.
         val queries = (listOf("$title $artist") + titleParts(title).map { "$it $artist" } +
             "$title ${recording.author}").distinct().take(4)
         for (query in queries) {
@@ -241,22 +257,39 @@ internal object IosRegularYouTube {
                 .map { it.song }
                 .filter { it.videoId !in checked && titleAliases(it.title) == aliases }
                 .sortedByDescending { it.artist.removeSuffix(" - Topic").equals(artist, ignoreCase = true) }
-                .take(MAX_RECORDING_CANDIDATES)
             TrackLog.d("Laya", "Regular YouTube: direct current video lookup, ${candidates.size} title matches", about = id)
-            for (candidate in candidates) {
-                checked.add(candidate.videoId)
-                val latest = playerResponse(candidate.videoId, visitor)
-                val details = latest.recording()
-                if (latest.playability() == "OK" && latest.obj("videoDetails")?.text("videoId") == candidate.videoId &&
-                    details != null && recording.isSameRelease(details, aliases)
-                ) {
-                    TrackLog.d("Laya", "Regular YouTube: current public video ID ${candidate.videoId}", about = id)
-                    return latest
-                }
-                TrackLog.d("Laya", "Regular YouTube: rejected current video candidate status=${latest.playability() ?: "missing"}", about = id)
-            }
+            verify(candidates.asSequence().map { it.videoId })?.let { return it }
         }
-        return null
+        // Some Topic audio uploads are listed in an artist's official release card only.
+        val channel = parseResponse(playback.browse(YouTubeClient.WEB, browseId = recording.channel))
+        val releaseTitles = setOf(aliases) + listOfNotNull(albumName?.let(::titleAliases)?.takeIf { it.isNotEmpty() })
+        val previews = channel["contents"]?.let { youtubeReleasePreviews(it, releaseTitles) } ?: return null
+        return verify(previews)
+    }
+
+    private fun youtubeReleasePreviews(
+        node: JsonElement, titles: Set<Set<String>>, depth: Int = 0,
+    ): Sequence<String> = sequence {
+        if (depth > 32) return@sequence
+        when (node) {
+            is JsonObject -> {
+                val card = node.obj("lockupViewModel")
+                if (card == null) {
+                    for (child in node.values) yieldAll(youtubeReleasePreviews(child, titles, depth + 1))
+                } else if (card.text("contentType") == "LOCKUP_CONTENT_TYPE_ALBUM") {
+                    val title = card.obj("metadata")?.obj("lockupMetadataViewModel")?.obj("title")?.text("content")
+                    if (title != null && titleAliases(title) in titles) {
+                        val inline = card.obj("itemPlayback")?.obj("inlinePlayerData")
+                        for (action in listOf("onVisible", "onSelect")) {
+                            val id = inline?.obj(action)?.obj("innertubeCommand")?.obj("watchEndpoint")?.text("videoId")
+                            if (id != null && videoIdPattern.matches(id)) yield(id)
+                        }
+                    }
+                }
+            }
+            is JsonArray -> for (child in node) yieldAll(youtubeReleasePreviews(child, titles, depth + 1))
+            else -> Unit
+        }
     }
 
     private fun JsonObject.recording(): Recording? {
