@@ -27,9 +27,11 @@ internal actual fun KeepScreenOn(enabled: Boolean) {
 @Composable
 internal actual fun appLanguageTag(): String = com.music.laya.data.settings.IosCustomization.language.collectAsState().value
 
-// ponytail: iOS has no back button; the sheet dismisses by swipe. Edge-swipe back is 4b's shell job.
+// iOS has no back button: the left-edge back swipe closes the player's own layers (lyrics, queue, its
+// sheets), topmost first, as Android's back does. The player itself still closes by swiping it down.
 @Composable
-internal actual fun PlayerBackHandler(enabled: Boolean, onBack: () -> Unit) = Unit
+internal actual fun PlayerBackHandler(enabled: Boolean, onBack: () -> Unit) =
+    com.music.laya.ui.IosBackHandler(enabled, onBack)
 
 // A finger both scrolls and drags, as on Android.
 internal actual val drawerFollowsListScroll: Boolean get() = true
