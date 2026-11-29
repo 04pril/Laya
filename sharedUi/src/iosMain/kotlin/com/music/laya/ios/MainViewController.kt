@@ -74,6 +74,8 @@ fun MainViewController(
         },
         poTokenProvider = null,
     )
+    // Web PoTokens only for a track every tokenless ask failed on (#45): ordinary tracks keep the fast route.
+    InnerTubeXResolver.setFallbackPoTokenProvider(IosBotGuard.generator().asTokenProvider())
     KaraokeModel.install { NSBundle.mainBundle.pathForResource("UVR_MDXNET_9482", "onnx")!! }
     KaraokeStems.install(LyricsTranslation.cacheDir!!.div("karaoke"))
     KaraokeStems.exactClock = true // IosDsp counts the tap's frames, so the offset holds across seeks

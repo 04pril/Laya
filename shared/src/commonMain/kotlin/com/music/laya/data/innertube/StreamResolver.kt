@@ -234,6 +234,7 @@ object StreamResolver {
             timed("$videoId InnerTubeX") {
                 innerTubeXStreamAllowingUploads(videoId, requireM4a = StreamPlatform.playbackRequiresM4a)
             }
+                ?: webPoTokenStream(videoId, requireM4a = StreamPlatform.playbackRequiresM4a)
                 ?: run {
                     TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
                     timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
@@ -333,6 +334,33 @@ object StreamResolver {
             }
         }
         return null
+    }
+
+    /**
+     * One more ask for a track every ordinary one failed on, with web PoTokens, where the platform keeps them for
+     * this (iOS, see [InnerTubeXResolver.hasFallbackPoTokens]). Kids' labels' songs are refused by every tokenless
+     * client and answered by WEB with one (#45). Null where there are none, or nothing came of it.
+     */
+    private suspend fun webPoTokenStream(videoId: String, maxKbps: Int = maxKbps(), requireM4a: Boolean): Stream? {
+        if (!InnerTubeXResolver.hasFallbackPoTokens) return null
+        TrackLog.d(TAG, "no tokenless stream for $videoId; asking again with a web PoToken")
+        val found = try {
+            timed("$videoId InnerTubeX with PoToken") {
+                InnerTubeXResolver.extract(videoId, maxKbps, requireM4a = requireM4a, premium = premiumAudio(), withWebPoToken = true)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            TrackLog.w(TAG, "asking for $videoId with a PoToken failed: ${e::class.simpleName}: ${e.message}")
+            return null
+        } ?: return null
+        val verdict = timed("$videoId InnerTubeX ${found.profileId} PoToken probe") { probe(found.url) }
+        if (verdict != Probe.OK) {
+            TrackLog.w(TAG, "InnerTubeX ${found.profileId} with a PoToken minted an unusable URL for $videoId: $verdict")
+            return null
+        }
+        TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} with a PoToken @ ${found.kbps}kbps")
+        return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
     }
 
     /** One ask for [videoId] as the user's own upload; a hit is remembered in [UploadedTracks]. */

@@ -23,6 +23,8 @@ struct iOSApp: App {
         IosWidgets.shared.host = WidgetHostImpl()
         IosWidgets.shared.engine = iOSApp.audioEngine
         LayaWidgetCommands.handler = { IosWidgets.shared.perform(command: $0) }
+        // Web PoTokens' hidden page, built only when a track needs one (#45).
+        IosBotGuard.shared.makePage = { BotGuardPage() }
         // Settings' Clear cache reaches the stream cache through this, which keeps the files being read.
         IosCacheCleaner.shared.clearStreamCache = { StreamCache.shared.clearIdle() }
         // Music recognition's lock-screen / Dynamic Island status while it listens.
