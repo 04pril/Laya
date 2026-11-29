@@ -1037,6 +1037,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             },
                                             onArtistClick = { id, name -> openDetail(id, name, "Artist", null, BrowseType.ARTIST) },
                                             onAddSuggested = {}, // needs sign-in
+                                            onDownloadSongs = { songs -> IosDownloads.enqueueAll(songs.filterNot { it.isUnresolvedSpotify }) },
                                             contentPadding = noPadding,
                                             activeShelf = activeShelf,
                                             onActiveShelfChange = { activeShelf = it },
