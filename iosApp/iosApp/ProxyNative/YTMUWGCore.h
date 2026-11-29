@@ -44,6 +44,8 @@ void YTMUWGSetSettingForceNativeStack(BOOL enabled);
 // Lists only: proxy YouTube Music's list requests, leave playback direct.
 BOOL YTMUWGSettingCatalogOnly(void);
 void YTMUWGSetSettingCatalogOnly(BOOL enabled);
+// Save the routing flags together, without changing the connection or credentials.
+void YTMUWGSetCatalogProxyMode(BOOL enabled, BOOL catalogOnly);
 BOOL YTMUWGCatalogOnlyThisLaunch(void);
 void YTMUWGMarkCatalogConfiguration(NSURLSessionConfiguration *config);
 BOOL YTMUWGIsCatalogConfiguration(NSURLSessionConfiguration *config);

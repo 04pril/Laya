@@ -116,6 +116,15 @@ BOOL YTMUWGSettingCatalogOnly(void) {
     return [SettingsDict()[@"catalogOnly"] boolValue];
 }
 void YTMUWGSetSettingCatalogOnly(BOOL enabled) { SetSetting(@"catalogOnly", @(enabled)); }
+void YTMUWGSetCatalogProxyMode(BOOL enabled, BOOL catalogOnly) {
+    NSMutableDictionary *settings = [SettingsDict() mutableCopy];
+    if (YTMUWGSettingEnabled() != enabled) settings[@"enabled"] = @(enabled);
+    if (YTMUWGSettingCatalogOnly() != catalogOnly) settings[@"catalogOnly"] = @(catalogOnly);
+    if ([settings isEqualToDictionary:SettingsDict()]) return;
+    // The flags themselves show a routing change. Keep the connection revision so toggling
+    // back to the launch configuration does not leave a spurious restart requirement.
+    [[NSUserDefaults standardUserDefaults] setObject:settings forKey:kDefaultsKey];
+}
 BOOL YTMUWGCatalogOnlyThisLaunch(void) { return gActive && gCatalogOnly; }
 
 // The marker is an associated object keyed by this selector, so the Kotlin side

@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import platform.WebKit.WKWebsiteDataStore
 
+enum class IosCatalogProxyChange { Unchanged, RestartRequired, NeedsSetup }
+
 /** Native capabilities supplied before the first Kotlin view or request is created. */
 interface IosCustomizationNative {
     fun outputSymbol(): String
@@ -25,6 +27,7 @@ interface IosCustomizationNative {
     fun outputSymbolPng(): String?
     fun proxyConfiguredReady(): Boolean
     fun proxyReady(): Boolean
+    fun syncYouTubeCatalogProxy(enabled: Boolean): IosCatalogProxyChange
     fun proxyRoutingDiagnostics(): String
     fun showProxy()
     fun configureBrowser(store: WKWebsiteDataStore): Boolean

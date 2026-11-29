@@ -46,12 +46,30 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
     }
     func nowPlayingDiagnostics() -> String { LayaNowPlayingDiagnostics() }
 
+    private func proxySettingsMatchLaunch() -> Bool {
+        let enabled = YTMUWGSettingEnabled()
+        guard enabled == YTMUWGActiveThisLaunch() else { return false }
+        if !enabled { return true }
+        guard YTMUWGSettingCatalogOnly() == YTMUWGCatalogOnlyThisLaunch() else { return false }
+        let connectionKeys: (String) -> Bool = { $0 != "enabled" && $0 != "catalogOnly" }
+        let current = (UserDefaults.standard.dictionary(forKey: "LayaWireGuard") ?? [:]).filter { connectionKeys($0.key) }
+        return NSDictionary(dictionary: current).isEqual(to: launchProxySettings.filter { connectionKeys($0.key) })
+    }
+
     func proxyReady() -> Bool {
-        let current = UserDefaults.standard.dictionary(forKey: "LayaWireGuard") ?? [:]
-        guard NSDictionary(dictionary: current).isEqual(to: launchProxySettings) else { return false }
+        guard proxySettingsMatchLaunch() else { return false }
         if !YTMUWGSettingEnabled() { return true }
         let state = YTMUWGCurrentState()
         return state.rawValue == 4 || state.rawValue == 6
+    }
+    func syncYouTubeCatalogProxy(enabled: Bool) -> IosCatalogProxyChange {
+        let savedConnection = YTMUWGSettingKind() == YTMUWGKindWireGuard
+            ? YTMUWGHasProfile()
+            : !(YTMUWGSettingExternalProxy()["host"] as? String ?? "").isEmpty
+        let needsSetup = enabled && (!YTMUWGIsSupportedOS() || !savedConnection)
+        YTMUWGSetCatalogProxyMode(enabled && !needsSetup, enabled)
+        if needsSetup { return .needsSetup }
+        return proxySettingsMatchLaunch() ? .unchanged : .restartRequired
     }
     func showProxy() {
         DispatchQueue.main.async {

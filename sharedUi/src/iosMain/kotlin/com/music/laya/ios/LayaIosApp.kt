@@ -244,6 +244,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val shuffle by AppSettings.shuffleEnabled.collectAsState()
     val autoplay by AppSettings.autoplay.collectAsState()
     val regularYouTubeOnly by IosCustomization.regularYouTubeOnly.collectAsState()
+    var catalogProxyNotice by remember { mutableStateOf<IosCatalogProxyChange?>(null) }
     val onboardingComplete by AppSettings.onboardingComplete.collectAsState()
     var proxyWelcomeDone by remember { mutableStateOf(platform.Foundation.NSUserDefaults.standardUserDefaults.boolForKey("ios_proxy_welcome_done")) }
     LaunchedEffect(Unit) { IosLikedDownloads.install() }
@@ -1211,6 +1212,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                         suggestions = emptyList()
                                                         typeahead = emptyList()
                                                         searchSubmitted = false
+                                                        catalogProxyNotice = IosNative.host?.syncYouTubeCatalogProxy(enabled)
+                                                            ?.takeUnless { it == IosCatalogProxyChange.Unchanged }
                                                     }
                                                     player.setRegularYouTubeOnly(enabled)
                                                 },
@@ -1797,6 +1800,41 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         confirmButton = { TextButton(onClick = { if (IosNative.host?.proxyReady() != false) { loginGate = false; showLogin = true } else IosPlayerHost.showMessage(if (com.music.laya.data.settings.IosCustomization.language.value == "ko") "앱을 다시 열어 프록시 설정을 적용하세요." else "Reopen the app to apply proxy settings.") }) { Text(iosText("Google 로그인", "Google sign-in")) } },
                         dismissButton = { TextButton(onClick = { loginGate = false }) { Text(iosText("취소", "Cancel")) } },
                     )
+                    catalogProxyNotice?.let { notice ->
+                        val needsSetup = notice == IosCatalogProxyChange.NeedsSetup
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = { catalogProxyNotice = null },
+                            title = { Text(
+                                if (needsSetup) iosText("프록시 연결 설정", "Set up a proxy connection")
+                                else iosText("앱 재시작 필요", "Restart required"),
+                            ) },
+                            text = { Text(
+                                when {
+                                    needsSetup -> iosText(
+                                        "목록을 프록시로 불러오려면 WireGuard 프로필을 가져오거나 프록시 서버를 저장하세요.",
+                                        "Import a WireGuard profile or save a proxy server to load lists through it.",
+                                    )
+                                    regularYouTubeOnly -> iosText(
+                                        "Laya를 완전히 닫았다가 다시 열면 목록을 프록시로 불러옵니다.",
+                                        "Fully close and reopen Laya to load lists through the proxy.",
+                                    )
+                                    else -> iosText(
+                                        "Laya를 완전히 닫았다가 다시 열면 앱 프록시가 꺼집니다.",
+                                        "Fully close and reopen Laya to turn off the app proxy.",
+                                    )
+                                },
+                            ) },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    catalogProxyNotice = null
+                                    if (needsSetup) IosNative.host?.showProxy()
+                                }) { Text(if (needsSetup) iosText("프록시 설정", "Proxy settings") else iosText("확인", "OK")) }
+                            },
+                            dismissButton = if (needsSetup) ({
+                                TextButton(onClick = { catalogProxyNotice = null }) { Text(iosText("나중에", "Later")) }
+                            }) else null,
+                        )
+                    }
                     if (showLanguage) IosLanguagePicker { showLanguage = false }
                     menuSong?.let { held ->
                         val pinnedOriginals by IosOriginalVersion.pinned.collectAsState()
