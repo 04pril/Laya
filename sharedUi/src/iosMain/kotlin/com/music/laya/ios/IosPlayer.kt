@@ -1487,6 +1487,11 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * URL when the old one was refused. It is never skipped: after [MAX_RECOVERIES] it waits, paused, for Play.
      */
     private fun recover(failed: Song, reason: String, httpStatus: Int) {
+        if (usesRegularYouTube(failed)) {
+            playingOpened?.takeIf { it.first == failed.videoId }?.second?.url?.let {
+                IosRegularYouTube.discardAudio(failed.videoId, it)
+            }
+        }
         streams[failed.videoId]?.url?.let {
             if (httpStatus > 0) StreamResolver.onPlaybackRefused(it, httpStatus) else StreamResolver.onPlaybackStalled(it)
         }

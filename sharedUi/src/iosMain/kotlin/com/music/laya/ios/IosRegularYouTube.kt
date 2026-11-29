@@ -7,6 +7,7 @@ import com.music.laya.data.TrackLog
 import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.Song
 import com.music.laya.data.sources.TrackMatcher
+import com.music.laya.platform.currentTimeMillis
 import com.music.laya.platform.normalizeNfkc
 import com.music.laya.platform.observedIosHttpClient
 import com.metrolist.innertubex.InnerTube
@@ -27,6 +28,8 @@ import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -49,6 +52,10 @@ internal object IosRegularYouTube {
     private const val ORIGIN = "https://www.youtube.com"
     private const val MAX_RESULTS = 30
     private const val MAX_RECORDING_CANDIDATES = 3
+    private const val MAX_PREPARED_AUDIO = 32
+    private const val PREPARED_AUDIO_SECONDS = 5 * 60L
+    private const val UNKNOWN_EXPIRY_SECONDS = 60L
+    private const val EXPIRY_MARGIN_SECONDS = 30L
     private val videoIdPattern = Regex("[A-Za-z0-9_-]{11}")
 
     @Volatile private var lastSearchRoute: String? = null
@@ -85,6 +92,38 @@ internal object IosRegularYouTube {
         val url: String, val length: Long, val kbps: Int, val mime: String, val profile: YouTubeClient,
     ) {
         val headers get() = mapOf(HttpHeaders.UserAgent to profile.userAgent)
+    }
+
+    private data class Resolved(val videoId: String, val audio: Audio)
+
+    private data class Prepared(
+        val resolved: Resolved,
+        val lowQuality: Boolean,
+        val reusableUntil: Long,
+    )
+
+    // Queue preloads and manual starts use the same cache. Update atomically so a failure on an
+    // older URL does not invalidate a replacement already prepared for the same song.
+    private val prepared = MutableStateFlow<Map<String, Prepared>>(emptyMap())
+
+    fun discardAudio(songId: String, url: String) {
+        prepared.update { entries ->
+            val entry = entries[songId]?.takeIf { it.resolved.audio.url == url }
+            if (entry == null) entries else entries + (songId to entry.copy(reusableUntil = 0))
+        }
+    }
+
+    private fun rememberAudio(songId: String, resolved: Resolved, lowQuality: Boolean) {
+        val now = currentTimeMillis() / 1_000
+        val expiry = Url(resolved.audio.url).parameters["expire"]?.toLongOrNull()
+            ?.takeIf { it > EXPIRY_MARGIN_SECONDS }
+        val reusableUntil = if (expiry == null) now + UNKNOWN_EXPIRY_SECONDS
+            else minOf(now + PREPARED_AUDIO_SECONDS, expiry - EXPIRY_MARGIN_SECONDS)
+        val entry = Prepared(resolved, lowQuality, reusableUntil)
+        prepared.update { entries ->
+            val updated = (entries - songId) + (songId to entry)
+            if (updated.size > MAX_PREPARED_AUDIO) updated - updated.keys.first() else updated
+        }
     }
 
     private data class Recording(val title: String, val author: String, val channel: String, val seconds: Int) {
@@ -138,14 +177,50 @@ internal object IosRegularYouTube {
     }
 
     suspend fun resolve(song: Song, lowQuality: Boolean): Audio {
-        val videoId = song.videoId.takeIf(videoIdPattern::matches) ?: matchVideo(song)
-            ?: throw StreamResolver.PermanentlyUnplayableException("This track has no verified match on YouTube")
         if (song.isRegularYouTube) {
             lastSearchRoute?.let { TrackLog.d("Laya", "Regular YouTube route: last catalog search network=$it", about = song.videoId) }
         }
+        val previous = prepared.value[song.videoId]
+        if (previous != null && previous.lowQuality == lowQuality &&
+            currentTimeMillis() / 1_000 < previous.reusableUntil
+        ) {
+            TrackLog.d("Laya", "Regular YouTube: reused prepared audio for ${previous.resolved.videoId}", about = song.videoId)
+            return previous.resolved.audio
+        }
+
         val visitor = visitorLock.withLock {
             playback.visitorData ?: playback.fetchFreshVisitorData()
         } ?: error("YouTube did not start a guest playback session")
+        val resolved = resolveFresh(song, lowQuality, visitor, previous)
+        rememberAudio(song.videoId, resolved, lowQuality)
+        return resolved.audio
+    }
+
+    private suspend fun resolveFresh(song: Song, lowQuality: Boolean, visitor: String, previous: Prepared?): Resolved {
+        // An ordinary ID already goes straight to its player. Only the previously matched ID or
+        // progressive format needs a shortcut here to avoid running the discovery path again.
+        val remembered = previous?.resolved
+        val rememberedProgressiveId = remembered?.takeIf { it.audio.mime == "video/mp4" }?.videoId
+        if (remembered != null && (remembered.videoId != song.videoId || rememberedProgressiveId != null)) {
+            val id = remembered.videoId
+            val audio = if (rememberedProgressiveId != null) {
+                progressiveAudio(id, visitor)
+            } else {
+                val response = playerResponse(id, visitor)
+                if (response.playability() == "OK" && response.obj("videoDetails")?.text("videoId") == id) {
+                    pickAdaptiveAudio(response, lowQuality)
+                } else null
+            }
+            if (audio != null && probeAudio(audio, song.videoId)) {
+                TrackLog.d("Laya", "Regular YouTube: refreshed audio for saved video ID $id", about = song.videoId)
+                return Resolved(id, audio)
+            }
+            TrackLog.d("Laya", "Regular YouTube: saved video ID $id could not be refreshed", about = song.videoId)
+            prepared.update { entries -> if (entries[song.videoId] === previous) entries - song.videoId else entries }
+        }
+
+        val videoId = song.videoId.takeIf(videoIdPattern::matches) ?: matchVideo(song)
+            ?: throw StreamResolver.PermanentlyUnplayableException("This track has no verified match on YouTube")
         val initial = playerResponse(videoId, visitor)
         val state = initial.playability()
         if (state != "OK") TrackLog.d("Laya", "Regular YouTube: player status=${state ?: "missing"}", about = videoId)
@@ -161,14 +236,15 @@ internal object IosRegularYouTube {
                 initial
             }
         } else initial
+        val selectedId = if (response === initial) videoId
+            else response.obj("videoDetails")?.text("videoId") ?: videoId
         val picked = if (response.playability() == "OK") {
-            val formats = response.obj("streamingData")?.array("adaptiveFormats").orEmpty()
-                .mapNotNull { it as? JsonObject }
-                .mapNotNull { readAudio(it, "audio/mp4", playerProfile) }
-            (if (lowQuality) formats.minByOrNull { it.kbps } else formats.maxByOrNull { it.kbps })
+            pickAdaptiveAudio(response, lowQuality)
                 ?: throw StreamResolver.PermanentlyUnplayableException("This video has no available AAC audio stream")
         } else {
-            val progressive = if (state == "UNPLAYABLE" && initial.recording()?.author?.endsWith(" - Topic") == true) {
+            val progressive = if (state == "UNPLAYABLE" && videoId != rememberedProgressiveId &&
+                initial.recording()?.author?.endsWith(" - Topic") == true
+            ) {
                 withTimeoutOrNull(4_000) { progressiveAudio(videoId, visitor) }
             } else null
             progressive ?: throw StreamResolver.PermanentlyUnplayableException(
@@ -176,11 +252,21 @@ internal object IosRegularYouTube {
                     ?: "This video is unavailable on YouTube",
             )
         }
-        if (!StreamResolver.probePlaybackUrl(picked.url, videoId, picked.headers, allowProgressiveMp4 = picked.mime == "video/mp4")) {
+        if (!probeAudio(picked, song.videoId)) {
             throw StreamResolver.PermanentlyUnplayableException("YouTube did not serve a playable audio range")
         }
-        return picked
+        return Resolved(selectedId, picked)
     }
+
+    private fun pickAdaptiveAudio(response: JsonObject, lowQuality: Boolean): Audio? {
+        val formats = response.obj("streamingData")?.array("adaptiveFormats").orEmpty()
+            .mapNotNull { it as? JsonObject }
+            .mapNotNull { readAudio(it, "audio/mp4", playerProfile) }
+        return if (lowQuality) formats.minByOrNull { it.kbps } else formats.maxByOrNull { it.kbps }
+    }
+
+    private suspend fun probeAudio(audio: Audio, songId: String): Boolean =
+        StreamResolver.probePlaybackUrl(audio.url, songId, audio.headers, allowProgressiveMp4 = audio.mime == "video/mp4")
 
     private suspend fun matchVideo(song: Song): String? {
         val target = TrackMatcher.targetOf(song)

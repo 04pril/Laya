@@ -399,7 +399,7 @@
     <string name="play_next_on_swipe">Play next on swipe</string>
     <string name="playback">Playback</string>
     <string name="regular_youtube_only">Play only from YouTube</string>
-    <string name="regular_youtube_only_subtitle">Streams from regular YouTube, including tracks selected from Home and Library. Searches and lists keep their proxy settings.</string>
+    <string name="regular_youtube_only_subtitle">Streams from regular YouTube, including tracks selected from Home and Library. Searches and lists keep their proxy settings. Lyrics may be out of sync if the video version differs.</string>
     <string name="prefer_music_only">Prefer music-only version</string>
     <string name="prefer_music_only_subtitle">Music videos play as songs, with their cover art, until you switch to the video</string>
     <string name="mini_player_video">Video in mini player</string>
