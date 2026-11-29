@@ -6,8 +6,7 @@ import com.music.laya.data.innertube.StreamResolver
 import com.music.laya.data.TrackLog
 import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.Song
-import com.music.laya.platform.catalogKtorClient
-import com.music.laya.platform.ktorClient
+import com.music.laya.platform.observedIosHttpClient
 import com.metrolist.innertubex.InnerTube
 import com.metrolist.innertubex.models.YouTubeClient
 import com.metrolist.innertubex.models.YouTubeLocale
@@ -37,6 +36,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
 import platform.Foundation.NSLocale
 import platform.Foundation.countryCode
 import platform.Foundation.currentLocale
@@ -49,13 +49,27 @@ internal object IosRegularYouTube {
     private const val MAX_RECORDING_CANDIDATES = 3
     private val videoIdPattern = Regex("[A-Za-z0-9_-]{11}")
 
-    private val catalogHttp = catalogKtorClient {
+    @Volatile private var lastSearchRoute: String? = null
+    private val catalogHttp = observedIosHttpClient(catalog = true, onRoute = { path, route ->
+        if (path == "/youtubei/v1/search") {
+            lastSearchRoute = route
+            TrackLog.d("Laya", "Regular YouTube route: catalog search network=$route")
+        }
+    }) {
         install(HttpTimeout) { requestTimeoutMillis = 12_000 }
     }
     private val playerProfile = YouTubeClient.VISIONOS_0_1.copy(useMusicPlayerEndpoint = false)
     val audioHeaders = mapOf(HttpHeaders.UserAgent to playerProfile.userAgent)
     private val visitorLock = Mutex()
-    private val playback = InnerTube(ktorClient {
+    private val playback = InnerTube(observedIosHttpClient(catalog = false, onRoute = { path, route ->
+        val operation = when (path) {
+            "/youtubei/v1/player" -> "player URL"
+            "/youtubei/v1/search" -> "current video lookup"
+            "/sw.js_data" -> "guest session"
+            else -> null
+        }
+        if (operation != null) TrackLog.d("Laya", "Regular YouTube route: $operation network=$route")
+    }) {
         install(HttpTimeout) { requestTimeoutMillis = 12_000 }
         install(ContentNegotiation) {
             json(Json { ignoreUnknownKeys = true; explicitNulls = false; encodeDefaults = true })
@@ -107,6 +121,7 @@ internal object IosRegularYouTube {
 
     suspend fun resolve(videoId: String, lowQuality: Boolean): Audio {
         require(videoIdPattern.matches(videoId))
+        lastSearchRoute?.let { TrackLog.d("Laya", "Regular YouTube route: last catalog search network=$it", about = videoId) }
         val visitor = visitorLock.withLock {
             playback.visitorData ?: playback.fetchFreshVisitorData()
         } ?: error("YouTube did not start a guest playback session")

@@ -64,7 +64,12 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         config.timeoutIntervalForRequest = 20
         // The range being delivered and RangeReadAhead's, with one to spare for AVPlayer's own probe.
         config.httpMaximumConnectionsPerHost = 4
-        self.session = URLSession(configuration: config)
+        let host = source.host ?? ""
+        if host == "googlevideo.com" || host.hasSuffix(".googlevideo.com") {
+            self.session = URLSession(configuration: config, delegate: YouTubeAudioRouteObserver(), delegateQueue: nil)
+        } else {
+            self.session = URLSession(configuration: config)
+        }
     }
 
     /// The file's last byte has been handed to AVPlayer: whatever it still waits for after this does not exist.
@@ -566,5 +571,20 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         case "audio/aiff", "audio/x-aiff": return AVFileType.aiff.rawValue
         default: return AVFileType.m4a.rawValue
         }
+    }
+}
+
+/// A loader can read many ranges. Log the first completed network route once per session.
+private final class YouTubeAudioRouteObserver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private var logged = false
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard !logged else { return }
+        let connections = metrics.transactionMetrics.filter { $0.resourceFetchType == .networkLoad && $0.response != nil }
+        guard !connections.isEmpty else { return }
+        logged = true
+        let proxyCount = connections.filter(\.isProxyConnection).count
+        let route = proxyCount == 0 ? "direct" : proxyCount == connections.count ? "proxy" : "mixed"
+        nativeLog("Loader route: YouTube audio network=\(route)")
     }
 }

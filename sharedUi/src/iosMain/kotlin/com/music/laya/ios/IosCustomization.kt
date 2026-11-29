@@ -25,6 +25,7 @@ interface IosCustomizationNative {
     fun outputSymbolPng(): String?
     fun proxyConfiguredReady(): Boolean
     fun proxyReady(): Boolean
+    fun proxyRoutingDiagnostics(): String
     fun showProxy()
     fun configureBrowser(store: WKWebsiteDataStore): Boolean
     fun applyLanguage(language: String)

@@ -38,6 +38,12 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
     }
 
     func proxyConfiguredReady() -> Bool { YTMUWGSettingEnabled() && proxyReady() }
+    func proxyRoutingDiagnostics() -> String {
+        let stored = YTMUWGSettingEnabled() ? (YTMUWGSettingCatalogOnly() ? "lists-only" : "all") : "off"
+        let effective = YTMUWGActiveThisLaunch() ? (YTMUWGCatalogOnlyThisLaunch() ? "lists-only" : "all") : "off"
+        let state = YTMUWGStateDescription(YTMUWGCurrentState())
+        return "App proxy: saved=\(stored) launch=\(effective) state=\(state)"
+    }
     func nowPlayingDiagnostics() -> String { LayaNowPlayingDiagnostics() }
 
     func proxyReady() -> Bool {
