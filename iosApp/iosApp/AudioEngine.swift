@@ -250,7 +250,23 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Kotlin calls from its IO threads as well as main, and a deck's queue and the fade state below are main-only.
     /// Every call goes through main's FIFO, so their order is kept.
     private func onMain(_ body: @escaping () -> Void) {
-        if Thread.isMainThread { body() } else { DispatchQueue.main.async(execute: body) }
+        let run: () -> Void = { [self] in
+            // While the playing track's item is built off main, later calls wait for it, so their order still holds.
+            if heldCalls != nil { heldCalls?.append(body) } else { body() }
+        }
+        if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
+    }
+
+    /// Calls that arrived while the playing track's item was being built off main; nil when none is.
+    private var heldCalls: [() -> Void]?
+    /// Bumped by every play and stop: a build that finishes under another generation is dropped.
+    private var playGeneration = 0
+
+    /// Runs [calls] in order, holding again any that follow a play they contain.
+    private func release(_ calls: [() -> Void]) {
+        for call in calls {
+            if heldCalls != nil { heldCalls?.append(call) } else { call() }
+        }
     }
 
     func setListener(listener: AudioEngineListener?) {
@@ -275,13 +291,41 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         lap("stop")
         IosDsp.shared.reset()
         setSkipping(false)
-        guard let item = makeItem(url: url, headers: headers, mimeType: mimeType,
-                                  contentLength: contentLength, chunkBytes: chunkBytes) else {
+        // Built off main, as the next track already is (materializeNextIfDue): creating the item took 11.8 s on a slow
+        // connection with main blocked the whole time, the app frozen. Calls meanwhile are held (onMain), and a stop
+        // meanwhile drops the result.
+        playGeneration &+= 1
+        let generation = playGeneration
+        heldCalls = heldCalls ?? []
+        Self.assetQueue.async { [weak self] in
+            let built = Self.build(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let held = self.heldCalls ?? []
+                self.heldCalls = nil
+                if self.playGeneration == generation {
+                    lap("make item (off main)")
+                    self.startBuilt(built, fileDurationMs: fileDurationMs, asked: asked, stages: stages, mark: mark)
+                } else {
+                    built?.loader?.cancelAll() // stopped, or another track asked for, while it was built
+                }
+                self.release(held)
+            }
+        }
+    }
+
+    private func startBuilt(_ built: Built?, fileDurationMs: Int64, asked: CFTimeInterval,
+                            stages: [(String, CFTimeInterval)], mark: CFTimeInterval) {
+        var stages = stages
+        var mark = mark
+        func lap(_ name: String) { let now = CACurrentMediaTime(); stages.append((name, now - mark)); mark = now }
+        guard let built else {
             listener?.onError(message: "Bad stream URL", httpStatus: 0)
             return
         }
+        let item = adopt(built)
         readFileDuration(for: item, savedMs: fileDurationMs)
-        lap("make item")
+        lap("adopt")
         activateSession()
         lap("audio session")
         becomeCurrent(item)
@@ -488,6 +532,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     func stop() {
+        playGeneration &+= 1 // a track still being built is not started
         cancelSwap(resume: false)
         pendingNext = nil
         cancelNextPreparation()
