@@ -1,0 +1,64 @@
+name: iOS IPA
+
+# Unsigned iPhone IPA for SideStore / LiveContainer (they sign it on install), built the way
+# docs/IOS-CUSTOMIZATION.md builds it by hand: iosApp/scripts/make-ipa.sh.
+on:
+  push:
+    branches: [bibbys-ios]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    name: Build IPA
+    # The Xcode 27 image bibbys86/BitChord-iOS's IPA builds on; the .icon app icons need Xcode 26+.
+    runs-on: xcode-27
+    timeout-minutes: 150
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: WireGuard/go.mod
+          cache-dependency-path: WireGuard/go.sum
+
+      - name: XcodeGen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+
+      - name: Kotlin tests for the changed resolver code
+        run: |
+          chmod +x gradlew
+          ANDROID_HOME=/nonexistent ANDROID_SDK_ROOT=/nonexistent ./gradlew --no-daemon :shared:jvmTest --tests 'com.music.laya.data.innertube.*'
+
+      - name: Build and package the IPA
+        run: bash iosApp/scripts/make-ipa.sh
+
+      - name: Checksum
+        run: |
+          cd build
+          for f in Laya-*.ipa; do shasum -a 256 "$f" | tee "$f.sha256"; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Laya-iOS-IPA
+          path: |
+            build/Laya-*.ipa
+            build/Laya-*.ipa.sha256
+          if-no-files-found: error
