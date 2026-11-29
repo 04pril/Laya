@@ -11,6 +11,8 @@ static NSString *LayaInstalledBundleID;
 static BOOL LayaAssociationFailed;
 static NSUInteger LayaAssociationRequests;
 static BOOL LayaOriginMissing;
+/// Tests stand in for the signed App ID; nil reads the real one.
+static NSString *LayaSignedAppIDOverride;
 
 static void LayaLoadAssociation(void) {
 #ifndef LAYA_NOW_PLAYING_TEST
@@ -29,22 +31,6 @@ static void LayaLoadAssociation(void) {
 #endif
 }
 
-void LayaBindNowPlayingApplication(void) {
-    LayaLoadAssociation();
-    if (!LayaInstalledBundleID.length || !LayaLocalOrigin || !LayaSetParent || LayaAssociationFailed) return;
-    @try {
-        void *origin = LayaLocalOrigin();
-        LayaOriginMissing = origin == NULL;
-        if (origin) {
-            LayaSetParent(origin, (__bridge CFStringRef)LayaInstalledBundleID);
-            LayaAssociationRequests++;
-        }
-    } @catch (NSException *exception) {
-        // An OS-specific failure must never interrupt audio or metadata updates.
-        LayaAssociationFailed = YES;
-    }
-}
-
 /// The application-identifier this process was signed with (TEAMID.bundle), as BitChord's NPSignedAppID. The
 /// Security calls are not public SDK API, so they are looked up at run time; nil when they or the value are absent.
 static NSString *LayaSignedAppID(void) {
@@ -61,14 +47,49 @@ static NSString *LayaSignedAppID(void) {
     return result;
 }
 
+/// The app iOS should open from Now Playing. Normally the installed one. Run inside another app that signed it (Laya in
+/// LiveContainer: installed com.music.laya, signed TEAMID.com.kdt.livecontainer.TEAMID), iOS has no installed
+/// com.music.laya to open, so the host is named instead, and opening it shows Laya running inside (#27). A wildcard
+/// App ID names no app, so the installed one stays.
+static NSString *LayaAssociationTarget(NSString *installed, NSString *signedID) {
+    if (!installed.length) return nil;
+    NSRange dot = [signedID rangeOfString:@"."];
+    if (dot.location == NSNotFound) return installed;
+    NSString *host = [signedID substringFromIndex:dot.location + 1];
+    if (!host.length || [host containsString:@"*"] || [host isEqualToString:installed]) return installed;
+    return host;
+}
+
+static NSString *LayaCurrentTarget(void) {
+    return LayaAssociationTarget(LayaInstalledBundleID, LayaSignedAppIDOverride ?: LayaSignedAppID());
+}
+
+void LayaBindNowPlayingApplication(void) {
+    LayaLoadAssociation();
+    NSString *target = LayaCurrentTarget();
+    if (!target.length || !LayaLocalOrigin || !LayaSetParent || LayaAssociationFailed) return;
+    @try {
+        void *origin = LayaLocalOrigin();
+        LayaOriginMissing = origin == NULL;
+        if (origin) {
+            LayaSetParent(origin, (__bridge CFStringRef)target);
+            LayaAssociationRequests++;
+        }
+    } @catch (NSException *exception) {
+        // An OS-specific failure must never interrupt audio or metadata updates.
+        LayaAssociationFailed = YES;
+    }
+}
+
 NSString *LayaNowPlayingDiagnostics(void) {
     LayaLoadAssociation();
     NSString *installed = LayaInstalledBundleID.length ? LayaInstalledBundleID : @"unavailable";
-    NSString *signedID = LayaSignedAppID();
-    // A signer that changed the bundle ID without the App ID (or the reverse) leaves iOS with no app to open; the
-    // association cannot repair that. Matching is TEAMID.<installed bundle ID>.
+    NSString *signedID = LayaSignedAppIDOverride ?: LayaSignedAppID();
+    // Matching is TEAMID.<installed bundle ID>. Otherwise another app signed this one (LiveContainer and the like), and
+    // Now Playing names that app instead (LayaAssociationTarget).
     NSString *match = !signedID.length ? @"unknown (signed App ID unavailable)"
-        : [signedID hasSuffix:[@"." stringByAppendingString:installed]] ? @"yes" : @"NO, check the signer or profile";
+        : [signedID hasSuffix:[@"." stringByAppendingString:installed]] ? @"yes"
+        : @"no (signed by another app, e.g. LiveContainer; Now Playing names that app)";
     NSString *api = LayaAssociationFailed ? @"failed (exception; off until relaunch)"
         : (LayaLocalOrigin && LayaSetParent) ? @"available" : @"unavailable";
     return [NSString stringWithFormat:
@@ -77,9 +98,10 @@ NSString *LayaNowPlayingDiagnostics(void) {
         @"Installed bundle ID: %@\n"
         @"Signed App ID: %@\n"
         @"Signed App ID matches: %@\n"
+        @"Now Playing opens: %@\n"
         @"MediaRemote association API: %@\n"
         @"Local origin: %@\n"
         @"Association requests sent: %lu (sent is not accepted by iOS)",
-        NSProcessInfo.processInfo.operatingSystemVersionString, installed, signedID ?: @"unavailable", match, api,
+        NSProcessInfo.processInfo.operatingSystemVersionString, installed, signedID ?: @"unavailable", match, LayaCurrentTarget() ?: @"nothing (no identity)", api,
         LayaOriginMissing ? @"missing at last request" : @"present", (unsigned long)LayaAssociationRequests];
 }
