@@ -125,6 +125,9 @@ kotlin {
             // Artist signatures are usually SVG.
             api("io.coil-kt.coil3:coil-svg:3.4.0")
             api("org.jetbrains.androidx.lifecycle:lifecycle-runtime-compose:2.9.6")
+            // The left-edge back swipe (IosBackGesture.kt): Compose's BackHandler, which UIKit's
+            // screen-edge recognizer feeds. ui already depends on it; named so the import is ours.
+            implementation("org.jetbrains.compose.ui:ui-backhandler:$cmp")
         }
     }
 }
