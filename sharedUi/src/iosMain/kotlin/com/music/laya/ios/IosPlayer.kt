@@ -741,16 +741,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             TrackLog.d("Laya", "Regular YouTube: resolving", about = song.videoId)
             val audio = try {
                 IosRegularYouTube.resolve(song.videoId, AppSettings.effectiveAudioQuality == AudioQuality.LOW)
-            } catch (unavailable: IosRegularYouTube.AudioUnavailable) {
-                TrackLog.w("Laya", "Regular YouTube: ${unavailable.message}; trying the existing YouTube resolver", about = song.videoId)
-                return youtube(song.videoId)
             } catch (unavailable: StreamResolver.PermanentlyUnplayableException) {
                 TrackLog.w("Laya", "Regular YouTube: ${unavailable.message}", about = song.videoId)
                 throw unavailable
             }
             NerdStats.onStreamPicked(song.videoId, audio.kbps, "YouTube")
-            TrackLog.d("Laya", "Regular YouTube: resolved AAC at ${audio.kbps} kbps", about = song.videoId)
-            return Opened(audio.url, StreamResolver.mediaHeadersFor(audio.url), "audio/mp4", audio.length, "YouTube")
+            TrackLog.d("Laya", "Regular YouTube: resolved AAC at ${audio.kbps} kbps (www.youtube.com player, visionOS)", about = song.videoId)
+            return Opened(audio.url, IosRegularYouTube.audioHeaders, "audio/mp4", audio.length, "YouTube")
         }
         // A downloaded copy always wins: no lookup, no network (a bad file falls back to the stream like any failed source).
         IosDownloads.fileUrl(song.videoId)?.let { url ->

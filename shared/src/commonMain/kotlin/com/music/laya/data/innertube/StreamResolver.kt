@@ -383,8 +383,8 @@ object StreamResolver {
     }
 
     /** Checks a YouTube media URL obtained outside this resolver before handing it to the player. */
-    suspend fun probePlaybackUrl(url: String, videoId: String): Boolean =
-        withContext(ioDispatcher + TrackLog.about(videoId)) { probe(url) == Probe.OK }
+    suspend fun probePlaybackUrl(url: String, videoId: String, headers: Map<String, String>): Boolean =
+        withContext(ioDispatcher + TrackLog.about(videoId)) { probe(url, headers) == Probe.OK }
 
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
     fun mediaHeadersFor(url: String): Map<String, String> =
@@ -626,7 +626,7 @@ object StreamResolver {
      * [PlayerClient.forStreamUrl] — so this tests the request that matters
      * rather than a more favourable version of it.
      */
-    private fun probe(url: String): Probe {
+    private fun probe(url: String, sentHeaders: Map<String, String> = mediaHeadersFor(url)): Probe {
         val length = queryParam(url, "clen")?.toLongOrNull()
         val start = if (length != null && length > AUTH_BOUNDARY_BYTES + PROBE_READ_BYTES) AUTH_BOUNDARY_BYTES else 0L
         // A host with no range cap of its own reports Long.MAX_VALUE, which
@@ -639,7 +639,6 @@ object StreamResolver {
             length != null -> "bytes=$start-${length - 1}"
             else -> "bytes=$start-"
         }
-        val sentHeaders = mediaHeadersFor(url)
         // Same order as before: Range first, the media headers override it by name.
         return try {
             StreamPlatform.probeFetch(url, mapOf("Range" to range) + sentHeaders, PROBE_READ_BYTES) { code, contentType, hasBody ->
