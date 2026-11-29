@@ -1290,6 +1290,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         playbackLog.event(id, "decoded source=${playbackLog.label(NerdStats.exactSourceFor(id) ?: "YouTube")} " +
             "format=${mimeType ?: "unknown"} rateHz=$sampleRateHz channels=$channels " +
             "bitDepth=${bitDepth.takeIf { it > 0 } ?: "unknown"} kbps=${kbps ?: "unknown"} (${provenance.name})")
+        // Always in the shareable track log (playbackLog is test-builds only), so a missing quality line can be told apart
+        // from a format that never arrived.
+        TrackLog.d("Laya", "audio format: ${mimeType ?: "unknown"} ${sampleRateHz}Hz ${channels}ch " +
+            "${bitDepth.takeIf { lossless && it > 0 }?.let { "$it-bit " } ?: ""}${kbps ?: "?"}kbps via ${NerdStats.exactSourceFor(id) ?: "YouTube"}", about = id)
         println("IosPlayer: decoder reports $mimeType ${sampleRateHz}Hz ${channels}ch ${bitDepth}-bit ${bitrateKbps}kbps; source said ${NerdStats.declaredFormat(id)?.summary ?: "nothing"}")
         NerdStats.publish(
             NerdStats.Snapshot(
