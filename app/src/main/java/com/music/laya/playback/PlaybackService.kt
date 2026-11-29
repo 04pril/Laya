@@ -1952,11 +1952,20 @@ class PlaybackService : MediaLibraryService() {
         val uri = item.localConfiguration?.uri ?: return@withContext null
         val resolver = streamResolver ?: return@withContext null
         val resolved = resolver.resolveDataSpec(DataSpec(uri)).uri
-        if (resolved.scheme != "http" && resolved.scheme != "https") {
-            null
-        } else {
-            CastStream(resolved.toString(), CastPlayback.mimeTypeOf(resolved))
+        if (resolved.scheme == "http" || resolved.scheme == "https") {
+            return@withContext CastStream(resolved.toString(), CastPlayback.mimeTypeOf(resolved))
         }
+        // A downloaded track plays from a file on this phone, which a receiver cannot reach: it was refused with
+        // "can't cast this track", which is why some songs cast and others not (#28). Its remote stream is resolved
+        // instead, the way a track that was never downloaded is (BitChord #1085). Only for a download of a known
+        // YouTube id; a device file has nothing to fall back to.
+        val videoId = item.mediaId.takeIf { it.isNotBlank() && (uri.scheme == "file" || uri.scheme == "content") }
+            ?.takeIf { Downloads.saved.value.containsKey(it) }
+            ?: return@withContext null
+        runCatching { resolver.resolveDataSpec(DataSpec(Uri.parse("laya://watch?v=$videoId"))).uri }
+            .getOrNull()
+            ?.takeIf { it.scheme == "http" || it.scheme == "https" }
+            ?.let { CastStream(it.toString(), CastPlayback.mimeTypeOf(it)) }
     }
 
     private fun createCrossfadeController() = CrossfadeController(
