@@ -41,7 +41,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import com.music.laya.platform.currentTimeMillis
-import com.music.laya.platform.ktorClient
+import com.music.laya.platform.catalogKtorClient
 import com.music.laya.platform.sha1
 import com.music.laya.platform.systemLanguageTag
 import kotlin.concurrent.Volatile
@@ -463,7 +463,7 @@ object Innertube {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val client = ktorClient {
+    private val client = catalogKtorClient {
         install(ContentNegotiation) { json(json) }
         // Without this the only bound is OkHttp's own read timeout, and the
         // failure it raises reads as "Socket timeout has expired […]
@@ -526,7 +526,7 @@ object Innertube {
         postMusic("browse") {
             put("browseId", browseId)
             params?.let { put("params", it) }
-        }
+        }.also(::failIfRegionUnavailable)
 
     /**
      * The next page of a paged browse response — playlists and library feeds
@@ -541,6 +541,16 @@ object Innertube {
         query = mapOf("ctoken" to token, "continuation" to token, "type" to "next"),
     ) {
         put("continuation", token)
+    }
+
+    /**
+     * From some countries (Korea, for one) YouTube Music answers home, explore,
+     * moods and the library with a single "only for Premium members in your
+     * region" message instead of shelves, and the page would otherwise load
+     * forever as empty. Its own text becomes the error the page shows.
+     */
+    private fun failIfRegionUnavailable(response: JsonObject) {
+        regionUnavailableMessage(response)?.let { throw YouTubeMusicUnavailableException(it) }
     }
 
     /** Signed-in profile: display name, email/handle and avatar. */
@@ -1260,5 +1270,28 @@ object Innertube {
         val digest = sha1("$timestamp $sapisid $origin".encodeToByteArray())
             .joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
         return "SAPISIDHASH ${timestamp}_$digest"
+    }
+}
+
+/** YouTube Music refused this page for the region the request came from; [message] is its own wording. */
+class YouTubeMusicUnavailableException(message: String) : IllegalStateException(message)
+
+/** The text of a MUSIC_UNAVAILABLE `messageRenderer` anywhere in [element], or null. */
+internal fun regionUnavailableMessage(element: JsonElement, depth: Int = 0): String? {
+    if (depth > 12) return null
+    return when (element) {
+        is JsonObject -> {
+            val renderer = element["messageRenderer"] as? JsonObject
+            val icon = ((renderer?.get("icon") as? JsonObject)?.get("iconType") as? JsonPrimitive)?.contentOrNull
+            if (renderer != null && icon == "MUSIC_UNAVAILABLE") {
+                val runs = ((renderer["text"] as? JsonObject)?.get("runs") as? JsonArray).orEmpty()
+                runs.joinToString("") { ((it as? JsonObject)?.get("text") as? JsonPrimitive)?.contentOrNull.orEmpty() }
+                    .ifBlank { "YouTube Music is not available in this region." }
+            } else {
+                element.values.firstNotNullOfOrNull { regionUnavailableMessage(it, depth + 1) }
+            }
+        }
+        is JsonArray -> element.firstNotNullOfOrNull { regionUnavailableMessage(it, depth + 1) }
+        else -> null
     }
 }

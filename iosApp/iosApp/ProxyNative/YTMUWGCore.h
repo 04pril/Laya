@@ -41,6 +41,12 @@ BOOL YTMUWGSaveConnection(NSString *kind, NSString *_Nullable host, NSString *_N
 NSString *YTMUWGActiveKind(void); // kind applied in this launch, or @"" when inactive
 BOOL YTMUWGSettingForceNativeStack(void);
 void YTMUWGSetSettingForceNativeStack(BOOL enabled);
+// Lists only: proxy YouTube Music's list requests, leave playback direct.
+BOOL YTMUWGSettingCatalogOnly(void);
+void YTMUWGSetSettingCatalogOnly(BOOL enabled);
+BOOL YTMUWGCatalogOnlyThisLaunch(void);
+void YTMUWGMarkCatalogConfiguration(NSURLSessionConfiguration *config);
+BOOL YTMUWGIsCatalogConfiguration(NSURLSessionConfiguration *config);
 
 BOOL YTMUWGIsSupportedOS(void);
 YTMUWGState YTMUWGCurrentState(void);
