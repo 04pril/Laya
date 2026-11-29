@@ -382,6 +382,39 @@ val buildWindowNative by tasks.registering {
  */
 val speechNativeDir = layout.buildDirectory.dir("native-speech/$targetOs")
 
+/** App-local WireGuard (the iOS/Android Go engine) as a dylib, macOS only. Needs Go on PATH. */
+val wireGuardNativeDir = layout.buildDirectory.dir("native-wireguard/$targetOs")
+
+/** `go --version` is not a Go command, so [findOnPath]'s check cannot find it. */
+fun goBinary(): File? = (System.getenv("PATH").orEmpty().split(File.pathSeparator) +
+    listOf("/opt/homebrew/bin", "/usr/local/go/bin", "/usr/local/bin"))
+    .filter(String::isNotBlank)
+    .map { File(it, "go") }
+    .firstOrNull { it.isFile && it.canExecute() }
+
+val buildWireGuardNative by tasks.registering {
+    val outputDir = wireGuardNativeDir.get().asFile
+    val goSource = rootProject.file("WireGuard")
+    inputs.files(fileTree(goSource) { include("*.go", "go.mod", "go.sum", "build-macos.sh") })
+    outputs.dir(outputDir)
+    onlyIf {
+        (targetOs == "macos" && hostIsMac && goBinary() != null).also {
+            if (!it && targetOs == "macos") logger.lifecycle("No Go toolchain — building without app-local WireGuard.")
+        }
+    }
+    doLast {
+        outputDir.mkdirs()
+        val arch = if (System.getProperty("os.arch").contains("aarch64")) "arm64" else "amd64"
+        providers.exec {
+            workingDir = goSource
+            environment("OUT", outputDir.absolutePath)
+            environment("ARCH", providers.gradleProperty("laya.wgArch").orNull ?: arch)
+            environment("PATH", goBinary()!!.parent + File.pathSeparator + System.getenv("PATH"))
+            commandLine("bash", File(goSource, "build-macos.sh").absolutePath)
+        }.result.get().assertNormalExitValue()
+    }
+}
+
 val buildSpeechNative by tasks.registering {
     val outputDir = speechNativeDir.get().asFile
     val swiftSource = project.file("native/speech/LayaSpeech.swift")
@@ -488,7 +521,11 @@ val prepareVosk by tasks.registering {
 }
 
 tasks.named<ProcessResources>("processResources") {
-    dependsOn(buildAnalysisNative, buildWindowNative, buildSpeechNative, prepareVosk)
+    dependsOn(buildAnalysisNative, buildWindowNative, buildSpeechNative, buildWireGuardNative, prepareVosk)
+    from(wireGuardNativeDir) {
+        include("*.dylib")
+        into("native")
+    }
     from(speechNativeDir) {
         include("*.dylib", "laya_speech.dll")
         into("native")
@@ -646,6 +683,9 @@ compose.desktop {
         jvmArgs("-Xmx512m")
         jvmArgs("-XX:+UseG1GC", "-XX:G1PeriodicGCInterval=20000", "-XX:G1PeriodicGCSystemLoadThreshold=0")
         jvmArgs("-Dlaya.version=$appVersion")
+        // App-local WireGuard's loopback proxy takes Basic auth on CONNECT; the JDK refuses that by
+        // default. Set here as well as in DesktopWireGuard, before any class reads it.
+        jvmArgs("-Djdk.http.auth.tunneling.disabledSchemes=")
         if (desktopModuleIndexUrl.isNotBlank()) {
             jvmArgs("-Dlaya.module.index=$desktopModuleIndexUrl")
         }
