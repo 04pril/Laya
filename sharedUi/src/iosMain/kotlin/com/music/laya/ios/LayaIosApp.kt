@@ -407,7 +407,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 }
                 if (page.isEmpty) UiState.Error(getString(Res.string.library_empty)) else UiState.Success(page.copy(likedContinuation = null))
             },
-            onFailure = { UiState.Error(it.message ?: "Error") },
+            onFailure = { UiState.Error(friendly(it)) },
         )
     }
     val sessionVersion by IosAuth.sessionVersion.collectAsState()
@@ -422,7 +422,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         scope.launch {
             val songs = YtMusicRepository.history().fold(
                 { if (it.isEmpty()) UiState.Error(getString(Res.string.history_empty)) else UiState.Success(it) },
-                { UiState.Error(it.message ?: "Error") },
+                { UiState.Error(friendly(it)) },
             )
             stack = stack.map { if (it === loading) IosPage.History(songs) else it }
         }
@@ -719,7 +719,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         results = UiState.Loading
         results = YtMusicRepository.searchPage(query, filter, anonymous).fold(
             { searchContinuation = it.continuation; UiState.Success(it.rows) },
-            { UiState.Error(it.message ?: "Error") },
+            { UiState.Error(friendly(it)) },
         )
     }
     fun onQueryChange(value: String) {

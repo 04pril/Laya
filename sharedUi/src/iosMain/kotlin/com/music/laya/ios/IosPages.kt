@@ -68,9 +68,12 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.jetbrains.compose.resources.getString
 import com.music.laya.sharedui.resources.no_internet_connection
+import com.music.laya.sharedui.resources.network_blocked_by_google
+import com.music.laya.sharedui.resources.request_failed_status
 import com.music.laya.sharedui.resources.something_went_wrong
 import io.ktor.client.engine.darwin.DarwinHttpRequestException
 import io.ktor.client.plugins.HttpRequestTimeoutException
+import io.ktor.client.plugins.ResponseException
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.sharedui.resources.connected
@@ -180,11 +183,28 @@ internal fun loadingPage(browseId: String, title: String, subtitle: String, thum
     DetailPage(browseId, title, subtitle, thumb, UiState.Loading, browseTypeOf(browseId, type))
 
 /** Android's MainViewModel.friendly: a dropped connection reads "No internet connection", not NSURLError's dump. */
-internal suspend fun friendly(e: Throwable): String = when {
-    generateSequence(e) { it.cause }.any { it is DarwinHttpRequestException || it is HttpRequestTimeoutException } ->
-        getString(Res.string.no_internet_connection)
-    else -> e.message ?: getString(Res.string.something_went_wrong)
+internal suspend fun friendly(e: Throwable): String {
+    val chain = generateSequence(e) { it.cause }.toList()
+    if (chain.any { it is DarwinHttpRequestException || it is HttpRequestTimeoutException }) {
+        return getString(Res.string.no_internet_connection)
+    }
+    val message = e.message.orEmpty()
+    val status = chain.firstNotNullOfOrNull { (it as? ResponseException)?.response?.status?.value }
+        ?: HTTP_STATUS.find(message)?.groupValues?.get(1)?.toIntOrNull()
+    // Google's "unusual traffic" page (#23): a shared VPN or proxy address flagged as a bot, answered with 403 or
+    // 429 and a whole HTML page, which used to be shown as is. It lifts by itself, or with another server.
+    // A 403 with a JSON body is something else (a session, a region), so only the page or the wording counts.
+    val page = "<html" in message.lowercase()
+    if (status == 429 || BLOCKED.containsMatchIn(message) || (status == 403 && page)) {
+        return getString(Res.string.network_blocked_by_google)
+    }
+    // Any other answer that is a web page, not an error message: its status, not its markup.
+    if (page) return getString(Res.string.request_failed_status, status ?: 0)
+    return message.ifBlank { getString(Res.string.something_went_wrong) }
 }
+
+private val HTTP_STATUS = Regex("""invalid: (\d{3})""")
+private val BLOCKED = Regex("automated queries|unusual traffic|/sorry/", RegexOption.IGNORE_CASE)
 
 /**
  * Fills a [loadingPage] — the same two calls MainViewModel.openDetail makes.
