@@ -122,7 +122,7 @@ fun MainViewController(
     }
     // Names only, in the order they are asked: addon addresses carry their owner's token.
     TrackLog.sourcesLine = {
-        "sources: " + SourceRegistry.active().joinToString(" > ") { it.displayName }.ifEmpty { "none" } +
+        "sources: " + SourceRegistry.activeForPlayback().joinToString(" > ") { it.displayName }.ifEmpty { "none" } +
             " substitution=${com.music.laya.data.sources.SourceResolver.canSubstituteForYouTube()}"
     }
     DetailExtras.host = IosDetailHost

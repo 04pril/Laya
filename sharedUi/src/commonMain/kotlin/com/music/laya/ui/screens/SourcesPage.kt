@@ -107,12 +107,13 @@ fun SourcesPage(
     val ceiling = if (metered == true) cellularQuality else wifiQuality
     val cappedByQuality = ceiling != AudioQuality.LOSSLESS
     val anyLosslessSource = configs.any { it.enabled && it.isComplete && it.kind.canServeLossless }
-    // Addons and the built-in Qobuz/Tidal in the user's order (the stored order is the priority); JioSaavn and
-    // YouTube after them, by kind. Dragged by the grip, committed when the finger lifts.
-    val orderable = configs.filter { it.kind.isOrderable }
-    val fixed = configs.filterNot { it.kind.isOrderable }.sortedBy { it.kind.rank }
+    val fullOrder = SourceRegistry.canReorderAllForPlayback
+    val orderable = if (fullOrder) configs else configs.filter { it.kind.isOrderable }
+    val fixed = if (fullOrder) emptyList() else configs.filterNot { it.kind.isOrderable }.sortedBy { it.kind.rank }
     val byId = configs.associateBy { it.id }
-    val reorder = rememberReorderState(orderable.map { it.id }) { SourceRegistry.reorderAddons(it) }
+    val reorder = rememberReorderState(orderable.map { it.id }) {
+        if (fullOrder) SourceRegistry.reorderPlaybackSources(it) else SourceRegistry.reorderAddons(it)
+    }
     val draggable = orderable.size > 1
 
     Column(

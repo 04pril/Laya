@@ -40,6 +40,11 @@ interface SourcesHost {
 
     /** Whether the stored list has been put into the unified order once ([SourceRegistry.unifiedOrder]). */
     var sourceOrderUnified: Boolean
+
+    /** Null on platforms with fixed built-in priority. False requests migration from the previous playback order. */
+    var fullPlaybackOrderMigrated: Boolean?
+        get() = null
+        set(value) {}
 }
 
 /** [raw] as an http(s) URL with a host, or null — the check OkHttp's `toHttpUrlOrNull` made. */

@@ -39,7 +39,12 @@ internal object IosSourcesHost : SourcesHost {
         get() = Keychain.get(ORDER_KEY) == "1"
         set(value) = Keychain.set(ORDER_KEY, if (value) "1" else null)
 
+    override var fullPlaybackOrderMigrated: Boolean?
+        get() = Keychain.get(FULL_ORDER_KEY) == "1"
+        set(value) = Keychain.set(FULL_ORDER_KEY, if (value == true) "1" else null)
+
     private const val KEY = "sources"
     private const val ORDER_KEY = "sources_order_unified_v1"
+    private const val FULL_ORDER_KEY = "sources_full_playback_order_v1"
     private val PLAYABLE = setOf("flac", "alac", "wav", "aiff", "mp3", "aac", "he-aac", "m4a", "mp4")
 }

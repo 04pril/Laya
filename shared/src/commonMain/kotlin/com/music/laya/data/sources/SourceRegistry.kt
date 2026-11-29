@@ -113,19 +113,22 @@ object SourceRegistry {
         val stored = host.storedSources?.let(::decodeStored) ?: emptyList()
         val jioOptInMigrationDone = host.jioSaavnOptInDone
         val orderUnified = host.sourceOrderUnified
+        val migrateFullOrder = host.fullPlaybackOrderMigrated == false
         val after = sourcesForInit(stored, forceJioSaavnOff = !jioOptInMigrationDone)
             .filter { host.supports(it.kind) }
             .let { if (orderUnified) it else unifiedOrder(it) }
+            .let { if (migrateFullOrder) it.sortedBy(::legacyPriority) else it }
 
         // Publish state and the migration marker in one preferences edit. If a
         // process dies after recording the marker but before recording the
         // disabled source, the next launch would otherwise believe the forced
         // opt-out had already happened and silently restore the old on state.
         publish(after, persist = false)
-        if (after != stored || !jioOptInMigrationDone || !orderUnified) {
+        if (after != stored || !jioOptInMigrationDone || !orderUnified || migrateFullOrder) {
             host.storedSources = json.encodeToString(ListSerializer(SourceConfig.serializer()), after)
             host.jioSaavnOptInDone = true
             host.sourceOrderUnified = true
+            if (migrateFullOrder) host.fullPlaybackOrderMigrated = true
         }
     }
 
@@ -194,7 +197,14 @@ object SourceRegistry {
      * stream is budgeted further by [activeForPlayback]; downloads deliberately
      * apply no connection-quality ceiling — see [SourceResolver.forDownload].
      */
-    fun active(): List<MusicSource> =
+    private fun legacyPriority(config: SourceConfig) =
+        if (config.kind.isOrderable) SourceKind.USER_ADDED else config.kind.rank
+
+    val canReorderAllForPlayback: Boolean get() = host.fullPlaybackOrderMigrated != null
+
+    fun active(): List<MusicSource> = activeInOrder(usePlaybackOrder = false)
+
+    private fun activeInOrder(usePlaybackOrder: Boolean): List<MusicSource> =
         enabledConfigs(configs.value)
             // Not in the walk at all while it would be refused anyway: an addon
             // that asked for a lossless output costs nothing — not even a timed
@@ -202,7 +212,7 @@ object SourceRegistry {
             .filterNot { it.awaitsLosslessOutput }
             // The user's own order for everything they may order (addons and the built-in lossless catalogues),
             // kept by the stable sort; then JioSaavn, then YouTube.
-            .sortedBy { if (it.kind.isOrderable) SourceKind.USER_ADDED else it.kind.rank }
+            .let { if (usePlaybackOrder) it else it.sortedBy(::legacyPriority) }
             .mapNotNull { instances[it.id] }
 
     /**
@@ -260,7 +270,7 @@ object SourceRegistry {
      */
     fun activeForPlayback(): List<MusicSource> {
         val ceiling = AppSettings.effectiveAudioQuality
-        return active().filter { ceiling.permits(it.kind) }
+        return activeInOrder(usePlaybackOrder = canReorderAllForPlayback).filter { ceiling.permits(it.kind) }
     }
 
     fun instance(configId: String): MusicSource? = instances[configId]
@@ -361,6 +371,16 @@ object SourceRegistry {
         // Into the places the members held, so nothing outside the scope moves.
         val queue = ArrayDeque(reordered)
         publish(current.map { if (inScope(it)) queue.removeFirst() else it })
+    }
+
+    fun reorderPlaybackSources(orderedIds: List<String>) {
+        if (!canReorderAllForPlayback) return
+        val current = configs.value
+        val byId = current.associateBy { it.id }
+        val moved = orderedIds.distinct().mapNotNull(byId::get)
+        val movedIds = moved.map { it.id }.toSet()
+        val next = moved + current.filterNot { it.id in movedIds }
+        if (next != current) publish(next)
     }
 
     private fun publish(next: List<SourceConfig>, persist: Boolean = true) {
