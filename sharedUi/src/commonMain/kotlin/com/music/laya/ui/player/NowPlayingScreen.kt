@@ -1556,7 +1556,8 @@ fun NowPlayingScreen(
     // build had (#18), not the tablet player's stacked portrait. Folded it is a phone, and plays like one.
     val duoPlayer = PlayerPlatform.host.isUnfoldedPhone
     val tabletPlayer = !duoPlayer &&
-        tabletPlayerLayoutAvailable(PlayerPlatform.host.supportsExpandedPlayerLayout, windowWidth, windowHeight)
+        tabletPlayerLayoutAvailable(PlayerPlatform.host.supportsExpandedPlayerLayout, windowWidth, windowHeight,
+            inLandscape = PlayerPlatform.host.expandedPlayerInLandscape)
     val landscape = duoPlayer || landscapePlayerAvailable(windowWidth, windowHeight)
     val playerActions: @Composable () -> Unit = {
         if (tabletPlayer) {

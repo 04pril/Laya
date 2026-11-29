@@ -18,8 +18,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.music.laya.ui.theme.stableStatusBarInsets
 
-internal fun tabletPlayerLayoutAvailable(nativeTablet: Boolean, width: Dp, height: Dp): Boolean =
-    nativeTablet && width >= 700.dp && height >= 600.dp
+/** [inLandscape] false keeps it to an upright window; a wider one takes the two-column landscape player (#20). */
+internal fun tabletPlayerLayoutAvailable(nativeTablet: Boolean, width: Dp, height: Dp, inLandscape: Boolean = true): Boolean =
+    nativeTablet && width >= 700.dp && height >= 600.dp && (inLandscape || height >= width)
 
 internal data class TabletPlayerMetrics(val gutter: Dp, val gap: Dp, val playerWidth: Dp, val playerLeft: Dp, val panelLeft: Dp, val panelWidth: Dp)
 

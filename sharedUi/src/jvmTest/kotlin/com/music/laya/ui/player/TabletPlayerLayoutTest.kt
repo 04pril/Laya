@@ -39,6 +39,10 @@ class TabletPlayerLayoutTest {
         assertFalse(tabletPlayerLayoutAvailable(true, 1024.dp, 500.dp))
         assertTrue(tabletPlayerLayoutAvailable(true, 1366.dp, 1024.dp))
         assertTrue(tabletPlayerLayoutAvailable(true, 1024.dp, 1366.dp))
+        // An Android tablet keeps it upright only; on its side it takes the landscape player (#20).
+        assertTrue(tabletPlayerLayoutAvailable(true, 800.dp, 1280.dp, inLandscape = false))
+        assertFalse(tabletPlayerLayoutAvailable(true, 1280.dp, 800.dp, inLandscape = false))
+        assertTrue(landscapePlayerAvailable(1280.dp, 800.dp))
         for (width in listOf(768.dp, 834.dp, 900.dp, 1024.dp, 1280.dp, 1366.dp)) {
             val closed = tabletPlayerMetrics(width, false)
             val open = tabletPlayerMetrics(width, true)
