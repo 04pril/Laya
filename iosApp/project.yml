@@ -65,13 +65,6 @@ targets:
         GCC_OPTIMIZATION_LEVEL: "3"
         OTHER_LDFLAGS: "$(inherited) -framework LayaKit -force_load $(SRCROOT)/../WireGuard/build/libytmuwg.a -lresolv -framework Network -framework Security"
     preBuildScripts:
-      - name: Build app-local WireGuard
-        basedOnDependencyAnalysis: false
-        script: |
-          cd "$SRCROOT/../WireGuard"
-          export PATH="/opt/homebrew/bin:$PATH"
-          export SDK_NAME="${PLATFORM_NAME:-iphoneos}"
-          bash build-ios.sh
       - name: Compile Kotlin framework
         basedOnDependencyAnalysis: false
         script: |
@@ -85,6 +78,18 @@ targets:
             fi
           fi
           ./gradlew :sharedUi:embedAndSignAppleFrameworkForXcode
+      - name: Build app-local WireGuard
+        basedOnDependencyAnalysis: false
+        # Last before the link, after the Kotlin framework (an hour on a cold CI runner), and declared so
+        # Xcode's build system knows this phase makes the archive the link force_loads.
+        # Undeclared, a clean checkout (CI) fails the link with "Build input file cannot be found".
+        outputFiles:
+          - $(SRCROOT)/../WireGuard/build/libytmuwg.a
+        script: |
+          cd "$SRCROOT/../WireGuard"
+          export PATH="/opt/homebrew/bin:$PATH"
+          export SDK_NAME="${PLATFORM_NAME:-iphoneos}"
+          bash build-ios.sh
 
   # The home-screen widgets (Android's four), WidgetKit. iOS 17: interactive buttons start there.
   LayaWidgets:
