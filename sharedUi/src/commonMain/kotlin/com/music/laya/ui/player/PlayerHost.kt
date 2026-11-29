@@ -136,11 +136,11 @@ interface PlayerHost {
     val supportsExpandedPlayerLayout: Boolean get() = false
 
     /**
-     * Whether the expanded (tablet) player is kept in a landscape window too. The iPad's is drawn for both; an
-     * Android tablet on its side gets the two-column landscape player instead (#20), sleeve beside the controls,
-     * rather than the tall stacked layout across a short window.
+     * Whether a large window picks its player by its proportions ([expandedPlayerShape]) rather than taking the
+     * tablet player whenever it is big enough. Android's tablets and foldables come in every shape; the iPad's
+     * tablet player is drawn for the iPad's own (#20).
      */
-    val expandedPlayerInLandscape: Boolean get() = true
+    val expandedPlayerByAspect: Boolean get() = false
 
     /** An unfolded phone (iPhone Duo): wide like a tablet, but nearly square and with a side status column. */
     val isExpandedPhone: Boolean get() = false

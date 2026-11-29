@@ -118,7 +118,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
     }
 
     override val supportsExpandedPlayerLayout: Boolean get() = true
-    override val expandedPlayerInLandscape: Boolean get() = false
+    override val expandedPlayerByAspect: Boolean get() = true
     override val portraitBottomPadding get() = 4.dp
     override val outputCaptionGap get() = 0.dp
     override val prominentOutputCaption get() = true
