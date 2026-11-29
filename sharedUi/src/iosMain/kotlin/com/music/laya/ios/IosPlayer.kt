@@ -22,6 +22,7 @@ import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.SmartAnalysis
 import com.music.laya.data.settings.TrackAnalysisState
 import com.music.laya.data.settings.TransitionWindow
@@ -661,7 +662,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     /** AutoPlay: on the last track, append the radio for it (Android's loadAutoplayTracks, minus party and module sources). */
     private fun topUpAutoplay() {
-        val seed = song ?: return
+        val seed = song?.takeUnless { it.isRegularYouTube } ?: return
         val inParty = ListenTogether.state.value
         if (mixContinuation != null && !inParty.inParty) {
             if (queue.lastIndex - index <= 1) loadMixPage()
@@ -736,6 +737,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * time and the lossless answer is preferred over the quick one.
      */
     private suspend fun open(song: Song, patient: Boolean): Opened {
+        if (song.isRegularYouTube) {
+            val audio = IosRegularYouTube.resolve(song.videoId, AppSettings.effectiveAudioQuality == AudioQuality.LOW)
+            NerdStats.onStreamPicked(song.videoId, audio.kbps, "YouTube")
+            TrackLog.d("Laya", "Regular YouTube: resolved AAC at ${audio.kbps} kbps", about = song.videoId)
+            return Opened(audio.url, emptyMap(), "audio/mp4", audio.length, "YouTube")
+        }
         // A downloaded copy always wins: no lookup, no network (a bad file falls back to the stream like any failed source).
         IosDownloads.fileUrl(song.videoId)?.let { url ->
             val mime = when (url.substringAfterLast('.')) {
@@ -1013,7 +1020,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     /** The menu's "Upgrade quality": lifts a revert and asks the sources again now, swapping the copy in if one has the track. */
     fun upgradeQuality() {
-        val s = song ?: return
+        val s = song?.takeUnless { it.isRegularYouTube } ?: return
         if (upgrading) return
         IosOriginalVersion.unpin(s.videoId)
         SourceRegistry.clearCompletedAddonTrackCalls() // a manual retry wants the addon's answer now, not a cached miss
@@ -1279,7 +1286,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         lastListenTickAt = now
         song?.let { ListeningRecorder.onSample(it, durationMs) }
         // The account's history (PlaybackService's sampler): registers the play once audible, then reports watch time.
-        song?.let { s ->
+        song?.takeUnless { it.isRegularYouTube }?.let { s ->
             trackedSec = position.positionMs / 1000
             PlaybackTracker.onPlaying(s)
             PlaybackTracker.onProgress(s.videoId, trackedSec)
@@ -1419,7 +1426,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * URL when the old one was refused. It is never skipped: after [MAX_RECOVERIES] it waits, paused, for Play.
      */
     private fun recover(failed: Song, reason: String, httpStatus: Int) {
-        streams[failed.videoId]?.url?.let {
+        streams[failed.videoId]?.url?.takeUnless { failed.isRegularYouTube }?.let {
             if (httpStatus > 0) StreamResolver.onPlaybackRefused(it, httpStatus) else StreamResolver.onPlaybackStalled(it)
         }
         val now = NSDate().timeIntervalSinceReferenceDate

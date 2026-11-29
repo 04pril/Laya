@@ -365,7 +365,7 @@ internal fun IosSongMenu(
             disliked?.let { Action(if (it) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt, if (it) iosText("싫어요 취소", "Undo dislike") else iosText("싫어요", "Dislike"), onToggleDislike) }
             onAddToPlaylist?.let { Action(Icons.AutoMirrored.Rounded.PlaylistAdd, iosText("플레이리스트에 추가", "Add to playlist"), it) }
             IosRemovalActions(song, onCollectionChanged, onDismiss)
-            DownloadRow(song)
+            if (!song.isRegularYouTube) DownloadRow(song)
             Action(Icons.AutoMirrored.Rounded.PlaylistPlay, iosText("다음에 재생", "Play next"), onPlayNext)
             Action(Icons.AutoMirrored.Rounded.QueueMusic, iosText("재생 대기 목록에 추가", "Add to queue"), onAddToQueue)
             onStartRadio?.let { Action(Icons.Rounded.Radio, iosText("라디오 시작", "Start radio"), it) }
@@ -373,7 +373,10 @@ internal fun IosSongMenu(
             song.artistId?.let { id -> Action(Icons.Rounded.Person, iosText("아티스트 보기", "Open artist")) { onOpenArtist(id) } }
             onSongInfo?.let { Action(Icons.Rounded.Info, iosText("곡 정보", "Song info"), it) }
             onSleepTimer?.let { Action(Icons.Rounded.Bedtime, iosText("취침 타이머", "Sleep timer").let { label -> sleepStatus?.let { s -> "$label · $s" } ?: label }, it) }
-            Action(Icons.Rounded.Share, iosText("공유", "Share")) { shareText("https://music.youtube.com/watch?v=${song.videoId}") }
+            Action(Icons.Rounded.Share, iosText("공유", "Share")) {
+                val host = if (song.isRegularYouTube) "www.youtube.com" else "music.youtube.com"
+                shareText("https://$host/watch?v=${song.videoId}")
+            }
             onCopyLog?.let { Action(Icons.Rounded.BugReport, iosText("로그 복사", "Copy log"), it) }
             onSharePlaybackLog?.let { Action(Icons.Rounded.BugReport, iosText("곡 재생 로그 공유", "Share playback log"), it) }
         }
