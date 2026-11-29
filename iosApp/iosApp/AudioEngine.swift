@@ -297,8 +297,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         playGeneration &+= 1
         let generation = playGeneration
         heldCalls = heldCalls ?? []
+        // The opening range through the app proxy gets short time limits (ChunkedResourceLoader.proxyOpeningTimeouts).
+        let fastProxyOpening = YTMUWGActiveThisLaunch()
         Self.assetQueue.async { [weak self] in
-            let built = Self.build(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes)
+            let built = Self.build(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength,
+                                   chunkBytes: chunkBytes, fastProxyOpening: fastProxyOpening)
             DispatchQueue.main.async {
                 guard let self else { return }
                 let held = self.heldCalls ?? []
@@ -807,7 +810,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     /// An item for [url] and the loader serving it, touching no engine state: safe on any thread.
     private static func build(url: String, headers: [String: String], mimeType: String,
-                              contentLength: Int64, chunkBytes: Int64) -> Built? {
+                              contentLength: Int64, chunkBytes: Int64, fastProxyOpening: Bool = false) -> Built? {
         guard let source = URL(string: url) else { return nil }
         if TidalHlsServer.shared.owns(source) {
             let item = AVPlayerItem(url: source)
@@ -827,7 +830,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             headers: headers,
             mimeType: mimeType,
             knownLength: contentLength > 0 ? contentLength : nil,
-            chunkBytes: max(64 * 1024, chunkBytes)
+            chunkBytes: max(64 * 1024, chunkBytes),
+            fastProxyOpening: fastProxyOpening
         )
         // A FLAC already fetched whole (a replay) is precise from the start; one still downloading is reopened later.
         loader.precise = StreamCache.shared.isCompleteFlac(source)
@@ -843,14 +847,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         prepare(built.item)
         if let loader = built.loader { adopt(loader, for: built.item) }
         return built.item
-    }
-
-    /// Built and adopted at once, on main: the track asked for now (play, a source swap), where nothing is gained by
-    /// waiting a hop. The next track, prepared ahead, goes through [build] off main instead (materializeNextIfDue).
-    private func makeItem(url: String, headers: [String: String], mimeType: String,
-                          contentLength: Int64, chunkBytes: Int64) -> AVPlayerItem? {
-        Self.build(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes)
-            .map { adopt($0) }
     }
 
     /// The precise copy of the playing item while it takes over (see reopenPrecise).
@@ -1214,7 +1210,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var swapObservation: NSKeyValueObservation?
     /** A swap asked for while the playing copy was still opening, waiting on that copy's status (see swapOnMain). */
     private var deferredSwap: NSKeyValueObservation?
+    private var preparingSwap = false
     private var swapGen = 0
+    private static let swapAssetQueue = DispatchQueue(label: "laya.swap-asset", qos: .userInitiated)
+    private static let swapBuildTimeout: TimeInterval = 4
+    private static let swapReadyTimeout: TimeInterval = 8
 
     /// Replaces the playing track with another copy of it, at the same position, without stopping the audio: the copy
     /// loads and seeks on the idle deck while the old one keeps playing, starts on the clock at the moment the old one
@@ -1243,18 +1243,58 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             }
             return nativeLog("AudioEngine: source swap waits for the playing copy to open")
         }
-        guard fade == nil, !parked, let old = currentItem, player.currentItem === old, old.status == .readyToPlay,
-              let item = makeItem(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes)
+        guard fade == nil, !parked, let old = currentItem, player.currentItem === old, old.status == .readyToPlay
         else { return swapRefused("skipped") }
+        let gen = swapGen
+        preparingSwap = true
+        Self.swapAssetQueue.async { [weak self, weak old] in
+            let began = CACurrentMediaTime()
+            let built = Self.build(url: url, headers: headers, mimeType: mimeType,
+                                   contentLength: contentLength, chunkBytes: chunkBytes)
+            let elapsedMs = Int((CACurrentMediaTime() - began) * 1000)
+            DispatchQueue.main.async {
+                guard let self, gen == self.swapGen else {
+                    built?.loader?.cancelAll()
+                    return
+                }
+                self.preparingSwap = false
+                nativeLog("AudioEngine: source swap asset built in \(elapsedMs) ms off main")
+                guard let built, let old, self.currentItem === old, self.player.currentItem === old,
+                      old.status == .readyToPlay, self.fade == nil, !self.parked else {
+                    built?.loader?.cancelAll()
+                    return self.swapRefused("dropped during preparation; staying on the playing copy")
+                }
+                self.insertSwap(built, generation: gen)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.swapBuildTimeout) { [weak self] in
+            guard let self, self.swapGen == gen, self.preparingSwap else { return }
+            self.cancelSwap()
+            self.swapRefused("asset preparation timed out; staying on the playing copy", warn: true)
+        }
+    }
+
+    private func insertSwap(_ built: Built, generation gen: Int) {
+        let began = CACurrentMediaTime()
+        let item = adopt(built)
+        let adoptedAt = CACurrentMediaTime()
         clearNextOnMain() // Kotlin queues it again once the swap is in
         swapItem = item
-        swapGen += 1
-        let gen = swapGen
         let deck = idle
         deck.removeAllItems()
         deck.volume = 0
+        let clearedAt = CACurrentMediaTime()
         deck.insert(item, after: nil)
         deck.pause()
+        let elapsedMs = Int((CACurrentMediaTime() - began) * 1000)
+        let adoptMs = Int((adoptedAt - began) * 1000)
+        let clearMs = Int((clearedAt - adoptedAt) * 1000)
+        nativeLog("AudioEngine: source swap attached to idle deck in \(elapsedMs) ms (adopt \(adoptMs) ms, clear \(clearMs) ms)", warn: elapsedMs >= 500)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.swapReadyTimeout) { [weak self, weak item] in
+            guard let self, let item, gen == self.swapGen, item === self.swapItem else { return }
+            self.cancelSwap()
+            self.swapRefused("did not become ready to switch in time; staying on the playing copy", warn: true)
+        }
         swapObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             DispatchQueue.main.async {
                 guard let self, gen == self.swapGen else { return }
@@ -1357,9 +1397,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     @discardableResult
     private func cancelSwap(resume: Bool = true) -> Bool {
         swapGen += 1
-        let wasDeferred = deferredSwap != nil
+        let wasPreparing = deferredSwap != nil || preparingSwap
         deferredSwap = nil
-        guard let item = swapItem else { return wasDeferred }
+        preparingSwap = false
+        guard let item = swapItem else { return wasPreparing }
         swapItem = nil
         swapObservation = nil
         idle.pause()
