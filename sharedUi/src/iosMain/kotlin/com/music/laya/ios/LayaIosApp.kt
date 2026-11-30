@@ -851,12 +851,15 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         null
                     }
                     val general = if (account != null && stillOpen()) {
-                        tryLikes("Regular YouTube music-only") { IosRegularYouTube.accountMusicLikes(account, it) }
-                        // The music-only response may contain just one song. Also check the liked
-                        // videos and add tracks verified as music without repeating those already shown.
-                        tryLikes("Regular YouTube videos") {
-                            IosRegularYouTube.accountPlaylistTracks(account, IosRegularYouTube.LIKED_MUSIC, it, knownMusic.toSet())
-                        }
+                        val musicOnly = tryLikes("Regular YouTube music-only") { IosRegularYouTube.accountMusicLikes(account, it) }
+                        // The liked music list (LM) is the list itself, as YouTube Music shows it. Every liked video
+                        // (LL) is read only when LM came back with next to nothing: checking each one for music took
+                        // a request per video, over a thousand for a long like history, to find a handful of songs.
+                        if (stillOpen() && songs.size <= 1) {
+                            tryLikes("Regular YouTube videos") {
+                                IosRegularYouTube.accountPlaylistTracks(account, IosRegularYouTube.LIKED_MUSIC, it, knownMusic.toSet())
+                            }
+                        } else musicOnly
                     } else null
 
                     if (stillOpen() && songs.isEmpty()) {
