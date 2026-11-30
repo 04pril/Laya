@@ -157,15 +157,17 @@ internal fun Modifier.queueBarSurface(shape: Shape, hazeState: HazeState): Modif
     val reduceDynamicBlur by PlayerSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     return clip(shape)
         .then(
+            // A frosted light pane over the player's own colours, like the player's other glass controls; the dark
+            // tint it had read as a black slab on the artwork-coloured player.
             if (reduceDynamicBlur) {
-                Modifier.background(Color(0xFF1E1E1E))
+                Modifier.background(Color.White.copy(alpha = 0.14f))
             } else {
                 Modifier
-                    .optimizedHazeEffect(state = hazeState, style = HazeMaterials.regular(Color(0xFF141414)))
-                    .background(Color(0xFF121212).copy(alpha = 0.45f))
+                    .optimizedHazeEffect(state = hazeState, style = HazeMaterials.ultraThin())
+                    .background(Color.White.copy(alpha = 0.10f))
             },
         )
-        .border(0.5.dp, Color.White.copy(alpha = 0.10f), shape)
+        .border(0.5.dp, Color.White.copy(alpha = 0.16f), shape)
 }
 
 /** A removal the listener can take back; a new [id] restarts the notice's lifetime. */
@@ -241,10 +243,12 @@ internal fun QueueSelectionBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .queueBarSurface(RoundedCornerShape(16.dp), hazeState)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                // A capsule, sized to its two actions: it sits above the player's controls, not at the
+                // screen's foot, so it takes no navigation-bar inset.
+                .queueBarSurface(RoundedCornerShape(percent = 50), hazeState)
                 .clickable(onClick = {})
-                .navigationBarsPadding()
-                .padding(horizontal = 4.dp, vertical = 6.dp),
+                .padding(horizontal = 6.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center,
         ) {
             // Capped so the actions stay grouped on tablets and wide windows.
@@ -275,18 +279,18 @@ internal fun QueueSelectionBar(
 
 @Composable
 private fun RowScope.BulkActionButton(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) {
-    val labelStyle = MaterialTheme.typography.labelMedium
-    Column(
+    val labelStyle = MaterialTheme.typography.labelLarge
+    Row(
         modifier = Modifier
             .weight(1f)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(percent = 50))
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .alpha(if (enabled) 1f else 0.38f)
-            .padding(horizontal = 4.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+            .padding(horizontal = 8.dp, vertical = 11.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
         // One line on every width and font scale: shrinks a little before it ever ellipsizes.
         BasicText(
             text = label,
