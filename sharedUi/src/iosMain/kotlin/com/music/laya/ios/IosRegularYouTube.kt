@@ -2,6 +2,9 @@
 
 package com.music.laya.ios
 
+import com.music.laya.data.innertube.InnertubeParser
+import com.music.laya.data.innertube.RegularYouTubeSearchHit
+import com.music.laya.data.innertube.RegularYouTubeSearchRanking
 import com.music.laya.data.innertube.StreamResolver
 import com.music.laya.data.TrackLog
 import com.music.laya.data.model.SearchResult
@@ -159,9 +162,32 @@ internal object IosRegularYouTube {
     private fun titleAliases(title: String): Set<String> =
         titleParts(title).map { it.lowercase() }.toSet()
 
-    suspend fun search(query: String): List<SearchResult> = searchRows(searchResponse(query))
+    suspend fun search(query: String): List<SearchResult> {
+        val original = searchHits(searchResponse(query))
+        val followup = RegularYouTubeSearchRanking.followupQuery(query, original)
+        val extra = if (followup == null) emptyList() else try {
+            withTimeoutOrNull(1_500L) { searchHits(searchResponse(followup)) }.orEmpty()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return RegularYouTubeSearchRanking.rank(query, original, extra).take(MAX_RESULTS)
+            .map { SearchResult.Track(it.song) }
+    }
 
     internal fun isLibraryPlaylist(id: String) = id == LIKED_MUSIC || id.startsWith(PLAYLIST_PREFIX)
+
+    internal fun directPlaylistId(browseId: String): String? {
+        if (!browseId.startsWith("VL")) return null
+        val id = browseId.removePrefix("VL")
+        return when {
+            id == "LM" || id == "LL" -> LIKED_MUSIC
+            id == "WL" || id.startsWith("RD") || id.startsWith("OLAK") -> null
+            playlistIdPattern.matches(id) -> PLAYLIST_PREFIX + id
+            else -> null
+        }
+    }
 
     internal suspend fun libraryAccount(): IosAccount {
         check(IosNative.host?.regularYouTubeLibraryDirect() == true) {
@@ -175,7 +201,14 @@ internal object IosRegularYouTube {
         return account.copy(youTubeCookie = IosAuth.regularYouTubeCookie(account))
     }
 
-    private suspend fun accountRequest(account: IosAccount, endpoint: String, field: String, value: String): JsonObject {
+    private suspend fun accountRequest(
+        account: IosAccount,
+        endpoint: String,
+        field: String,
+        value: String,
+        language: String? = null,
+        params: String? = null,
+    ): JsonObject {
         val profile = YouTubeClient.WEB
         val channel = account.activeProfile
         val cookie = account.youTubeCookie ?: error("Sign in to YouTube again")
@@ -189,7 +222,7 @@ internal object IosRegularYouTube {
                 putJsonObject("client") {
                     put("clientName", profile.clientName)
                     put("clientVersion", profile.clientVersion)
-                    put("hl", if (endpoint == "player") "en" else locale.languageCode)
+                    put("hl", language ?: locale.languageCode)
                     locale.countryCode?.let { put("gl", it) }
                 }
                 putJsonObject("user") {
@@ -197,6 +230,7 @@ internal object IosRegularYouTube {
                 }
             }
             put(field, value)
+            params?.let { put("params", it) }
         }
         val response = parseResponse(libraryHttp.post("$ORIGIN/youtubei/v1/$endpoint") {
             contentType(ContentType.Application.Json)
@@ -236,11 +270,6 @@ internal object IosRegularYouTube {
         }
     }
 
-    private fun continuation(node: JsonElement): String? = objects(node).firstNotNullOfOrNull { row ->
-        row.obj("continuationItemRenderer")?.obj("continuationEndpoint")?.obj("continuationCommand")?.text("token")
-            ?: row.obj("nextContinuationData")?.text("continuation")
-    }
-
     private fun thumbnail(node: JsonElement?): String? = node?.let {
         objects(it).mapNotNull { picture -> picture.text("url")?.takeIf { url -> url.startsWith("https://") } }
             .lastOrNull()
@@ -250,8 +279,13 @@ internal object IosRegularYouTube {
         val legacy = row.obj("gridPlaylistRenderer") ?: row.obj("playlistRenderer") ?: row.obj("compactPlaylistRenderer")
         val card = row.obj("lockupViewModel")
             ?.takeIf { it.text("contentType") == "LOCKUP_CONTENT_TYPE_PLAYLIST" }
-        val id = (legacy?.text("playlistId") ?: card?.text("contentId"))
-            ?.takeIf { playlistIdPattern.matches(it) && it !in setOf("LL", "LM", "WL") } ?: return@mapNotNull null
+        val endpoint = legacy?.obj("navigationEndpoint")
+        val id = legacy?.text("playlistId") ?: card?.text("contentId")
+            ?: endpoint?.obj("watchEndpoint")?.text("playlistId")
+            ?: endpoint?.obj("watchPlaylistEndpoint")?.text("playlistId")
+            ?: endpoint?.obj("browseEndpoint")?.text("browseId")?.takeIf { it.startsWith("VL") }?.removePrefix("VL")
+        val browseId = id?.let { directPlaylistId("VL$it") }?.takeUnless { it == LIKED_MUSIC }
+            ?: return@mapNotNull null
         val metadata = card?.obj("metadata")?.obj("lockupMetadataViewModel")
         val title = legacy?.label("title") ?: metadata?.obj("title")?.text("content") ?: return@mapNotNull null
         ShelfItem(
@@ -259,25 +293,86 @@ internal object IosRegularYouTube {
             subtitle = legacy?.label("videoCountText") ?: legacy?.label("shortBylineText").orEmpty(),
             thumbnailUrl = thumbnail(legacy?.get("thumbnail") ?: legacy?.get("thumbnails") ?: card?.get("contentImage")),
             videoId = null,
-            browseId = PLAYLIST_PREFIX + id,
+            browseId = browseId,
         )
     }
 
     internal suspend fun accountPlaylists(): List<ShelfItem> {
         val account = libraryAccount()
-        var content = accountRequest(account, "browse", "browseId", "FEplaylist_aggregation").browseContent()
+        val first = accountRequest(account, "browse", "browseId", "FEplaylist_aggregation", language = "en").browseContent()
         val cards = linkedMapOf<String?, ShelfItem>()
-        val visited = mutableSetOf<String>()
-        while (true) {
-            playlistCards(content).forEach { cards.getOrPut(it.browseId) { it } }
-            val next = continuation(content)?.takeIf(visited::add) ?: break
-            content = accountRequest(account, "browse", "continuation", next).browseContent()
+
+        suspend fun readPages(firstPage: JsonElement) {
+            var page = firstPage
+            val visited = mutableSetOf<String>()
+            while (true) {
+                playlistCards(page).forEach { cards.getOrPut(it.browseId) { it } }
+                val next = InnertubeParser.continuationToken(page)?.takeIf(visited::add) ?: break
+                page = accountRequest(account, "browse", "continuation", next, language = "en").browseContent()
+            }
+        }
+
+        readPages(first)
+        // When YouTube offers a Saved filter, follow its own endpoint as some versions of
+        // the default collection only include the playlists the account created.
+        val saved = objects(first).mapNotNull { it.obj("chipCloudChipRenderer") }
+            .firstOrNull { it.label("text").equals("Saved", ignoreCase = true) && it.text("isSelected") != "true" }
+        val token = saved?.let { objects(it).firstNotNullOfOrNull { entry -> entry.obj("continuationCommand")?.text("token") } }
+        val browse = saved?.let { objects(it).firstNotNullOfOrNull { entry -> entry.obj("browseEndpoint") } }
+        val savedBrowseId = browse?.text("browseId")?.takeIf { it == "FEplaylist_aggregation" }
+        try {
+            when {
+                token != null -> readPages(accountRequest(account, "browse", "continuation", token, language = "en").browseContent())
+                savedBrowseId != null && browse.text("params") != null -> {
+                    readPages(accountRequest(
+                        account, "browse", "browseId", savedBrowseId, language = "en", params = browse.text("params"),
+                    ).browseContent())
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (cards.isEmpty()) throw failure
+            TrackLog.w("Laya", "Regular YouTube: saved playlists could not be loaded (${failure::class.simpleName})")
         }
         return cards.values.toList()
     }
 
     internal data class LibraryTracks(val songs: List<Song>, val next: String?)
-    internal suspend fun accountPlaylistTracks(account: IosAccount, id: String, next: String? = null): LibraryTracks {
+
+    internal suspend fun accountMusicLikes(account: IosAccount, next: String?): LibraryTracks {
+        val response = if (next == null) accountRequest(account, "browse", "browseId", "VLLM")
+            else accountRequest(account, "browse", "continuation", next)
+        val browse = response.browseContent()
+        val content = objects(browse).firstNotNullOfOrNull { row ->
+            row.obj("musicPlaylistShelfRenderer") ?: row.obj("playlistVideoListRenderer")
+        } ?: if (next != null) browse else return LibraryTracks(emptyList(), null)
+        val songs = InnertubeParser.collectSongsDeep(content).map { it.copy(isRegularYouTube = true) }
+            .ifEmpty { playlistTracks(content) }
+        return LibraryTracks(songs, InnertubeParser.continuationToken(content))
+    }
+
+    private fun playlistTracks(content: JsonElement): List<Song> = objects(content).mapNotNull { item ->
+        val row = item.obj("playlistVideoRenderer") ?: return@mapNotNull null
+        val videoId = row.text("videoId")?.takeIf(videoIdPattern::matches) ?: return@mapNotNull null
+        val title = row.label("title") ?: return@mapNotNull null
+        val duration = row.label("lengthText") ?: return@mapNotNull null
+        Song(
+            videoId = videoId,
+            title = title,
+            artist = row.label("shortBylineText") ?: row.label("longBylineText").orEmpty(),
+            thumbnailUrl = thumbnail(row["thumbnail"]),
+            durationText = duration,
+            isRegularYouTube = true,
+        )
+    }.toList()
+
+    internal suspend fun accountPlaylistTracks(
+        account: IosAccount,
+        id: String,
+        next: String?,
+        knownMusic: Set<String>,
+    ): LibraryTracks {
         val likes = id == LIKED_MUSIC
         val playlistId = if (likes) "LL" else id.removePrefix(PLAYLIST_PREFIX)
         require(playlistIdPattern.matches(playlistId))
@@ -285,30 +380,18 @@ internal object IosRegularYouTube {
             else accountRequest(account, "browse", "continuation", next)
         val browse = response.browseContent()
         val content = objects(browse).firstNotNullOfOrNull { it.obj("playlistVideoListRenderer") } ?: browse
-        val songs = objects(content).mapNotNull { item ->
-            val row = item.obj("playlistVideoRenderer") ?: return@mapNotNull null
-            val videoId = row.text("videoId")?.takeIf(videoIdPattern::matches) ?: return@mapNotNull null
-            val title = row.label("title") ?: return@mapNotNull null
-            val duration = row.label("lengthText") ?: return@mapNotNull null
-            Song(
-                videoId = videoId,
-                title = title,
-                artist = row.label("shortBylineText") ?: row.label("longBylineText").orEmpty(),
-                thumbnailUrl = thumbnail(row["thumbnail"]),
-                durationText = duration,
-                isRegularYouTube = true,
-            )
-        }.toList()
+        val songs = playlistTracks(content)
         val music = if (likes) coroutineScope {
             val limit = kotlinx.coroutines.sync.Semaphore(6)
-            songs.map { song ->
+            songs.filterNot { it.videoId in knownMusic }.map { song ->
                 async {
                     if (song.artist.endsWith(" - Topic")) return@async song
                     limit.acquire()
                     try {
-                        val video = accountRequest(account, "player", "videoId", song.videoId)
+                        val video = accountRequest(account, "player", "videoId", song.videoId, language = "en")
                         val category = video.obj("microformat")?.obj("playerMicroformatRenderer")?.text("category")
-                        song.takeIf { category == "Music" }
+                        val type = video.obj("videoDetails")?.text("musicVideoType")
+                        song.takeIf { category == "Music" || type == "MUSIC_VIDEO_TYPE_ATV" || type == "MUSIC_VIDEO_TYPE_OMV" }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -319,12 +402,12 @@ internal object IosRegularYouTube {
                 }
             }.awaitAll().filterNotNull()
         } else songs
-        return LibraryTracks(music, continuation(content))
+        return LibraryTracks(music, InnertubeParser.continuationToken(content))
     }
 
-    private fun searchRows(response: JsonObject): List<SearchResult> {
+    private fun searchHits(response: JsonObject): List<RegularYouTubeSearchHit> {
         val contents = response["contents"] ?: error("YouTube search did not return results")
-        val tracks = linkedMapOf<String, SearchResult>()
+        val tracks = linkedMapOf<String, RegularYouTubeSearchHit>()
         fun collect(element: JsonElement, depth: Int) {
             if (depth > 32 || tracks.size >= MAX_RESULTS) return
             when (element) {
@@ -345,7 +428,18 @@ internal object IosRegularYouTube {
                             durationText = duration,
                             isRegularYouTube = true,
                         )
-                        tracks[id] = SearchResult.Track(song)
+                        val badges = video["ownerBadges"]?.let { objects(it) }.orEmpty()
+                            .mapNotNull { it.obj("metadataBadgeRenderer") }.toList()
+                        val officialArtist = badges.any {
+                            it.text("style") == "BADGE_STYLE_TYPE_VERIFIED_ARTIST" ||
+                                it.obj("icon")?.text("iconType") == "OFFICIAL_ARTIST_BADGE"
+                        }
+                        tracks[id] = RegularYouTubeSearchHit(
+                            song = song,
+                            officialArtist = officialArtist,
+                            verifiedChannel = badges.any { it.text("style") == "BADGE_STYLE_TYPE_VERIFIED" },
+                            musicVideoType = video.text("musicVideoType")?.removePrefix("MUSIC_VIDEO_TYPE_"),
+                        )
                     }
                 }
                 is JsonArray -> element.forEach { collect(it, depth + 1) }
@@ -452,7 +546,7 @@ internal object IosRegularYouTube {
         val target = TrackMatcher.targetOf(song)
         if (target.artist.isBlank()) return null
         val query = TrackMatcher.queries(target).firstOrNull() ?: return null
-        val candidates = search(query).filterIsInstance<SearchResult.Track>().map { it.song }
+        val candidates = searchHits(searchResponse(query)).map { it.song }
         val match = TrackMatcher.best(candidates, target) ?: return null
         TrackLog.d("Laya", "Regular YouTube: matched catalog track to ${match.videoId}", about = song.videoId)
         return match.videoId
@@ -519,8 +613,7 @@ internal object IosRegularYouTube {
             "$title ${recording.author}").distinct().take(4)
         for (query in queries) {
             val results = parseResponse(playback.search(YouTubeClient.WEB, query = query, setLogin = false))
-            val candidates = searchRows(results).filterIsInstance<SearchResult.Track>()
-                .map { it.song }
+            val candidates = searchHits(results).map { it.song }
                 .filter { it.videoId !in checked && titleAliases(it.title) == aliases }
                 .sortedByDescending { it.artist.removeSuffix(" - Topic").equals(artist, ignoreCase = true) }
             TrackLog.d("Laya", "Regular YouTube: direct current video lookup, ${candidates.size} title matches", about = id)

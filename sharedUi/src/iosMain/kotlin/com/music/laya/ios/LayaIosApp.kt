@@ -225,6 +225,10 @@ import com.music.laya.sharedui.resources.recognize_title
 import com.music.laya.sharedui.resources.history_empty
 import com.music.laya.sharedui.resources.library_empty
 import com.music.laya.sharedui.resources.retry
+import com.music.laya.data.innertube.YouTubeMusicUnavailableException
+import com.music.laya.data.settings.HomeLayoutPreferences
+import com.music.laya.data.settings.HomeSection
+import com.music.laya.data.stats.ListeningStats
 import com.music.laya.ui.screens.HistoryScreen
 import org.jetbrains.compose.resources.getString
 
@@ -336,6 +340,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val homeShelves = remember { mutableListOf<HomeShelf>() }
     val homeSeen = remember { mutableSetOf<String>() }
     var homeContinuation by remember { mutableStateOf<String?>(null) }
+    var homeMusicUnavailable by remember { mutableStateOf(false) }
     var homePaging by remember { mutableStateOf(false) }
     var homePending by remember { mutableIntStateOf(0) }
     var recentsLoading by remember { mutableStateOf(false) }
@@ -358,8 +363,27 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         homePending = 1 + YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.size
         launch {
             YtMusicRepository.home()
-                .onSuccess { homeContinuation = it.continuation; publishHome(it.shelves) }
-                .onFailure { if (home !is UiState.Success) home = UiState.Error(friendly(it)) }
+                .onSuccess {
+                    homeMusicUnavailable = false
+                    homeContinuation = it.continuation
+                    publishHome(it.shelves)
+                }
+                .onFailure { failure ->
+                    homeMusicUnavailable = failure is YouTubeMusicUnavailableException
+                    if (homeMusicUnavailable && IosNative.host?.regularYouTubeLibraryDirect() == true) {
+                        val recents = ListeningStats.recentTracks(20).map {
+                            ShelfItem(it.title, it.artist, it.art, videoId = it.id, browseId = null)
+                        }
+                        if (recents.isNotEmpty()) publishHome(listOf(HomeShelf("Recents", recents)), prepend = true)
+                        val layout = HomeLayoutPreferences.layout.value
+                        val showPins = layout.isVisible(HomeSection.MY_PLAYLIST.id, homePlaylistProfile)
+                        if (homeShelves.isNotEmpty() || showPins) {
+                            home = UiState.Success(homeShelves.toList())
+                        } else home = UiState.Error(friendly(failure))
+                    } else if (home !is UiState.Success || homeShelves.isEmpty()) {
+                        home = UiState.Error(friendly(failure))
+                    }
+                }
             homePending--
         }
         if (signedIn) launch {
@@ -674,15 +698,31 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 try {
                     val account = IosRegularYouTube.libraryAccount()
                     val songs = mutableListOf<Song>()
-                    val seen = mutableSetOf<String>()
-                    var token: String? = null
-                    do {
-                        val next = IosRegularYouTube.accountPlaylistTracks(account, id, token)
-                        if (IosAuth.sessionVersion.value != session || page !in stack) return@launch
-                        songs += next.songs
-                        token = next.next?.takeIf(seen::add)
-                        if (songs.isNotEmpty()) update(UiState.Success(songs.toList()))
-                    } while (token != null)
+                    val likes = id == IosRegularYouTube.LIKED_MUSIC
+                    val knownMusic = mutableSetOf<String>()
+                    suspend fun loadPages(fetch: suspend (String?) -> IosRegularYouTube.LibraryTracks) {
+                        val seen = mutableSetOf<String>()
+                        var token: String? = null
+                        do {
+                            if (IosAuth.sessionVersion.value != session || page !in stack) return
+                            val next = fetch(token)
+                            if (IosAuth.sessionVersion.value != session || page !in stack) return
+                            val added = if (likes) next.songs.filter { knownMusic.add(it.videoId) } else next.songs
+                            songs += added
+                            if (added.isNotEmpty()) update(UiState.Success(songs.toList()))
+                            token = next.next?.takeIf(seen::add)
+                        } while (token != null)
+                    }
+                    if (likes) {
+                        try {
+                            loadPages { IosRegularYouTube.accountMusicLikes(account, it) }
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // The ordinary website may not expose the music-only list for this session.
+                        }
+                    }
+                    loadPages { IosRegularYouTube.accountPlaylistTracks(account, id, it, knownMusic) }
                     if (songs.isEmpty()) update(UiState.Error(getString(Res.string.library_empty)))
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
@@ -741,6 +781,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             val type = if (IosRegularYouTube.isLibraryPlaylist(it)) BrowseType.PLAYLIST else BrowseType.OTHER
             openDetail(it, item.title, item.subtitle, item.thumbnailUrl, type)
         }
+    }
+    fun openLibraryPlaylist(item: ShelfItem) {
+        val directId = if (signedIn && (regularYouTubeOnly || homeMusicUnavailable) &&
+            IosNative.host?.regularYouTubeLibraryDirect() == true
+        ) item.browseId?.let(IosRegularYouTube::directPlaylistId) else null
+        openShelfItem(if (directId == null) item else item.copy(browseId = directId))
     }
     fun swipe(song: Song) = if (swipeNext) player.playNext(song) else player.addToQueue(song)
 
@@ -1332,7 +1378,20 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                 playlists = UiState.Error(friendly(failure))
                                             }
                                         }
-                                        when (val state = playlists) {
+                                        // Keep the exact saved playlist IDs already present in the account's Music
+                                        // library too. Opening those cards still uses the direct YouTube playlist reader.
+                                        val savedCards = if (IosNative.host?.regularYouTubeLibraryDirect() == true) {
+                                            (library as? UiState.Success)?.data?.shelves
+                                                ?.firstOrNull { it.title == YtMusicRepository.PLAYLISTS_SHELF }
+                                                ?.items.orEmpty().mapNotNull { item ->
+                                                    val id = item.browseId?.let(IosRegularYouTube::directPlaylistId)
+                                                        ?.takeUnless { it == IosRegularYouTube.LIKED_MUSIC }
+                                                    id?.let { item.copy(browseId = it) }
+                                                }
+                                        } else emptyList()
+                                        val cards = ((playlists as? UiState.Success)?.data.orEmpty() + savedCards).distinctBy { it.browseId }
+                                        val state = if (cards.isNotEmpty()) UiState.Success(cards) else playlists
+                                        when (state) {
                                             is UiState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                                 CircularProgressIndicator()
                                             }
@@ -1355,7 +1414,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     is IosPage.ShowAll -> LibraryGridPage(
                                         shelf = top.shelf,
                                         gridState = rememberLazyGridState(),
-                                        onItemClick = { it.toSong()?.let { s -> playSelection(listOf(s), 0) } ?: openShelfItem(it) },
+                                        onItemClick = {
+                                            it.toSong()?.let { s -> playSelection(listOf(s), 0) }
+                                                ?: if (top.shelf.title == YtMusicRepository.PLAYLISTS_SHELF) openLibraryPlaylist(it) else openShelfItem(it)
+                                        },
                                         onItemLongPress = { it.toSong()?.let { s -> menuSong = s } },
                                         contentPadding = PaddingValues(top = 56.dp, bottom = barHeight),
                                     )
@@ -1369,11 +1431,19 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 listState = homeList,
                                 onItemClick = { item, shelfTitle ->
                                     // The tapped card plus the rest of its shelf's tracks as the queue.
+                                    val direct = IosNative.host?.regularYouTubeLibraryDirect() == true &&
+                                        (regularYouTubeOnly || homeMusicUnavailable)
                                     val shelf = (home as? UiState.Success)?.data?.firstOrNull { it.title == shelfTitle }
-                                    val tracks = shelf?.items?.songs().orEmpty()
-                                    val tapped = item.toSong()
+                                    val fromDirectRecents = direct && homeMusicUnavailable && shelfTitle == "Recents"
+                                    val shelfTracks = shelf?.items?.songs().orEmpty()
+                                    val tracks = if (fromDirectRecents) shelfTracks.map { it.copy(isRegularYouTube = true) } else shelfTracks
+                                    val tapped = item.toSong()?.let { if (fromDirectRecents) it.copy(isRegularYouTube = true) else it }
+                                    val directPlaylist = item.browseId?.takeIf {
+                                        it == YtMusicRepository.LIKED_MUSIC ||
+                                            shelfTitle == HomeSection.MY_PLAYLIST.english
+                                    }?.takeIf { direct && signedIn }?.let(IosRegularYouTube::directPlaylistId)
                                     when {
-                                        tapped == null -> openShelfItem(item)
+                                        tapped == null -> openShelfItem(if (directPlaylist == null) item else item.copy(browseId = directPlaylist))
                                         else -> playSelection(tracks.ifEmpty { listOf(tapped) },
                                             tracks.indexOfFirst { it.videoId == tapped.videoId }.coerceAtLeast(0))
                                     }
@@ -1411,7 +1481,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     if (it.browseId == SPOTIFY_BROWSE_ID) stack = stack + IosPage.Spotify
                                     else if (it.browseId == DOWNLOADS_BROWSE_ID) stack = stack + IosPage.Detail(IosDownloads.page())
                                     else if (it.browseId == IosRegularYouTube.LIBRARY_PLAYLISTS) stack = stack + IosPage.YouTubePlaylists
-                                    else it.toSong()?.let { s -> playSelection(listOf(s), 0) } ?: openShelfItem(it)
+                                    else it.toSong()?.let { s -> playSelection(listOf(s), 0) } ?: openLibraryPlaylist(it)
                                 },
                                 onShelfItemLongPress = { it.toSong()?.let { s -> menuSong = s } },
                                 onNewPlaylist = {},
