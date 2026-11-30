@@ -880,9 +880,27 @@ static void StartExternalProxy(void) {
     unsetenv("no_proxy");
 }
 
+static void ApplyRegularYouTubeProxyDefault(void) {
+    if (![[NSBundle.mainBundle objectForInfoDictionaryKey:@"LayaDefaultRegularYouTubeOnly"] isEqual:@"YES"]) return;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *appliedKey = @"ios_regular_youtube_proxy_default_applied";
+    if ([defaults boolForKey:appliedKey] || [defaults objectForKey:@"ios_regular_youtube_only"] != nil) return;
+
+    // Set the scope before the proxy installs its URLSession hooks.
+    BOOL enabled = YTMUWGSettingEnabled();
+    if (YTMUWGIsSupportedOS() && YTMUMasterEnabled()) {
+        BOOL configured = [YTMUWGSettingKind() isEqualToString:YTMUWGKindWireGuard]
+            ? YTMUWGHasProfile()
+            : [YTMUWGSettingExternalProxy()[@"host"] length] > 0;
+        if (enabled || configured) YTMUWGSetCatalogProxyMode(YES, YES);
+    }
+    [defaults setBool:YES forKey:appliedKey];
+}
+
 __attribute__((constructor)) static void YTMUWGInit(void) {
     @autoreleasepool {
         gQueue = dispatch_queue_create("ytmu.wireguard", DISPATCH_QUEUE_SERIAL);
+        ApplyRegularYouTubeProxyDefault();
         if (!YTMUWGSettingEnabled() || !YTMUMasterEnabled()) return;
         if (!YTMUWGIsSupportedOS()) {
             atomic_store(&gState, YTMUWGStateUnsupported);
