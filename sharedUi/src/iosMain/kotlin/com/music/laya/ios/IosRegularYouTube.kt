@@ -347,31 +347,12 @@ internal object IosRegularYouTube {
     internal suspend fun accountMusicLikes(account: IosAccount, next: String?): LibraryTracks {
         val response = if (next == null) accountRequest(account, "browse", "browseId", "VLLM")
             else accountRequest(account, "browse", "continuation", next)
-        val browse = response.browseContent()
-        val content = objects(browse).firstNotNullOfOrNull { row ->
-            row.obj("musicPlaylistShelfRenderer") ?: row.obj("playlistVideoListRenderer")
-        } ?: if (next != null) browse else return LibraryTracks(emptyList(), null)
-        val songs = InnertubeParser.collectSongsDeep(content).map { it.copy(isRegularYouTube = true) }
-            .ifEmpty { playlistTracks(content) }
-        return LibraryTracks(songs, InnertubeParser.continuationToken(content))
-    }
-
-    private fun playlistTracks(content: JsonElement): List<Song> = objects(content).mapNotNull { item ->
-        val row = item.obj("playlistVideoRenderer") ?: item.obj("playlistPanelVideoRenderer") ?: return@mapNotNull null
-        val videoId = row.text("videoId")?.takeIf(videoIdPattern::matches) ?: return@mapNotNull null
-        val title = row.label("title") ?: return@mapNotNull null
-        if (row.text("isPlayable") == "false" && row.obj("shortBylineText") == null && row.obj("longBylineText") == null) {
-            return@mapNotNull null
+        InnertubeParser.parsePlaylistShelf(response)?.let { shelf ->
+            return LibraryTracks(shelf.songs.map { it.copy(isRegularYouTube = true) }, shelf.continuation)
         }
-        Song(
-            videoId = videoId,
-            title = title,
-            artist = row.label("shortBylineText") ?: row.label("longBylineText").orEmpty(),
-            thumbnailUrl = thumbnail(row["thumbnail"]),
-            durationText = row.label("lengthText"),
-            isRegularYouTube = true,
-        )
-    }.toList()
+        val page = InnertubeParser.parseWebPlaylist(response)
+        return LibraryTracks(page.songs, page.continuation)
+    }
 
     internal suspend fun accountPlaylistTracks(
         account: IosAccount,
@@ -384,11 +365,11 @@ internal object IosRegularYouTube {
         require(playlistIdPattern.matches(playlistId))
         val response = if (next == null) accountRequest(account, "browse", "browseId", "VL$playlistId")
             else accountRequest(account, "browse", "continuation", next)
-        val browse = response.browseContent()
-        val content = objects(browse).firstNotNullOfOrNull {
-            it.obj("playlistVideoListRenderer") ?: it.obj("playlistVideoListContinuation")
-        } ?: browse
-        val songs = playlistTracks(content)
+        val page = InnertubeParser.parseWebPlaylist(response)
+        val songs = page.songs
+        if (likes) TrackLog.d(
+            "Laya", "Regular YouTube likes page: rows=${page.videoRows} parsed=${songs.size} more=${page.continuation != null}",
+        )
         val music = if (likes) coroutineScope {
             val limit = kotlinx.coroutines.sync.Semaphore(6)
             songs.filterNot { it.videoId in knownMusic }.map { song ->
@@ -403,9 +384,8 @@ internal object IosRegularYouTube {
                 }
             }.awaitAll().filterNotNull()
         } else songs
-        val continuation = InnertubeParser.continuationToken(content)
-        if (likes) TrackLog.d("Laya", "Regular YouTube likes: received=${songs.size} music=${music.size} more=${continuation != null}")
-        return LibraryTracks(music, continuation, received = songs.size)
+        if (likes) TrackLog.d("Laya", "Regular YouTube likes: received=${songs.size} music=${music.size} more=${page.continuation != null}")
+        return LibraryTracks(music, page.continuation, received = songs.size)
     }
 
     private fun musicMetadata(response: JsonObject): Boolean? {
