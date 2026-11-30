@@ -205,6 +205,9 @@ fun SettingsScreen(
     category: SettingsCategory? = null,
     iosPlaybackMode: IosPlaybackMode = IosPlaybackMode.YOUTUBE_MUSIC,
     onIosPlaybackModeChange: ((IosPlaybackMode) -> Unit)? = null,
+    iosCatalogProxyEnabled: Boolean = false,
+    iosFullProxyEnabled: Boolean = false,
+    onIosCatalogProxyChange: ((Boolean) -> Unit)? = null,
     onOpenCategory: (SettingsCategory) -> Unit,
 ) {
     val host = SettingsExtras.host
@@ -561,12 +564,25 @@ fun SettingsScreen(
         if (show(SettingsCategory.PLAYBACK)) SearchableSettingsGroup(search, header = if (searching) stringResource(Res.string.playback) else null) {
             if (onIosPlaybackModeChange != null) {
                 val title = stringResource(Res.string.ios_playback_mode)
-                row(title, "youtube", "addon", "source", "proxy") {
+                row(title, "youtube", "addon", "source") {
                     SettingsRow(
                         icon = Icons.Rounded.SmartDisplay,
                         title = title,
                         value = stringResource(iosPlaybackMode.label),
                         onClick = { pickingIosPlaybackMode = true },
+                    )
+                }
+            }
+            if (onIosCatalogProxyChange != null) {
+                val title = stringResource(Res.string.ios_catalog_proxy)
+                row(title, "youtube", "wireguard", "proxy", divided = false) {
+                    SettingsSubRow(
+                        title = title,
+                        subtitle = stringResource(
+                            if (iosFullProxyEnabled) Res.string.ios_catalog_proxy_full_scope else Res.string.ios_catalog_proxy_subtitle,
+                        ),
+                        checked = iosCatalogProxyEnabled,
+                        onCheckedChange = onIosCatalogProxyChange,
                     )
                 }
             }

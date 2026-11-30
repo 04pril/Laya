@@ -38,6 +38,11 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
     }
 
     func proxyConfiguredReady() -> Bool { YTMUWGSettingEnabled() && proxyReady() }
+    func savedProxyMode() -> IosAppProxyMode {
+        guard YTMUWGSettingEnabled() else { return .off }
+        return YTMUWGSettingCatalogOnly() ? .listsonly : .alltraffic
+    }
+
     func proxyRoutingDiagnostics() -> String {
         let stored = YTMUWGSettingEnabled() ? (YTMUWGSettingCatalogOnly() ? "lists-only" : "all") : "off"
         let effective = YTMUWGActiveThisLaunch() ? (YTMUWGCatalogOnlyThisLaunch() ? "lists-only" : "all") : "off"
@@ -66,12 +71,12 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         let state = YTMUWGCurrentState()
         return state.rawValue == 4 || state.rawValue == 6
     }
-    func syncYouTubeCatalogProxy(enabled: Bool) -> IosCatalogProxyChange {
+    func setYouTubeCatalogProxy(enabled: Bool) -> IosCatalogProxyChange {
         let savedConnection = YTMUWGSettingKind() == YTMUWGKindWireGuard
             ? YTMUWGHasProfile()
             : !(YTMUWGSettingExternalProxy()["host"] as? String ?? "").isEmpty
         let needsSetup = enabled && (!YTMUWGIsSupportedOS() || !savedConnection)
-        YTMUWGSetCatalogProxyMode(enabled && !needsSetup, enabled)
+        YTMUWGSetCatalogProxyMode(enabled && !needsSetup, true)
         if needsSetup { return .needssetup }
         return proxySettingsMatchLaunch() ? .unchanged : .restartrequired
     }

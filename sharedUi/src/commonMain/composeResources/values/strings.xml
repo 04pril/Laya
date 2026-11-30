@@ -402,8 +402,11 @@
     <string name="ios_playback_mode">Playback source</string>
     <string name="ios_playback_youtube_music">YouTube Music</string>
     <string name="regular_youtube_with_addons">YouTube + addons</string>
-    <string name="regular_youtube_with_addons_subtitle">Plays matching recordings from enabled sources such as Qobuz and Tidal. YouTube connects directly, and a configured proxy is used for lists only. Lyrics may be out of sync if the video version differs.</string>
-    <string name="regular_youtube_only_subtitle">Streams from regular YouTube, including tracks selected from Home and Library. With a proxy configured, turning this on sets the app proxy to lists only, and turning it off disables the proxy. Proxy changes apply after reopening the app. Lyrics may be out of sync if the video version differs.</string>
+    <string name="regular_youtube_with_addons_subtitle">Plays matching recordings from enabled sources such as Qobuz and Tidal. Lyrics may be out of sync if the video version differs.</string>
+    <string name="regular_youtube_only_subtitle">Streams from regular YouTube, including tracks selected from Home and Library. Lyrics may be out of sync if the video version differs.</string>
+    <string name="ios_catalog_proxy">Use proxy for lists</string>
+    <string name="ios_catalog_proxy_subtitle">Uses the proxy for lists and search. Audio connects directly. Reopen the app to apply changes.</string>
+    <string name="ios_catalog_proxy_full_scope">The proxy settings apply to all app traffic. Reopen the app to apply changes.</string>
     <string name="prefer_music_only">Prefer music-only version</string>
     <string name="prefer_music_only_subtitle">Music videos play as songs, with their cover art, until you switch to the video</string>
     <string name="mini_player_video">Video in mini player</string>

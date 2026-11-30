@@ -256,6 +256,15 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val autoplay by AppSettings.autoplay.collectAsState()
     val playbackMode by IosCustomization.playbackMode.collectAsState()
     val regularYouTube = playbackMode.usesRegularYouTube
+    val native = IosNative.host
+    var proxyMode by remember(native) { mutableStateOf(native?.savedProxyMode() ?: IosAppProxyMode.Off) }
+    DisposableEffect(native) {
+        val center = platform.Foundation.NSNotificationCenter.defaultCenter
+        val token = center.addObserverForName(
+            platform.Foundation.NSUserDefaultsDidChangeNotification, null, platform.Foundation.NSOperationQueue.mainQueue,
+        ) { proxyMode = native?.savedProxyMode() ?: IosAppProxyMode.Off }
+        onDispose { center.removeObserver(token) }
+    }
     var catalogProxyNotice by remember { mutableStateOf<IosCatalogProxyChange?>(null) }
     val onboardingComplete by AppSettings.onboardingComplete.collectAsState()
     var proxyWelcomeDone by remember { mutableStateOf(platform.Foundation.NSUserDefaults.standardUserDefaults.boolForKey("ios_proxy_welcome_done")) }
@@ -1392,14 +1401,16 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                         typeahead = emptyList()
                                                         searchSubmitted = false
                                                     }
-                                                    if (mode != playbackMode) {
-                                                        catalogProxyNotice = IosNative.host?.syncYouTubeCatalogProxy(mode.usesRegularYouTube)
-                                                            ?.takeUnless {
-                                                                it == IosCatalogProxyChange.Unchanged ||
-                                                                    it == IosCatalogProxyChange.NeedsSetup && mode.usesRegularYouTube == regularYouTube
-                                                            }
-                                                    }
                                                     player.setPlaybackMode(mode)
+                                                },
+                                                iosCatalogProxyEnabled = proxyMode != IosAppProxyMode.Off,
+                                                iosFullProxyEnabled = proxyMode == IosAppProxyMode.AllTraffic,
+                                                onIosCatalogProxyChange = native?.let { host ->
+                                                    { enabled ->
+                                                        catalogProxyNotice = host.setYouTubeCatalogProxy(enabled)
+                                                            .takeUnless { it == IosCatalogProxyChange.Unchanged }
+                                                        proxyMode = host.savedProxyMode()
+                                                    }
                                                 },
                                                 onOpenCategory = { stack = stack + IosPage.SettingsSection(it) },
                                             )
@@ -2077,7 +2088,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         "목록을 프록시로 불러오려면 WireGuard 프로필을 가져오거나 프록시 서버를 저장하세요.",
                                         "Import a WireGuard profile or save a proxy server to load lists through it.",
                                     )
-                                    regularYouTube -> iosText(
+                                    proxyMode == IosAppProxyMode.ListsOnly -> iosText(
                                         "Laya를 완전히 닫았다가 다시 열면 목록을 프록시로 불러옵니다.",
                                         "Fully close and reopen Laya to load lists through the proxy.",
                                     )
