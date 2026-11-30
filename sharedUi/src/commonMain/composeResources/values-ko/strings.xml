@@ -1004,4 +1004,5 @@
     <string name="lossless_renew_failed">%1$s 세션을 갱신하지 못했어요. 애드온에서 직접 갱신하세요.</string>
     <string name="home_top_pages">피드 위 페이지</string>
     <string name="home_artist_dial_needs_speed_dial">스피드 다이얼을 켜야 보여요</string>
+    <string name="home_sections_order">섹션 순서</string>
 </resources>

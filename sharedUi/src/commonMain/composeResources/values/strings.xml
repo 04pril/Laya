@@ -1009,4 +1009,5 @@
     <string name="lossless_renew_failed">Couldn’t renew %1$s. Renew it yourself from the addon.</string>
     <string name="home_top_pages">Above the feed</string>
     <string name="home_artist_dial_needs_speed_dial">Turn on Speed Dial to show it</string>
+    <string name="home_sections_order">Sections</string>
 </resources>

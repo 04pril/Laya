@@ -540,7 +540,7 @@ object Innertube {
         postMusic("browse", language = language) {
             put("browseId", browseId)
             params?.let { put("params", it) }
-        }
+        }.also(::failIfRegionUnavailable)
 
     /**
      * The same page as [browse], asked as the Android Music client.
@@ -564,7 +564,7 @@ object Innertube {
         ) {
             put("browseId", browseId)
             params?.let { put("params", it) }
-        }.also(::failIfRegionUnavailable)
+        }
 
     /**
      * The next page of a paged browse response — playlists and library feeds

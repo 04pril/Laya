@@ -398,7 +398,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         }
         home = UiState.Success(homeShelves.toList())
     }
-    suspend fun loadHome() = coroutineScope {
+    suspend fun loadHomeFeeds() = coroutineScope {
         homeShelves.clear(); homeSeen.clear(); homeContinuation = null; homePaging = false
         recentsLoading = signedIn
         homePending = 1 + YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.size
@@ -438,6 +438,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 homePending--
             }
         }
+    }
+    suspend fun loadHome() {
+        loadHomeFeeds()
+        // Every request has answered and none added a shelf (an empty feed returns before setting it): Home is empty,
+        // not loading. Left as Loading, the skeleton never ended and My Playlist, which needs no request, never showed.
+        if (home is UiState.Loading) home = UiState.Success(homeShelves.toList())
     }
     fun loadMoreHome() {
         val token = homeContinuation ?: return

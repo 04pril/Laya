@@ -63,6 +63,8 @@ import com.music.laya.ui.components.optimizedHazeEffect
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import dev.chrisbanes.haze.materials.HazeMaterials
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.HazeStyle
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 
@@ -159,12 +161,21 @@ internal fun Modifier.queueBarSurface(shape: Shape, hazeState: HazeState): Modif
         .then(
             // A frosted light pane over the player's own colours, like the player's other glass controls; the dark
             // tint it had read as a black slab on the artwork-coloured player.
+            // Not HazeMaterials: given no colour it tints with the dark surface, which read as a grey slab.
             if (reduceDynamicBlur) {
-                Modifier.background(Color.White.copy(alpha = 0.14f))
+                Modifier.background(Color.White.copy(alpha = 0.10f))
             } else {
                 Modifier
-                    .optimizedHazeEffect(state = hazeState, style = HazeMaterials.ultraThin())
-                    .background(Color.White.copy(alpha = 0.10f))
+                    .optimizedHazeEffect(
+                        state = hazeState,
+                        style = HazeStyle(
+                            backgroundColor = Color.Transparent,
+                            tints = listOf(HazeTint(Color.White.copy(alpha = 0.05f))),
+                            blurRadius = 24.dp,
+                            noiseFactor = 0f,
+                            fallbackTint = HazeTint(Color.White.copy(alpha = 0.10f)),
+                        ),
+                    )
             },
         )
         .border(0.5.dp, Color.White.copy(alpha = 0.16f), shape)

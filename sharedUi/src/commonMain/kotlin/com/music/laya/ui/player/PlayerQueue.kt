@@ -538,7 +538,9 @@ internal fun InlineQueue(
 
     Column(modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            // Room under the song header above, so "Queue" (and "n selected") reads as its own heading rather than a
+            // line stuck to the track title.
+            modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -695,7 +697,9 @@ internal fun InlineQueue(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = PLAYER_GUTTER)
-                    .onSizeChanged { footerHeight = with(density) { it.height.toDp() } },
+                    .onSizeChanged { footerHeight = with(density) { it.height.toDp() } }
+                    // Sits a little lower, over the queue's foot, so it covers less of the last row.
+                    .offset(y = 10.dp),
             ) {
                 QueueUndoBar(undoNotice, reduceAnimation, hazeState) { notice ->
                     undoNotice = null
