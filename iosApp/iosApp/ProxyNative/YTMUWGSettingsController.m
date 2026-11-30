@@ -139,7 +139,8 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case WGSectionTunnel: return 3;
-        case WGSectionScope: return 1;
+        // The scope (off / lists / everything) is chosen in Settings › Sources & connection, as one choice.
+        case WGSectionScope: return 0;
         case WGSectionServer:
             if (!self.selectedWireGuard) return 5; // host, port, user, password, save
             return [YTMUWGSettingKind() isEqualToString:YTMUWGKindWireGuard] ? 0 : 1; // save
@@ -171,8 +172,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     switch (section) {
         case WGSectionTunnel:
             return WGLOC(@"WG_FOOTER_TUNNEL", @"No system VPN or network extension is used. Laya's own requests and music streams go through WireGuard inside this app, or through the proxy server you enter. If it fails, requests fail instead of going direct. Music videos and the animated covers inside the app are fetched by the iOS player directly and do not use it. Restart the app after changing this. Requires iOS 17.");
-        case WGSectionScope:
-            return WGLOC(@"WG_FOOTER_SCOPE", @"Only YouTube Music's lists (home, explore, liked songs, library, search) go through this connection. Finding the playback address and the music itself go direct, so playback starts as fast as without a proxy. Turn this off if songs refuse to play in your region. Restart the app after changing this.");
+        case WGSectionScope: return nil;
         case WGSectionServer:
             return self.selectedWireGuard ? nil : WGLOC(@"WG_FOOTER_SERVER", @"HTTP and HTTPS use HTTP CONNECT (HTTPS encrypts the connection to the proxy and checks its certificate). Host names are resolved by the proxy server. The password is stored in the Keychain. YTMusicUltimate downloads (FFmpeg) work only with HTTP proxies; with HTTPS or SOCKS5 they are blocked instead of going direct.");
         case WGSectionProfile:
