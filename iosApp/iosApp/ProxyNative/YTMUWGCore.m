@@ -884,7 +884,8 @@ static void ApplyRegularYouTubeProxyDefault(void) {
     if (![[NSBundle.mainBundle objectForInfoDictionaryKey:@"LayaDefaultRegularYouTubeOnly"] isEqual:@"YES"]) return;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *appliedKey = @"ios_regular_youtube_proxy_default_applied";
-    if ([defaults boolForKey:appliedKey] || [defaults objectForKey:@"ios_regular_youtube_only"] != nil) return;
+    if ([defaults boolForKey:appliedKey] || [defaults objectForKey:@"ios_regular_youtube_only"] != nil ||
+        [defaults objectForKey:@"ios_playback_mode"] != nil) return;
 
     // Set the scope before the proxy installs its URLSession hooks.
     BOOL enabled = YTMUWGSettingEnabled();

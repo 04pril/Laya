@@ -205,7 +205,6 @@ import com.music.laya.data.listentogether.JamInviteLink
 import com.music.laya.data.sources.AddonSource
 import com.music.laya.data.sources.SourceKind
 import com.music.laya.data.sources.SourceRegistry
-import com.music.laya.data.sources.SourceResolver
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
@@ -255,7 +254,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val repeat by AppSettings.repeatMode.collectAsState()
     val shuffle by AppSettings.shuffleEnabled.collectAsState()
     val autoplay by AppSettings.autoplay.collectAsState()
-    val regularYouTubeOnly by IosCustomization.regularYouTubeOnly.collectAsState()
+    val playbackMode by IosCustomization.playbackMode.collectAsState()
+    val regularYouTube = playbackMode.usesRegularYouTube
     var catalogProxyNotice by remember { mutableStateOf<IosCatalogProxyChange?>(null) }
     val onboardingComplete by AppSettings.onboardingComplete.collectAsState()
     var proxyWelcomeDone by remember { mutableStateOf(platform.Foundation.NSUserDefaults.standardUserDefaults.boolForKey("ios_proxy_welcome_done")) }
@@ -630,13 +630,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // to just now is [MusicVideoChoice.watching], playing on, picture up, until the track changes.
     val switchedToVideo = remember { mutableSetOf<String>() }
     val inParty = com.music.laya.data.listentogether.ListenTogether.state.collectAsState().value.inParty
-    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, inParty, regularYouTubeOnly) {
+    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, inParty, regularYouTube) {
         val song = player.song
         alternateVersion = null
-        MusicVideoChoice.onTrackChanged(song?.videoId.takeUnless { regularYouTubeOnly })
+        MusicVideoChoice.onTrackChanged(song?.videoId.takeUnless { regularYouTube })
         // A saved song still offers its music video, streamed; a saved video is never swapped away
         // from the file for a stream of its audio.
-        if (song == null || song.isRegularYouTube || regularYouTubeOnly || inParty || (song.localUri != null && song.isVideo)) return@LaunchedEffect
+        if (song == null || song.isRegularYouTube || regularYouTube || inParty || (song.localUri != null && song.isVideo)) return@LaunchedEffect
         val other = versionPairs[song.videoId] ?: withContext(ioDispatcher) {
             runCatching {
                 if (song.isVideo) YtMusicRepository.resolveAudio(song).takeIf { it.videoId != song.videoId }
@@ -659,7 +659,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         }
     }
     val toggleVersion: (() -> Unit)? = alternateVersion
-        ?.takeIf { (id, _) -> id == player.song?.videoId && player.song?.isRegularYouTube == false && !regularYouTubeOnly }
+        ?.takeIf { (id, _) -> id == player.song?.videoId && player.song?.isRegularYouTube == false && !regularYouTube }
         ?.let { (_, other) ->
             {
                 val from = player.song
@@ -840,7 +840,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         }
     }
     fun openLibraryPlaylist(item: ShelfItem) {
-        val directId = if (signedIn && (regularYouTubeOnly || homeMusicUnavailable) &&
+        val directId = if (signedIn && (regularYouTube || homeMusicUnavailable) &&
             IosNative.host?.regularYouTubeLibraryDirect() == true
         ) item.browseId?.let(IosRegularYouTube::directPlaylistId) else null
         openShelfItem(if (directId == null) item else item.copy(browseId = directId))
@@ -855,8 +855,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var typeahead by remember { mutableStateOf<List<SearchResult>>(emptyList()) }
     var searchSubmitted by remember { mutableStateOf(false) }
     // 0 YouTube Music, 1 Library, 2 Addons, 3 YouTube.
-    var searchSourceOverride by rememberSaveable(regularYouTubeOnly) { mutableStateOf<Int?>(null) }
-    val searchSource = searchSourceOverride ?: if (regularYouTubeOnly) 3 else 0
+    var searchSourceOverride by rememberSaveable(regularYouTube) { mutableStateOf<Int?>(null) }
+    val searchSource = searchSourceOverride ?: if (regularYouTube) 3 else 0
     var regularResults by remember { mutableStateOf<UiState<List<SearchResult>>?>(null) }
     var regularJob by remember { mutableStateOf<Job?>(null) }
     var regularSearchCount by remember { mutableIntStateOf(0) }
@@ -978,18 +978,18 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // Android's player backfill: a track started from a feed or the queue rarely knows its album and artist pages, so
     // ask once the player is up. The credits and the menu's Open album / Open artist rows go nowhere without them.
     var links by remember { mutableStateOf<Song?>(null) }
-    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, nowPlayingOpen) {
+    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, nowPlayingOpen, regularYouTube) {
         links = null
         val current = player.song?.takeUnless { it.isRegularYouTube } ?: return@LaunchedEffect
-        if (nowPlayingOpen && current.needsLinks()) links = YtMusicRepository.trackLinks(current.videoId).getOrNull()
+        if (nowPlayingOpen && !regularYouTube && current.needsLinks()) links = YtMusicRepository.trackLinks(current.videoId).getOrNull()
     }
     // Lyrics for the playing song, once its duration is known.
-    val song = remember(player.song, links, regularYouTubeOnly) {
-        player.song?.withLinks(links)?.let { if (regularYouTubeOnly && it.isVideo) it.copy(isVideo = false) else it }
+    val song = remember(player.song, links, regularYouTube) {
+        player.song?.withLinks(links)?.let { if (regularYouTube && it.isVideo) it.copy(isVideo = false) else it }
     }
     fun openSongArtist(track: Song, id: String?, name: String, fromPlayer: Boolean = false) {
         val known = id ?: track.artistId?.takeIf { name == track.artist }
-        if (track.isRegularYouTube || regularYouTubeOnly) {
+        if (track.isRegularYouTube || regularYouTube) {
             scope.launch {
                 val channel = try {
                     IosRegularYouTube.channelForArtist(track, known, name)
@@ -1383,18 +1383,23 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                 onHomeLayout = { stack = stack + IosPage.HomeLayout },
                                                 onProxySettings = { IosNative.host?.showProxy() },
                                                 category = category,
-                                                regularYouTubeOnly = regularYouTubeOnly,
-                                                onRegularYouTubeOnlyChange = { enabled ->
-                                                    if (enabled != regularYouTubeOnly) {
+                                                iosPlaybackMode = playbackMode,
+                                                onIosPlaybackModeChange = { mode ->
+                                                    if (mode.usesRegularYouTube != regularYouTube) {
                                                         regularJob?.cancel()
                                                         regularResults = null
                                                         suggestions = emptyList()
                                                         typeahead = emptyList()
                                                         searchSubmitted = false
-                                                        catalogProxyNotice = IosNative.host?.syncYouTubeCatalogProxy(enabled)
-                                                            ?.takeUnless { it == IosCatalogProxyChange.Unchanged }
                                                     }
-                                                    player.setRegularYouTubeOnly(enabled)
+                                                    if (mode != playbackMode) {
+                                                        catalogProxyNotice = IosNative.host?.syncYouTubeCatalogProxy(mode.usesRegularYouTube)
+                                                            ?.takeUnless {
+                                                                it == IosCatalogProxyChange.Unchanged ||
+                                                                    it == IosCatalogProxyChange.NeedsSetup && mode.usesRegularYouTube == regularYouTube
+                                                            }
+                                                    }
+                                                    player.setPlaybackMode(mode)
                                                 },
                                                 onOpenCategory = { stack = stack + IosPage.SettingsSection(it) },
                                             )
@@ -1520,7 +1525,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 onItemClick = { item, shelfTitle ->
                                     // The tapped card plus the rest of its shelf's tracks as the queue.
                                     val direct = IosNative.host?.regularYouTubeLibraryDirect() == true &&
-                                        (regularYouTubeOnly || homeMusicUnavailable)
+                                        (regularYouTube || homeMusicUnavailable)
                                     val shelf = (home as? UiState.Success)?.data?.firstOrNull { it.title == shelfTitle }
                                     val fromDirectRecents = direct && homeMusicUnavailable && shelfTitle == "Recents"
                                     val shelfTracks = shelf?.items?.songs().orEmpty()
@@ -2072,7 +2077,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         "목록을 프록시로 불러오려면 WireGuard 프로필을 가져오거나 프록시 서버를 저장하세요.",
                                         "Import a WireGuard profile or save a proxy server to load lists through it.",
                                     )
-                                    regularYouTubeOnly -> iosText(
+                                    regularYouTube -> iosText(
                                         "Laya를 완전히 닫았다가 다시 열면 목록을 프록시로 불러옵니다.",
                                         "Fully close and reopen Laya to load lists through the proxy.",
                                     )
@@ -2099,8 +2104,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         val logShareError = iosText("재생 로그를 공유할 수 없어요", "Could not share the playback log")
                         // As Android's menu: a row from search, recents or a feed is looked up as the menu opens.
                         var menuLinks by remember(held.videoId, held.isRegularYouTube) { mutableStateOf<Song?>(null) }
-                        LaunchedEffect(held.videoId, held.isRegularYouTube) {
-                            if (!held.isRegularYouTube && held.needsLinks()) menuLinks = YtMusicRepository.trackLinks(held.videoId).getOrNull()
+                        LaunchedEffect(held.videoId, held.isRegularYouTube, regularYouTube) {
+                            if (!regularYouTube && !held.isRegularYouTube && held.needsLinks()) menuLinks = YtMusicRepository.trackLinks(held.videoId).getOrNull()
                         }
                         val m = remember(held, menuLinks) { held.withLinks(menuLinks) }
                         IosSongMenu(
@@ -2130,11 +2135,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             // Android: sleep timer and Copy log are the player menu's own rows.
                             sleepStatus = player.sleepMinutes?.let { "$it min" } ?: if (player.sleepAfterTrack) "End of track" else null,
                             onSleepTimer = if (nowPlayingOpen) ({ sleepPicker = true }) else null,
-                            onRevertToOriginal = if (!regularYouTubeOnly && nowPlayingOpen && m.videoId == song?.videoId && player.playingFromSource &&
+                            onRevertToOriginal = if (player.allowsAddons(m) && nowPlayingOpen && m.videoId == song?.videoId && player.playingFromSource &&
                                 m.videoId !in pinnedOriginals && IosDownloads.fileUrl(m.videoId) == null
                             ) ({ player.revertToOriginal() }) else null,
-                            onUpgradeQuality = if (!regularYouTubeOnly && !m.isRegularYouTube && nowPlayingOpen && m.videoId == song?.videoId && IosDownloads.fileUrl(m.videoId) == null &&
-                                (m.videoId in pinnedOriginals || (!player.playingFromSource && SourceResolver.canSubstituteForYouTube()))
+                            onUpgradeQuality = if (player.allowsAddons(m) && nowPlayingOpen && m.videoId == song?.videoId && IosDownloads.fileUrl(m.videoId) == null &&
+                                (m.videoId in pinnedOriginals || (!player.playingFromSource && player.canSubstitute(m)))
                             ) ({ player.upgradeQuality() }) else null,
                             upgradeInProgress = player.upgrading,
                             onCopyLog = if (nowPlayingOpen) ({

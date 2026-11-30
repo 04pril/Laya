@@ -141,9 +141,10 @@ object SourceResolver {
         target: TrackMatcher.Target,
         pickedMix: String? = null,
         late: CompletableDeferred<SourceStream?>? = null,
+        allowYouTubeFallback: Boolean = true,
     ): SourceStream? {
         val request = requestForNow()
-        val active = SourceRegistry.activeForPlayback()
+        val active = SourceRegistry.activeForPlayback().filter { allowYouTubeFallback || it.kind != SourceKind.YOUTUBE }
         // A pin identifies where the row originally came from; it does not
         // override the source switch. Looking the instance up directly used to
         // reopen disabled JioSaavn/addon tracks already sitting in the queue.
@@ -297,12 +298,17 @@ object SourceResolver {
      * A row picked from the Addons search is tied to its source, and its failure went straight to YouTube even with
      * the track on Tidal; a Qobuz file that would not download, a track YouTube itself cannot play, left silence.
      */
-    suspend fun otherSourceFor(target: TrackMatcher.Target, failed: Set<String>): Pair<MusicSource, SourceStream>? {
+    suspend fun otherSourceFor(
+        target: TrackMatcher.Target,
+        failed: Set<String>,
+        losslessSourcesOnly: Boolean = false,
+    ): Pair<MusicSource, SourceStream>? {
         if (target.title.isBlank() || target.isVideo) return null
         val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE }
         val candidates = (if (youtube != null) rankedAbove(youtube.configId, active) else active)
             .filter { it.configId !in failed && it.configId !in PlaybackFailures.ruledOut(target) && it.kind != SourceKind.YOUTUBE }
+            .filter { !losslessSourcesOnly || it.kind.canServeLossless }
         if (candidates.isEmpty()) return null
         return bestAcross(candidates, target, requestForNow())
     }

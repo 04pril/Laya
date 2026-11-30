@@ -83,6 +83,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -136,6 +137,7 @@ import com.music.laya.data.settings.OutputPcmMode
 import com.music.laya.data.settings.AutomixPerformanceMode
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.DownloadQuality
+import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.data.settings.ThemeMode
 import com.music.laya.ui.player.appLanguageTag
 import com.music.laya.ui.player.fullBleedArtworkAvailable
@@ -167,6 +169,12 @@ enum class SettingsCategory(val title: org.jetbrains.compose.resources.StringRes
 /** Shown as rows on the main settings page, not as pages of their own: each holds one or a few rows. */
 private val inlineCategories = setOf(SettingsCategory.CONNECTIONS, SettingsCategory.DOWNLOADS, SettingsCategory.LANGUAGE)
 
+private val IosPlaybackMode.label get() = when (this) {
+    IosPlaybackMode.REGULAR_YOUTUBE -> Res.string.regular_youtube_only
+    IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS -> Res.string.regular_youtube_with_addons
+    IosPlaybackMode.YOUTUBE_MUSIC -> Res.string.ios_playback_youtube_music
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -195,8 +203,8 @@ fun SettingsScreen(
     onHomeLayout: (() -> Unit)? = null,
     onProxySettings: (() -> Unit)? = null,
     category: SettingsCategory? = null,
-    regularYouTubeOnly: Boolean = false,
-    onRegularYouTubeOnlyChange: ((Boolean) -> Unit)? = null,
+    iosPlaybackMode: IosPlaybackMode = IosPlaybackMode.YOUTUBE_MUSIC,
+    onIosPlaybackModeChange: ((IosPlaybackMode) -> Unit)? = null,
     onOpenCategory: (SettingsCategory) -> Unit,
 ) {
     val host = SettingsExtras.host
@@ -291,6 +299,7 @@ fun SettingsScreen(
     var picking by remember { mutableStateOf<QualityTarget?>(null) }
     var pickingDownloadQuality by remember { mutableStateOf(false) }
     var pickingAutomixPerformance by remember { mutableStateOf(false) }
+    var pickingIosPlaybackMode by remember { mutableStateOf(false) }
 
     val localMusicFolder = host.rememberLocalFolder(localMusicFolderUri)
     // What the last export or import did, shown on the row that did it rather
@@ -550,15 +559,14 @@ fun SettingsScreen(
         }
 
         if (show(SettingsCategory.PLAYBACK)) SearchableSettingsGroup(search, header = if (searching) stringResource(Res.string.playback) else null) {
-            if (onRegularYouTubeOnlyChange != null) {
-                val title = stringResource(Res.string.regular_youtube_only)
-                row(title, "youtube", "source", "proxy") {
+            if (onIosPlaybackModeChange != null) {
+                val title = stringResource(Res.string.ios_playback_mode)
+                row(title, "youtube", "addon", "source", "proxy") {
                     SettingsRow(
                         icon = Icons.Rounded.SmartDisplay,
                         title = title,
-                        subtitle = stringResource(Res.string.regular_youtube_only_subtitle),
-                        trailing = { Switch(checked = regularYouTubeOnly, onCheckedChange = onRegularYouTubeOnlyChange) },
-                        onClick = { onRegularYouTubeOnlyChange(!regularYouTubeOnly) },
+                        value = stringResource(iosPlaybackMode.label),
+                        onClick = { pickingIosPlaybackMode = true },
                     )
                 }
             }
@@ -1705,6 +1713,33 @@ fun SettingsScreen(
                     pickingDownloadQuality = false
                 },
             )
+        }
+    }
+
+    if (pickingIosPlaybackMode && onIosPlaybackModeChange != null) {
+        ModalBottomSheet(
+            onDismissRequest = { pickingIosPlaybackMode = false },
+            containerColor = MaterialTheme.colorScheme.background,
+        ) {
+            Column(Modifier.padding(bottom = 12.dp)) {
+                listOf(IosPlaybackMode.REGULAR_YOUTUBE, IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS, IosPlaybackMode.YOUTUBE_MUSIC)
+                    .forEach { mode ->
+                        val subtitle = when (mode) {
+                            IosPlaybackMode.REGULAR_YOUTUBE -> Res.string.regular_youtube_only_subtitle
+                            IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS -> Res.string.regular_youtube_with_addons_subtitle
+                            IosPlaybackMode.YOUTUBE_MUSIC -> null
+                        }
+                        SettingsRow(
+                            title = stringResource(mode.label),
+                            subtitle = subtitle?.let { stringResource(it) },
+                            trailing = { RadioButton(selected = iosPlaybackMode == mode, onClick = null) },
+                            onClick = {
+                                pickingIosPlaybackMode = false
+                                onIosPlaybackModeChange(mode)
+                            },
+                        )
+                    }
+            }
         }
     }
 

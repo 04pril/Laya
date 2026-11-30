@@ -124,8 +124,10 @@ fun MainViewController(
     }
     // Names only, in the order they are asked: addon addresses carry their owner's token.
     TrackLog.sourcesLine = {
+        val player = IosPlayer.instance
+        val substitution = player?.song?.let(player::canSubstitute) ?: false
         "sources: " + SourceRegistry.active().joinToString(" > ") { it.displayName }.ifEmpty { "none" } +
-            " substitution=${com.music.laya.data.sources.SourceResolver.canSubstituteForYouTube()}"
+            " substitution=$substitution mode=${com.music.laya.data.settings.IosCustomization.playbackMode.value.name}"
     }
     DetailExtras.host = IosDetailHost
     IosSpotify.restore()
