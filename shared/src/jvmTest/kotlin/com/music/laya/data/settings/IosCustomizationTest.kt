@@ -12,6 +12,7 @@ class IosCustomizationTest {
         assertTrue(IosCustomization.hideVideo.value)
         assertTrue(IosCustomization.openPlayer.value)
         assertFalse(IosCustomization.downloadLikes.value)
+        assertFalse(IosCustomization.regularYouTubeOnly.value)
         IosCustomization.set("hide_video", IosCustomization.hideVideo, false)
         IosCustomization.setLanguage("en")
         IosCustomization.install(store, "ko")
@@ -19,6 +20,23 @@ class IosCustomizationTest {
         assertFalse(IosCustomization.hideVideo.value)
         IosCustomization.setLanguage("unsupported")
         assertEquals("en", IosCustomization.language.value)
+    }
+
+    @Test fun buildDefaultAppliesUntilTheListenerSavesAPlaybackChoice() {
+        val store = MapSettings()
+        IosCustomization.install(store, "ko", defaultRegularYouTubeOnly = true)
+        assertTrue(IosCustomization.regularYouTubeOnly.value)
+        assertFalse(store.hasKey("ios_regular_youtube_only"))
+
+        IosCustomization.set("regular_youtube_only", IosCustomization.regularYouTubeOnly, false)
+        IosCustomization.install(store, "ko", defaultRegularYouTubeOnly = true)
+        assertFalse(IosCustomization.regularYouTubeOnly.value)
+
+        IosCustomization.set("regular_youtube_only", IosCustomization.regularYouTubeOnly, true)
+        IosCustomization.install(store, "ko")
+        assertTrue(IosCustomization.regularYouTubeOnly.value)
+        IosCustomization.install(MapSettings(), "ko")
+        assertFalse(IosCustomization.regularYouTubeOnly.value)
     }
 
     @Test fun invalidRestoredFontsStayInSupportedRangesAndDoNotLeakAcrossStores() {

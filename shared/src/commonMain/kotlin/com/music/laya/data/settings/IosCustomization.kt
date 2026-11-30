@@ -28,16 +28,23 @@ object IosCustomization {
     val cacheAutoClearDays = MutableStateFlow(0)
     val CACHE_AUTO_CLEAR_DAYS = listOf(0, 1, 7, 30)
 
-    fun install(settings: Settings, defaultLanguage: String, defaultFontSize: Int = 34, keyPrefix: String = "ios_") {
+    fun install(
+        settings: Settings,
+        defaultLanguage: String,
+        defaultFontSize: Int = 34,
+        keyPrefix: String = "ios_",
+        defaultRegularYouTubeOnly: Boolean = false,
+    ) {
         prefix = keyPrefix
         store = settings
         installed = true
         language.value = settings.getString("app_language_override", defaultLanguage).let { if (it == "ko") "ko" else "en" }
         listOf("hide_party" to hideParty, "hide_video" to hideVideo,
             "open_player" to openPlayer, "download_likes" to downloadLikes, "keep_car_screen_on" to keepCarScreenOn,
-            "separate_fonts" to separateFonts, "regular_youtube_only" to regularYouTubeOnly).forEach { (key, flow) ->
+            "separate_fonts" to separateFonts).forEach { (key, flow) ->
             flow.value = settings.getBoolean("$prefix$key", key in setOf("hide_party", "hide_video", "open_player"))
         }
+        regularYouTubeOnly.value = settings.getBoolean("${prefix}regular_youtube_only", defaultRegularYouTubeOnly)
         // Preserve an older decision to hide either part when merging the two switches.
         showLyricsProvider.value = settings.getBoolean("${prefix}show_lyrics_provider",
             settings.getBoolean("${prefix}show_lyrics_source", true) && settings.getBoolean("${prefix}show_lyrics_change", true))

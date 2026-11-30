@@ -87,7 +87,9 @@ fun MainViewController(
     )
     com.music.laya.data.settings.IosCustomization.install(NSUserDefaultsSettings(NSUserDefaults.standardUserDefaults),
         if (com.music.laya.platform.systemLanguageTag().startsWith("ko")) "ko" else "en",
-        defaultFontSize = if (platform.UIKit.UIDevice.currentDevice.userInterfaceIdiom == platform.UIKit.UIUserInterfaceIdiomPad) 48 else 34)
+        defaultFontSize = if (platform.UIKit.UIDevice.currentDevice.userInterfaceIdiom == platform.UIKit.UIUserInterfaceIdiomPad) 48 else 34,
+        defaultRegularYouTubeOnly = NSBundle.mainBundle.objectForInfoDictionaryKey("LayaDefaultRegularYouTubeOnly") == "YES",
+    )
     IosNative.host?.applyLanguage(com.music.laya.data.settings.IosCustomization.language.value)
     IosNative.host?.setCarScreenOn(com.music.laya.data.settings.IosCustomization.keepCarScreenOn.value)
     IosCacheCleaner.clearIfDue()
