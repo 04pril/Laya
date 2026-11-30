@@ -7,6 +7,8 @@ import com.music.laya.playback.EqualizerPreset
 import com.music.laya.playback.ReverbSettings
 import com.russhwolf.settings.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 
 /**
@@ -77,6 +79,8 @@ enum class EqualizerMode {
     /** Seven sliders and a preset list. */
     MANUAL,
 }
+
+enum class LyricsDisplayMode { Original, Romanized, Translated }
 
 /** Stable persisted ordering for each on-device music library. */
 enum class LocalMusicSort {
@@ -499,6 +503,10 @@ object AppSettings {
      * happened to be reading the day the setting was written.
      */
     val translationLanguage = MutableStateFlow("")
+
+    /** Null disables carryover. The switch is saved, and the selected mode lasts for the session. */
+    private val _retainedLyricsMode = MutableStateFlow<LyricsDisplayMode?>(null)
+    val retainedLyricsMode = _retainedLyricsMode.asStateFlow()
 
     /**
      * Plays a looping video behind the cover art on the player when one is
@@ -1017,6 +1025,9 @@ object AppSettings {
         lyricsOffsetMs.value = prefs.getInt(KEY_LYRICS_OFFSET_MS, 0)
             .coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
+        _retainedLyricsMode.value = if (prefs.getBoolean(KEY_RETAIN_LYRICS_MODE, false)) {
+            _retainedLyricsMode.value ?: LyricsDisplayMode.Original
+        } else null
         if (highPerformanceMode.value) {
             reduceAnimation.value = false
             reduceDynamicBlur.value = false
@@ -1541,6 +1552,15 @@ object AppSettings {
     fun setTranslationLanguage(value: String) {
         translationLanguage.value = value
         prefs.edit().putString(KEY_TRANSLATION_LANGUAGE, value).apply()
+    }
+
+    fun setRetainLyricsMode(enabled: Boolean) {
+        _retainedLyricsMode.update { if (enabled) it ?: LyricsDisplayMode.Original else null }
+        prefs.edit().putBoolean(KEY_RETAIN_LYRICS_MODE, enabled).apply()
+    }
+
+    fun retainLyricsMode(mode: LyricsDisplayMode) {
+        _retainedLyricsMode.update { if (it != null) mode else null }
     }
 
     fun setSyncedLyrics(value: Boolean) {
@@ -2298,6 +2318,7 @@ object AppSettings {
     private const val KEY_LYRICS_BLUR = "lyrics_blur"
     private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
+    private const val KEY_RETAIN_LYRICS_MODE = "retain_lyrics_mode"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
     private const val KEY_CANVAS_OVER_CELLULAR = "canvas_over_cellular"
     private const val KEY_SPOTIFY_CANVAS_AUTO_HIDE = "spotify_canvas_auto_hide"

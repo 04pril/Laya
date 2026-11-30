@@ -26,6 +26,7 @@ import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsTranslation
 import com.music.laya.data.model.Song
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.LyricsDisplayMode
 import com.music.laya.data.settings.LastPlayerScreen
 import com.music.laya.playback.AudioOutputStatus
 import com.music.laya.playback.AudioRouting
@@ -87,8 +88,10 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val spotifyCanvasAutoHide get() = AppSettings.spotifyCanvasAutoHide
         override val syncedLyrics get() = AppSettings.syncedLyrics
         override val translationLanguage get() = AppSettings.translationLanguage
+        override val retainedLyricsMode get() = AppSettings.retainedLyricsMode
         override val versionAlignmentInProgress get() = AppSettings.versionAlignmentInProgress
 
+        override fun retainLyricsMode(mode: LyricsDisplayMode) = AppSettings.retainLyricsMode(mode)
         override fun setLastPlayerScreen(value: LastPlayerScreen) = AppSettings.setLastPlayerScreen(value)
         override fun setLyricsOffsetMs(value: Int) = AppSettings.setLyricsOffsetMs(value)
         override fun setReverbEnabled(value: Boolean) = AppSettings.setReverbEnabled(value)

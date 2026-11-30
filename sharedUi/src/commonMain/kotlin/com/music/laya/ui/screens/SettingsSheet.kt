@@ -86,6 +86,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -141,6 +142,7 @@ import com.music.laya.data.settings.OutputPcmMode
 import com.music.laya.data.settings.AutomixPerformanceMode
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.DownloadQuality
+import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.data.settings.ThemeMode
 import com.music.laya.data.settings.HomeDialSource
 import com.music.laya.data.settings.HomeDialTileStyle
@@ -156,6 +158,12 @@ import kotlin.math.roundToInt
  * title. Anything with more than two choices opens a sheet rather than pushing
  * a row of chips into the layout.
  */
+private val IosPlaybackMode.label get() = when (this) {
+    IosPlaybackMode.REGULAR_YOUTUBE -> Res.string.regular_youtube_only
+    IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS -> Res.string.regular_youtube_with_addons
+    IosPlaybackMode.YOUTUBE_MUSIC -> Res.string.ios_playback_youtube_music
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -189,6 +197,11 @@ fun SettingsScreen(
      * own open page in [SettingsPages], as upstream's does.
      */
     category: SettingsCategory? = null,
+    iosPlaybackMode: IosPlaybackMode = IosPlaybackMode.YOUTUBE_MUSIC,
+    onIosPlaybackModeChange: ((IosPlaybackMode) -> Unit)? = null,
+    iosCatalogProxyEnabled: Boolean = false,
+    iosFullProxyEnabled: Boolean = false,
+    onIosCatalogProxyChange: ((Boolean) -> Unit)? = null,
     onOpenCategory: ((SettingsCategory) -> Unit)? = null,
 ) {
     val host = SettingsExtras.host
@@ -231,6 +244,7 @@ fun SettingsScreen(
     val syncedLyrics by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
     val translationLanguage by AppSettings.translationLanguage.collectAsStateWithLifecycle()
+    val retainedLyricsMode by AppSettings.retainedLyricsMode.collectAsStateWithLifecycle()
     val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
     val outputPcmMode by AppSettings.outputPcmMode.collectAsStateWithLifecycle()
     val preferUsbDac by AppSettings.preferUsbDac.collectAsStateWithLifecycle()
@@ -285,6 +299,7 @@ fun SettingsScreen(
     var picking by remember { mutableStateOf<QualityTarget?>(null) }
     var pickingDownloadQuality by remember { mutableStateOf(false) }
     var pickingAutomixPerformance by remember { mutableStateOf(false) }
+    var pickingIosPlaybackMode by remember { mutableStateOf(false) }
 
     val localMusicFolder = host.rememberLocalFolder(localMusicFolderUri)
     // What the last export or import did, shown on the row that did it rather
@@ -562,6 +577,30 @@ fun SettingsScreen(
         }
 
         SearchableSettingsGroup(search, SettingsCategory.PLAYBACK, header = stringResource(Res.string.playback)) {
+            if (onIosPlaybackModeChange != null) {
+                val title = stringResource(Res.string.ios_playback_mode)
+                row(title, "youtube", "addon", "source") {
+                    SettingsRow(
+                        icon = Icons.Rounded.SmartDisplay,
+                        title = title,
+                        value = stringResource(iosPlaybackMode.label),
+                        onClick = { pickingIosPlaybackMode = true },
+                    )
+                }
+            }
+            if (onIosCatalogProxyChange != null) {
+                val title = stringResource(Res.string.ios_catalog_proxy)
+                row(title, "youtube", "wireguard", "proxy", divided = false) {
+                    SettingsSubRow(
+                        title = title,
+                        subtitle = stringResource(
+                            if (iosFullProxyEnabled) Res.string.ios_catalog_proxy_full_scope else Res.string.ios_catalog_proxy_subtitle,
+                        ),
+                        checked = iosCatalogProxyEnabled,
+                        onCheckedChange = onIosCatalogProxyChange,
+                    )
+                }
+            }
             val preferMusicOnlyTitle = stringResource(Res.string.prefer_music_only)
             // Not an engine option: both phones' players decide a music video's picture by it.
             row(preferMusicOnlyTitle, "video", "audio", "music video") {
@@ -1187,6 +1226,25 @@ fun SettingsScreen(
                             onClick = onLyricsSources,
                         )
                     }
+                }
+                val retainLyricsModeTitle = stringResource(Res.string.retain_lyrics_mode)
+                row(retainLyricsModeTitle, "lyrics", "translation", "romanization") {
+                    SettingsRow(
+                        icon = Icons.Rounded.Translate,
+                        title = retainLyricsModeTitle,
+                        subtitle = stringResource(Res.string.retain_lyrics_mode_subtitle),
+                        trailing = {
+                            Switch(
+                                checked = retainedLyricsMode != null,
+                                onCheckedChange = AppSettings::setRetainLyricsMode,
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                    checkedBorderColor = MaterialTheme.colorScheme.primary,
+                                ),
+                            )
+                        },
+                        onClick = { AppSettings.setRetainLyricsMode(retainedLyricsMode == null) },
+                    )
                 }
                 if (onTranslationLanguage != null) {
                     val translationLanguageTitle = stringResource(Res.string.translation_language)
@@ -1898,6 +1956,33 @@ fun SettingsScreen(
                     pickingDownloadQuality = false
                 },
             )
+        }
+    }
+
+    if (pickingIosPlaybackMode && onIosPlaybackModeChange != null) {
+        ModalBottomSheet(
+            onDismissRequest = { pickingIosPlaybackMode = false },
+            containerColor = MaterialTheme.colorScheme.background,
+        ) {
+            Column(Modifier.padding(bottom = 12.dp)) {
+                listOf(IosPlaybackMode.REGULAR_YOUTUBE, IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS, IosPlaybackMode.YOUTUBE_MUSIC)
+                    .forEach { mode ->
+                        val subtitle = when (mode) {
+                            IosPlaybackMode.REGULAR_YOUTUBE -> Res.string.regular_youtube_only_subtitle
+                            IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS -> Res.string.regular_youtube_with_addons_subtitle
+                            IosPlaybackMode.YOUTUBE_MUSIC -> null
+                        }
+                        SettingsRow(
+                            title = stringResource(mode.label),
+                            subtitle = subtitle?.let { stringResource(it) },
+                            trailing = { RadioButton(selected = iosPlaybackMode == mode, onClick = null) },
+                            onClick = {
+                                pickingIosPlaybackMode = false
+                                onIosPlaybackModeChange(mode)
+                            },
+                        )
+                    }
+            }
         }
     }
 

@@ -9,12 +9,13 @@
 // Localized string with an English fallback for languages without the key.
 #define WGLOC(key, fallback) [NSBundle.ytmu_defaultBundle localizedStringForKey:key value:fallback table:nil]
 
-typedef NS_ENUM(NSInteger, WGSection) { WGSectionTunnel, WGSectionServer, WGSectionProfile, WGSectionChecks, WGSectionAdvanced, WGSectionResult, WGSectionCount };
+typedef NS_ENUM(NSInteger, WGSection) { WGSectionTunnel, WGSectionScope, WGSectionServer, WGSectionProfile, WGSectionChecks, WGSectionAdvanced, WGSectionResult, WGSectionCount };
 typedef NS_ENUM(NSInteger, WGCheckRow) { WGCheckCountry, WGCheckConnection, WGCheckScan, WGCheckCopy, WGCheckCount };
 
 @interface YTMUWGSettingsController ()
 @property (nonatomic, strong) UISwitch *enabledSwitch;
 @property (nonatomic, strong) UISwitch *forceSwitch;
+@property (nonatomic, strong) UISwitch *scopeSwitch;
 @property (nonatomic, strong) UISegmentedControl *kindControl;
 @property (nonatomic, strong) UITextField *hostField, *portField, *userField, *passField;
 @property (nonatomic, copy) NSDictionary *profile;
@@ -37,6 +38,8 @@ typedef NS_ENUM(NSInteger, WGCheckRow) { WGCheckCountry, WGCheckConnection, WGCh
     [self.enabledSwitch addTarget:self action:@selector(toggleEnabled:) forControlEvents:UIControlEventValueChanged];
     self.forceSwitch = [UISwitch new];
     [self.forceSwitch addTarget:self action:@selector(toggleForce:) forControlEvents:UIControlEventValueChanged];
+    self.scopeSwitch = [UISwitch new];
+    [self.scopeSwitch addTarget:self action:@selector(toggleScope:) forControlEvents:UIControlEventValueChanged];
     self.kindControl = [[UISegmentedControl alloc] initWithItems:@[@"WireGuard", @"HTTP", @"HTTPS", @"SOCKS5"]];
     [self.kindControl addTarget:self action:@selector(kindChanged) forControlEvents:UIControlEventValueChanged];
     NSDictionary *server = YTMUWGSettingExternalProxy();
@@ -79,6 +82,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     self.profile = YTMUWGStoredProfileSummary();
     self.enabledSwitch.on = YTMUWGSettingEnabled();
     self.forceSwitch.on = YTMUWGSettingForceNativeStack();
+    self.scopeSwitch.on = YTMUWGSettingCatalogOnly();
     [self.tableView reloadData];
 }
 
@@ -104,7 +108,8 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
                                       : [NSString stringWithFormat:WGLOC(@"WG_HANDSHAKE_AGO", @"handshake %lld s ago"), age];
         text = [NSString stringWithFormat:@"%@ · %@", text, handshake];
     }
-    BOOL kindChanged = YTMUWGActiveThisLaunch() && ![YTMUWGActiveKind() isEqualToString:YTMUWGSettingKind()];
+    BOOL kindChanged = YTMUWGActiveThisLaunch() && (![YTMUWGActiveKind() isEqualToString:YTMUWGSettingKind()] ||
+                                                    YTMUWGCatalogOnlyThisLaunch() != YTMUWGSettingCatalogOnly());
     if ((YTMUWGSettingEnabled() != YTMUWGActiveThisLaunch() || kindChanged) && state != YTMUWGStateUnsupported)
         text = [text stringByAppendingFormat:@"\n%@", WGLOC(@"WG_RESTART_NEEDED", @"Restart the app to apply the change")];
     return text;
@@ -134,6 +139,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case WGSectionTunnel: return 3;
+        case WGSectionScope: return 1;
         case WGSectionServer:
             if (!self.selectedWireGuard) return 5; // host, port, user, password, save
             return [YTMUWGSettingKind() isEqualToString:YTMUWGKindWireGuard] ? 0 : 1; // save
@@ -150,6 +156,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     if (section == WGSectionAdvanced) return nil;
     switch (section) {
         case WGSectionTunnel: return WGLOC(@"WG_SECTION_TUNNEL", @"Connection");
+        case WGSectionScope: return nil;
         case WGSectionServer: return self.selectedWireGuard ? nil : WGLOC(@"WG_SECTION_SERVER", @"Proxy server");
         case WGSectionProfile: return self.selectedWireGuard ? WGLOC(@"WG_SECTION_PROFILE", @"WireGuard profile") : nil;
         case WGSectionChecks: return WGLOC(@"WG_SECTION_CHECKS", @"Checks");
@@ -164,6 +171,8 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     switch (section) {
         case WGSectionTunnel:
             return WGLOC(@"WG_FOOTER_TUNNEL", @"No system VPN or network extension is used. Laya's own requests and music streams go through WireGuard inside this app, or through the proxy server you enter. If it fails, requests fail instead of going direct. Music videos and the animated covers inside the app are fetched by the iOS player directly and do not use it. Restart the app after changing this. Requires iOS 17.");
+        case WGSectionScope:
+            return WGLOC(@"WG_FOOTER_SCOPE", @"Only YouTube Music's lists (home, explore, liked songs, library, search) go through this connection. Finding the playback address and the music itself go direct, so playback starts as fast as without a proxy. Turn this off if songs refuse to play in your region. Restart the app after changing this.");
         case WGSectionServer:
             return self.selectedWireGuard ? nil : WGLOC(@"WG_FOOTER_SERVER", @"HTTP and HTTPS use HTTP CONNECT (HTTPS encrypts the connection to the proxy and checks its certificate). Host names are resolved by the proxy server. The password is stored in the Keychain. YTMusicUltimate downloads (FFmpeg) work only with HTTP proxies; with HTTPS or SOCKS5 they are blocked instead of going direct.");
         case WGSectionProfile:
@@ -204,6 +213,9 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
             cell.textLabel.text = WGLOC(@"WG_STATUS", @"Status");
             cell.detailTextLabel.text = [self stateLine];
         }
+    } else if (indexPath.section == WGSectionScope) {
+        cell.textLabel.text = WGLOC(@"WG_SCOPE_CATALOG", @"Lists only");
+        cell.accessoryView = self.scopeSwitch;
     } else if (indexPath.section == WGSectionServer) {
         if (self.selectedWireGuard || row == 4) {
             cell.textLabel.text = WGLOC(@"WG_SAVE_CONNECTION", @"Save this connection type");
@@ -323,6 +335,12 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     YTMUWGSetSettingEnabled(sender.on);
     [self reloadState];
     [self offerRestart];
+}
+
+- (void)toggleScope:(UISwitch *)sender {
+    YTMUWGSetSettingCatalogOnly(sender.on);
+    [self reloadState];
+    if (YTMUWGSettingEnabled()) [self offerRestart];
 }
 
 - (void)toggleForce:(UISwitch *)sender {

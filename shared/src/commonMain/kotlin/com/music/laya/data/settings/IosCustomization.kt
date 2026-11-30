@@ -3,6 +3,14 @@ package com.music.laya.data.settings
 import com.russhwolf.settings.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
 
+enum class IosPlaybackMode {
+    YOUTUBE_MUSIC,
+    REGULAR_YOUTUBE,
+    REGULAR_YOUTUBE_WITH_ADDONS;
+
+    val usesRegularYouTube: Boolean get() = this != YOUTUBE_MUSIC
+}
+
 /** Player customizations installed by each mobile host. The historical iOS keys remain compatible. */
 object IosCustomization {
     var installed = false; private set
@@ -12,6 +20,7 @@ object IosCustomization {
     val hideParty = MutableStateFlow(false)
     val hideVideo = MutableStateFlow(false)
     val openPlayer = MutableStateFlow(true)
+    val playbackMode = MutableStateFlow(IosPlaybackMode.YOUTUBE_MUSIC)
     val downloadLikes = MutableStateFlow(false)
     val keepCarScreenOn = MutableStateFlow(false)
     val showLyricsProvider = MutableStateFlow(true)
@@ -27,7 +36,13 @@ object IosCustomization {
     val cacheAutoClearDays = MutableStateFlow(0)
     val CACHE_AUTO_CLEAR_DAYS = listOf(0, 1, 7, 30)
 
-    fun install(settings: Settings, defaultLanguage: String, defaultFontSize: Int = 34, keyPrefix: String = "ios_") {
+    fun install(
+        settings: Settings,
+        defaultLanguage: String,
+        defaultFontSize: Int = 34,
+        keyPrefix: String = "ios_",
+        defaultRegularYouTubeOnly: Boolean = false,
+    ) {
         prefix = keyPrefix
         store = settings
         installed = true
@@ -37,6 +52,11 @@ object IosCustomization {
             "separate_fonts" to separateFonts).forEach { (key, flow) ->
             flow.value = settings.getBoolean("$prefix$key", key in setOf("hide_party", "hide_video", "open_player"))
         }
+        val savedMode = settings.getStringOrNull("${prefix}playback_mode")
+        playbackMode.value = IosPlaybackMode.entries.firstOrNull { it.name == savedMode }
+            ?: if (settings.getBoolean("${prefix}regular_youtube_only", defaultRegularYouTubeOnly)) {
+                IosPlaybackMode.REGULAR_YOUTUBE
+            } else IosPlaybackMode.YOUTUBE_MUSIC
         // Preserve an older decision to hide either part when merging the two switches.
         showLyricsProvider.value = settings.getBoolean("${prefix}show_lyrics_provider",
             settings.getBoolean("${prefix}show_lyrics_source", true) && settings.getBoolean("${prefix}show_lyrics_change", true))
@@ -54,6 +74,11 @@ object IosCustomization {
         if (days !in CACHE_AUTO_CLEAR_DAYS) return
         store?.putInt("${prefix}cache_auto_clear_days", days)
         cacheAutoClearDays.value = days
+    }
+
+    fun setPlaybackMode(mode: IosPlaybackMode) {
+        store?.putString("${prefix}playback_mode", mode.name)
+        playbackMode.value = mode
     }
 
     /** When the cache was last cleared, by hand or automatically; 0 before the first time. */

@@ -99,7 +99,9 @@ fun MainViewController(
     )
     com.music.laya.data.settings.IosCustomization.install(NSUserDefaultsSettings(NSUserDefaults.standardUserDefaults),
         if (com.music.laya.platform.systemLanguageTag().startsWith("ko")) "ko" else "en",
-        defaultFontSize = if (platform.UIKit.UIDevice.currentDevice.userInterfaceIdiom == platform.UIKit.UIUserInterfaceIdiomPad) 48 else 34)
+        defaultFontSize = if (platform.UIKit.UIDevice.currentDevice.userInterfaceIdiom == platform.UIKit.UIUserInterfaceIdiomPad) 48 else 34,
+        defaultRegularYouTubeOnly = NSBundle.mainBundle.objectForInfoDictionaryKey("LayaDefaultRegularYouTubeOnly") == "YES",
+    )
     IosNative.host?.applyLanguage(com.music.laya.data.settings.IosCustomization.language.value)
     IosNative.host?.setCarScreenOn(com.music.laya.data.settings.IosCustomization.keepCarScreenOn.value)
     IosCacheCleaner.clearIfDue()
@@ -132,8 +134,10 @@ fun MainViewController(
     }
     // Names only, in the order they are asked: addon addresses carry their owner's token.
     TrackLog.sourcesLine = {
+        val player = IosPlayer.instance
+        val substitution = player?.song?.let(player::canSubstitute) ?: false
         "sources: " + SourceRegistry.active().joinToString(" > ") { it.displayName }.ifEmpty { "none" } +
-            " substitution=${com.music.laya.data.sources.SourceResolver.canSubstituteForYouTube()}"
+            " substitution=$substitution mode=${com.music.laya.data.settings.IosCustomization.playbackMode.value.name}"
     }
     DetailExtras.host = IosDetailHost
     IosSpotify.restore()

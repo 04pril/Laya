@@ -65,7 +65,7 @@ import org.jetbrains.compose.resources.stringResource
 internal suspend fun copyTrackLog(song: Song): Int {
     // The Dynamic Island / lock screen association goes along: why tapping it may not open Laya (#27).
     val text = TrackLog.forTrack(song, NerdStats.current.value) +
-        (IosNative.host?.nowPlayingDiagnostics()?.let { "\n\n$it\n" } ?: "")
+        (IosNative.host?.let { "\n${it.proxyRoutingDiagnostics()}\n\n${it.nowPlayingDiagnostics()}\n" } ?: "")
     UIPasteboard.generalPasteboard.string = text
     return text.lines().count()
 }

@@ -25,7 +25,7 @@ internal fun IosRemovalActions(
 ) {
     val session by IosAuth.sessionVersion.collectAsState()
     val signedIn by IosAuth.signedIn.collectAsState()
-    if (!signedIn || song.localUri != null) return
+    if (!signedIn || song.localUri != null || song.isRegularYouTube) return
 
     val scope = rememberCoroutineScope()
     val browseId = song.playbackSourceId?.takeIf { it.startsWith("VL") }

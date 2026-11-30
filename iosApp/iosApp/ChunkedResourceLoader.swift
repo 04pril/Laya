@@ -64,7 +64,12 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         config.timeoutIntervalForRequest = 20
         // The range being delivered and RangeReadAhead's, with one to spare for AVPlayer's own probe.
         config.httpMaximumConnectionsPerHost = 4
+        let host = source.host ?? ""
+        if host == "googlevideo.com" || host.hasSuffix(".googlevideo.com") {
+            self.session = URLSession(configuration: config, delegate: YouTubeAudioRouteObserver(), delegateQueue: nil)
+        } else {
         self.session = URLSession(configuration: config)
+    }
     }
 
     /// The file's last byte has been handed to AVPlayer: whatever it still waits for after this does not exist.
@@ -558,6 +563,7 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         let base = mime.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
         switch base {
         case "audio/mp4", "audio/m4a", "audio/x-m4a": return AVFileType.m4a.rawValue
+        case "video/mp4": return AVFileType.mp4.rawValue
         case "audio/mpeg": return AVFileType.mp3.rawValue
         case "audio/aac": return "public.aac-audio"
         // Addon streams: FLAC plays natively from iOS 11 (ALAC arrives as audio/mp4 above).
@@ -768,5 +774,20 @@ final class SegmentedResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Pl
         }
         tasks[ObjectIdentifier(request)] = task
         task.resume()
+    }
+}
+
+/// A loader can read many ranges. Log the first completed network route once per session.
+private final class YouTubeAudioRouteObserver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private var logged = false
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard !logged else { return }
+        let connections = metrics.transactionMetrics.filter { $0.resourceFetchType == .networkLoad && $0.response != nil }
+        guard !connections.isEmpty else { return }
+        logged = true
+        let proxyCount = connections.filter(\.isProxyConnection).count
+        let route = proxyCount == 0 ? "direct" : proxyCount == connections.count ? "proxy" : "mixed"
+        nativeLog("Loader route: YouTube audio network=\(route)")
     }
 }

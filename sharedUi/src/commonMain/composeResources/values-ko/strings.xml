@@ -412,6 +412,15 @@
     <string name="performance">성능</string>
     <string name="play_next_on_swipe">스와이프하여 다음에 재생</string>
     <string name="playback">재생</string>
+    <string name="regular_youtube_only">일반 YouTube로만 재생</string>
+    <string name="ios_playback_mode">재생 경로</string>
+    <string name="ios_playback_youtube_music">YouTube Music</string>
+    <string name="regular_youtube_with_addons">일반 YouTube + 애드온</string>
+    <string name="regular_youtube_with_addons_subtitle">Qobuz, Tidal 등 활성 소스에서 같은 음원을 찾으면 재생합니다. 영상 버전에 따라 가사 싱크가 맞지 않을 수 있습니다.</string>
+    <string name="regular_youtube_only_subtitle">홈·보관함에서 고른 곡도 일반 YouTube에서 재생합니다. 영상 버전에 따라 가사 싱크가 맞지 않을 수 있습니다.</string>
+    <string name="ios_catalog_proxy">목록에 프록시 사용</string>
+    <string name="ios_catalog_proxy_subtitle">켜면 목록·검색에 프록시를 사용하고 오디오는 직접 연결합니다. 앱을 다시 열면 적용됩니다.</string>
+    <string name="ios_catalog_proxy_full_scope">프록시 설정에서 앱 전체에 사용하도록 선택되어 있습니다. 앱을 다시 열면 변경이 적용됩니다.</string>
     <string name="prefer_music_only">음원 버전 우선</string>
     <string name="prefer_music_only_subtitle">동영상으로 전환하기 전까지 뮤직비디오 대신 앨범 커버와 함께 음원을 재생합니다</string>
     <string name="mini_player_video">미니 플레이어에서 동영상 재생</string>
@@ -466,6 +475,8 @@
     <string name="tap_to_sign_in_google">탭하여 Google로 로그인</string>
     <string name="theme">테마</string>
     <string name="translation_language">번역 언어</string>
+    <string name="retain_lyrics_mode">가사 번역·로마자 표시 유지</string>
+    <string name="retain_lyrics_mode_subtitle">선택한 가사 표시를 다음 곡에서도 유지합니다.</string>
     <string name="translation_language_subtitle">앱 언어를 따름</string>
     <string name="use_all_audio_folders">모든 오디오 폴더 사용</string>
     <string name="use_all_audio_folders_subtitle">폴더 제한을 해제하고 기기 전체에서 음악을 검색합니다</string>
@@ -579,6 +590,8 @@
     <string name="spotify_import_local_fallback">YouTube Music에 재생목록을 만들 수 없어 “%1$s”을(를) 이 기기에 대신 저장했습니다.</string>
     <string name="search_source_addons">애드온</string>
     <string name="search_source_youtube">YouTube</string>
+    <string name="search_source_yt_music">YT Music</string>
+    <string name="search_regular_youtube_hint">일반 YouTube 검색</string>
     <string name="remove">삭제</string>
     <string name="save">저장</string>
     <string name="artist_signatures_test_failed">해당 URL의 API에 연결할 수 없습니다</string>

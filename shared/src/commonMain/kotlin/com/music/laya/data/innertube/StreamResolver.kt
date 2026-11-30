@@ -382,6 +382,13 @@ object StreamResolver {
         return innerTubeXStream(videoId, maxKbps, requireM4a)
     }
 
+    /** Checks a YouTube media URL obtained outside this resolver before handing it to the player. */
+    suspend fun probePlaybackUrl(
+        url: String, videoId: String, headers: Map<String, String>, allowProgressiveMp4: Boolean = false,
+    ): Boolean = withContext(ioDispatcher + TrackLog.about(videoId)) {
+        probe(url, headers, allowProgressiveMp4) == Probe.OK
+    }
+
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
     fun mediaHeadersFor(url: String): Map<String, String> =
         InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
@@ -622,7 +629,9 @@ object StreamResolver {
      * [PlayerClient.forStreamUrl] — so this tests the request that matters
      * rather than a more favourable version of it.
      */
-    private fun probe(url: String): Probe {
+    private fun probe(
+        url: String, sentHeaders: Map<String, String> = mediaHeadersFor(url), allowProgressiveMp4: Boolean = false,
+    ): Probe {
         val length = queryParam(url, "clen")?.toLongOrNull()
         val start = if (length != null && length > AUTH_BOUNDARY_BYTES + PROBE_READ_BYTES) AUTH_BOUNDARY_BYTES else 0L
         // A host with no range cap of its own reports Long.MAX_VALUE, which
@@ -635,7 +644,6 @@ object StreamResolver {
             length != null -> "bytes=$start-${length - 1}"
             else -> "bytes=$start-"
         }
-        val sentHeaders = mediaHeadersFor(url)
         // Same order as before: Range first, the media headers override it by name.
         return try {
             StreamPlatform.probeFetch(url, mapOf("Range" to range) + sentHeaders, PROBE_READ_BYTES) { code, contentType, hasBody ->
@@ -644,7 +652,8 @@ object StreamResolver {
                     code !in 200..299 && code != 416 -> Probe.UNREACHABLE
                     // A refusal dressed as a success: an error page, or the
                     // consent/captcha interstitial, rather than audio.
-                    contentType?.startsWith("audio/") != true -> Probe.REFUSED
+                    contentType?.startsWith("audio/") != true &&
+                        !(allowProgressiveMp4 && contentType?.substringBefore(';') == "video/mp4") -> Probe.REFUSED
                     // Headers can arrive long before a body that never does —
                     // exactly the shaping this whole path exists to sidestep.
                     // Insisting on the bytes is the point: a trickle that

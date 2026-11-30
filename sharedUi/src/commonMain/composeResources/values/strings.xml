@@ -408,6 +408,15 @@
     <string name="performance">Performance</string>
     <string name="play_next_on_swipe">Play next on swipe</string>
     <string name="playback">Playback</string>
+    <string name="regular_youtube_only">Play only from YouTube</string>
+    <string name="ios_playback_mode">Playback source</string>
+    <string name="ios_playback_youtube_music">YouTube Music</string>
+    <string name="regular_youtube_with_addons">YouTube + addons</string>
+    <string name="regular_youtube_with_addons_subtitle">Plays matching recordings from enabled sources such as Qobuz and Tidal. Lyrics may be out of sync if the video version differs.</string>
+    <string name="regular_youtube_only_subtitle">Streams from regular YouTube, including tracks selected from Home and Library. Lyrics may be out of sync if the video version differs.</string>
+    <string name="ios_catalog_proxy">Use proxy for lists</string>
+    <string name="ios_catalog_proxy_subtitle">Uses the proxy for lists and search. Audio connects directly. Reopen the app to apply changes.</string>
+    <string name="ios_catalog_proxy_full_scope">The proxy settings apply to all app traffic. Reopen the app to apply changes.</string>
     <string name="prefer_music_only">Prefer music-only version</string>
     <string name="prefer_music_only_subtitle">Music videos play as songs, with their cover art, until you switch to the video</string>
     <string name="mini_player_video">Video in mini player</string>
@@ -467,6 +476,8 @@
     <string name="tap_to_sign_in_google">Tap to sign in with Google</string>
     <string name="theme">Theme</string>
     <string name="translation_language">Translation language</string>
+    <string name="retain_lyrics_mode">Keep lyrics translation or romanization</string>
+    <string name="retain_lyrics_mode_subtitle">Carry the selected lyrics display over to the next song.</string>
     <string name="translation_language_subtitle">Follows the app language</string>
     <string name="use_all_audio_folders">Use all audio folders</string>
     <string name="use_all_audio_folders_subtitle">Remove the folder limit and scan music across the device</string>
@@ -580,6 +591,8 @@
     <string name="spotify_import_local_fallback">Couldn't create it on YouTube Music, so '%1$s' was saved on this device instead.</string>
     <string name="search_source_addons">Addons</string>
     <string name="search_source_youtube">YouTube</string>
+    <string name="search_source_yt_music">YT Music</string>
+    <string name="search_regular_youtube_hint">Search regular YouTube</string>
     <string name="remove">Remove</string>
     <string name="save">Save</string>
     <string name="artist_signatures_test_failed">Could not reach the API at that URL</string>
