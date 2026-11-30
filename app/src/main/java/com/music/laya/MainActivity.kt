@@ -1,5 +1,7 @@
 package com.music.laya
 
+import com.music.laya.data.model.ROW_ART_PX
+import com.music.laya.data.model.artworkAt
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -91,6 +93,8 @@ import androidx.compose.runtime.SideEffect
 import com.music.laya.proxy.ProxyWelcome
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import com.music.laya.ui.player.LocalMiniAutoMixArtwork
+import com.music.laya.ui.player.rememberMiniAutoMixArtwork
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -237,6 +241,9 @@ import com.music.laya.playback.QualityUpgrade
 import com.music.laya.playback.rememberMediaController
 import com.music.laya.playback.rememberPlayerState
 import com.music.laya.playback.setQueueDragActive
+import com.music.laya.playback.moveQueueEntryToUser
+import com.music.laya.playback.removeQueueEntries
+import com.music.laya.playback.undoQueueRemoval
 import com.music.laya.ui.MainViewModel
 import com.music.laya.ui.SearchSource
 import com.music.laya.ui.components.BottomFadeScrim
@@ -284,6 +291,7 @@ import com.music.laya.ui.icons.LayaIcons
 import androidx.media3.common.Player
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.ui.player.NowPlayingScreen
+import com.music.laya.ui.player.QueueActions
 import com.music.laya.ui.player.MusicVideoEngine
 import com.music.laya.ui.player.PlayerSheetMotion
 import com.music.laya.ui.player.attachWindow
@@ -323,6 +331,7 @@ import com.music.laya.data.LocalGroups
 import com.music.laya.data.settings.LibraryViewType
 import com.music.laya.data.settings.LocalMusicSort
 import com.music.laya.ui.screens.HomeScreen
+import com.music.laya.ui.screens.MixesScreen
 import com.music.laya.ui.screens.LibraryGridPage
 import com.music.laya.ui.screens.LibraryScreen
 import com.music.laya.ui.screens.MoodGenrePlaylistsScreen
@@ -379,6 +388,7 @@ class MainActivity : AppCompatActivity() {
         // Likewise for a link tapped or shared from another app — see [MusicLink].
         MusicLink.consume(intent)
         com.music.laya.recognition.RecognitionLink.consume(intent)
+        com.music.laya.data.sources.LosslessRenewLink.consume(this, intent)
         setContent {
             val theme by AppSettings.themeMode.collectAsStateWithLifecycle()
             val systemFont by AppSettings.systemFont.collectAsStateWithLifecycle()
@@ -406,6 +416,12 @@ class MainActivity : AppCompatActivity() {
                 // the floor the pages have always been drawn against, so it is
                 // laid down here too and the recording is opaque like the screen.
                 val windowBackground = MaterialTheme.colorScheme.background
+                // Melo's colour background: the playing song's colours, or the app icon's, behind every page.
+                // Drawn by the page container (see LocalAmbientBackground), inside the layer the glass samples.
+                val clearIcon = remember { com.music.laya.AppIcon.current(this@MainActivity).name.contains("Clear") }
+                val ambient = com.music.laya.ui.theme.rememberAmbientBackground(
+                    com.music.laya.ui.theme.ambientIdleColors(clearIcon),
+                )
                 val paintBackdrop: ContentDrawScope.() -> Unit = remember(windowBackground) {
                     {
                         drawRect(windowBackground)
@@ -417,6 +433,7 @@ class MainActivity : AppCompatActivity() {
                     LocalOverscrollFactory provides iosOverscrollFactory,
                     LocalLiquidGlassEnabled provides liquidGlassEnabled,
                     LocalAppBackdrop provides appBackdrop,
+                    com.music.laya.ui.theme.LocalAmbientBackground provides ambient,
                 ) {
                 // The window's width, measured rather than asked for.
                 //
@@ -441,6 +458,15 @@ class MainActivity : AppCompatActivity() {
                     val inPictureInPicture by com.music.laya.ui.player.VideoPictureInPicture.active
                         .collectAsStateWithLifecycle()
                     if (inPictureInPicture) com.music.laya.ui.player.PictureInPictureVideo()
+                    // The logo in the look of the launcher icon picked in Settings: white for the Clear ones.
+                    val splashLogo = remember {
+                        if (com.music.laya.AppIcon.current(this@MainActivity).name.contains("Clear")) {
+                            com.music.laya.ui.components.SplashLogo.CLEAR
+                        } else {
+                            com.music.laya.ui.components.SplashLogo.GRADIENT
+                        }
+                    }
+                    com.music.laya.ui.components.ColdStartSplash(splashLogo)
                 }
                 }
             }
@@ -492,6 +518,7 @@ class MainActivity : AppCompatActivity() {
         JamInviteLink.consume(intent)
         MusicLink.consume(intent)
         com.music.laya.recognition.RecognitionLink.consume(intent)
+        com.music.laya.data.sources.LosslessRenewLink.consume(this, intent)
     }
 }
 
@@ -524,6 +551,7 @@ private fun LayaApp(
     }
     val clipboard = LocalClipboard.current
     val hazeState = remember { HazeState() }
+    val ambientBackground = com.music.laya.ui.theme.LocalAmbientBackground.current
     // Recording the backdrop layer costs a draw pass, so it only runs when a
     // liquid-glass surface (the nav bar or artwork-page back button) can sample it.
     val glassActive = LocalLiquidGlassEnabled.current && isGlassSupported()
@@ -656,6 +684,8 @@ private fun LayaApp(
      * question has to be answered by whoever opened the menu.
      */
     var menuFromPlayer by remember { mutableStateOf(false) }
+    // The menu was opened on the account history page: it offers Remove from history.
+    var menuFromHistory by remember { mutableStateOf(false) }
     /**
      * The row or card that was held to open the track menu, or null when it
      * was opened any other way. Non-null lifts that item into
@@ -666,6 +696,7 @@ private fun LayaApp(
     /** Holding a row anywhere but the player — the menu without the player's rows. */
     val openSongMenu: (Song) -> Unit = { song ->
         menuFromPlayer = false
+        menuFromHistory = false
         songMenuOrigin = LongPressOrigin.consume()
         songActions = song
     }
@@ -677,6 +708,8 @@ private fun LayaApp(
     // Separate from [songActions] so the menu can close behind it — the picker
     // is the next step, not a second sheet stacked on the first.
     var playlistTarget by remember { mutableStateOf<Song?>(null) }
+    // The queue's selection (or one section) on its way into the picker.
+    var queuePlaylistSongs by remember { mutableStateOf<List<Song>?>(null) }
     // The picker opened from the Library tab, where there is no track and
     // creating the playlist is the whole errand.
     var creatingPlaylist by remember { mutableStateOf(false) }
@@ -797,9 +830,14 @@ private fun LayaApp(
     val query by viewModel.query.collectAsStateWithLifecycle()
     val results by viewModel.results.collectAsStateWithLifecycle()
     val exploreState by viewModel.explore.collectAsStateWithLifecycle()
+    val moodStationsState by viewModel.moodStations.collectAsStateWithLifecycle()
+    val mixesState by viewModel.mixes.collectAsStateWithLifecycle()
     val selectedMoodGenre by viewModel.selectedMoodGenre.collectAsStateWithLifecycle()
     val moodGenreShelves by viewModel.moodGenreShelves.collectAsStateWithLifecycle()
     val libraryState by viewModel.library.collectAsStateWithLifecycle()
+    val homeChips by viewModel.homeChips.collectAsStateWithLifecycle()
+    val homeChip by viewModel.homeChip.collectAsStateWithLifecycle()
+    val homeChipShelves by viewModel.homeChipShelves.collectAsStateWithLifecycle()
     val filter by viewModel.filter.collectAsStateWithLifecycle()
     val searchSource by viewModel.searchSource.collectAsStateWithLifecycle()
     val libraryResults by viewModel.libraryResults.collectAsStateWithLifecycle()
@@ -969,6 +1007,10 @@ private fun LayaApp(
     }
     val controller = rememberMediaController()
     val player = rememberPlayerState(controller)
+    // The colour background behind every page follows the playing song's artwork.
+    LaunchedEffect(player.song?.thumbnailUrl) {
+        com.music.laya.ui.theme.AmbientArtwork.url.value = player.song?.artworkAt(ROW_ART_PX)
+    }
     // A music video's picture follows this controller's clock — see [MusicVideoEngine].
     DisposableEffect(controller) {
         MusicVideoEngine.attach(controller)
@@ -1022,6 +1064,13 @@ private fun LayaApp(
     val showQueueNotice: (String) -> Unit = { message ->
         queueNoticeId += 1
         queueNotice = QueueActionNotice(queueNoticeId, message)
+    }
+    val removeFromHistory: (List<Song>) -> Unit = { songs ->
+        viewModel.removeFromHistory(songs) { removed ->
+            showQueueNotice(
+                context.getString(if (removed) R.string.history_removed else R.string.history_remove_failed),
+            )
+        }
     }
     LaunchedEffect(queueNotice?.id) {
         val shown = queueNotice ?: return@LaunchedEffect
@@ -1122,9 +1171,11 @@ private fun LayaApp(
     val historyListState = rememberLazyListState()
     val libraryShowAllGridState = rememberLazyGridState()
     val searchListState = rememberLazyListState()
+    val mixesListState = rememberLazyListState()
     val currentListState = when (selectedTab) {
         TAB_HOME -> homeListState
         TAB_EXPLORE -> if (selectedMoodGenre == null) exploreListState else moodGenreListState
+        TAB_RADIO -> mixesListState
         TAB_LIBRARY -> libraryListState
         else -> searchListState
     }
@@ -1134,12 +1185,14 @@ private fun LayaApp(
     val homePull = rememberPullToRefreshState()
     val explorePull = rememberPullToRefreshState()
     val libraryPull = rememberPullToRefreshState()
+    val mixesPull = rememberPullToRefreshState()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val currentFeed = when {
         route != null || detail != null -> null
         selectedTab == TAB_HOME -> MainViewModel.Feed.HOME
         selectedTab == TAB_EXPLORE -> MainViewModel.Feed.EXPLORE
         selectedTab == TAB_LIBRARY -> MainViewModel.Feed.LIBRARY
+        selectedTab == TAB_RADIO -> MainViewModel.Feed.MIXES
         else -> null
     }
     // The lead shelf is listening history, so opening Home after playing
@@ -1150,11 +1203,19 @@ private fun LayaApp(
         // was last fetched is a change to exactly this page.
         if (currentFeed == MainViewModel.Feed.LIBRARY) viewModel.onLibraryShown()
     }
+    // Keyed on the account too: the mixes are one listener's, and a sign-in
+    // or switch while the page is open is a different set of them.
+    LaunchedEffect(currentFeed, signedIn, account) {
+        if (currentFeed == MainViewModel.Feed.MIXES) viewModel.onMixesShown()
+    }
 
-    val currentPull = when (currentFeed) {
-        MainViewModel.Feed.HOME -> homePull
+    // The bar's refresh puck. Home has none: its logo animates instead (LayaMark in :sharedUi).
+    val barFeed = currentFeed?.takeIf { it != MainViewModel.Feed.HOME }
+    val currentPull = when (barFeed) {
+        MainViewModel.Feed.HOME -> null
         MainViewModel.Feed.EXPLORE -> explorePull
         MainViewModel.Feed.LIBRARY -> libraryPull
+        MainViewModel.Feed.MIXES -> mixesPull
         null -> null
     }
     val scrolled by remember(currentListState) {
@@ -1233,6 +1294,7 @@ private fun LayaApp(
     val homeLabel = stringResource(R.string.home)
     val playLabel = stringResource(R.string.play)
     val exploreLabel = stringResource(R.string.explore)
+    val radioLabel = stringResource(R.string.radio)
     val libraryLabel = stringResource(R.string.library)
     val searchLabel = stringResource(R.string.search)
     val historyLabel = stringResource(R.string.history)
@@ -1240,10 +1302,11 @@ private fun LayaApp(
     val queueLabel = stringResource(R.string.queue)
     val sharedLinkLabel = stringResource(R.string.shared_link)
     val recognitionLabel = stringResource(R.string.recognize_title)
-    val tabs = remember(homeLabel, exploreLabel, libraryLabel, searchLabel) {
+    val tabs = remember(homeLabel, exploreLabel, radioLabel, libraryLabel, searchLabel) {
         listOf(
             BottomTab(homeLabel, LayaIcons.Home),
             BottomTab(exploreLabel, LayaIcons.TabExplore),
+            BottomTab(radioLabel, LayaIcons.TabRadio),
             BottomTab(libraryLabel, LayaIcons.TabLibrary),
             BottomTab(searchLabel, LayaIcons.TabSearch),
         )
@@ -1379,7 +1442,7 @@ private fun LayaApp(
             // The video found is this very upload: the track is its own music video, only not
             // marked as one. Nothing to swap — its own picture comes up, or goes again.
             if (video != null && video.videoId == song.videoId && stillCurrent) {
-                MusicVideoChoice.toggle(song.videoId)
+                MusicVideoChoice.toggle(song)
                 if (resumeAfterResolution) c.play()
                 return
             }
@@ -2490,6 +2553,20 @@ private fun LayaApp(
 
     // The player's whole parameter list, kept apart from the sheet that
     // mounts it so the sheet's own setup reads on its own.
+    // The queue screen's swipes, Undo and multi-select, run by the service.
+    val queueActions = remember(controller) {
+        controller?.let { c ->
+            QueueActions(
+                remove = { entries -> c.removeQueueEntries(entries) },
+                undo = { token -> c.undoQueueRemoval(token) },
+                moveToUserQueue = { entry -> c.moveQueueEntryToUser(entry) },
+                addToPlaylist = { songs ->
+                    viewModel.loadPlaylists()
+                    queuePlaylistSongs = songs
+                },
+            )
+        }
+    }
     val nowPlaying: @Composable (Song) -> Unit = { song ->
         val effectiveSong = optimisticVersionSong?.takeIf {
             it.videoId == convertedAudioId || it.videoId == convertedVideoId || it.videoId == keepVideoId ||
@@ -2632,6 +2709,7 @@ private fun LayaApp(
             // ids have been resolved.
             onOpenMenu = {
                 menuFromPlayer = true
+                menuFromHistory = false
                 songMenuOrigin = null
                 songActions = song
             },
@@ -2749,6 +2827,7 @@ private fun LayaApp(
                 dismissPlayer()
                 navigator.pushAll(AppRoute.Settings, AppRoute.ListenTogether)
             },
+            queueActions = queueActions,
             onClearQueue = {
                 // Keep what's playing and context/autoplay; drop user-queued tracks.
                 controller?.let { c ->
@@ -2766,7 +2845,11 @@ private fun LayaApp(
     val canGoBack = navigator.entries.isNotEmpty() || detailStack.isNotEmpty() ||
         selectedMoodGenre != null || selectedTab != TAB_HOME
     val goBack: () -> Unit = {
+        // A settings category closes before Settings itself does, as a pushed page would.
+        val onSettings = route == AppRoute.Settings
+        if (!(onSettings && com.music.laya.ui.screens.SettingsPages.closePage())) {
         if (!navigator.pop() && !viewModel.closeMoodGenre()) selectedTab = TAB_HOME
+    }
     }
 
     Box(
@@ -2808,6 +2891,19 @@ private fun LayaApp(
         // one child it always had and changes nothing.
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
+                // The pages over Melo's colour background, as one source for the frost and the glass.
+                Box(
+                    Modifier
+                        .hazeSource(hazeState)
+                        .then(
+                            // Not under "reduce dynamic blur": nothing samples the layer
+                            // then, and recording a whole page into one for no reader is
+                            // the cost that setting exists to remove.
+                            if (glassActive && glassSamplesBackdrop) Modifier.layerBackdrop(appBackdrop) else Modifier,
+                        ),
+                ) {
+                    // In a layer of its own, so its drift redraws only itself, not the page over it.
+                    com.music.laya.ui.theme.AmbientBackgroundLayer(ambientBackground, Modifier.matchParentSize())
                 AnimatedContent(
                     // Whatever is on top of the back stack — see [AppNavigator].
                     targetState = when {
@@ -2852,30 +2948,9 @@ private fun LayaApp(
                             fadeIn(tween(180)) togetherWith fadeOut(tween(180))
                         }
                     },
-                    modifier = Modifier
-                        .hazeSource(hazeState)
-                        .then(
-                            if (glassActive) {
-                                Modifier
-                                    // Not under "reduce dynamic blur": nothing
-                                    // samples the layer then, and recording a
-                                    // whole page into one for no reader is the
-                                    // cost that setting exists to remove.
-                                    .then(
-                                        if (glassSamplesBackdrop) {
-                                            Modifier.layerBackdrop(appBackdrop)
-                                        } else {
-                                            Modifier
-                                        },
-                                    )
-                                    // Every page's scroll passes through here, so
-                                    // the glass bar collapses on all of them
-                                    // without each one having to know about it.
-                                    .nestedScroll(navBarScroll)
-                            } else {
-                                Modifier
-                            },
-                        ),
+                        // Every page's scroll passes through here, so the glass bar
+                        // collapses on all of them without each one having to know about it.
+                        modifier = if (glassActive) Modifier.nestedScroll(navBarScroll) else Modifier,
                     label = "content",
                 ) { destination ->
                     // Every branch below reads `destination` rather than the
@@ -2913,7 +2988,10 @@ private fun LayaApp(
                                 onSongClick = { songs, index ->
                                     playFrom(songs, index, QueueSource(historyLabel, PlaybackSourceType.HISTORY))
                                 },
-                                onSongLongPress = openSongMenu,
+                                    onSongLongPress = { song ->
+                                        openSongMenu(song)
+                                        menuFromHistory = true
+                                    },
                                 onSongSwipe = onSongSwipe,
                                 onRetry = viewModel::loadHistory,
                                 contentPadding = listPadding,
@@ -3344,6 +3422,14 @@ private fun LayaApp(
                                 onLoadMore = viewModel::loadMoreHome,
                                 loadingMore = homeLoadingMore,
                                 recentlyPlayedLoading = homeRecentlyPlayedLoading,
+                                    dials = com.music.laya.ui.home.HomeDialInputs(
+                                        chips = homeChips,
+                                        selectedChip = homeChip,
+                                        onSelectChip = viewModel::selectHomeChip,
+                                        chipShelves = homeChipShelves,
+                                        library = (libraryState as? UiState.Success)?.data,
+                                        onHistory = if (signedIn) ({ navigator.push(AppRoute.History); viewModel.loadHistory() }) else null,
+                                    ),
                             )
                             TAB_EXPLORE -> selectedMoodGenre?.let { category ->
                                 MoodGenrePlaylistsScreen(
@@ -3387,6 +3473,32 @@ private fun LayaApp(
                                 pullState = explorePull,
                                 contentPadding = listPadding,
                             )
+                                TAB_RADIO -> MixesScreen(
+                                    title = radioLabel,
+                                    state = mixesState,
+                                    signedIn = signedIn,
+                                    listState = mixesListState,
+                                    // A mix opens as the playlist it is, as its card
+                                    // does on Home.
+                                    onItemClick = { item ->
+                                        item.browseId?.let { browseId ->
+                                            viewModel.openDetail(
+                                                browseId = browseId,
+                                                title = item.title,
+                                                subtitle = item.subtitle,
+                                                thumbnailUrl = item.thumbnailUrl,
+                                            )
+                                        }
+                                    },
+                                    onItemLongPress = onShelfLongPress,
+                                    onRetry = viewModel::loadMixes,
+                                    onSignIn = { webSession = WebSessionMode.SIGN_IN },
+                                    moodStations = moodStationsState,
+                                    refreshing = MainViewModel.Feed.MIXES in refreshing,
+                                    onRefresh = { viewModel.refresh(MainViewModel.Feed.MIXES) },
+                                    pullState = mixesPull,
+                                    contentPadding = listPadding,
+                                )
                             TAB_SEARCH -> SearchScreen(
                                 query = query,
                                 onQueryChange = viewModel::onQueryChange,
@@ -3609,6 +3721,7 @@ private fun LayaApp(
                         pageStates.SaveableStateProvider(key, pageContent)
                     }
                 }
+                }
 
                 // The top-bar footprint is transparent on every page so the
                 // shared app-level gradient is continuous; its controls float
@@ -3697,7 +3810,7 @@ private fun LayaApp(
                         selectedMoodGenre != null -> true
                         else -> scrolled || selectedTab == TAB_SEARCH
                     },
-                    refreshing = currentFeed != null && currentFeed in refreshing,
+                    refreshing = barFeed != null && barFeed in refreshing,
                     pullFraction = { currentPull?.distanceFraction ?: 0f },
                     // The same step the back gesture takes — see [goBack] —
                     // offered on anything pushed over a tab.
@@ -4041,6 +4154,9 @@ private fun LayaApp(
                     }
                 }
 
+                // AutoMix's artwork transition in whichever mini player is up; owned
+                // here, once, where the queue is known.
+                val miniAutoMixArtwork = rememberMiniAutoMixArtwork(player.song, player.queue, player.queueIndex)
                 if (glassActive) Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -4053,6 +4169,7 @@ private fun LayaApp(
                     // component they are stacked to imitate: the now playing
                     // controls dock into the tab bar rather than riding above it,
                     // and the pair folds together on scroll. See [GlassNavBar].
+                    CompositionLocalProvider(LocalMiniAutoMixArtwork provides miniAutoMixArtwork) {
                     GlassNavBar(
                         tabs = tabs,
                         selectedIndex = selectedTab,
@@ -4078,6 +4195,7 @@ private fun LayaApp(
                         pull = playerSheetMotion.takeIf { !reducePlayerMotion },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    }
                 } else Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -4094,6 +4212,7 @@ private fun LayaApp(
                 ) {
                     QueueActionNoticeHost(queueNotice)
                     player.song?.let { song ->
+                        CompositionLocalProvider(LocalMiniAutoMixArtwork provides miniAutoMixArtwork) {
                         MiniPlayer(
                             song = song,
                             isPlaying = player.isPlaying,
@@ -4116,6 +4235,7 @@ private fun LayaApp(
                             pull = playerSheetMotion.takeIf { !reducePlayerMotion },
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        }
                         Spacer(Modifier.height(8.dp))
                     }
                     FloatingBottomBar(
@@ -4449,6 +4569,15 @@ private fun LayaApp(
                         viewModel.removeFromPlaylist(it.browseId, song)
                     }
                 },
+                onRemoveFromHistory = if (menuFromHistory && YtMusicRepository.canRemoveFromHistory(song.videoId)) {
+                    {
+                        songActions = null
+                        removeFromHistory(listOf(song))
+                    }
+                } else {
+                    null
+                },
+
                 onRemoveFromCache = if (inCache) {
                     {
                         songActions = null
@@ -4630,6 +4759,40 @@ private fun LayaApp(
         // One sheet for both, because they are one decision: the list of
         // playlists with a way to make another. `creatingPlaylist` opens it
         // straight onto the form, which is what the Library tile means.
+        queuePlaylistSongs?.let { songs ->
+            val dismiss = { queuePlaylistSongs = null }
+            ModalBottomSheet(
+                onDismissRequest = dismiss,
+                containerColor = MaterialTheme.colorScheme.background,
+            ) {
+                PlaylistPickerSheet(
+                    playlists = playlists,
+                    loading = playlistsLoading,
+                    song = songs.singleOrNull(),
+                    onAdd = { picked ->
+                        viewModel.addSongsToPlaylists(picked, songs) { added, alreadyThere, failed ->
+                            showQueueNotice(
+                                when {
+                                    added > 1 -> context.resources.getQuantityString(
+                                        R.plurals.added_to_playlists_notice, added, added,
+                                    )
+                                    added == 1 -> context.getString(R.string.song_added_to_playlist)
+                                    alreadyThere > 0 && failed == 0 ->
+                                        context.getString(R.string.song_already_in_playlist)
+                                    else -> context.getString(R.string.failed)
+                                },
+                            )
+                        }
+                        dismiss()
+                    },
+                    onCreate = { title, privacy ->
+                        viewModel.createPlaylistWithVideoIds(title, privacy, songs.map { it.videoId }.distinct(), songs)
+                        dismiss()
+                    },
+                )
+            }
+        }
+
         if (playlistTarget != null || creatingPlaylist) {
             val target = playlistTarget
             val dismiss = {
@@ -5762,5 +5925,6 @@ private val DETAIL_TITLE_DROP = 320.dp
 
 private const val TAB_HOME = 0
 private const val TAB_EXPLORE = 1
-private const val TAB_LIBRARY = 2
-private const val TAB_SEARCH = 3
+private const val TAB_RADIO = 2
+private const val TAB_LIBRARY = 3
+private const val TAB_SEARCH = 4

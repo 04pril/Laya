@@ -125,6 +125,25 @@ class ZarzSession internal constructor(
         if (!record.usable(Clock.System.now())) lose(record)
     }
 
+    /**
+     * Renews a session in its last hour (no captcha), then [check]s it. Called by the expiry watcher, so a session
+     * is extended even when nothing streams through it; requests alone would leave an idle one to run out.
+     */
+    suspend fun renewOrCheck() {
+        refresh(onlyIfDue = true)
+        check()
+    }
+
+    /**
+     * Renews now, whatever time is left (an expiry reminder was tapped): the new end (epoch ms), or null when there
+     * was no session to renew or the broker refused, which leaves verifying again by hand.
+     */
+    suspend fun renewNow(): Long? {
+        val renewed = refresh(onlyIfDue = false)
+        check()
+        return if (renewed) _expiresAt.value else null
+    }
+
     /** Drops [stale] (if still the one held) and reports it lost. */
     private fun lose(stale: Record, reason: VerificationLoss = VerificationLoss.Expired) {
         if (record != stale || stale.sessionId.isBlank()) return
@@ -227,7 +246,7 @@ class ZarzSession internal constructor(
     suspend fun get(path: String): JsonObject = call("GET", path, null, emptyMap())
 
     private suspend fun call(method: String, path: String, text: String?, headers: Map<String, String>): JsonObject {
-        refreshIfDue()
+        refresh(onlyIfDue = true)
         var providerRetries = 0
         while (true) {
             val current = record
@@ -264,10 +283,10 @@ class ZarzSession internal constructor(
     }
 
     /** Mornye refreshes within the last hour of a session's life; a failure leaves the old one in use. */
-    private suspend fun refreshIfDue() = mutex.withLock {
+    private suspend fun refresh(onlyIfDue: Boolean): Boolean = mutex.withLock {
         val now = Clock.System.now()
-        val expiry = record.expiry() ?: return@withLock
-        if (!record.usable(now) || expiry - now > 1.hours) return@withLock
+        val expiry = record.expiry() ?: return@withLock false
+        if (!record.usable(now) || (onlyIfDue && expiry - now > 1.hours)) return@withLock false
         val text = buildJsonObject { put("install_id", record.installId) }.toString()
         runCatching {
             val signed = signedHeaders(record, "POST", "/v2/session/refresh", text, now.toEpochMilliseconds(), randomHex(12))
@@ -281,8 +300,13 @@ class ZarzSession internal constructor(
                         expiresAt = fields.str("expires_at").ifBlank { record.expiresAt },
                     ),
                 )
+                TrackLog.d(TAG, "$appVersion: session renewed until ${record.expiresAt}")
+                true
+            } else {
+                TrackLog.w(TAG, "$appVersion: session refresh returned HTTP ${response.code}")
+                false
             }
-        }.onFailure { TrackLog.w(TAG, "$appVersion: session refresh failed: ${it.message}") }
+        }.onFailure { TrackLog.w(TAG, "$appVersion: session refresh failed: ${it.message}") }.getOrDefault(false)
     }
 
     private suspend fun send(method: String, url: String, body: String?, headers: Map<String, String>): HttpResponse =

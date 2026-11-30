@@ -1,5 +1,8 @@
 package com.music.laya.ios
 
+import androidx.compose.runtime.LaunchedEffect
+import com.music.laya.ui.components.ExplicitSongTitle
+import com.music.laya.data.aifilter.AiSongs
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -151,6 +154,24 @@ import com.music.laya.ui.utils.guardSheetFromContentTouches
 import platform.UIKit.UIActivityViewController
 import platform.UIKit.popoverPresentationController
 import platform.UIKit.UIApplication
+import com.music.laya.sharedui.resources.add_to_playlist
+import com.music.laya.sharedui.resources.remove_from_history
+import com.music.laya.sharedui.resources.add_to_queue
+import com.music.laya.sharedui.resources.copy_log
+import com.music.laya.sharedui.resources.dislike
+import com.music.laya.sharedui.resources.like
+import com.music.laya.sharedui.resources.no_tracks_here
+import com.music.laya.sharedui.resources.nothing_to_explore
+import com.music.laya.sharedui.resources.open_album
+import com.music.laya.sharedui.resources.open_artist
+import com.music.laya.sharedui.resources.play_next
+import com.music.laya.sharedui.resources.remove_from_liked
+import com.music.laya.sharedui.resources.revert_to_original
+import com.music.laya.sharedui.resources.share
+import com.music.laya.sharedui.resources.sleep_timer
+import com.music.laya.sharedui.resources.song_info
+import com.music.laya.sharedui.resources.undo_dislike
+import com.music.laya.sharedui.resources.upgrade_quality
 
 /** A pushed page: an album / artist / playlist, or a mood / genre's playlists. */
 internal sealed interface IosPage {
@@ -216,7 +237,7 @@ internal suspend fun loadDetail(base: DetailPage): DetailPage {
     return if (base.type == BrowseType.ARTIST) {
         YtMusicRepository.artistPage(base.browseId).fold({ p ->
             base.copy(
-                songs = if (p.songs.isEmpty()) UiState.Error("No tracks here") else UiState.Success(p.songs.withArt(fallback ?: p.thumbnailUrl)),
+                songs = if (p.songs.isEmpty()) UiState.Error(getString(Res.string.no_tracks_here)) else UiState.Success(p.songs.withArt(fallback ?: p.thumbnailUrl)),
                 sections = p.sections,
                 thumbnailUrl = p.thumbnailUrl ?: fallback,
                 title = p.name ?: base.title,
@@ -231,7 +252,7 @@ internal suspend fun loadDetail(base: DetailPage): DetailPage {
         YtMusicRepository.browseSongs(base.browseId).fold({ p ->
             val header = p.header
             base.copy(
-                songs = if (p.songs.isEmpty()) UiState.Error("No tracks here") else UiState.Success(p.songs.withArt(fallback ?: header?.thumbnailUrl)),
+                songs = if (p.songs.isEmpty()) UiState.Error(getString(Res.string.no_tracks_here)) else UiState.Success(p.songs.withArt(fallback ?: header?.thumbnailUrl)),
                 suggestedSongs = p.suggested.withArt(fallback ?: header?.thumbnailUrl),
                 continuation = p.continuation,
                 description = p.description,
@@ -287,7 +308,7 @@ internal suspend fun loadSpotifyPage(browseId: String, update: ((DetailPage) -> 
 
 internal suspend fun loadMood(item: MoodGenre): UiState<List<HomeShelf>> =
     YtMusicRepository.moodGenreShelves(item.browseId, item.params).fold(
-        { if (it.isEmpty()) UiState.Error("Nothing to explore") else UiState.Success(it) },
+        { if (it.isEmpty()) UiState.Error(getString(Res.string.nothing_to_explore)) else UiState.Success(it) },
         { UiState.Error(friendly(it)) },
     )
 
@@ -322,6 +343,8 @@ internal fun IosSongMenu(
     /** Greys the row out while the lookup runs; the player's seekbar label says "Upgrading quality". */
     upgradeInProgress: Boolean = false,
     onCollectionChanged: () -> Unit = {},
+    /** History page only, as Android's: take the track off the account's history. */
+    onRemoveFromHistory: (() -> Unit)? = null,
 ) {
     @Composable
     fun Action(icon: ImageVector, label: String, onClick: () -> Unit) = ListItem(
@@ -347,8 +370,12 @@ internal fun IosSongMenu(
             Modifier.guardSheetFromContentTouches(sheetState, partialHeight = true).heightIn(max = maxHeight)
                 .navigationBarsPadding().verticalScroll(rememberScrollState()),
         ) {
+            LaunchedEffect(song.videoId) { AiSongs.request(listOf(song.videoId)) }
             ListItem(
-                headlineContent = { Text(song.title, maxLines = 1) },
+                // The shared title, so an AI-generated song carries its badge here as in the queue.
+                headlineContent = {
+                    ExplicitSongTitle(song, MaterialTheme.typography.bodyLarge, androidx.compose.material3.LocalContentColor.current)
+                },
                 supportingContent = { Text(song.artist, maxLines = 1) },
                 colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
             )
@@ -364,6 +391,7 @@ internal fun IosSongMenu(
             liked?.let { Action(if (it) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, if (it) iosText("좋아요 취소", "Remove from liked") else iosText("좋아요", "Like"), onToggleLike) }
             disliked?.let { Action(if (it) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt, if (it) iosText("싫어요 취소", "Undo dislike") else iosText("싫어요", "Dislike"), onToggleDislike) }
             onAddToPlaylist?.let { Action(Icons.AutoMirrored.Rounded.PlaylistAdd, iosText("플레이리스트에 추가", "Add to playlist"), it) }
+            onRemoveFromHistory?.let { Action(Icons.Rounded.History, iosText("기록에서 삭제", "Remove from history"), it) }
             IosRemovalActions(song, onCollectionChanged, onDismiss)
             DownloadRow(song)
             Action(Icons.AutoMirrored.Rounded.PlaylistPlay, iosText("다음에 재생", "Play next"), onPlayNext)

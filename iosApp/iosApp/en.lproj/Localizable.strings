@@ -85,3 +85,5 @@
 "INTENT_QUERY" = "Search";
 "INTENT_QUERY_PROMPT" = "What should Laya play?";
 "INTENT_NOTHING_PLAYED" = "Nothing to play";
+"Recognize Music" = "Recognize Music";
+"Identify the song playing around you with Laya." = "Identify the song playing around you with Laya.";
