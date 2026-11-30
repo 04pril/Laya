@@ -441,6 +441,24 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         )
     }
     val sessionVersion by IosAuth.sessionVersion.collectAsState()
+    // Whether a playlist is the account's own, known before its menu opens, so "Remove from playlist" shows at once.
+    val playlistOwnership = remember(sessionVersion) { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
+    val playingPlaylist = player.song?.playbackSourceId?.takeIf { it.startsWith("VL") }
+    LaunchedEffect(playingPlaylist, signedIn, sessionVersion) {
+        val browseId = playingPlaylist ?: return@LaunchedEffect
+        if (!signedIn || browseId in playlistOwnership) return@LaunchedEffect
+        val session = sessionVersion
+        val owned = YtMusicRepository.playlistOwned(browseId).getOrNull()
+        if (owned != null && session == IosAuth.sessionVersion.value && browseId !in playlistOwnership) {
+            playlistOwnership[browseId] = owned
+        }
+    }
+    suspend fun loadDetailWithOwnership(page: DetailPage): DetailPage {
+        val session = sessionVersion
+        return loadDetail(page) { owned ->
+            if (IosAuth.sessionVersion.value == session) playlistOwnership[page.browseId] = owned
+        }
+    }
     // Radio: the signed-in "Mixed for you" cards, fetched the first time the tab opens
     // and again for a different account (MainViewModel's onMixesShown).
     var mixes by remember { mutableStateOf<UiState<List<KeyedMix>>>(UiState.Loading) }
@@ -715,7 +733,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             return
         }
         scope.launch {
-            val loaded = loadDetail(base)
+            val loaded = loadDetailWithOwnership(base)
             stack = stack.map { if (it is IosPage.Detail && it.page === base) IosPage.Detail(loaded) else it }
             if (YtMusicRepository.isRadioMix(id)) return@launch
             val seen = HashSet<String>()
@@ -1142,7 +1160,17 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                     playSelection(playable, playable.indexOf(picked).coerceAtLeast(0), mixContinuation)
                                                 }
                                             },
-                                            onSongLongPress = { menuSong = it },
+                                            // A row held on one of the account's playlists carries that playlist, so its menu can offer
+                                            // "Remove from playlist" for this exact entry without waiting for a lookup.
+                                            onSongLongPress = { track ->
+                                                menuSong = if (page.type == BrowseType.PLAYLIST && track.setVideoId != null) {
+                                                    track.copy(
+                                                        playbackSource = page.title,
+                                                        playbackSourceId = page.browseId,
+                                                        playbackSourceType = com.music.laya.data.model.PlaybackSourceType.BROWSE,
+                                                    )
+                                                } else track
+                                            },
                                             onSongSwipe = ::swipe,
                                             onShuffle = { songs ->
                                                 if (songs.isNotEmpty()) {
@@ -1852,11 +1880,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         IosSongMenu(
                             song = m,
                             onDismiss = { menuSong = null },
+                            playlistOwned = m.playbackSourceId?.let { playlistOwnership[it] },
                             onCollectionChanged = {
                                 scope.launch { loadLibrary() }
                                 val current = stack.lastOrNull() as? IosPage.Detail
                                 if (current != null) scope.launch {
-                                    val updated = loadDetail(current.page)
+                                    val updated = loadDetailWithOwnership(current.page)
                                     stack = stack.map { if (it === current) IosPage.Detail(updated) else it }
                                 }
                             },
