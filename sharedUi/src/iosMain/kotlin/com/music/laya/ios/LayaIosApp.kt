@@ -1509,11 +1509,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                     }
                                                     player.setPlaybackMode(mode)
                                                 },
-                                                iosCatalogProxyEnabled = proxyMode != IosAppProxyMode.Off,
-                                                iosFullProxyEnabled = proxyMode == IosAppProxyMode.AllTraffic,
-                                                onIosCatalogProxyChange = native?.let { host ->
-                                                    { enabled ->
-                                                        catalogProxyNotice = host.setYouTubeCatalogProxy(enabled)
+                                                iosProxyScope = proxyMode.ordinal,
+                                                onIosProxyScopeChange = native?.let { host ->
+                                                    { scope ->
+                                                        val wanted = IosAppProxyMode.entries[scope.coerceIn(0, 2)]
+                                                        catalogProxyNotice = host.setYouTubeProxyMode(wanted)
                                                             .takeUnless { it == IosCatalogProxyChange.Unchanged }
                                                         proxyMode = host.savedProxyMode()
                                                     }

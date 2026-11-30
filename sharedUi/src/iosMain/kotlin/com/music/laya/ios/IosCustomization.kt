@@ -29,7 +29,8 @@ interface IosCustomizationNative {
     fun proxyConfiguredReady(): Boolean
     fun proxyReady(): Boolean
     fun savedProxyMode(): IosAppProxyMode
-    fun setYouTubeCatalogProxy(enabled: Boolean): IosCatalogProxyChange
+    /** Off, lists only or all traffic, as one choice: it used to be two switches, and turning one off turned off both. */
+    fun setYouTubeProxyMode(mode: IosAppProxyMode): IosCatalogProxyChange
     fun proxyRoutingDiagnostics(): String
     fun regularYouTubeLibraryDirect(): Boolean
     fun showProxy()

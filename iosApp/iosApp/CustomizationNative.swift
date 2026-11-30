@@ -71,12 +71,14 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         let state = YTMUWGCurrentState()
         return state.rawValue == 4 || state.rawValue == 6
     }
-    func setYouTubeCatalogProxy(enabled: Bool) -> IosCatalogProxyChange {
+    func setYouTubeProxyMode(mode: IosAppProxyMode) -> IosCatalogProxyChange {
+        let enabled = mode != .off
         let savedConnection = YTMUWGSettingKind() == YTMUWGKindWireGuard
             ? YTMUWGHasProfile()
             : !(YTMUWGSettingExternalProxy()["host"] as? String ?? "").isEmpty
         let needsSetup = enabled && (!YTMUWGIsSupportedOS() || !savedConnection)
-        YTMUWGSetCatalogProxyMode(enabled && !needsSetup, true)
+        // Off keeps the saved scope as it was, so turning the proxy back on returns to it.
+        YTMUWGSetCatalogProxyMode(enabled && !needsSetup, enabled ? mode == .listsonly : YTMUWGSettingCatalogOnly())
         if needsSetup { return .needssetup }
         return proxySettingsMatchLaunch() ? .unchanged : .restartrequired
     }

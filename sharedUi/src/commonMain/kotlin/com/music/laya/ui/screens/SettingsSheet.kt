@@ -164,6 +164,19 @@ private val IosPlaybackMode.label get() = when (this) {
     IosPlaybackMode.YOUTUBE_MUSIC -> Res.string.ios_playback_youtube_music
 }
 
+private val IosPlaybackMode.shortLabel get() = when (this) {
+    IosPlaybackMode.YOUTUBE_MUSIC -> Res.string.ios_playback_youtube_music
+    IosPlaybackMode.REGULAR_YOUTUBE -> Res.string.route_short_youtube
+    IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS -> Res.string.route_short_youtube_lossless
+}
+
+/** What the route changes, shown under its choice: the regular YouTube routes turn some things off. */
+private val IosPlaybackMode.effects get() = when (this) {
+    IosPlaybackMode.YOUTUBE_MUSIC -> Res.string.route_effects_youtube_music
+    IosPlaybackMode.REGULAR_YOUTUBE -> Res.string.route_effects_youtube
+    IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS -> Res.string.route_effects_youtube_lossless
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -199,9 +212,9 @@ fun SettingsScreen(
     category: SettingsCategory? = null,
     iosPlaybackMode: IosPlaybackMode = IosPlaybackMode.YOUTUBE_MUSIC,
     onIosPlaybackModeChange: ((IosPlaybackMode) -> Unit)? = null,
-    iosCatalogProxyEnabled: Boolean = false,
-    iosFullProxyEnabled: Boolean = false,
-    onIosCatalogProxyChange: ((Boolean) -> Unit)? = null,
+    /** iOS's in-app proxy scope: 0 off, 1 lists only, 2 all traffic. */
+    iosProxyScope: Int = 0,
+    onIosProxyScopeChange: ((Int) -> Unit)? = null,
     onOpenCategory: ((SettingsCategory) -> Unit)? = null,
 ) {
     val host = SettingsExtras.host
@@ -366,31 +379,6 @@ fun SettingsScreen(
             },
         )
 
-        // What people come to settings to change most: the player, the home page and the connection, under the search.
-        if (onPlayerPreferences != null || onHomeLayout != null || onProxySettings != null) SearchableSettingsGroup(search, category = null) {
-            if (onPlayerPreferences != null) {
-                val title = stringResource(Res.string.player_preferences)
-                val subtitle = playerPreferencesSubtitle ?: stringResource(Res.string.android_player_preferences_subtitle)
-                row(title, subtitle, "font", "가사", "lyrics", "좋아요", "Android Auto", "CarPlay") {
-                    SettingsRow(icon = Icons.Rounded.Tune, title = title, subtitle = subtitle, onClick = onPlayerPreferences)
-                }
-            }
-            if (onHomeLayout != null) {
-                val title = stringResource(Res.string.home_sections)
-                val subtitle = stringResource(Res.string.home_sections_subtitle)
-                row(title, subtitle, "My Playlist", "추천", "recommendations", "reorder") {
-                    SettingsRow(icon = Icons.Rounded.Apps, title = title, subtitle = subtitle, onClick = onHomeLayout)
-                }
-            }
-            if (onProxySettings != null) {
-                val title = stringResource(Res.string.settings_proxy_title)
-                val subtitle = "WireGuard · HTTP · HTTPS · SOCKS5"
-                row(title, subtitle, "network", "proxy", "연결", "프록시") {
-                    SettingsRow(icon = Icons.Rounded.Dns, title = title, subtitle = subtitle, onClick = onProxySettings)
-                }
-            }
-        }
-
         SearchableSettingsGroup(search, category = null) {
             if (onAccountScrobbling != null) {
                 val accountTitle = stringResource(Res.string.account_integrations)
@@ -449,7 +437,64 @@ fun SettingsScreen(
             }
         }
 
-        SearchableSettingsGroup(search, SettingsCategory.PLAYBACK, header = stringResource(Res.string.audio_quality)) {
+        // Where the music comes from and how it gets here: the playback route, the proxy, and below them the sources and
+        // quality. These were spread over Playback, Audio quality and the front page.
+        if (onIosPlaybackModeChange != null || onIosProxyScopeChange != null || onProxySettings != null) {
+            SearchableSettingsGroup(search, SettingsCategory.SOURCES, header = stringResource(Res.string.settings_route_header)) {
+                if (onIosPlaybackModeChange != null) {
+                    val title = stringResource(Res.string.ios_playback_mode)
+                    val modes = listOf(IosPlaybackMode.YOUTUBE_MUSIC, IosPlaybackMode.REGULAR_YOUTUBE, IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+                    row(title, "youtube", "youtube music", "addon", "lossless", "route", "재생 경로") {
+                        SettingsRow(
+                            icon = Icons.Rounded.SmartDisplay,
+                            title = title,
+                            subtitle = stringResource(iosPlaybackMode.effects),
+                        )
+                        SegmentedControl(
+                            options = modes.map { stringResource(it.shortLabel) },
+                            selectedIndex = modes.indexOf(iosPlaybackMode),
+                            onSelect = { onIosPlaybackModeChange(modes[it]) },
+                            modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
+                        )
+                    }
+                }
+                if (onIosProxyScopeChange != null) {
+                    val title = stringResource(Res.string.settings_proxy_scope)
+                    row(title, "proxy", "wireguard", "vpn", "프록시") {
+                        SettingsRow(
+                            icon = Icons.Rounded.Dns,
+                            title = title,
+                            subtitle = stringResource(
+                                when (iosProxyScope) {
+                                    1 -> Res.string.settings_proxy_scope_lists_subtitle
+                                    2 -> Res.string.settings_proxy_scope_all_subtitle
+                                    else -> Res.string.settings_proxy_scope_off_subtitle
+                                },
+                            ),
+                        )
+                        SegmentedControl(
+                            options = listOf(
+                                stringResource(Res.string.settings_proxy_scope_off),
+                                stringResource(Res.string.settings_proxy_scope_lists),
+                                stringResource(Res.string.settings_proxy_scope_all),
+                            ),
+                            selectedIndex = iosProxyScope.coerceIn(0, 2),
+                            onSelect = onIosProxyScopeChange,
+                            modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
+                        )
+                    }
+                }
+                if (onProxySettings != null) {
+                    val title = stringResource(Res.string.settings_proxy_title)
+                    val subtitle = "WireGuard · HTTP · HTTPS · SOCKS5"
+                    row(title, subtitle, "network", "proxy", "연결", "프록시") {
+                        SettingsRow(icon = Icons.Rounded.Tune, title = title, subtitle = subtitle, onClick = onProxySettings)
+                    }
+                }
+            }
+        }
+
+        SearchableSettingsGroup(search, SettingsCategory.SOURCES, header = stringResource(Res.string.audio_quality)) {
             if (onSources != null) {
                 val sourceTitle = stringResource(Res.string.source)
                 val sourceSubtitle = stringResource(Res.string.sources_subtitle)
@@ -577,30 +622,6 @@ fun SettingsScreen(
         }
 
         SearchableSettingsGroup(search, SettingsCategory.PLAYBACK, header = stringResource(Res.string.playback)) {
-            if (onIosPlaybackModeChange != null) {
-                val title = stringResource(Res.string.ios_playback_mode)
-                row(title, "youtube", "addon", "source") {
-                    SettingsRow(
-                        icon = Icons.Rounded.SmartDisplay,
-                        title = title,
-                        value = stringResource(iosPlaybackMode.label),
-                        onClick = { pickingIosPlaybackMode = true },
-                    )
-                }
-            }
-            if (onIosCatalogProxyChange != null) {
-                val title = stringResource(Res.string.ios_catalog_proxy)
-                row(title, "youtube", "wireguard", "proxy", divided = false) {
-                    SettingsSubRow(
-                        title = title,
-                        subtitle = stringResource(
-                            if (iosFullProxyEnabled) Res.string.ios_catalog_proxy_full_scope else Res.string.ios_catalog_proxy_subtitle,
-                        ),
-                        checked = iosCatalogProxyEnabled,
-                        onCheckedChange = onIosCatalogProxyChange,
-                    )
-                }
-            }
             val preferMusicOnlyTitle = stringResource(Res.string.prefer_music_only)
             // Not an engine option: both phones' players decide a music video's picture by it.
             row(preferMusicOnlyTitle, "video", "audio", "music video") {
@@ -1004,6 +1025,17 @@ fun SettingsScreen(
                     onClick = { AppSettings.setLiquidGlass(!liquidGlass) },
                 )
             }
+        }
+
+        // The player page: the player's own preferences (iOS: lyrics font, buttons, CarPlay), then cover and lyrics.
+        SearchableSettingsGroup(search, SettingsCategory.PLAYER, header = stringResource(Res.string.settings_player_cover)) {
+            if (onPlayerPreferences != null) {
+                val title = stringResource(Res.string.player_preferences)
+                val subtitle = playerPreferencesSubtitle ?: stringResource(Res.string.android_player_preferences_subtitle)
+                row(title, subtitle, "font", "가사", "lyrics", "좋아요", "Android Auto", "CarPlay") {
+                    SettingsRow(icon = Icons.Rounded.Tune, title = title, subtitle = subtitle, onClick = onPlayerPreferences)
+                }
+            }
             // Left out where the player won't honour it: a window too wide for
             // the player to fill and too narrow to stand a page beside it keeps
             // the sleeve either way. A docked pane is a phone's width, so it does
@@ -1168,6 +1200,9 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
+
+        SearchableSettingsGroup(search, SettingsCategory.PLAYER, header = stringResource(Res.string.settings_player_lyrics)) {
             val syncedLyricsTitle = stringResource(Res.string.synced_lyrics)
             // Same reasoning as Animated cover art above: the lyrics source and
             // translation rows are only here while this is on.
@@ -1279,6 +1314,13 @@ fun SettingsScreen(
         val homeDialNewReleaseTags by AppSettings.homeDialNewReleaseTags.collectAsStateWithLifecycle()
         val hiddenFromDial by AppSettings.hiddenFromDial.collectAsStateWithLifecycle()
         SearchableSettingsGroup(search, SettingsCategory.HOME, header = stringResource(Res.string.settings_home)) {
+            if (onHomeLayout != null) {
+                val title = stringResource(Res.string.home_sections)
+                val subtitle = stringResource(Res.string.home_sections_subtitle)
+                row(title, subtitle, "My Playlist", "추천", "recommendations", "reorder") {
+                    SettingsRow(icon = Icons.Rounded.Apps, title = title, subtitle = subtitle, onClick = onHomeLayout)
+                }
+            }
             val speedDialTitle = stringResource(Res.string.settings_home_speed_dial)
             // Carries the keywords of the rows that only appear once it is on.
             row(speedDialTitle, "tiles", "pins", "artists", "lucky", "random", "dice") {
@@ -1391,7 +1433,7 @@ fun SettingsScreen(
             }
         }
 
-        if (refreshRates != null) SearchableSettingsGroup(search, SettingsCategory.GENERAL, header = stringResource(Res.string.performance)) {
+        if (refreshRates != null) SearchableSettingsGroup(search, SettingsCategory.ADVANCED, header = stringResource(Res.string.performance)) {
             val highPerformanceModeTitle = stringResource(Res.string.high_performance_mode)
             row(highPerformanceModeTitle, "frame rate", "refresh rate", "hz", "battery", "smooth") {
                 SettingsRow(
@@ -1570,7 +1612,7 @@ fun SettingsScreen(
 
         // Only in a build that carries the watch app — see app/build.gradle.kts.
         if (onWearOs != null) {
-            SearchableSettingsGroup(search, SettingsCategory.GENERAL) {
+            SearchableSettingsGroup(search, SettingsCategory.ADVANCED) {
                 row(stringResource(Res.string.wear_os_section), "watch", "wear os", "galaxy watch", "pixel watch", "install") {
                     host.WearOsRow(onClick = onWearOs)
                 }
@@ -1636,7 +1678,7 @@ fun SettingsScreen(
 
         // No footer: it only restated the stop-on-close row's own subtitle,
         // which sits four rows above it and says the same thing in fewer words.
-        SearchableSettingsGroup(search, SettingsCategory.GENERAL, header = stringResource(Res.string.miscellaneous)) {
+        SearchableSettingsGroup(search, SettingsCategory.PLAYBACK, header = stringResource(Res.string.settings_queue_header)) {
             val playNextOnSwipeTitle = stringResource(Res.string.play_next_on_swipe)
             row(playNextOnSwipeTitle, "swipe", "queue") {
                 SettingsRow(
@@ -1719,6 +1761,9 @@ fun SettingsScreen(
                     )
                 }
             }
+        }
+
+        SearchableSettingsGroup(search, SettingsCategory.PLAYER, header = stringResource(Res.string.settings_player_controls)) {
             val hideVolumeBarTitle = stringResource(Res.string.hide_volume_bar)
             row(hideVolumeBarTitle, "volume", "player") {
                 SettingsRow(
@@ -1797,7 +1842,7 @@ fun SettingsScreen(
             }
         }
 
-        if (onAppLanguage != null) SearchableSettingsGroup(search, SettingsCategory.GENERAL, header = stringResource(Res.string.language)) {
+        if (onAppLanguage != null) SearchableSettingsGroup(search, SettingsCategory.APPEARANCE, header = stringResource(Res.string.language)) {
             val appLanguageTitle = stringResource(Res.string.app_language)
             row(appLanguageTitle, "locale", "translate") {
                 SettingsRow(
@@ -1829,6 +1874,9 @@ fun SettingsScreen(
                     onClick = { AppSettings.setSmartVersionAlignment(!smartVersionAlignment) },
                 )
             }
+        }
+
+        SearchableSettingsGroup(search, SettingsCategory.PLAYER) {
             val bestPartTitle = stringResource(Res.string.show_best_part)
             row(bestPartTitle, "best part", "chorus", "skip", "replayed", "highlight") {
                 SettingsRow(
@@ -1848,6 +1896,9 @@ fun SettingsScreen(
                     onClick = { AppSettings.setShowBestPart(!bestPart) },
                 )
             }
+        }
+
+        SearchableSettingsGroup(search, SettingsCategory.ADVANCED) {
             val showNerdStatsTitle = stringResource(Res.string.show_nerd_stats)
             row(showNerdStatsTitle, "debug", "bitrate", "codec") {
                 SettingsRow(
@@ -1867,10 +1918,16 @@ fun SettingsScreen(
                     onClick = { AppSettings.setShowNerdStats(!nerdStats) },
                 )
             }
+        }
+
+        SearchableSettingsGroup(search, SettingsCategory.PLAYER) {
             host.lockScreenRow?.let { lockScreenRow ->
                 val lockScreenTitle = stringResource(Res.string.lock_screen_player)
                 row(lockScreenTitle, "lock screen", "lockscreen", "lyrics", "keyguard", "album art") { lockScreenRow() }
             }
+        }
+
+        SearchableSettingsGroup(search, SettingsCategory.APPEARANCE) {
             host.appIconRow?.let { appIconRow ->
                 val appIconTitle = stringResource(Res.string.app_icon)
                 row(appIconTitle, "icon", "launcher", "logo") { appIconRow() }
@@ -3009,19 +3066,20 @@ private val SERVER_ONLINE_GREEN = Color(0xFF34C759)
 
 /** The pages settings are grouped into, as Melo groups its own. */
 enum class SettingsCategory(val title: StringResource, val subtitle: StringResource, val icon: ImageVector) {
-    APPEARANCE(Res.string.appearance, Res.string.settings_category_appearance_subtitle, Icons.Rounded.Brightness4),
-    HOME(Res.string.settings_home, Res.string.settings_category_home_subtitle, Icons.Rounded.GridView),
+    SOURCES(Res.string.settings_category_sources, Res.string.settings_category_sources_subtitle, Icons.Rounded.Extension),
     PLAYBACK(Res.string.playback, Res.string.settings_category_playback_subtitle, Icons.Rounded.MusicNote),
-    STORAGE(Res.string.storage, Res.string.settings_category_storage_subtitle, Icons.Rounded.Storage),
-    GENERAL(Res.string.settings_category_general, Res.string.settings_category_general_subtitle, Icons.Rounded.Tune),
+    PLAYER(Res.string.settings_category_player, Res.string.settings_category_player_subtitle, Icons.Rounded.SmartDisplay),
+    HOME(Res.string.settings_home, Res.string.settings_category_home_subtitle, Icons.Rounded.GridView),
+    APPEARANCE(Res.string.settings_category_theme_app, Res.string.settings_category_appearance_subtitle, Icons.Rounded.Brightness4),
+    STORAGE(Res.string.settings_category_storage_title, Res.string.settings_category_storage_subtitle, Icons.Rounded.Storage),
     YOUR_DATA(Res.string.your_data, Res.string.settings_category_data_subtitle, Icons.Rounded.FileUpload),
     ADVANCED(Res.string.advanced_options, Res.string.settings_category_advanced_subtitle, Icons.Rounded.BarChart),
 }
 
 private val SETTINGS_SECTIONS: List<Pair<StringResource, List<SettingsCategory>>> = listOf(
-    Res.string.settings_section_look to listOf(SettingsCategory.APPEARANCE, SettingsCategory.HOME),
-    Res.string.settings_section_listening to listOf(SettingsCategory.PLAYBACK, SettingsCategory.STORAGE),
-    Res.string.settings_section_app to listOf(SettingsCategory.GENERAL, SettingsCategory.YOUR_DATA),
+    Res.string.settings_section_listening to listOf(SettingsCategory.SOURCES, SettingsCategory.PLAYBACK),
+    Res.string.settings_section_look to listOf(SettingsCategory.PLAYER, SettingsCategory.HOME, SettingsCategory.APPEARANCE),
+    Res.string.settings_section_keep to listOf(SettingsCategory.STORAGE, SettingsCategory.YOUR_DATA),
     Res.string.settings_section_about to listOf(SettingsCategory.ADVANCED),
 )
 
