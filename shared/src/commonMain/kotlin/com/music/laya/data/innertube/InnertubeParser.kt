@@ -633,10 +633,14 @@ object InnertubeParser {
         if (legacy != null) {
             val id = legacy.s("videoId")?.takeIf(WEB_VIDEO_ID::matches) ?: return null
             val title = legacy.o("title").webText() ?: return null
-            val artist = legacy.o("shortBylineText").webText() ?: legacy.o("longBylineText").webText()
+            val byline = legacy.o("shortBylineText") ?: legacy.o("longBylineText")
+            val artist = byline.webText()
             if (legacy.s("isPlayable") == "false" && artist == null) return null
             return Song(
                 videoId = id, title = title, artist = artist.orEmpty(),
+                artistId = byline.a("runs").orEmpty().firstNotNullOfOrNull {
+                    it.o("navigationEndpoint").o("browseEndpoint").s("browseId")?.takeIf(::isYouTubeChannelId)
+                },
                 thumbnailUrl = legacy.o("thumbnail").a("thumbnails").best(),
                 durationText = legacy.o("lengthText").webText(), isRegularYouTube = true,
             )
@@ -647,13 +651,18 @@ object InnertubeParser {
         val title = metadata.o("title").s("content")?.takeIf(String::isNotBlank) ?: return null
         val parts = metadata.o("metadata").o("contentMetadataViewModel").a("metadataRows")
             ?.firstOrNull()?.a("metadataParts").orEmpty()
-        val artist = parts.firstNotNullOfOrNull { it.o("text").s("content") }
+        val byline = parts.firstNotNullOfOrNull { it.o("text")?.takeIf { text -> text.s("content") != null } }
+        val artist = byline.s("content")
+        val artistId = byline.a("commandRuns").orEmpty().firstNotNullOfOrNull {
+            it.o("onTap").o("innertubeCommand").o("browseEndpoint").s("browseId")?.takeIf(::isYouTubeChannelId)
+        }
         val image = lockup.o("contentImage").o("thumbnailViewModel")
         val duration = image?.let { collectRenderers(it, "thumbnailBadgeViewModel") }?.firstNotNullOfOrNull {
             it.s("text")?.takeIf(WEB_VIDEO_DURATION::matches)
         }
         return Song(
             videoId = id, title = title, artist = artist.orEmpty(),
+            artistId = artistId,
             thumbnailUrl = image.o("image").a("sources").best(),
             durationText = duration, isRegularYouTube = true,
         )
@@ -1579,6 +1588,9 @@ object InnertubeParser {
     private val DURATION = Regex("""\d+:\d{2}""")
     private val WEB_VIDEO_DURATION = Regex("""\d+(?::\d{2}){1,2}""")
     private val WEB_VIDEO_ID = Regex("[A-Za-z0-9_-]{11}")
+    private val YOUTUBE_CHANNEL_ID = Regex("UC[A-Za-z0-9_-]{22}")
+
+    fun isYouTubeChannelId(id: String): Boolean = YOUTUBE_CHANNEL_ID.matches(id)
     private val YEAR = Regex("""\d{4}""")
     /**
      * A counted quantity rather than a name — "12.4M plays", "13 songs",

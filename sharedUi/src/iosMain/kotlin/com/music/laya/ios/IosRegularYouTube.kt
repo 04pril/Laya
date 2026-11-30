@@ -112,6 +112,7 @@ internal object IosRegularYouTube {
 
     data class Audio(
         val url: String, val length: Long, val kbps: Int, val mime: String, val profile: YouTubeClient,
+        val channelId: String? = null, val channelName: String? = null,
     ) {
         val headers get() = mapOf(HttpHeaders.UserAgent to profile.userAgent)
     }
@@ -127,6 +128,25 @@ internal object IosRegularYouTube {
     // Queue preloads and manual starts use the same cache. Update atomically so a failure on an
     // older URL does not invalidate a replacement already prepared for the same song.
     private val prepared = MutableStateFlow<Map<String, Prepared>>(emptyMap())
+
+    suspend fun channelForArtist(song: Song, browseId: String?, name: String): String? {
+        browseId?.takeIf(InnertubeParser::isYouTubeChannelId)?.let { return it }
+        fun matches(author: String?): Boolean {
+            fun normalized(value: String) = normalizeNfkc(value).trim().removeSuffix(" - Topic").trim()
+            return author != null && normalized(name).equals(normalized(author), ignoreCase = true)
+        }
+        val cached = prepared.value[song.videoId]?.resolved
+        cached?.audio?.takeIf { matches(it.channelName) }?.channelId?.let { return it }
+        val id = (cached?.videoId ?: song.videoId).takeIf(videoIdPattern::matches) ?: return null
+        return withTimeoutOrNull(3_000) {
+            val visitor = visitorLock.withLock { playback.visitorData ?: playback.fetchFreshVisitorData() }
+                ?: return@withTimeoutOrNull null
+            val details = playerResponse(id, visitor).obj("videoDetails")
+            details?.text("channelId")?.takeIf {
+                InnertubeParser.isYouTubeChannelId(it) && details.text("videoId") == id && matches(details.text("author"))
+            }
+        }
+    }
 
     fun discardAudio(songId: String, url: String) {
         prepared.update { entries ->
@@ -435,11 +455,16 @@ internal object IosRegularYouTube {
                         val id = video.text("videoId")?.takeIf(videoIdPattern::matches) ?: return
                         val title = video.label("title") ?: return
                         val duration = video.label("lengthText") ?: return
+                        val byline = video.obj("ownerText") ?: video.obj("shortBylineText")
                         val thumbnail = video.obj("thumbnail")?.array("thumbnails")?.lastOrNull() as? JsonObject
                         val song = Song(
                             videoId = id,
                             title = title,
                             artist = video.label("ownerText") ?: video.label("shortBylineText").orEmpty(),
+                            artistId = byline?.array("runs").orEmpty().firstNotNullOfOrNull {
+                                (it as? JsonObject)?.obj("navigationEndpoint")?.obj("browseEndpoint")
+                                    ?.text("browseId")?.takeIf(InnertubeParser::isYouTubeChannelId)
+                            },
                             thumbnailUrl = thumbnail?.text("url")?.takeIf { it.startsWith("https://") },
                             durationText = duration,
                             isRegularYouTube = true,
@@ -552,7 +577,8 @@ internal object IosRegularYouTube {
         val formats = response.obj("streamingData")?.array("adaptiveFormats").orEmpty()
             .mapNotNull { it as? JsonObject }
             .mapNotNull { readAudio(it, "audio/mp4", playerProfile) }
-        return if (lowQuality) formats.minByOrNull { it.kbps } else formats.maxByOrNull { it.kbps }
+        val audio = if (lowQuality) formats.minByOrNull { it.kbps } else formats.maxByOrNull { it.kbps }
+        return audio?.withChannel(response)
     }
 
     private suspend fun probeAudio(audio: Audio, songId: String): Boolean =
@@ -590,6 +616,13 @@ internal object IosRegularYouTube {
             .mapNotNull { it as? JsonObject }
             .firstOrNull { it.text("itag") == "18" }
             ?.let { readAudio(it, "video/mp4", profile) }
+            ?.withChannel(response)
+    }
+
+    private fun Audio.withChannel(response: JsonObject): Audio {
+        val details = response.obj("videoDetails") ?: return this
+        val id = details.text("channelId")?.takeIf(InnertubeParser::isYouTubeChannelId) ?: return this
+        return copy(channelId = id, channelName = details.text("author"))
     }
 
     private suspend fun playerResponse(

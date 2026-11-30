@@ -20,6 +20,7 @@ class WebPlaylistParserTest {
         assertEquals("example1234", song.videoId)
         assertEquals("Track", song.title)
         assertEquals("Artist - Topic", song.artist)
+        assertEquals("UCabcdefghijklmnopqrstuv", song.artistId)
         assertEquals("4:01", song.durationText)
         assertEquals("https://i.ytimg.com/art.jpg", song.thumbnailUrl)
         assertEquals("next-video-page", page.continuation)
@@ -50,7 +51,9 @@ class WebPlaylistParserTest {
     private fun lockup(id: String) = """
         {"lockupViewModel":{"contentId":"$id","contentType":"LOCKUP_CONTENT_TYPE_VIDEO",
             "metadata":{"lockupMetadataViewModel":{"title":{"content":"Track"},"metadata":{"contentMetadataViewModel":{
-                "metadataRows":[{"metadataParts":[{"text":{"content":"Artist - Topic"}}]}]
+                "metadataRows":[{"metadataParts":[{"text":{"content":"Artist - Topic","commandRuns":[
+                    {"onTap":{"innertubeCommand":{"browseEndpoint":{"browseId":"UCabcdefghijklmnopqrstuv"}}}}
+                ]}}]}]
             }}}},
             "contentImage":{"thumbnailViewModel":{"image":{"sources":[{"url":"https://i.ytimg.com/art.jpg"}]},
                 "overlays":[{"thumbnailBottomOverlayViewModel":{"badges":[{"thumbnailBadgeViewModel":{"text":"4:01"}}]}}]

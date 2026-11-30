@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalUriHandler
 import com.music.laya.data.settings.ThemeMode
 import com.music.laya.ui.components.SearchField
 import com.music.laya.ui.components.VoiceSearchButton
@@ -243,6 +244,7 @@ private fun List<ShelfItem>.songs() = mapNotNull { it.toSong() }
 @Composable
 fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val scope = rememberCoroutineScope()
+    val uriHandler = LocalUriHandler.current
     // The process singleton: a widget intent may have built it, queue restored, before any UI existed.
     val player = remember { IosPlayer.shared(engine) }
     var tab by remember { mutableIntStateOf(0) }
@@ -984,6 +986,37 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // Lyrics for the playing song, once its duration is known.
     val song = remember(player.song, links, regularYouTubeOnly) {
         player.song?.withLinks(links)?.let { if (regularYouTubeOnly && it.isVideo) it.copy(isVideo = false) else it }
+    }
+    fun openSongArtist(track: Song, id: String?, name: String, fromPlayer: Boolean = false) {
+        val known = id ?: track.artistId?.takeIf { name == track.artist }
+        if (track.isRegularYouTube || regularYouTubeOnly) {
+            scope.launch {
+                val channel = try {
+                    IosRegularYouTube.channelForArtist(track, known, name)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (fromPlayer && (!nowPlayingOpen || player.song?.videoId != track.videoId ||
+                    player.song?.queueEntryId != track.queueEntryId)
+                ) return@launch
+                if (channel == null || !runCatching { uriHandler.openUri("https://www.youtube.com/channel/$channel") }.isSuccess) {
+                    IosPlayerHost.showMessage(
+                        if (IosCustomization.language.value == "ko") "$name YouTube 채널을 열 수 없어요."
+                        else "Couldn't open the YouTube channel for $name.",
+                    )
+                }
+            }
+            return
+        }
+        sheetMotion.close()
+        if (known != null) openDetail(known, name, "Artist", null, BrowseType.ARTIST)
+        else scope.launch {
+            YtMusicRepository.findArtistPageId(name).getOrNull()
+                ?.let { openDetail(it, name, "Artist", null, BrowseType.ARTIST) }
+                ?: IosPlayerHost.showMessage("Couldn't find $name")
+        }
     }
     var lyrics by remember(song?.videoId) { mutableStateOf<List<LyricLine>?>(null) }
     var lyricsSource by remember(song?.videoId) { mutableStateOf<LyricsSource?>(null) }
@@ -2087,7 +2120,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             onStartRadio = if (m.isRegularYouTube) null else ({ startRadio(m) }),
                             // Pushed over whatever is under the player, which closes so the page is seen.
                             onOpenAlbum = { sheetMotion.close(); openDetail(it, m.albumName ?: m.title, m.artist, m.thumbnailUrl, BrowseType.ALBUM) },
-                            onOpenArtist = { sheetMotion.close(); openDetail(it, m.artist, "Artist", null, BrowseType.ARTIST) },
+                            onOpenArtist = { openSongArtist(m, it, m.artist) },
                             liked = if (signedIn && !m.isRegularYouTube) isLiked(m.videoId) else null,
                             onToggleLike = { toggleLike(m.videoId) },
                             disliked = if (signedIn && !m.isRegularYouTube) isDisliked(m.videoId) else null,
@@ -2224,19 +2257,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             sheetMotion.close()
                                             openDetail(id, song.albumName.orEmpty(), song.artist, song.thumbnailUrl, BrowseType.ALBUM)
                                         },
-                                        // As Android: YouTube doesn't link every credited artist (on a two-artist track only the
-                                        // first), so the rest go by name, opening only an exact match rather than a stranger.
-                                        onOpenArtist = artist@{ id, name ->
-                                            if (song.isRegularYouTube) return@artist
-                                            sheetMotion.close()
-                                            val known = id ?: song.artistId?.takeIf { name == song.artist }
-                                            if (known != null) openDetail(known, name, "Artist", null, BrowseType.ARTIST)
-                                            else scope.launch {
-                                                YtMusicRepository.findArtistPageId(name).getOrNull()
-                                                    ?.let { openDetail(it, name, "Artist", null, BrowseType.ARTIST) }
-                                                    ?: IosPlayerHost.showMessage("Couldn't find $name")
-                                            }
-                                        },
+                                        onOpenArtist = { id, name -> openSongArtist(song, id, name, fromPlayer = true) },
                                         onOpenPlaybackSource = {},
                                         onListenTogether = {
                                             sheetMotion.close()
