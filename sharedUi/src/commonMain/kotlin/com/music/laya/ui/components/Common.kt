@@ -91,6 +91,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
 import com.music.laya.data.model.ROW_ART_PX
 import com.music.laya.data.model.Song
@@ -572,6 +573,7 @@ private fun SongRowContent(
                 AsyncImage(
                     model = com.music.laya.ui.player.rememberRemoteArtworkUrl(song)?.artworkAt(ROW_ART_PX),
                     contentDescription = null,
+                    contentScale = if (song.isRegularYouTube) ContentScale.Crop else ContentScale.Fit,
                     modifier = Modifier
                         .matchParentSize()
                         .clip(RoundedCornerShape(8.dp))

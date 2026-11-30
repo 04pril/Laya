@@ -338,7 +338,11 @@ internal object IosRegularYouTube {
         return cards.values.toList()
     }
 
-    internal data class LibraryTracks(val songs: List<Song>, val next: String?)
+    internal data class LibraryTracks(
+        val songs: List<Song>,
+        val next: String?,
+        val received: Int = songs.size,
+    )
 
     internal suspend fun accountMusicLikes(account: IosAccount, next: String?): LibraryTracks {
         val response = if (next == null) accountRequest(account, "browse", "browseId", "VLLM")
@@ -353,16 +357,18 @@ internal object IosRegularYouTube {
     }
 
     private fun playlistTracks(content: JsonElement): List<Song> = objects(content).mapNotNull { item ->
-        val row = item.obj("playlistVideoRenderer") ?: return@mapNotNull null
+        val row = item.obj("playlistVideoRenderer") ?: item.obj("playlistPanelVideoRenderer") ?: return@mapNotNull null
         val videoId = row.text("videoId")?.takeIf(videoIdPattern::matches) ?: return@mapNotNull null
         val title = row.label("title") ?: return@mapNotNull null
-        val duration = row.label("lengthText") ?: return@mapNotNull null
+        if (row.text("isPlayable") == "false" && row.obj("shortBylineText") == null && row.obj("longBylineText") == null) {
+            return@mapNotNull null
+        }
         Song(
             videoId = videoId,
             title = title,
             artist = row.label("shortBylineText") ?: row.label("longBylineText").orEmpty(),
             thumbnailUrl = thumbnail(row["thumbnail"]),
-            durationText = duration,
+            durationText = row.label("lengthText"),
             isRegularYouTube = true,
         )
     }.toList()
@@ -379,30 +385,60 @@ internal object IosRegularYouTube {
         val response = if (next == null) accountRequest(account, "browse", "browseId", "VL$playlistId")
             else accountRequest(account, "browse", "continuation", next)
         val browse = response.browseContent()
-        val content = objects(browse).firstNotNullOfOrNull { it.obj("playlistVideoListRenderer") } ?: browse
+        val content = objects(browse).firstNotNullOfOrNull {
+            it.obj("playlistVideoListRenderer") ?: it.obj("playlistVideoListContinuation")
+        } ?: browse
         val songs = playlistTracks(content)
         val music = if (likes) coroutineScope {
             val limit = kotlinx.coroutines.sync.Semaphore(6)
             songs.filterNot { it.videoId in knownMusic }.map { song ->
                 async {
-                    if (song.artist.endsWith(" - Topic")) return@async song
+                    if (song.artist.endsWith(" - Topic", ignoreCase = true)) return@async song
                     limit.acquire()
                     try {
-                        val video = accountRequest(account, "player", "videoId", song.videoId, language = "en")
-                        val category = video.obj("microformat")?.obj("playerMicroformatRenderer")?.text("category")
-                        val type = video.obj("videoDetails")?.text("musicVideoType")
-                        song.takeIf { category == "Music" || type == "MUSIC_VIDEO_TYPE_ATV" || type == "MUSIC_VIDEO_TYPE_OMV" }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        null
+                        song.takeIf { checkMusicMetadata(account, song.videoId) }
                     } finally {
                         limit.release()
                     }
                 }
             }.awaitAll().filterNotNull()
         } else songs
-        return LibraryTracks(music, InnertubeParser.continuationToken(content))
+        val continuation = InnertubeParser.continuationToken(content)
+        if (likes) TrackLog.d("Laya", "Regular YouTube likes: received=${songs.size} music=${music.size} more=${continuation != null}")
+        return LibraryTracks(music, continuation, received = songs.size)
+    }
+
+    private fun musicMetadata(response: JsonObject): Boolean? {
+        val details = response.obj("videoDetails")
+        val category = response.obj("microformat")?.obj("playerMicroformatRenderer")?.text("category")
+        val type = details?.text("musicVideoType")
+        return when {
+            type == "MUSIC_VIDEO_TYPE_ATV" || type == "MUSIC_VIDEO_TYPE_OMV" -> true
+            details?.text("author")?.endsWith(" - Topic", ignoreCase = true) == true -> true
+            category != null -> category.equals("Music", ignoreCase = true)
+            else -> null
+        }
+    }
+
+    private suspend fun checkMusicMetadata(account: IosAccount, videoId: String): Boolean {
+        try {
+            val result = withTimeoutOrNull(2_500) { accountRequest(account, "player", "videoId", videoId, language = "en") }
+            result?.let(::musicMetadata)?.let { return it }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Some public media metadata is only present when using the playback client.
+        }
+        return try {
+            withTimeoutOrNull(2_000) {
+                val visitor = visitorLock.withLock { playback.visitorData ?: playback.fetchFreshVisitorData() }
+                visitor?.let { musicMetadata(playerResponse(videoId, it)) }
+            } == true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun searchHits(response: JsonObject): List<RegularYouTubeSearchHit> {

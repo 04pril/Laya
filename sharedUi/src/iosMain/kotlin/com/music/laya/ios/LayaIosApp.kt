@@ -225,6 +225,7 @@ import com.music.laya.sharedui.resources.recognize_title
 import com.music.laya.sharedui.resources.history_empty
 import com.music.laya.sharedui.resources.library_empty
 import com.music.laya.sharedui.resources.retry
+import com.music.laya.data.TrackLog
 import com.music.laya.data.innertube.YouTubeMusicUnavailableException
 import com.music.laya.data.settings.HomeLayoutPreferences
 import com.music.laya.data.settings.HomeSection
@@ -695,41 +696,91 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     stack = stack.map { if (it === page) updated else it }
                     page = updated
                 }
-                try {
-                    val account = IosRegularYouTube.libraryAccount()
-                    val songs = mutableListOf<Song>()
-                    val likes = id == IosRegularYouTube.LIKED_MUSIC
-                    val knownMusic = mutableSetOf<String>()
-                    suspend fun loadPages(fetch: suspend (String?) -> IosRegularYouTube.LibraryTracks) {
-                        val seen = mutableSetOf<String>()
-                        var token: String? = null
-                        do {
-                            if (IosAuth.sessionVersion.value != session || page !in stack) return
-                            val next = fetch(token)
-                            if (IosAuth.sessionVersion.value != session || page !in stack) return
-                            val added = if (likes) next.songs.filter { knownMusic.add(it.videoId) } else next.songs
-                            songs += added
-                            if (added.isNotEmpty()) update(UiState.Success(songs.toList()))
-                            token = next.next?.takeIf(seen::add)
-                        } while (token != null)
-                    }
-                    if (likes) {
-                        try {
-                            loadPages { IosRegularYouTube.accountMusicLikes(account, it) }
-                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            // The ordinary website may not expose the music-only list for this session.
-                        }
-                    }
-                    loadPages { IosRegularYouTube.accountPlaylistTracks(account, id, it, knownMusic) }
-                    if (songs.isEmpty()) update(UiState.Error(getString(Res.string.library_empty)))
+                val likes = id == IosRegularYouTube.LIKED_MUSIC
+                val songs = mutableListOf<Song>()
+                val knownMusic = mutableSetOf<String>()
+                fun stillOpen() = IosAuth.sessionVersion.value == session && page in stack
+                suspend fun loadPages(fetch: suspend (String?) -> IosRegularYouTube.LibraryTracks): Int {
+                    val seen = mutableSetOf<String>()
+                    var token: String? = null
+                    var received = 0
+                    do {
+                        if (!stillOpen()) break
+                        val next = fetch(token)
+                        if (!stillOpen()) break
+                        received += next.received
+                        val added = if (likes) next.songs.filter { knownMusic.add(it.videoId) } else next.songs
+                        songs += added
+                        if (added.isNotEmpty()) update(UiState.Success(songs.toList()))
+                        token = next.next?.takeIf(seen::add)
+                    } while (token != null)
+                    return received
+                }
+                suspend fun tryLikes(source: String, fetch: suspend () -> Int): Result<Int> = try {
+                    Result.success(fetch()).also { TrackLog.d("Laya", "$source likes: received=${it.getOrThrow()}") }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    if (IosAuth.sessionVersion.value == session && page.page.songs !is UiState.Success) {
-                        update(UiState.Error(friendly(failure)))
+                    TrackLog.w("Laya", "$source likes could not load (${failure::class.simpleName})")
+                    Result.failure(failure)
+                }
+                try {
+                    if (!likes) {
+                        val account = IosRegularYouTube.libraryAccount()
+                        loadPages { IosRegularYouTube.accountPlaylistTracks(account, id, it, knownMusic) }
+                        if (stillOpen() && songs.isEmpty()) update(UiState.Error(getString(Res.string.library_empty)))
+                        return@launch
                     }
+
+                    val account = try {
+                        IosRegularYouTube.libraryAccount()
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        TrackLog.w("Laya", "Regular YouTube likes session unavailable (${failure::class.simpleName})")
+                        null
+                    }
+                    if (account != null) tryLikes("Regular YouTube music-only") {
+                        loadPages { IosRegularYouTube.accountMusicLikes(account, it) }
+                    }
+                    // The ordinary website sometimes returns no music-only playlist. Ask the Music library
+                    // through the app's existing catalog route before checking individual liked videos.
+                    val music = if (songs.isEmpty() && stillOpen() && signedIn) tryLikes("YouTube Music fallback") {
+                        val directPlayback = IosNative.host?.regularYouTubeLibraryDirect() == true
+                        loadPages { token ->
+                            val result = (if (token == null) YtMusicRepository.browseSongs(YtMusicRepository.LIKED_MUSIC)
+                                else YtMusicRepository.moreSongs(token)).getOrThrow()
+                            IosRegularYouTube.LibraryTracks(
+                                result.songs.map { if (directPlayback) it.copy(isRegularYouTube = true) else it },
+                                result.continuation,
+                            )
+                        }
+                    } else null
+                    val general = if (account != null && songs.isEmpty() && stillOpen()) tryLikes("Regular YouTube videos") {
+                        loadPages { IosRegularYouTube.accountPlaylistTracks(account, id, it, knownMusic) }
+                    } else null
+
+                    if (stillOpen() && songs.isEmpty()) {
+                        val ko = IosCustomization.language.value == "ko"
+                        val message = when {
+                            (general?.getOrNull() ?: 0) > 0 -> if (ko)
+                                "좋아요 목록은 불러왔지만 음악으로 확인할 수 있는 곡이 없어요."
+                            else "Liked videos loaded, but none could be verified as music."
+                            music?.exceptionOrNull() is YouTubeMusicUnavailableException -> if (ko)
+                                "현재 연결에서는 YouTube Music 좋아요를 불러올 수 없고, 일반 YouTube에서도 좋아요한 음악을 찾지 못했어요."
+                            else "Your current connection could not load YouTube Music likes, and no liked music was found on regular YouTube."
+                            music?.isFailure == true && general?.isSuccess != true -> if (ko)
+                                "좋아요 목록을 불러오지 못했어요. 잠시 후 다시 열어 주세요."
+                            else "Couldn't load your likes. Reopen the list to try again."
+                            else -> if (ko) "이 계정에서 좋아요 표시한 음악을 찾지 못했어요."
+                            else "No liked music was found for this account."
+                        }
+                        update(UiState.Error(message))
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (stillOpen() && page.page.songs !is UiState.Success) update(UiState.Error(friendly(failure)))
                 }
             }
             return
