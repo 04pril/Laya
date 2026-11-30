@@ -364,8 +364,14 @@ internal object IosRegularYouTube {
         val received: Int = songs.size,
     )
 
+    /** youtube.com's "Show unavailable videos" view of a playlist (`wgYCCAA=`). */
+    private const val SHOW_UNAVAILABLE = "wgYCCAA="
+
     internal suspend fun accountMusicLikes(account: IosAccount, next: String?): LibraryTracks {
-        val response = if (next == null) accountRequest(account, "browse", "browseId", "VLLM")
+        // youtube.com hides a playlist's unavailable videos unless asked ("Show unavailable videos"): the liked
+        // songs YouTube itself won't play here (I DONT CARE, 연애소설, Orbit Pop…) were left out, though Tidal or
+        // Qobuz can play them. The continuation keeps the same view.
+        val response = if (next == null) accountRequest(account, "browse", "browseId", "VLLM", params = SHOW_UNAVAILABLE)
             else accountRequest(account, "browse", "continuation", next)
         InnertubeParser.parsePlaylistShelf(response)?.let { shelf ->
             return LibraryTracks(shelf.songs.map { it.copy(isRegularYouTube = true) }, shelf.continuation)
