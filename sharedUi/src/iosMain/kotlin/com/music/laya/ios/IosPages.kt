@@ -154,7 +154,9 @@ import platform.UIKit.UIApplication
 
 /** A pushed page: an album / artist / playlist, or a mood / genre's playlists. */
 internal sealed interface IosPage {
-    class Detail(val page: DetailPage) : IosPage
+    class Detail(page: DetailPage) : IosPage {
+        var page by mutableStateOf(page)
+    }
     class Mood(val item: MoodGenre, val shelves: UiState<List<HomeShelf>>) : IosPage
     data object Customization : IosPage
     data object Settings : IosPage

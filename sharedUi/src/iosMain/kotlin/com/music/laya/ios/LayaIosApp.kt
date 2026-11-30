@@ -468,7 +468,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // Keyed on the identity too: switching account or profile keeps signedIn true but changes whose library this is.
     LaunchedEffect(signedIn, sessionVersion) {
         stack = stack.filterNot { page ->
-            page is IosPage.YouTubePlaylists || (page is IosPage.Detail && IosRegularYouTube.isLibraryPlaylist(page.page.browseId)) ||
+            page is IosPage.YouTubePlaylists || (page is IosPage.Detail &&
+                (IosRegularYouTube.isLibraryPlaylist(page.page.browseId) || page.page.browseId == YtMusicRepository.LIKED_MUSIC)) ||
                 (!signedIn && (page is IosPage.Account || page is IosPage.History))
         }
         library = UiState.Loading
@@ -687,19 +688,16 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         val base = loadingPage(id, title, subtitle, thumb, type)
         val opening = IosPage.Detail(base)
         stack = stack + opening
-        if (IosRegularYouTube.isLibraryPlaylist(id)) {
+        val likes = id == IosRegularYouTube.LIKED_MUSIC || id == YtMusicRepository.LIKED_MUSIC
+        if (likes || IosRegularYouTube.isLibraryPlaylist(id)) {
+            val session = IosAuth.sessionVersion.value
             scope.launch {
-                val session = IosAuth.sessionVersion.value
-                var page = opening
                 fun update(songs: UiState<List<Song>>) {
-                    val updated = IosPage.Detail(page.page.copy(songs = songs))
-                    stack = stack.map { if (it === page) updated else it }
-                    page = updated
+                    opening.page = opening.page.copy(songs = songs)
                 }
-                val likes = id == IosRegularYouTube.LIKED_MUSIC
                 val songs = mutableListOf<Song>()
                 val knownMusic = mutableSetOf<String>()
-                fun stillOpen() = IosAuth.sessionVersion.value == session && page in stack
+                fun stillOpen() = IosAuth.sessionVersion.value == session && opening in stack
                 suspend fun loadPages(fetch: suspend (String?) -> IosRegularYouTube.LibraryTracks): Int {
                     val seen = mutableSetOf<String>()
                     var token: String? = null
@@ -716,8 +714,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     } while (token != null)
                     return received
                 }
-                suspend fun tryLikes(source: String, fetch: suspend () -> Int): Result<Int> = try {
-                    Result.success(fetch()).also { TrackLog.d("Laya", "$source likes: received=${it.getOrThrow()}") }
+                suspend fun tryLikes(source: String, fetch: suspend (String?) -> IosRegularYouTube.LibraryTracks): Result<Int> = try {
+                    val before = songs.size
+                    val received = loadPages(fetch)
+                    TrackLog.d("Laya", "$source likes: received=$received added=${songs.size - before} total=${songs.size}")
+                    Result.success(received)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -732,6 +733,20 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         return@launch
                     }
 
+                    // Read the account's Music library through the catalog route. The regular website
+                    // can return a subset even when its music-only playlist is nonempty.
+                    val music = if (stillOpen() && signedIn) tryLikes("YouTube Music catalog") { token ->
+                        val directPlayback = id == IosRegularYouTube.LIKED_MUSIC &&
+                            IosNative.host?.regularYouTubeLibraryDirect() == true
+                        val result = (if (token == null) YtMusicRepository.browseSongs(YtMusicRepository.LIKED_MUSIC)
+                            else YtMusicRepository.moreSongs(token)).getOrThrow()
+                        IosRegularYouTube.LibraryTracks(
+                            result.songs.map { if (directPlayback) it.copy(isRegularYouTube = true) else it },
+                            result.continuation,
+                        )
+                    } else null
+                    if (!stillOpen()) return@launch
+
                     val account = try {
                         IosRegularYouTube.libraryAccount()
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -740,24 +755,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         TrackLog.w("Laya", "Regular YouTube likes session unavailable (${failure::class.simpleName})")
                         null
                     }
-                    if (account != null) tryLikes("Regular YouTube music-only") {
-                        loadPages { IosRegularYouTube.accountMusicLikes(account, it) }
-                    }
-                    // The ordinary website sometimes returns no music-only playlist. Ask the Music library
-                    // through the app's existing catalog route before checking individual liked videos.
-                    val music = if (songs.isEmpty() && stillOpen() && signedIn) tryLikes("YouTube Music fallback") {
-                        val directPlayback = IosNative.host?.regularYouTubeLibraryDirect() == true
-                        loadPages { token ->
-                            val result = (if (token == null) YtMusicRepository.browseSongs(YtMusicRepository.LIKED_MUSIC)
-                                else YtMusicRepository.moreSongs(token)).getOrThrow()
-                            IosRegularYouTube.LibraryTracks(
-                                result.songs.map { if (directPlayback) it.copy(isRegularYouTube = true) else it },
-                                result.continuation,
-                            )
+                    val general = if (account != null && stillOpen()) {
+                        tryLikes("Regular YouTube music-only") { IosRegularYouTube.accountMusicLikes(account, it) }
+                        // The music-only response may contain just one song. Also check the liked
+                        // videos and add tracks verified as music without repeating those already shown.
+                        tryLikes("Regular YouTube videos") {
+                            IosRegularYouTube.accountPlaylistTracks(account, IosRegularYouTube.LIKED_MUSIC, it, knownMusic.toSet())
                         }
-                    } else null
-                    val general = if (account != null && songs.isEmpty() && stillOpen()) tryLikes("Regular YouTube videos") {
-                        loadPages { IosRegularYouTube.accountPlaylistTracks(account, id, it, knownMusic) }
                     } else null
 
                     if (stillOpen() && songs.isEmpty()) {
@@ -780,7 +784,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    if (stillOpen() && page.page.songs !is UiState.Success) update(UiState.Error(friendly(failure)))
+                    if (stillOpen() && songs.isEmpty()) update(UiState.Error(friendly(failure)))
                 }
             }
             return
