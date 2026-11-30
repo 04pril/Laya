@@ -892,7 +892,7 @@ static void ApplyRegularYouTubeProxyDefault(void) {
         BOOL configured = [YTMUWGSettingKind() isEqualToString:YTMUWGKindWireGuard]
             ? YTMUWGHasProfile()
             : [YTMUWGSettingExternalProxy()[@"host"] length] > 0;
-        if (enabled || configured) YTMUWGSetCatalogProxyMode(YES, YES);
+        YTMUWGSetCatalogProxyMode(enabled || configured, YES);
     }
     [defaults setBool:YES forKey:appliedKey];
 }
