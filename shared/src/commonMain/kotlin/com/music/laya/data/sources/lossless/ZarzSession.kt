@@ -144,6 +144,25 @@ class ZarzSession internal constructor(
         return if (renewed) _expiresAt.value else null
     }
 
+    /**
+     * Experiment: renews a session that still has more than its last hour left, to learn whether the broker accepts
+     * an early refresh and whether it moves the end. Logs the end before and after either way; refresh() logs the HTTP
+     * status of a refusal. Nothing happens without a usable session.
+     */
+    suspend fun renewEarly() {
+        val before = record
+        if (!before.usable(Clock.System.now())) return
+        val renewed = refresh(onlyIfDue = false)
+        val after = record.expiresAt
+        val moved = renewed && after != before.expiresAt
+        TrackLog.d(
+            TAG,
+            "$appVersion: early renewal ${if (renewed) "accepted" else "refused"}, end ${before.expiresAt} -> $after" +
+                if (renewed) (if (moved) " (moved)" else " (unchanged)") else "",
+        )
+        check()
+    }
+
     /** Drops [stale] (if still the one held) and reports it lost. */
     private fun lose(stale: Record, reason: VerificationLoss = VerificationLoss.Expired) {
         if (record != stale || stale.sessionId.isBlank()) return

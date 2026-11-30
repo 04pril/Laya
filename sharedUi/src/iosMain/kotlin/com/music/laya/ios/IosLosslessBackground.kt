@@ -12,6 +12,9 @@ import platform.BackgroundTasks.BGAppRefreshTaskRequest
 import platform.BackgroundTasks.BGTask
 import platform.BackgroundTasks.BGTaskScheduler
 import platform.Foundation.NSDate
+import platform.Foundation.NSNotificationCenter
+import platform.Foundation.NSOperationQueue
+import platform.UIKit.UIApplicationDidBecomeActiveNotification
 import platform.Foundation.dateWithTimeIntervalSince1970
 
 /**
@@ -49,6 +52,24 @@ object IosLosslessBackground {
         // A session that ran out while the app was closed is reported (and its source switched off) like any other.
         LosslessProvider.all.forEach { it.session.reload() }
         IosLosslessReminders.install(MainScope())
+        // Experiment: try renewing early each time the app opens or comes back, at most every EARLY_GAP_MS a provider.
+        renewEarly()
+        NSNotificationCenter.defaultCenter.addObserverForName(
+            UIApplicationDidBecomeActiveNotification, null, NSOperationQueue.mainQueue,
+        ) { _ -> renewEarly() }
+    }
+
+    private const val EARLY_GAP_MS = 10 * 60_000L
+    private val lastEarly = mutableMapOf<String, Long>()
+
+    private fun renewEarly() {
+        val now = currentTimeMillis()
+        LosslessProvider.all.forEach { provider ->
+            if (provider.session.expiresAtMs.value == null) return@forEach
+            if (lastEarly[provider.id]?.let { now - it < EARLY_GAP_MS } == true) return@forEach
+            lastEarly[provider.id] = now
+            MainScope().launch { runCatching { provider.session.renewEarly() } }
+        }
     }
 
     /** Asks iOS to run the renewal at [atMs] or after, unless an earlier run is already asked for. */
