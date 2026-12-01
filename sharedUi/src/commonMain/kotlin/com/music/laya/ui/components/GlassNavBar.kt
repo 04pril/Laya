@@ -118,7 +118,11 @@ fun GlassNavBar(
     pull: MiniPlayerPull? = null,
     onDismissPlayer: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    /** Stable logical identities, independent of the visible positions. */
+    tabKeys: List<Any>? = null,
 ) {
+    val keys = tabKeys ?: remember(tabs.size) { tabs.indices.toList() }
+    require(keys.size == tabs.size && keys.distinct().size == keys.size)
     // Held for the same reason [tabs] is. The glass factory below closes over
     // this shape, and a fresh RoundedCornerShape each pass means a fresh factory
     // lambda, which the tab bar sees as a changed argument and recomposes on.
@@ -147,7 +151,7 @@ fun GlassNavBar(
     val glassSurface: @Composable () -> Modifier = { Modifier.liquidGlass(shape = pillShape, surfaceTint = barTint) }
 
     FloatingTabBar(
-        selectedTabKey = selectedIndex,
+        selectedTabKey = keys.getOrNull(selectedIndex),
         scrollConnection = scrollConnection,
         modifier = modifier
             .windowInsetsPadding(floatingBarInsets)
@@ -226,8 +230,8 @@ fun GlassNavBar(
         ),
         // Held too: this is declared `Any?`, so a fresh list every pass is a
         // changed argument by identity and defeats skipping on its own.
-        contentKey = remember(selectedIndex, tabs, contentColor) {
-            listOf(selectedIndex, tabs, contentColor)
+        contentKey = remember(selectedIndex, tabs, contentColor, keys) {
+            listOf(selectedIndex, tabs, contentColor, keys)
         },
         mergeStandaloneWhenExpanded = true,
     ) {
@@ -261,9 +265,9 @@ fun GlassNavBar(
             }
             if (index == standaloneIndex) {
                 // Titled for the expanded bar, where it is the pill's last tab.
-                standaloneTab(key = index, icon = icon, onClick = onClick, title = title)
+                standaloneTab(key = keys[index], icon = icon, onClick = onClick, title = title)
             } else {
-                tab(key = index, icon = icon, title = title, onClick = onClick)
+                tab(key = keys[index], icon = icon, title = title, onClick = onClick)
             }
         }
     }

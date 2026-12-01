@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Live end-to-end check of an unmodified optimized APK. Requires a signed-out,
 # Korean emulator fixture whose onboarding is complete; changes its playback queue.
-apk_path="${1:?Usage: run.sh APK [emulator-5554]}"
+apk_path="${1:?Usage: run.sh APK [emulator-5554] [ALL|LISTS_ONLY|OFF]}"
 probe_serial="${2:-emulator-5554}"
 probe_source="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 probe_output="$probe_source/../../build/android-release-probe"
@@ -33,5 +33,5 @@ PY
 "$probe_adb" -s "$probe_serial" install --no-incremental -r "$probe_output/probe.apk"
 trap '"$probe_adb" -s "$probe_serial" uninstall com.music.laya.releaseprobe >/dev/null 2>&1 || true' EXIT
 "$probe_adb" -s "$probe_serial" shell am force-stop com.music.laya
-"$probe_adb" -s "$probe_serial" shell am instrument -w com.music.laya.releaseprobe/.ReleaseSmoke | tee "$probe_output/results.txt"
+"$probe_adb" -s "$probe_serial" shell am instrument -w -e expectedProxyScope "${3:-}" com.music.laya.releaseprobe/.ReleaseSmoke | tee "$probe_output/results.txt"
 grep -q 'RELEASE SMOKE PASSED' "$probe_output/results.txt"

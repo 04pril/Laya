@@ -11,6 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -117,9 +119,12 @@ fun <T> PageStack(
         change = null
         settled()
     }
-    BoxWithConstraints(modifier.fillMaxSize().clipToBounds()) {
-        val width = constraints.maxWidth.toFloat().coerceAtLeast(1f)
-        val height = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
+    // Keep destination content in the normal composition. A measurement-only
+    // subcomposition must not own the reusable saved-state page subtree.
+    Box(modifier.fillMaxSize().clipToBounds().onSizeChanged { viewport = it }) {
+        val width = viewport.width.toFloat().coerceAtLeast(1f)
+        val height = viewport.height.toFloat().coerceAtLeast(1f)
         val activeChange = if (reduceMotion) null else pendingChange ?: change
         val f = if (pendingChange != null) {
             if (pendingChange.motion == PageMotion.Pop && gesture.committed) gesture.progress else 0f

@@ -12,7 +12,8 @@ import java.util.*;
 /** Outside the target process: exercises the unmodified, optimized release APK. */
 public final class ReleaseSmoke extends Instrumentation {
   private final Bundle result = new Bundle();
-  public void onCreate(Bundle args) { super.onCreate(args); start(); }
+  private Bundle arguments;
+  public void onCreate(Bundle args) { super.onCreate(args); arguments=args==null?new Bundle():args; start(); }
   private void report(String text) { Bundle b = new Bundle(); b.putString("stream", text + "\n"); sendStatus(0,b); }
   private List<AccessibilityNodeInfo> nodes(AccessibilityNodeInfo root) {
     List<AccessibilityNodeInfo> list=new ArrayList<>();
@@ -21,9 +22,19 @@ public final class ReleaseSmoke extends Instrumentation {
   }
   private List<AccessibilityNodeInfo> tree() { return nodes(getUiAutomation().getRootInActiveWindow()); }
   private AccessibilityNodeInfo label(String label) {
-    List<AccessibilityNodeInfo> all=tree(); Collections.reverse(all);
-    for(AccessibilityNodeInfo n:all) if(label.contentEquals(n.getText()==null?"":n.getText())) return n;
-    for(AccessibilityNodeInfo n:all) if(label.contentEquals(n.getContentDescription()==null?"":n.getContentDescription())) return n;
+    List<AccessibilityNodeInfo> all=tree();
+    // Choose the bottom navigation label over an identically named source selector.
+    for(int pass=0; pass<2; pass++) {
+      AccessibilityNodeInfo chosen=null; int bottom=-1;
+      for(AccessibilityNodeInfo n:all) {
+        CharSequence value=pass==0?n.getText():n.getContentDescription();
+        if(n.isVisibleToUser() && value!=null && label.contentEquals(value)) {
+          android.graphics.Rect bounds=new android.graphics.Rect(); n.getBoundsInScreen(bounds);
+          if(bounds.bottom>bottom) { chosen=n; bottom=bounds.bottom; }
+        }
+      }
+      if(chosen!=null) return chosen;
+    }
     return null;
   }
   private AccessibilityNodeInfo waitLabel(String text) throws Exception {
@@ -34,8 +45,7 @@ public final class ReleaseSmoke extends Instrumentation {
   private String describe() { StringBuilder b=new StringBuilder(); for(AccessibilityNodeInfo n:tree()) if(n.getText()!=null) b.append(n.getText()).append(" | "); return b.toString(); }
   private void clickNode(AccessibilityNodeInfo n) throws Exception {
     android.graphics.Rect rect=new android.graphics.Rect(); n.getBoundsInScreen(rect);
-    while(n!=null && !n.isClickable()) n=n.getParent();
-    if(n==null || !n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+    {
       long now=SystemClock.uptimeMillis();
       MotionEvent down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,rect.exactCenterX(),rect.exactCenterY(),0);
       MotionEvent up=MotionEvent.obtain(now,now+80,MotionEvent.ACTION_UP,rect.exactCenterX(),rect.exactCenterY(),0);
@@ -76,7 +86,26 @@ public final class ReleaseSmoke extends Instrumentation {
       getUiAutomation().adoptShellPermissionIdentity("android.permission.MEDIA_CONTENT_CONTROL");
       Intent intent=new Intent().setClassName("com.music.laya","com.music.laya.MainActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
       getContext().startActivity(intent);
-      waitLabel("홈"); click("계정 전환"); click("음원과 연결"); waitLabel("재생 경로");
+      waitLabel("홈"); Thread.sleep(1500);
+      String expected=arguments.getString("expectedProxyScope", "");
+      if(!expected.isEmpty()) {
+        boolean explore=label("둘러보기")!=null, radio=label("라디오")!=null;
+        boolean wanted=!"OFF".equals(expected);
+        if(explore!=wanted || radio!=wanted) throw new AssertionError("Wrong tabs for proxy scope "+expected+": "+describe());
+        report("PASS proxy "+expected+" has "+(wanted?5:3)+" tabs");
+      }
+      for(int cycle=0; cycle<3; cycle++) {
+        if(label("일반 YouTube 검색")!=null) getUiAutomation().performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+        click("보관함"); waitLabel("다운로드");
+        click("계정 전환"); waitLabel("음원과 연결");
+        click("검색"); waitLabel("YouTube Music"); waitLabel("YouTube");
+        report("PASS touch Library -> Settings -> Search cycle "+cycle);
+        getUiAutomation().performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK); Thread.sleep(500);
+      }
+      if("true".equals(arguments.getString("navigationOnly"))) {
+        result.putString("stream","RELEASE SMOKE PASSED\n"); finish(Activity.RESULT_OK,result); return;
+      }
+      click("홈"); click("계정 전환"); click("음원과 연결"); waitLabel("재생 경로");
       getUiAutomation().performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK); Thread.sleep(900); waitLabel("음원과 연결");
       click("검색"); click("YouTube");
       report("PASS release Home -> Settings -> Sources -> Back -> public Search");

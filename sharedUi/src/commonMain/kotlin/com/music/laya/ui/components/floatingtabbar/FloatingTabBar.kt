@@ -881,7 +881,7 @@ private fun SharedTransitionScope.ExpandedTabs(
                         .fillMaxWidth()
                         .onSizeChanged { rowSize = it }
                         .layerBackdrop(tabRow)
-                        .pointerInput(Unit) {
+                        .pointerInput(tabs.map { it.key }, tabStepPx, isRtl) {
                             if (currentSelectedTabIndex < 0 || tabStepPx <= 0f) return@pointerInput
 
                             // In tab order, whichever way the row runs.

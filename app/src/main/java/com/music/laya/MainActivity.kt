@@ -597,8 +597,7 @@ private fun LayaApp(
     val playbackMode by com.music.laya.data.settings.IosCustomization.playbackMode.collectAsStateWithLifecycle()
     var showConnectionSetup by remember { mutableStateOf(false) }
     var savedProxyScope by remember { mutableStateOf(com.music.laya.proxy.AppProxyStore.scope(context)) }
-    val showDiscoveryTabs = !playbackMode.usesRegularYouTube || savedProxyScope == com.music.laya.data.AppProxyScope.LISTS_ONLY
-    val visibleTabIds = remember(showDiscoveryTabs) { (TAB_HOME..TAB_SEARCH).filter { showDiscoveryTabs || it !in listOf(TAB_EXPLORE, TAB_RADIO) } }
+    val visibleTabIds = remember(savedProxyScope) { com.music.laya.ui.navigation.PhoneTabs.visible(savedProxyScope) }
     LaunchedEffect(visibleTabIds) { if (selectedTab !in visibleTabIds) selectedTab = TAB_HOME }
 
     /**
@@ -2883,7 +2882,11 @@ private fun LayaApp(
         // A settings category closes before Settings itself does, as a pushed page would.
         val onSettings = route == AppRoute.Settings
         if (!(onSettings && com.music.laya.ui.screens.SettingsPages.closePage())) {
-        if (!navigator.pop() && !viewModel.closeMoodGenre()) selectedTab = TAB_HOME
+        if (!navigator.pop() && !viewModel.closeMoodGenre()) {
+            searchFocusRequested = false
+            pageFocus.clearFocus()
+            selectedTab = TAB_HOME
+        }
     }
     }
 
@@ -2938,8 +2941,12 @@ private fun LayaApp(
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 // Chrome must stay outside the layer it samples, or Android's RenderNode tree cycles.
                 Box(Modifier.fillMaxSize()) {
+                val pageDestinations = navigator.destinations(selectedTab, detailStack)
+                LaunchedEffect(pageDestinations.last().key) {
+                    if (BuildConfig.DEBUG) android.util.Log.d("LayaNavigation", "requested ${pageDestinations.last().key}")
+                }
                 PageStack(
-                    pages = navigator.destinations(selectedTab, detailStack),
+                    pages = pageDestinations,
                     keyOf = { it.key },
                     tabOf = { (it as AppDestination.Tab).index },
                     searchTab = TAB_SEARCH,
@@ -2951,7 +2958,7 @@ private fun LayaApp(
                     background = {},
                     modifier = if (glassLayout) Modifier.nestedScroll(navBarScroll) else Modifier,
 
-                ) { destination ->
+                    content = @androidx.compose.runtime.DontMemoize { destination ->
                     // Every branch below reads `destination` rather than the
                     // stack that produced it. The two are the same thing only
                     // for the page being entered: the one on its way out is
@@ -2959,7 +2966,11 @@ private fun LayaApp(
                     // redraw itself as its own replacement — which then fades
                     // out from under the identical copy fading in behind it.
                     val key = destination.key
+                    val isForegroundPage = key == pageDestinations.last().key
                     val pageRoute = (destination as? AppDestination.Route)?.entry?.route
+                    LaunchedEffect(key) {
+                        if (BuildConfig.DEBUG) android.util.Log.d("LayaNavigation", "composed $key route=$pageRoute")
+                    }
                     val live = (destination as? AppDestination.Release)?.let { release ->
                         detailStack.lastOrNull { it.browseId == release.browseId } ?: release.snapshot
                     }
@@ -2991,7 +3002,7 @@ private fun LayaApp(
                         com.music.laya.ui.theme.AmbientBackgroundLayer(ambientBackground, Modifier.matchParentSize())
                         // Create content inside its own state scope. Passing a separately captured
                         // page lambda can retain the departing page after an optimized tab switch.
-                        pageStates.SaveableStateProvider(key) {
+                        pageStates.SaveableStateProvider(key, content = @androidx.compose.runtime.DontMemoize {
                         if (pageRoute == AppRoute.YouTubePlaylists) {
                             com.music.laya.ui.screens.RegularYouTubeLibrary(
                                 identity = viewModel.activeAccountId.collectAsStateWithLifecycle().value,
@@ -3746,7 +3757,7 @@ private fun LayaApp(
                                 deviceItems = libraryDeviceItems(downloadedReleases) + localPlaylistItems,
                             )
                         }
-                    }
+                    })
                     }
 
 
@@ -3873,9 +3884,10 @@ private fun LayaApp(
                             // account photo, so it answers the nav bar's Search tap
                             // itself: focus and keyboard, the way the page used to.
                             val keyboard = LocalSoftwareKeyboardController.current
-                            LaunchedEffect(searchFocusRequested) {
-                                if (searchFocusRequested) {
+                            LaunchedEffect(searchFocusRequested, isForegroundPage) {
+                                if (searchFocusRequested && isForegroundPage) {
                                     kotlinx.coroutines.delay(600)
+                                    if (!searchFocusRequested) return@LaunchedEffect
                                     searchFieldFocus.requestFocus()
                                     keyboard?.show()
                                     searchFocusRequested = false
@@ -4156,6 +4168,8 @@ private fun LayaApp(
                             if (!isReleaseDetail) TopBarAccountButton(
                                 account = account,
                                 onClick = {
+                                    searchFocusRequested = false
+                                    pageFocus.clearFocus()
                                     if (signedIn) {
                                         viewModel.loadChannels()
                                         showAccountSelector = true
@@ -4177,7 +4191,7 @@ private fun LayaApp(
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
 
-                } // PageStack: the page, top controls and artwork fades move as one.
+                }) // PageStack: the page, top controls and artwork fades move as one.
                 } // Shared page backdrop
 
                 // Whichever bar is drawing reports its height here, for the
@@ -4191,8 +4205,8 @@ private fun LayaApp(
                 // One tab handler, whichever bar is drawing it.
                 // A tab is a fresh start: everything pushed over the old one —
                 // routes and release pages alike — goes with it.
-                val onTabSelected: (Int) -> Unit = { visibleIndex ->
-                    val index = visibleTabIds[visibleIndex]
+                val onTabSelected: (Int) -> Unit = selectTab@{ visibleIndex ->
+                    val index = visibleTabIds.getOrNull(visibleIndex) ?: return@selectTab
                     val again = index == selectedTab && navigator.entries.isEmpty() && detailStack.isEmpty()
                     pageFocus.clearFocus()
                     navigator.clear()
@@ -4200,7 +4214,8 @@ private fun LayaApp(
                     selectedTab = index
 
                     // Match iOS: preserve a query, focus an empty Search or a deliberate re-tap.
-                    if (index == TAB_SEARCH && (again || query.isBlank())) searchFocusRequested = true
+                    searchFocusRequested = index == TAB_SEARCH && (again || query.isBlank())
+                    if (BuildConfig.DEBUG) android.util.Log.d("LayaNavigation", "tab position=$visibleIndex id=$index visible=$visibleTabIds")
                 }
 
                 // AutoMix's artwork transition in whichever mini player is up; owned
@@ -4221,6 +4236,7 @@ private fun LayaApp(
                     CompositionLocalProvider(LocalMiniAutoMixArtwork provides miniAutoMixArtwork) {
                     GlassNavBar(
                         tabs = visibleTabIds.map { tabs[it] },
+                        tabKeys = visibleTabIds,
                         selectedIndex = visibleTabIds.indexOf(selectedTab).coerceAtLeast(0),
                         onTabSelected = onTabSelected,
                         scrollConnection = navBarScroll,
@@ -5191,6 +5207,8 @@ private fun LayaApp(
 
         // ---- Google sign-in (full screen WebView) ----
         webSession?.let { mode ->
+            val captureActive = remember(mode) { java.util.concurrent.atomic.AtomicBoolean(true) }
+            DisposableEffect(captureActive) { onDispose { captureActive.set(false) } }
             BackHandler { webSession = null }
             // Raised by "Use this channel", read by the browser as "take the
             // session from the page as it now stands". A counter rather than a
@@ -5264,6 +5282,8 @@ private fun LayaApp(
                         },
                         onCaptured = { session ->
                             viewModel.onWebSession(session, mode) { accepted ->
+                                // A cancelled/replaced sign-in must not redirect a later Settings/Search visit.
+                                if (!captureActive.get() || webSession != mode) return@onWebSession
                                 confirmingProfile = false
                                 if (accepted) {
                                     webSession = null
@@ -5995,8 +6015,8 @@ private const val SEEK_END_GUARD_MS = 1_000L
  */
 private val DETAIL_TITLE_DROP = 320.dp
 
-private const val TAB_HOME = 0
-private const val TAB_EXPLORE = 1
-private const val TAB_RADIO = 2
-private const val TAB_LIBRARY = 3
-private const val TAB_SEARCH = 4
+private const val TAB_HOME = com.music.laya.ui.navigation.PhoneTabs.HOME
+private const val TAB_EXPLORE = com.music.laya.ui.navigation.PhoneTabs.EXPLORE
+private const val TAB_RADIO = com.music.laya.ui.navigation.PhoneTabs.RADIO
+private const val TAB_LIBRARY = com.music.laya.ui.navigation.PhoneTabs.LIBRARY
+private const val TAB_SEARCH = com.music.laya.ui.navigation.PhoneTabs.SEARCH
