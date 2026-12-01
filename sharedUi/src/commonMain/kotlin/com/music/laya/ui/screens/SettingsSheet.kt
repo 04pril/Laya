@@ -536,6 +536,16 @@ fun SettingsScreen(
                 // One line: it qualifies the Sources row rather than being a
                 // setting of its own. Off for a party — holding each fetch until
                 // a track is about to play would leave this phone behind.
+                val reverifyTitle = stringResource(Res.string.lossless_auto_reverify)
+                row(reverifyTitle, "tidal", "qobuz", "verify", "session", "인증", divided = false) {
+                    val autoReverify by AppSettings.losslessAutoReverify.collectAsStateWithLifecycle()
+                    SettingsSubRow(
+                        title = reverifyTitle,
+                        checked = autoReverify,
+                        onCheckedChange = AppSettings::setLosslessAutoReverify,
+                        subtitle = stringResource(Res.string.lossless_auto_reverify_subtitle),
+                    )
+                }
                 val directSourceTitle = stringResource(Res.string.direct_source_stream)
                 row(directSourceTitle, "addon", "direct", "prefetch", "read-ahead", divided = false, available = host.hasDirectSourceStream) {
                     SettingsSubRow(

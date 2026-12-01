@@ -1037,4 +1037,8 @@
     <string name="settings_restart_pending">Reopen Laya to apply</string>
     <string name="settings_restart_pending_subtitle">The connection you changed takes effect the next time the app starts.</string>
     <string name="quit_app">Quit app</string>
+    <string name="home_lead_large">Large first section</string>
+    <string name="home_lead_large_subtitle">The first section under the Speed Dial with big cards</string>
+    <string name="lossless_auto_reverify">Verify again at launch</string>
+    <string name="lossless_auto_reverify_subtitle">When a Tidal or Qobuz session ran out, ask for the check when the app opens and switch the source back on</string>
 </resources>

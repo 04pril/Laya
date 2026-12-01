@@ -888,6 +888,22 @@ __attribute__((constructor)) static void YTMUWGInit(void) {
         NSDictionary *settings = SettingsDict();
         if (!settings[@"enabled"] && !settings[@"catalogOnly"]) YTMUWGSetSettingCatalogOnly(YES);
         if (!YTMUWGSettingEnabled() || !YTMUMasterEnabled()) return;
+        // Crash-loop guard (#71): a connection that brings the app down at every launch would leave it unusable,
+        // with no way back to the settings. Each launch with the proxy on counts itself until it has run for
+        // kLaunchGuardSeconds; the third launch in a row that never got that far starts direct, with the proxy
+        // switched off and a note for the app to show.
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSInteger unfinished = [defaults integerForKey:@"LayaProxyLaunchGuard"];
+        if (unfinished >= 2) {
+            [defaults removeObjectForKey:@"LayaProxyLaunchGuard"];
+            [defaults setBool:YES forKey:@"LayaProxyDisabledAfterCrashes"];
+            YTMUWGSetSettingEnabled(NO);
+            return;
+        }
+        [defaults setInteger:unfinished + 1 forKey:@"LayaProxyLaunchGuard"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LayaProxyLaunchGuard"];
+        });
         if (!YTMUWGIsSupportedOS()) {
             atomic_store(&gState, YTMUWGStateUnsupported);
             return;

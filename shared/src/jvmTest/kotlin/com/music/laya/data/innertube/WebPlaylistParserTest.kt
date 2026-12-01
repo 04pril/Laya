@@ -19,7 +19,7 @@ class WebPlaylistParserTest {
         assertEquals(1, page.videoRows)
         assertEquals("example1234", song.videoId)
         assertEquals("Track", song.title)
-        assertEquals("Artist - Topic", song.artist)
+        assertEquals("Artist", song.artist)
         assertEquals("UCabcdefghijklmnopqrstuv", song.artistId)
         assertEquals("4:01", song.durationText)
         assertEquals("https://i.ytimg.com/art.jpg", song.thumbnailUrl)

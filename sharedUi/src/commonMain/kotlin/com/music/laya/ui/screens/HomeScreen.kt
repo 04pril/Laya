@@ -174,6 +174,8 @@ fun HomeScreen(
 ) {
     val layout = if (customizeSections) HomeLayoutPreferences.layout.collectAsStateWithLifecycle().value else null
     val recentsViewType by AppUi.host.homeRecentsViewType.collectAsStateWithLifecycle()
+    // The listener's choice of a large or ordinary first shelf, on top of the layout's own (desktop never leads large).
+    val leadLarge by AppSettings.homeLeadHero.collectAsStateWithLifecycle()
     val speedDialOn by AppSettings.homeSpeedDial.collectAsStateWithLifecycle()
     val chip = dials?.selectedChip
     // A picked mood chip swaps the feed for that mood's; the dials deal from it too.
@@ -290,7 +292,7 @@ fun HomeScreen(
                         // shelf placeholders rather than another hero card.
                         feedSkeleton(firstIsHero = false)
                     } else {
-                        feedSkeleton(firstIsHero = leadHero)
+                        feedSkeleton(firstIsHero = leadHero && leadLarge)
                     }
                 }
                 is UiState.Error -> {
@@ -313,7 +315,7 @@ fun HomeScreen(
                         onItemLongPress = onItemLongPress,
                         currentSong = currentSong,
                         isPlaying = isPlaying,
-                        firstIsHero = leadHero && !recentlyPlayedLoading,
+                        firstIsHero = leadHero && leadLarge && !recentlyPlayedLoading,
                         recentsViewType = recentsViewType,
                         onRecentsViewTypeToggle = {
                             AppUi.host.setHomeRecentsViewType(

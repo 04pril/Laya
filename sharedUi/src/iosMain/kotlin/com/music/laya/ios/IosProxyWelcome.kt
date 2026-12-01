@@ -59,8 +59,6 @@ internal fun ColumnScope.IosProxyWelcome(
     }
 
     val savedKind = remember { native?.proxyKind() ?: "wireguard" }
-    // WireGuard only here: a proxy server is still set up under "More options", and "Skip" goes on without one.
-    val route = FirstRunRoute.WireGuard
     var wireGuard by remember { mutableStateOf(native?.wireGuardSummary()) }
     val server = remember { native?.proxyServer().orEmpty() }
     var serverKind by remember { mutableStateOf(savedKind.takeIf { it in SERVER_KINDS } ?: "http") }
@@ -69,7 +67,10 @@ internal fun ColumnScope.IosProxyWelcome(
     var user by remember { mutableStateOf(server.getOrElse(2) { "" }) }
     var password by remember { mutableStateOf("") }
     // Everything through the connection unless lists only was chosen before.
-    var listsOnly by remember { mutableStateOf(native?.savedProxyMode() == IosAppProxyMode.ListsOnly) }
+    // 0 everything, 1 lists only, 2 no proxy. Everything unless lists only was chosen before.
+    var scope by remember { mutableIntStateOf(if (native?.savedProxyMode() == IosAppProxyMode.ListsOnly) 1 else 0) }
+    val listsOnly = scope == 1
+    val route = if (scope == 2) FirstRunRoute.Direct else FirstRunRoute.WireGuard
     var problem by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -87,15 +88,44 @@ internal fun ColumnScope.IosProxyWelcome(
         )
         Spacer(Modifier.height(24.dp))
 
-        when (route) {
-            FirstRunRoute.Direct -> SetupCard {
+        Text(iosText("프록시 사용 범위", "Use the proxy for"), style = MaterialTheme.typography.titleSmall, color = Color.White)
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ChoiceButton(iosText("전체", "Everything"), selected = scope == 0, Modifier.weight(1f)) { scope = 0; problem = null }
+            ChoiceButton(iosText("목록만", "Lists only"), selected = scope == 1, Modifier.weight(1f)) { scope = 1; problem = null }
+            ChoiceButton(iosText("사용 안 함", "None"), selected = scope == 2, Modifier.weight(1f)) { scope = 2; problem = null }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            when (scope) {
+                1 -> iosText("홈·검색·보관함 목록만 프록시로 받고, 음악은 직접 받아요. 재생이 빨라요.",
+                    "Home, search and library go through it; music comes direct, so playback stays fast.")
+                2 -> iosText("프록시 없이 바로 연결해요.", "Connects without a proxy.")
+                else -> iosText("음악을 포함한 모든 요청이 프록시를 거쳐요.", "Everything, music included, goes through it.")
+            },
+            style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.6f),
+        )
+
+        // The profile folds away when no proxy is chosen and the sign-in note unfolds in its place.
+        androidx.compose.animation.AnimatedVisibility(
+            visible = route == FirstRunRoute.Direct,
+            enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
+            exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut(),
+        ) { Column { SetupCard {
+                Text(iosText("외부 VPN으로 로그인하세요", "Sign in through a VPN app"), style = MaterialTheme.typography.titleSmall, color = Color.White)
                 Text(
-                    iosText("프록시 없이 바로 연결해요. 나중에 설정 › 음원과 연결에서 바꿀 수 있어요.",
-                        "Connects without a proxy. You can change this later in Settings › Sources & connection."),
+                    iosText(
+                        "한국에서는 YouTube Music 목록이 막혀 있어서, 로그인할 때는 휴대폰의 VPN 앱을 다른 나라로 켜 두세요. 나중에 설정 › 음원과 연결에서 프록시를 켤 수 있어요.",
+                        "Where YouTube Music's lists are blocked, turn on a VPN app set to another country while you sign in. You can turn the proxy on later in Settings › Sources & connection.",
+                    ),
                     style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.7f),
                 )
-            }
-            FirstRunRoute.WireGuard -> SetupCard {
+            } } }
+        androidx.compose.animation.AnimatedVisibility(
+            visible = route == FirstRunRoute.WireGuard,
+            enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
+            exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut(),
+        ) { Column { SetupCard {
                 Text(iosText("WireGuard 프로필", "WireGuard profile"), style = MaterialTheme.typography.titleSmall, color = Color.White)
                 Text(
                     wireGuard ?: iosText("아직 가져온 프로필이 없어요. 표준 .conf 파일을 가져오세요.", "No profile yet. Import a standard .conf file."),
@@ -115,8 +145,8 @@ internal fun ColumnScope.IosProxyWelcome(
                         if (error == null) wireGuard = native?.wireGuardSummary()
                     }
                 }
-            }
-            FirstRunRoute.Server -> SetupCard {
+            } } }
+        if (route == FirstRunRoute.Server) SetupCard {
                 SegmentedControl(
                     options = listOf("HTTP", "HTTPS", "SOCKS5"),
                     selectedIndex = SERVER_KINDS.indexOf(serverKind).coerceAtLeast(0),
@@ -132,24 +162,7 @@ internal fun ColumnScope.IosProxyWelcome(
                     KeyboardType.Password, secret = true,
                 )
             }
-        }
 
-        if (route != FirstRunRoute.Direct) {
-            Spacer(Modifier.height(16.dp))
-            Text(iosText("프록시를 거칠 범위", "What goes through it"), style = MaterialTheme.typography.titleSmall, color = Color.White)
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ChoiceButton(iosText("전체", "Everything"), selected = !listsOnly, Modifier.weight(1f)) { listsOnly = false }
-                ChoiceButton(iosText("목록만", "Lists only"), selected = listsOnly, Modifier.weight(1f)) { listsOnly = true }
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                if (listsOnly) iosText("홈·검색·보관함 목록만 프록시로 받고, 음악은 직접 받아요. 재생이 빨라요.",
-                    "Home, search and library go through it; music comes direct, so playback stays fast.")
-                else iosText("음악을 포함한 모든 요청이 프록시를 거쳐요.", "Everything, music included, goes through it."),
-                style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.6f),
-            )
-        }
         problem?.let {
             Spacer(Modifier.height(12.dp))
             Text(it, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFFF6B6B))
@@ -170,11 +183,6 @@ internal fun ColumnScope.IosProxyWelcome(
     )
     Spacer(Modifier.height(4.dp))
     Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = {
-            applyFirstRun(FirstRunRoute.Direct, native, false, "", "", "", "", "", true, onProblem = { problem = it }, onDone = finish)
-        }) {
-            Text(iosText("건너뛰기", "Skip"), color = Color.White.copy(alpha = 0.7f))
-        }
         TextButton(onClick = { native?.showProxy() }) {
             Text(iosText("자세한 설정", "More options"), color = Color.White.copy(alpha = 0.7f))
         }

@@ -84,6 +84,14 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
     }
     func proxyRestartPending() -> Bool { !proxySettingsMatchLaunch() }
 
+    /// True once after the crash-loop guard switched the proxy off (#71); reading it clears it.
+    func takeProxyCrashNotice() -> Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "LayaProxyDisabledAfterCrashes") else { return false }
+        defaults.removeObject(forKey: "LayaProxyDisabledAfterCrashes")
+        return true
+    }
+
     // MARK: - Connection setup from Laya's own screens (the first-run step)
 
     func proxyKind() -> String { YTMUWGSettingKind() }
@@ -145,7 +153,11 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         _ = YTMUWGSaveConnection(YTMUWGKindWireGuard, nil, nil, nil, nil, &kindReason)
         return nil
     }
-    func quitApp() { exit(0) }
+    func quitApp() {
+        // Closed on purpose: not a launch that failed, so it must not count towards the crash-loop guard.
+        UserDefaults.standard.removeObject(forKey: "LayaProxyLaunchGuard")
+        exit(0)
+    }
     func showProxy() {
         DispatchQueue.main.async {
             let controller = YTMUWGSettingsController()

@@ -552,6 +552,20 @@ private fun LayaApp(
     val clipboard = LocalClipboard.current
     val hazeState = remember { HazeState() }
     val ambientBackground = com.music.laya.ui.theme.LocalAmbientBackground.current
+    // A Tidal / Qobuz row a lost session switched off: its check is offered again each time the app comes to the
+    // front, and the row goes back on once it verifies (#72; Settings › Sources & connection can turn this off).
+    var reverify by remember { mutableStateOf<Pair<com.music.laya.data.sources.lossless.LosslessProvider, String>?>(null) }
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_START) {
+        if (AppSettings.losslessAutoReverify.value && reverify == null) {
+            reverify = com.music.laya.data.sources.LosslessSource.nextReverify()
+        }
+    }
+    reverify?.let { (provider, configId) ->
+        com.music.laya.auth.LosslessVerifyDialog(provider) {
+            com.music.laya.data.sources.LosslessSource.reverifyFinished(configId, provider.session.verified.value)
+            reverify = com.music.laya.data.sources.LosslessSource.nextReverify().takeIf { AppSettings.losslessAutoReverify.value }
+        }
+    }
     // Recording the backdrop layer costs a draw pass, so it only runs when a
     // liquid-glass surface (the nav bar or artwork-page back button) can sample it.
     val glassActive = LocalLiquidGlassEnabled.current && isGlassSupported()

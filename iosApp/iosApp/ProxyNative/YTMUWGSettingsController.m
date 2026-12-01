@@ -321,6 +321,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
         SEL suspend = NSSelectorFromString(@"suspend");
         if ([UIApplication.sharedApplication respondsToSelector:suspend])
             ((void (*)(id, SEL))objc_msgSend)(UIApplication.sharedApplication, suspend);
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LayaProxyLaunchGuard"];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ exit(0); });
     }]];
     [self presentViewController:alert animated:YES completion:nil];

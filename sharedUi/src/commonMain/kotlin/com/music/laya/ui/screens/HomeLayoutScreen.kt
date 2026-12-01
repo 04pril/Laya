@@ -103,6 +103,7 @@ fun HomeLayoutScreen(
             // The pages above the feed (ported with the Speed Dial): on or off here, where the rest of Home is laid out.
             val speedDial by AppSettings.homeSpeedDial.collectAsStateWithLifecycle()
             val artistDial by AppSettings.homeArtistDial.collectAsStateWithLifecycle()
+            val leadLarge by AppSettings.homeLeadHero.collectAsStateWithLifecycle()
             SettingsGroup(header = stringResource(Res.string.home_top_pages)) {
                 SettingsRow(
                     title = stringResource(Res.string.settings_home_speed_dial),
@@ -117,6 +118,13 @@ fun HomeLayoutScreen(
                     enabled = speedDial,
                     onClick = { AppSettings.setHomeArtistDial(!artistDial) },
                     trailing = { Switch(checked = artistDial && speedDial, onCheckedChange = AppSettings::setHomeArtistDial, enabled = speedDial, colors = SwitchDefaults.colors(checkedTrackColor = MaterialTheme.colorScheme.primary, checkedBorderColor = MaterialTheme.colorScheme.primary)) },
+                )
+                RowDivider()
+                SettingsRow(
+                    title = stringResource(Res.string.home_lead_large),
+                    subtitle = stringResource(Res.string.home_lead_large_subtitle),
+                    onClick = { AppSettings.setHomeLeadHero(!leadLarge) },
+                    trailing = { Switch(checked = leadLarge, onCheckedChange = AppSettings::setHomeLeadHero, colors = SwitchDefaults.colors(checkedTrackColor = MaterialTheme.colorScheme.primary, checkedBorderColor = MaterialTheme.colorScheme.primary)) },
                 )
             }
             SettingsGroup(header = HomeSection.MY_PLAYLIST.english) {

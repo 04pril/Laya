@@ -1032,4 +1032,8 @@
     <string name="settings_restart_pending">앱을 다시 열어야 적용돼요</string>
     <string name="settings_restart_pending_subtitle">바꾼 연결 설정은 앱을 다음에 열 때부터 적용돼요.</string>
     <string name="quit_app">앱 종료</string>
+    <string name="home_lead_large">첫 섹션 크게 보기</string>
+    <string name="home_lead_large_subtitle">스피드 다이얼 아래 첫 섹션을 큰 카드로 보여 줘요</string>
+    <string name="lossless_auto_reverify">앱 켤 때 다시 인증</string>
+    <string name="lossless_auto_reverify_subtitle">Tidal·Qobuz 세션이 끝나 꺼졌으면, 앱을 열 때 인증 창을 띄우고 인증되면 다시 켜요</string>
 </resources>

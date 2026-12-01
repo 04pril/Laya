@@ -264,7 +264,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val uriHandler = LocalUriHandler.current
     // The process singleton: a widget intent may have built it, queue restored, before any UI existed.
     val player = remember { IosPlayer.shared(engine) }
-    var tab by remember { mutableIntStateOf(0) }
+    var selectedTab by remember { mutableStateOf(IosTab.Home) }
     var nowPlayingOpen by remember { mutableStateOf(false) }
     // Pushed pages (one global stack; a tab tap clears it) and the long-press menu.
     var stack by remember { mutableStateOf(emptyList<IosPage>()) }
@@ -279,7 +279,16 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val regularYouTube = playbackMode.usesRegularYouTube
     val native = IosNative.host
     var proxyMode by remember(native) { mutableStateOf(native?.savedProxyMode() ?: IosAppProxyMode.Off) }
+    val showDiscoveryTabs = !regularYouTube || proxyMode == IosAppProxyMode.ListsOnly
+    val visibleTabs = remember(showDiscoveryTabs) {
+        IosTab.entries.filter { showDiscoveryTabs || !it.isDiscovery }
+    }
+    val tab = selectedTab.takeIf { it in visibleTabs } ?: IosTab.Home
+    LaunchedEffect(visibleTabs) {
+        if (selectedTab !in visibleTabs) selectedTab = IosTab.Home
+    }
     var showConnectionSetup by remember { mutableStateOf(false) }
+    var proxyCrashNotice by remember { mutableStateOf(native?.takeProxyCrashNotice() == true) }
     var showWireGuardSheet by remember { mutableStateOf(false) }
     // The WireGuard screen can switch the connection on or off; read the saved mode again when it closes.
     androidx.compose.runtime.DisposableEffect(native) {
@@ -363,6 +372,23 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var loginGate by remember { mutableStateOf(false) }
     // The source being verified, and its row: closed without a session, the switch goes back off.
     var verifying by remember { mutableStateOf<Pair<com.music.laya.data.sources.lossless.LosslessProvider, String>?>(null) }
+    // A Tidal / Qobuz row a lost session switched off, offered its check again at launch and on coming back (#72).
+    var reverifying by remember { mutableStateOf<Pair<com.music.laya.data.sources.lossless.LosslessProvider, String>?>(null) }
+    fun offerReverify() {
+        if (!AppSettings.losslessAutoReverify.value || verifying != null || reverifying != null) return
+        reverifying = com.music.laya.data.sources.LosslessSource.nextReverify()
+    }
+    LaunchedEffect(Unit) {
+        // After the sessions have been read and checked at startup.
+        kotlinx.coroutines.delay(1_500)
+        offerReverify()
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        val observer = platform.Foundation.NSNotificationCenter.defaultCenter.addObserverForName(
+            platform.UIKit.UIApplicationDidBecomeActiveNotification, null, platform.Foundation.NSOperationQueue.mainQueue,
+        ) { _ -> offerReverify() }
+        onDispose { platform.Foundation.NSNotificationCenter.defaultCenter.removeObserver(observer) }
+    }
     val spotifyConnected = AppSettings.spotifySpdcToken.collectAsState().value.isNotBlank()
     var showSpotifyLogin by remember { mutableStateOf(false) }
     var showSpotifyImport by remember { mutableStateOf(false) }
@@ -482,7 +508,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             }
         }
     }
-    LaunchedEffect(Unit) { launch { loadExplore() }; loadHome() }
+    LaunchedEffect(Unit) { loadHome() }
+    LaunchedEffect(showDiscoveryTabs) {
+        if (showDiscoveryTabs && explore !is UiState.Success) loadExplore()
+    }
     // Recents is the account's history: each play YouTube registers makes it stale (MainViewModel's homeStale).
     LaunchedEffect(Unit) {
         PlaybackTracker.registeredPlays.drop(1).collect {
@@ -534,14 +563,14 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var mixesLoadedFor by remember { mutableStateOf<Int?>(null) }
     // Signed out, Radio's stations come from the moods instead (YtMusicRepository.moodStations).
     var moodStations by remember { mutableStateOf<UiState<List<HomeShelf>>>(UiState.Loading) }
-    LaunchedEffect(tab == 2, signedIn) {
-        if (tab != 2 || signedIn || moodStations is UiState.Success) return@LaunchedEffect
+    LaunchedEffect(tab == IosTab.Radio, signedIn) {
+        if (tab != IosTab.Radio || signedIn || moodStations is UiState.Success) return@LaunchedEffect
         moodStations = UiState.Loading
         moodStations = YtMusicRepository.moodStations().fold({ UiState.Success(it) }, { UiState.Error(friendly(it)) })
     }
-    LaunchedEffect(tab == 2, signedIn, sessionVersion) {
+    LaunchedEffect(tab == IosTab.Radio, signedIn, sessionVersion) {
         if (!signedIn) mixesLoadedFor = null
-        else if (tab == 2 && mixesLoadedFor != sessionVersion) {
+        else if (tab == IosTab.Radio && mixesLoadedFor != sessionVersion) {
             mixesLoadedFor = sessionVersion
             mixes = UiState.Loading
             loadMixes()
@@ -686,7 +715,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     command == "search" -> {
                         nowPlayingOpen = false
                         stack = emptyList()
-                        tab = 4
+                        selectedTab = IosTab.Search
                     }
                     // The Control Center control / Shortcuts action: straight to listening.
                     command == "recognize" -> {
@@ -1278,7 +1307,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         }
     }
 
-    val replayOpen = stack.lastOrNull() === IosPage.Replay || replayStory != null || showReplayShare || (tab == 3 && stack.isEmpty())
+    val replayOpen = stack.lastOrNull() === IosPage.Replay || replayStory != null || showReplayShare || (tab == IosTab.Library && stack.isEmpty())
     val (replay, setReplayPeriod) = rememberReplayState(replayOpen)
     val replayCards = remember(replay.summary) { replay.summary?.takeUnless { it.isEmpty }?.cards().orEmpty() }
     // Debug only: SIMCTL_CHILD_LAYA_SEED_PLAYS=1 fills the listening record with fake plays (never set in normal use).
@@ -1320,8 +1349,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 }
             }
             what == "downloads" -> stack = stack + IosPage.Detail(IosDownloads.page())
-            what == "search" -> tab = 4
-            what == "library" -> tab = 3
+            what == "search" -> selectedTab = IosTab.Search
+            what == "library" -> selectedTab = IosTab.Library
             what == "sources" -> stack = stack + IosPage.Sources
             what == "party" -> stack = stack + IosPage.ListenTogether
             what.startsWith("artist:") -> YtMusicRepository.search(what.removePrefix("artist:"), SearchFilter.ARTISTS).getOrNull()
@@ -1354,42 +1383,43 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // tapped again while showing (as Apple Music's).
     val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     var focusSearch by remember { mutableStateOf(false) }
-    LaunchedEffect(focusSearch) {
-        if (!focusSearch) return@LaunchedEffect
-        // The field is composed on the frame after the tab switch.
-        repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+    LaunchedEffect(focusSearch, tab) {
+        if (!focusSearch || tab != IosTab.Search) return@LaunchedEffect
+        // Not until the tab switch has finished: Search rises in a transition layer and is composed again in place
+        // once it lands, which drops a focus taken earlier (the keyboard came up and went straight back down).
+        kotlinx.coroutines.delay(SEARCH_FOCUS_AFTER_MS)
         runCatching { searchFocus.requestFocus() }
         focusSearch = false
     }
     fun selectTab(index: Int) {
-        val again = index == tab && stack.isEmpty()
+        val next = visibleTabs.getOrNull(index) ?: return
+        val again = next == tab && stack.isEmpty()
         focusManager.clearFocus()
-        tab = index
+        selectedTab = next
         stack = emptyList()
-        if (index == 4 && (again || query.isBlank())) focusSearch = true
+        focusSearch = next == IosTab.Search && (again || query.isBlank())
     }
     // A tap on the status bar, as any iOS scroll view answers: the open tab's list back to its top.
-    androidx.compose.runtime.DisposableEffect(Unit) {
+    androidx.compose.runtime.DisposableEffect(tab) {
         val observer = platform.Foundation.NSNotificationCenter.defaultCenter.addObserverForName(
             "LayaScrollToTop", null, platform.Foundation.NSOperationQueue.mainQueue,
         ) { _ ->
             if (stack.isEmpty()) {
-                val list = when (tab) { 0 -> homeList; 1 -> exploreList; 2 -> mixesList; 3 -> libraryList; 4 -> searchList; else -> null }
-                list?.let { scope.launch { it.animateScrollToItem(0) } }
+                val list = when (tab) {
+                    IosTab.Home -> homeList
+                    IosTab.Explore -> exploreList
+                    IosTab.Radio -> mixesList
+                    IosTab.Library -> libraryList
+                    IosTab.Search -> searchList
+                }
+                scope.launch { list.animateScrollToItem(0) }
             }
         }
         onDispose { platform.Foundation.NSNotificationCenter.defaultCenter.removeObserver(observer) }
     }
     val mixesPull = rememberPullToRefreshState()
-    val tabs = remember {
-        listOf(
-            BottomTab("Home", Icons.Filled.Home),
-            BottomTab("Explore", Icons.Filled.Explore),
-            BottomTab("Radio", Icons.Filled.Radio),
-            BottomTab("Library", Icons.Filled.LibraryMusic),
-            BottomTab("Search", Icons.Filled.Search),
-        )
-    }
+    val tabs = remember(visibleTabs) { visibleTabs.map { it.item } }
+    val selectedTabIndex = visibleTabs.indexOf(tab)
     val navBarScroll = rememberFloatingTabBarScrollConnection()
     var barHeight by remember { mutableStateOf(0.dp) }
     val density = LocalDensity.current
@@ -1415,13 +1445,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         // One page of the stack (null: the tab's own page). A function of the page so the page under the
                         // top one can be drawn too, behind a back swipe or a push, as UINavigationController shows it.
                         val pageStates = rememberSaveableStateHolder()
-                        val renderPage: @Composable (IosPage?, Int) -> Unit = { top, tabIndex ->
+                        val renderPage: @Composable (IosPage?, IosTab) -> Unit = { top, pageTab ->
                         // A detail page draws its own header up under the status bar (as Android's edge to edge does), so only the other pages are inset here.
                         // Pages that draw behind the status bar themselves (Android's edge-to-edge detail and Replay).
                         val onDetail = top is IosPage.Detail || top === IosPage.Replay
                         Box(Modifier.fillMaxSize().then(if (onDetail) Modifier else Modifier.windowInsetsPadding(WindowInsets.statusBars))) {
-                            when (if (top == null) tabIndex else -1) {
-                            -1 -> {
+                            when (pageTab.takeIf { top == null }) {
+                            null -> {
                                 when (top) {
                                     is IosPage.Detail -> key(top) {
                                         var activeShelf by remember { mutableStateOf<HomeShelf?>(null) }
@@ -1691,7 +1721,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     null -> Unit
                                 }
                             }
-                            0 -> HomeScreen(
+                            IosTab.Home -> HomeScreen(
                                 state = home,
                                 customizeSections = true,
                                 playlistProfile = homePlaylistProfile,
@@ -1749,7 +1779,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     onHistory = if (signedIn) ({ openHistory() }) else null,
                                 ),
                             )
-                            1 -> ExploreScreen(
+                            IosTab.Explore -> ExploreScreen(
                                 state = explore,
                                 listState = exploreList,
                                 onCategoryClick = ::openMood,
@@ -1759,7 +1789,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 pullState = explorePull,
                                 contentPadding = noPadding,
                             )
-                            2 -> MixesScreen(
+                            IosTab.Radio -> MixesScreen(
                                 title = stringResource(Res.string.radio),
                                 state = mixes,
                                 signedIn = signedIn,
@@ -1774,7 +1804,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 pullState = mixesPull,
                                 contentPadding = noPadding,
                             )
-                            3 -> LibraryScreen(
+                            IosTab.Library -> LibraryScreen(
                                 signedIn = signedIn,
                                 state = library,
                                 listState = libraryList,
@@ -1849,7 +1879,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 ),
                                 deviceItems = emptyList(),
                             )
-                            else -> SearchScreen(
+                            IosTab.Search -> SearchScreen(
                                 query = query,
                                 onQueryChange = ::onQueryChange,
                                 filter = if (searchSource == 3) SearchFilter.ALL else filter,
@@ -1957,7 +1987,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     ),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    if (tabIndex == 4) {
+                                    if (pageTab == IosTab.Search) {
                                         SearchField(
                                             query = query,
                                             onQueryChange = ::onQueryChange,
@@ -1993,7 +2023,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     } else Spacer(Modifier.weight(1f))
                                     IosTopPill(
                                         account = account,
-                                        onHistory = if (tabIndex == 3 && signedIn) ({ openHistory() }) else null,
+                                        onHistory = if (pageTab == IosTab.Library && signedIn) ({ openHistory() }) else null,
                                         onAccount = { stack = stack + IosPage.Settings },
                                     )
                                 }
@@ -2034,14 +2064,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         var shownTop by remember { mutableStateOf(stack.lastOrNull()) }
                         // What is sliding away: the page Back takes off, or the tab being left (page and tab).
                         // (page, tab, index in its stack), the index keeping its saved state's key.
-                        var outgoing by remember { mutableStateOf<Triple<IosPage?, Int, Int>?>(null) }
+                        var outgoing by remember { mutableStateOf<Triple<IosPage?, IosTab, Int>?>(null) }
                         var outgoingIsTab by remember { mutableStateOf(false) }
                         var slideDir by remember { mutableStateOf(1f) }
                         // Search (the last tab, a circle of its own beside the bar) rises over the screen it was opened
                         // from, as a sheet does, and drops away again; the other tabs slide past each other.
-                        val searchTab = 3
                         val pageHeight = this@BoxWithConstraints.constraints.maxHeight.toFloat().coerceAtLeast(1f)
-                        var tabMotion by remember { mutableStateOf(TabMotion.Slide) }
+                        var runningTabMotion by remember { mutableStateOf(TabMotion.Slide) }
                         // Set by the back swipe, which has already slid the page off by the time the stack pops.
                         var swipedOff by remember { mutableStateOf(false) }
                         val tabChange = tab != shownTab
@@ -2055,8 +2084,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             val spring = spring<Float>(dampingRatio = 1f, stiffness = 500f)
                             when {
                                 tab != beforeTab -> {
-                                    val motion = when (searchTab) { tab -> TabMotion.Rise; beforeTab -> TabMotion.Drop; else -> TabMotion.Slide }
-                                    tabMotion = motion
+                                    val motion = tabMotion(from = beforeTab, to = tab)
+                                    runningTabMotion = motion
                                     val direction = if (tab > beforeTab) 1f else -1f
                                     slideDir = direction
                                     outgoing = Triple(before, beforeTab, shownDepth - 1); outgoingIsTab = true
@@ -2065,7 +2094,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     pageShift.animateTo(if (motion == TabMotion.Drop) pageHeight else 0f, spring)
                                     outgoing = null; outgoingIsTab = false
                                     pageShift.snapTo(0f)
-                                    tabMotion = TabMotion.Slide
+                                    runningTabMotion = TabMotion.Slide
                                 }
                                 depth > shownDepth -> {
                                     outgoing = null
@@ -2090,11 +2119,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         }
                         // The key a page keeps its scroll and other saved state under, so the page under the top one,
                         // and a page Back returns to, come back where they were left.
-                        fun stateKey(page: IosPage?, tabIndex: Int, index: Int) = "$tabIndex/$index/${page?.hashCode() ?: 0}"
+                        fun stateKey(page: IosPage?, pageTab: IosTab, index: Int) = "${pageTab.ordinal}/$index/${page?.hashCode() ?: 0}"
                         @Composable
-                        fun Page(page: IosPage?, tabIndex: Int, index: Int) {
-                            key(stateKey(page, tabIndex, index)) {
-                                pageStates.SaveableStateProvider(stateKey(page, tabIndex, index)) { renderPage(page, tabIndex) }
+                        fun Page(page: IosPage?, pageTab: IosTab, index: Int) {
+                            key(stateKey(page, pageTab, index)) {
+                                pageStates.SaveableStateProvider(stateKey(page, pageTab, index)) { renderPage(page, pageTab) }
                             }
                         }
                         val moving by remember { derivedStateOf { pageShift.value > 0.5f || pageShift.value < -0.5f } }
@@ -2103,9 +2132,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             tabChange || outgoingIsTab -> {
                                 val out = if (tabChange) Triple(shownTop, shownTab, shownDepth - 1) else outgoing
                                 // On the first frame the effect has not run yet: which motion it will be is read here.
-                                val motion = if (!tabChange) tabMotion else when (searchTab) {
-                                    tab -> TabMotion.Rise; shownTab -> TabMotion.Drop; else -> TabMotion.Slide
-                                }
+                                val motion = if (tabChange) tabMotion(from = shownTab, to = tab) else runningTabMotion
                                 val incoming: @Composable () -> Unit = { Page(stack.lastOrNull(), tab, stack.size - 1) }
                                 val leavingTab: @Composable () -> Unit = { if (out != null) Page(out.first, out.second, out.third) }
                                 when (motion) {
@@ -2231,7 +2258,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     if (duo.active && song == null) SideEffect { barHeight = 0.dp }
                     if (!duo.active) GlassNavBar(
                         tabs = tabs,
-                        selectedIndex = tab,
+                        selectedIndex = selectedTabIndex,
                         onTabSelected = ::selectTab,
                         scrollConnection = navBarScroll,
                         song = song,
@@ -2320,6 +2347,16 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         )
                     }
                     if (showLanguage) IosLanguagePicker { showLanguage = false }
+                    if (proxyCrashNotice) androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { proxyCrashNotice = false },
+                        title = { Text(iosText("프록시를 껐어요", "The proxy was turned off")) },
+                        text = { Text(iosText(
+                            "프록시를 켠 채로 앱이 연달아 꺼져서, 앱을 쓸 수 있게 프록시를 껐어요. 서버 주소와 포트, 계정을 확인한 뒤 다시 켜 주세요.",
+                            "The app kept closing at launch with the proxy on, so the proxy was turned off. Check the server, port and account, then turn it on again.",
+                        )) },
+                        confirmButton = { TextButton(onClick = { proxyCrashNotice = false; showConnectionSetup = true }) { Text(iosText("연결 설정", "Connection settings")) } },
+                        dismissButton = { TextButton(onClick = { proxyCrashNotice = false }) { Text(iosText("닫기", "Close")) } },
+                    )
                     if (showWireGuardSheet) IosWireGuardImportSheet(
                         onDismiss = {
                             showWireGuardSheet = false
@@ -2585,6 +2622,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             verifying = null
                         })
                     }
+                    reverifying?.let { (provider, configId) ->
+                        IosLosslessVerifyScreen(provider, onClose = {
+                            com.music.laya.data.sources.LosslessSource.reverifyFinished(configId, provider.session.verified.value)
+                            reverifying = null
+                            offerReverify() // the other provider, when both lapsed
+                        })
+                    }
                     if (showSpotifyLogin) IosSpotifyLoginScreen(onClose = { showSpotifyLogin = false })
                     if (showSpotifyImport) IosSpotifyImportDialog(
                         onImported = { id, name, count ->
@@ -2601,7 +2645,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 if (duo.active && onboardingComplete && !nowPlayingOpen) Box(Modifier.fillMaxSize()) {
                     GlassTabRail(
                         tabs = tabs,
-                        selectedIndex = tab,
+                        selectedIndex = selectedTabIndex,
                         onTabSelected = ::selectTab,
                         modifier = Modifier.align(if (duo.railOnRight) Alignment.BottomEnd else Alignment.BottomStart)
                             .windowInsetsPadding(com.music.laya.ui.components.floatingBarInsets)
@@ -2626,10 +2670,28 @@ private fun Song.withLinks(extra: Song?): Song =
     if (extra == null || extra.videoId != videoId) this
     else copy(artistId = artistId ?: extra.artistId, albumId = albumId ?: extra.albumId, albumName = albumName ?: extra.albumName)
 
-/** How a tab change moves: tabs slide past each other; Search rises over the screen and drops away again. */
+private enum class IosTab(val item: BottomTab) {
+    Home(BottomTab("Home", Icons.Filled.Home)),
+    Explore(BottomTab("Explore", Icons.Filled.Explore)),
+    Radio(BottomTab("Radio", Icons.Filled.Radio)),
+    Library(BottomTab("Library", Icons.Filled.LibraryMusic)),
+    Search(BottomTab("Search", Icons.Filled.Search));
+
+    val isDiscovery: Boolean get() = this == Explore || this == Radio
+}
+
 private enum class TabMotion { Slide, Rise, Drop }
+
+private fun tabMotion(from: IosTab, to: IosTab): TabMotion = when {
+    to == IosTab.Search -> TabMotion.Rise
+    from == IosTab.Search -> TabMotion.Drop
+    else -> TabMotion.Slide
+}
 
 /** Whether Home has loaded enough for the launch splash to open onto it (see ColdStartSplash's waitFor). */
 internal object IosSplashGate {
     val ready = kotlinx.coroutines.flow.MutableStateFlow(false)
 }
+
+/** Longer than a tab switch's spring (stiffness 500, no bounce), so Search's field has settled in place. */
+private const val SEARCH_FOCUS_AFTER_MS = 600L

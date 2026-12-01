@@ -36,6 +36,8 @@ interface IosCustomizationNative {
     fun showProxy()
     /** The saved proxy settings differ from the ones this launch runs with: only reopening the app applies them. */
     fun proxyRestartPending(): Boolean
+    /** Once, after the app closed itself at launch three times in a row with the proxy on and it was switched off. */
+    fun takeProxyCrashNotice(): Boolean
     /** Closes the app, for a change that only takes effect on the next launch. */
     fun quitApp()
     /** The saved connection kind: wireguard, http, https or socks5. */

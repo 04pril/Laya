@@ -737,6 +737,10 @@ object AppSettings {
     val splashScreen = MutableStateFlow(true)
     /** Whether the Artists page sits below the Speed Dial. */
     val homeArtistDial = MutableStateFlow(true)
+    /** Whether a lossless source a lost session switched off is offered its check again when the app starts (#72). */
+    val losslessAutoReverify = MutableStateFlow(true)
+    /** Whether Home's first feed shelf draws its cards large (the full-bleed hero row) rather than as ordinary cards. */
+    val homeLeadHero = MutableStateFlow(true)
     /** Whether the Speed Dial carries the dice tile that plays something at random. */
     val homeLuckyTile = MutableStateFlow(true)
     /** What fills the Speed Dial after the pins. */
@@ -1111,6 +1115,8 @@ object AppSettings {
         directSourceStream.value = prefs.getBoolean(KEY_DIRECT_SOURCE_STREAM, false)
         splashScreen.value = prefs.getBoolean(KEY_SPLASH_SCREEN, true)
         homeArtistDial.value = prefs.getBoolean(KEY_HOME_ARTIST_DIAL, true)
+        homeLeadHero.value = prefs.getBoolean(KEY_HOME_LEAD_HERO, true)
+        losslessAutoReverify.value = prefs.getBoolean(KEY_LOSSLESS_AUTO_REVERIFY, true)
         homeLuckyTile.value = prefs.getBoolean(KEY_HOME_LUCKY_TILE, true)
         homeDialSource.value = HomeDialSource.entries.firstOrNull { it.name == prefs.getString(KEY_HOME_DIAL_SOURCE, null) }
             ?: HomeDialSource.YOUTUBE
@@ -2112,6 +2118,8 @@ object AppSettings {
     fun setDirectSourceStream(value: Boolean) { directSourceStream.value = value; prefs.edit().putBoolean(KEY_DIRECT_SOURCE_STREAM, value).apply() }
     fun setHomeSpeedDial(value: Boolean) { homeSpeedDial.value = value; prefs.edit().putBoolean(KEY_HOME_SPEED_DIAL, value).apply() }
     fun setHomeArtistDial(value: Boolean) { homeArtistDial.value = value; prefs.edit().putBoolean(KEY_HOME_ARTIST_DIAL, value).apply() }
+    fun setLosslessAutoReverify(value: Boolean) { losslessAutoReverify.value = value; prefs.edit().putBoolean(KEY_LOSSLESS_AUTO_REVERIFY, value).apply() }
+    fun setHomeLeadHero(value: Boolean) { homeLeadHero.value = value; prefs.edit().putBoolean(KEY_HOME_LEAD_HERO, value).apply() }
     fun setHomeLuckyTile(value: Boolean) { homeLuckyTile.value = value; prefs.edit().putBoolean(KEY_HOME_LUCKY_TILE, value).apply() }
     fun setHomeDialSource(value: HomeDialSource) { homeDialSource.value = value; prefs.edit().putString(KEY_HOME_DIAL_SOURCE, value.name).apply() }
     fun setHomeDialRows(value: Int) {
@@ -2357,6 +2365,8 @@ object AppSettings {
     private const val KEY_DIRECT_SOURCE_STREAM = "direct_source_stream"
     private const val KEY_SPLASH_SCREEN = "splash_screen"
     private const val KEY_HOME_ARTIST_DIAL = "home_artist_dial"
+    private const val KEY_HOME_LEAD_HERO = "home_lead_hero"
+    private const val KEY_LOSSLESS_AUTO_REVERIFY = "lossless_auto_reverify"
     private const val KEY_HOME_LUCKY_TILE = "home_lucky_tile"
     private const val KEY_HOME_DIAL_SOURCE = "home_dial_source"
     private const val KEY_HOME_DIAL_ROWS = "home_dial_rows"

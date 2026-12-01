@@ -163,6 +163,22 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
             }
             // Renews a session before it ends even with the app closed; a failure is a notification.
             com.music.laya.data.sources.LosslessReminderAlarms.install(this, CoroutineScope(Dispatchers.Main))
+            // Each time the app comes to the front, a held Tidal / Qobuz session is renewed (at most every ten
+            // minutes a provider): it then lasts a full term from the last use, not from the last captcha (#72).
+            val lastEarlyRenewal = mutableMapOf<String, Long>()
+            androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
+                object : androidx.lifecycle.DefaultLifecycleObserver {
+                    override fun onStart(owner: androidx.lifecycle.LifecycleOwner) {
+                        val now = System.currentTimeMillis()
+                        com.music.laya.data.sources.lossless.LosslessProvider.all.forEach { provider ->
+                            if (provider.session.expiresAtMs.value == null) return@forEach
+                            if (lastEarlyRenewal[provider.id]?.let { now - it < 10 * 60_000L } == true) return@forEach
+                            lastEarlyRenewal[provider.id] = now
+                            CoroutineScope(Dispatchers.Main).launch { runCatching { provider.session.renewEarly() } }
+                        }
+                    }
+                },
+            )
             AndroidStreamHooks.initInnerTubeX(this)
             // Its own directory: canvas clips are looping video, not audio, and
             // belong in a cache AudioCache's own limit and eviction policy were
