@@ -816,10 +816,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         return true
     }
 
-    /** AutoPlay: on the last track, append the radio for it (Android's loadAutoplayTracks, minus party and module sources). */
+    /** Append recommendations when the last queued track starts. */
     private fun topUpAutoplay() {
-        // YouTube mode too: the radio comes from YouTube Music's catalogue (its lists route) and each track is then
-        // played through regular YouTube like any other. Leaving it off ended the music at the queue's end.
         val seed = song ?: return
         val inParty = ListenTogether.state.value
         if (mixContinuation != null && !inParty.inParty) {
@@ -831,10 +829,29 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         if (!inParty.inParty && !AppSettings.autoplay.value || AppSettings.repeatMode.value == RepeatModes.ALL ||
             index != queue.lastIndex || autoplayJob?.isActive == true
         ) return
+        val regular = usesRegularYouTube(seed) && !inParty.inParty
+        val directFirst = regular && IosNative.host?.savedProxyMode() != IosAppProxyMode.ListsOnly
         autoplayJob = scope.launch {
-            val related = YtMusicRepository.radio(youtubeSeedFor(seed) ?: return@launch).getOrNull() ?: return@launch
+            suspend fun musicMix() = youtubeSeedFor(seed)?.let { YtMusicRepository.radio(it).getOrNull() }.orEmpty()
+            suspend fun youtubeMix() = try {
+                withTimeoutOrNull(6_000) { IosRegularYouTube.autoplay(seed) }.orEmpty()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                TrackLog.w("Laya", "Regular YouTube autoplay could not load (${failure::class.simpleName})", about = seed.videoId)
+                emptyList()
+            }
+            val related = when {
+                directFirst -> youtubeMix()
+                regular -> musicMix().ifEmpty { youtubeMix() }
+                else -> musicMix()
+            }
+            if (song?.queueEntryId != seed.queueEntryId || index != queue.lastIndex ||
+                (!inParty.inParty && !AppSettings.autoplay.value) || AppSettings.repeatMode.value == RepeatModes.ALL
+            ) return@launch
             val extra = QueueBuilder.extend(queue, related, MAX_AUTOPLAY)
-            if (extra.isEmpty() || song?.videoId != seed.videoId) return@launch
+            if (extra.isEmpty()) return@launch
+            if (regular) TrackLog.d("Laya", "Regular YouTube autoplay: queued ${extra.size} recommendations", about = seed.videoId)
             queue = queue + extra.map { it.asQueueEntry(QueueTier.AUTOPLAY) }
             announce()
             preResolveNext()

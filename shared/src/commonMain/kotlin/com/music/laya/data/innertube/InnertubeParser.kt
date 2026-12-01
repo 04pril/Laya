@@ -680,7 +680,7 @@ object InnertubeParser {
             ?: return WebPlaylistPage(emptyList(), null, 0)
         val videoRows = rows.filter { it.isWebPlaylistVideo() }
         return WebPlaylistPage(
-            songs = videoRows.mapNotNull(::parseWebPlaylistVideo),
+            songs = videoRows.mapNotNull(::parseWebVideoRow),
             continuation = playlistContinuation(rows, legacy?.a("continuations")),
             videoRows = videoRows.size,
         )
@@ -690,13 +690,16 @@ object InnertubeParser {
         o("playlistVideoRenderer") != null || o("playlistPanelVideoRenderer") != null ||
             o("lockupViewModel").s("contentType") == "LOCKUP_CONTENT_TYPE_VIDEO"
 
-    private fun parseWebPlaylistVideo(item: JsonElement): Song? {
-        val legacy = item.o("playlistVideoRenderer") ?: item.o("playlistPanelVideoRenderer")
+    /** A regular YouTube playlist, mix, or channel upload row. */
+    fun parseWebVideoRow(item: JsonElement): Song? {
+        val panel = item.o("playlistPanelVideoRenderer")
+        val legacy = item.o("playlistVideoRenderer") ?: panel
+            ?: item.o("videoRenderer") ?: item.o("gridVideoRenderer")
         if (legacy != null) {
             val id = legacy.s("videoId")?.takeIf(WEB_VIDEO_ID::matches) ?: return null
             val title = legacy.o("title").webText() ?: return null
-            val byline = legacy.o("shortBylineText") ?: legacy.o("longBylineText")
-            val artist = byline.webText()
+            val byline = legacy.o("ownerText") ?: legacy.o("shortBylineText") ?: legacy.o("longBylineText")
+            val artist = byline.webText()?.let { if (panel == null) it else it.substringBefore('•').trim() }
             if (legacy.s("isPlayable") == "false" && artist == null) return null
             val (cleanTitle, cleanArtist) = cleanVideoTitle(title, artist.orEmpty())
             return Song(
@@ -705,10 +708,13 @@ object InnertubeParser {
                     it.o("navigationEndpoint").o("browseEndpoint").s("browseId")?.takeIf(::isYouTubeChannelId)
                 },
                 thumbnailUrl = legacy.o("thumbnail").a("thumbnails").best(),
-                durationText = legacy.o("lengthText").webText(), isRegularYouTube = true,
+                durationText = legacy.o("lengthText").webText()
+                    ?: collectRenderers(legacy, "thumbnailOverlayTimeStatusRenderer").firstOrNull()
+                        .o("text").webText()?.takeIf(WEB_VIDEO_DURATION::matches),
+                isRegularYouTube = true,
             )
         }
-        val lockup = item.o("lockupViewModel") ?: return null
+        val lockup = item.o("lockupViewModel")?.takeIf { it.s("contentType") == "LOCKUP_CONTENT_TYPE_VIDEO" } ?: return null
         val id = lockup.s("contentId")?.takeIf(WEB_VIDEO_ID::matches) ?: return null
         val metadata = lockup.o("metadata").o("lockupMetadataViewModel")
         val title = metadata.o("title").s("content")?.takeIf(String::isNotBlank) ?: return null

@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalUriHandler
 import com.music.laya.data.settings.ThemeMode
 import com.music.laya.ui.components.SearchField
 import com.music.laya.ui.components.VoiceSearchButton
@@ -136,6 +135,8 @@ import com.music.laya.ui.screens.SegmentedControl
 import com.music.laya.sharedui.resources.library
 import com.music.laya.sharedui.resources.search_source_addons
 import com.music.laya.sharedui.resources.search_regular_youtube_hint
+import com.music.laya.sharedui.resources.search_regular_youtube_empty
+import com.music.laya.sharedui.resources.search_regular_youtube_no_results
 import com.music.laya.sharedui.resources.search_source_youtube
 import com.music.laya.sharedui.resources.search_source_yt_music
 import org.jetbrains.compose.resources.stringResource
@@ -264,7 +265,6 @@ private fun List<ShelfItem>.songs() = mapNotNull { it.toSong() }
 fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val scope = rememberCoroutineScope()
     val artistLabel = stringResource(Res.string.artist_label)
-    val uriHandler = LocalUriHandler.current
     // The process singleton: a widget intent may have built it, queue restored, before any UI existed.
     val player = remember { IosPlayer.shared(engine) }
     var selectedTab by remember { mutableStateOf(IosTab.Home) }
@@ -877,11 +877,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         return@launch
                     }
 
-                    // Read the account's Music library through the catalog route. The regular website
-                    // can return a subset even when its music-only playlist is nonempty.
-                    val music = if (stillOpen() && signedIn) tryLikes("YouTube Music catalog") { token ->
-                        val directPlayback = id == IosRegularYouTube.LIKED_MUSIC &&
-                            IosNative.host?.regularYouTubeLibraryDirect() == true
+                    val directPlayback = id == IosRegularYouTube.LIKED_MUSIC &&
+                        IosNative.host?.regularYouTubeLibraryDirect() == true
+                    // The Music catalog can include songs absent from the regular site's music-only list.
+                    suspend fun catalogLikes() = if (stillOpen() && signedIn) tryLikes("YouTube Music catalog") { token ->
                         val result = (if (token == null) YtMusicRepository.browseSongs(YtMusicRepository.LIKED_MUSIC)
                             else YtMusicRepository.moreSongs(token)).getOrThrow()
                         IosRegularYouTube.LibraryTracks(
@@ -889,9 +888,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             result.continuation,
                         )
                     } else null
-                    if (!stillOpen()) return@launch
-
-                    val account = try {
+                    suspend fun directAccount() = try {
                         IosRegularYouTube.libraryAccount()
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
@@ -899,17 +896,29 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         TrackLog.w("Laya", "Regular YouTube likes session unavailable (${failure::class.simpleName})")
                         null
                     }
-                    val general = if (account != null && stillOpen()) {
-                        val musicOnly = tryLikes("Regular YouTube music-only") { IosRegularYouTube.accountMusicLikes(account, it) }
-                        // The liked music list (LM) is the list itself, as YouTube Music shows it. Every liked video
-                        // (LL) is read only when LM came back with next to nothing: checking each one for music took
-                        // a request per video, over a thousand for a long like history, to find a handful of songs.
-                        if (stillOpen() && songs.size <= 1) {
-                            tryLikes("Regular YouTube videos") {
-                                IosRegularYouTube.accountPlaylistTracks(account, IosRegularYouTube.LIKED_MUSIC, it, knownMusic.toSet())
-                            }
-                        } else musicOnly
-                    } else null
+                    suspend fun directMusicLikes(): Pair<IosAccount?, Result<Int>?> {
+                        val account = if (stillOpen()) directAccount() else null
+                        val musicOnly = if (account != null && stillOpen()) {
+                            tryLikes("Regular YouTube music-only") { IosRegularYouTube.accountMusicLikes(account, it) }
+                        } else null
+                        return account to musicOnly
+                    }
+                    val (music, directLikes) = if (directPlayback && proxyMode == IosAppProxyMode.Off) {
+                        // Let either source show its first page while the other is still loading.
+                        coroutineScope {
+                            val catalogJob = async { catalogLikes() }
+                            val directLikes = directMusicLikes()
+                            catalogJob.await() to directLikes
+                        }
+                    } else catalogLikes() to directMusicLikes()
+                    if (!stillOpen()) return@launch
+                    val (account, musicOnly) = directLikes
+                    // Scanning all liked videos can cost a request per video. Do it only if both music lists were sparse.
+                    val general = if (account != null && songs.size <= 1) {
+                        tryLikes("Regular YouTube videos") {
+                            IosRegularYouTube.accountPlaylistTracks(account, IosRegularYouTube.LIKED_MUSIC, it, knownMusic.toSet())
+                        }
+                    } else musicOnly
 
                     if (stillOpen() && songs.isEmpty()) {
                         val ko = IosCustomization.language.value == "ko"
@@ -1005,9 +1014,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var regularResults by remember { mutableStateOf<UiState<List<SearchResult>>?>(null) }
     var regularJob by remember { mutableStateOf<Job?>(null) }
     var regularSearchCount by remember { mutableIntStateOf(0) }
-    fun searchRegularYouTube() {
+    val youtubeHistory by IosSearchHistory.youtubeRecent.collectAsState()
+    fun searchRegularYouTube(recordHistory: Boolean = false) {
         val term = query.trim()
         if (term.isBlank()) return
+        if (recordHistory) IosSearchHistory.recordYouTube(term)
         searchSubmitted = true
         suggestions = emptyList()
         typeahead = emptyList()
@@ -1077,7 +1088,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         when (searchSource) {
             0 -> scope.launch { search(anonymous = false) }
             2 -> searchAddons()
-            3 -> searchRegularYouTube()
+            3 -> searchRegularYouTube(recordHistory = true)
         }
     }
     // Typing: completions (led by the raw text) and live media, debounced; cancelled by the next keystroke or a submit.
@@ -1132,30 +1143,35 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val song = remember(player.song, links, regularYouTube) {
         player.song?.withLinks(links)?.let { if (regularYouTube && it.isVideo) it.copy(isVideo = false) else it }
     }
-    fun openSongArtist(track: Song, id: String?, name: String, fromPlayer: Boolean = false) {
+    val artistChannelMissing = iosText("이 아티스트의 YouTube 채널을 찾지 못했어요.", "Couldn't find this artist's YouTube channel.")
+    val artistUploadsEmpty = iosText("표시할 공개 영상이 없어요.", "There are no public videos to show.")
+    fun openSongArtist(track: Song, id: String?, name: String) {
         val known = id ?: track.artistId?.takeIf { name == track.artist }
+        sheetMotion.close()
         if (track.isRegularYouTube || regularYouTube) {
+            val opening = IosPage.Detail(loadingPage(
+                IosRegularYouTube.ARTIST_PREFIX + (known ?: track.videoId), name, artistLabel, null, BrowseType.ARTIST,
+            ))
+            stack = stack + opening
             scope.launch {
-                val channel = try {
-                    IosRegularYouTube.channelForArtist(track, known, name)
+                val loaded = try {
+                    val artist = IosRegularYouTube.artist(track, known, name)
+                    if (artist == null) opening.page.copy(songs = UiState.Error(artistChannelMissing))
+                    else opening.page.copy(
+                        browseId = IosRegularYouTube.ARTIST_PREFIX + artist.id,
+                        thumbnailUrl = artist.artwork,
+                        description = artist.description,
+                        songs = if (artist.songs.isEmpty()) UiState.Error(artistUploadsEmpty) else UiState.Success(artist.songs),
+                    )
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
-                    null
+                } catch (failure: Exception) {
+                    opening.page.copy(songs = UiState.Error(friendly(failure)))
                 }
-                if (fromPlayer && (!nowPlayingOpen || player.song?.videoId != track.videoId ||
-                    player.song?.queueEntryId != track.queueEntryId)
-                ) return@launch
-                if (channel == null || !runCatching { uriHandler.openUri("https://www.youtube.com/channel/$channel") }.isSuccess) {
-                    IosPlayerHost.showMessage(
-                        if (IosCustomization.language.value == "ko") "$name YouTube 채널을 열 수 없어요."
-                        else "Couldn't open the YouTube channel for $name.",
-                    )
-                }
+                if (opening in stack) opening.page = loaded
             }
             return
         }
-        sheetMotion.close()
         if (known != null) openDetail(known, name, "Artist", null, BrowseType.ARTIST)
         else scope.launch {
             YtMusicRepository.findArtistPageId(name).getOrNull()
@@ -1513,6 +1529,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             contentPadding = noPadding,
                                             activeShelf = activeShelf,
                                             onActiveShelfChange = { activeShelf = it },
+                                            artistTracksTitle = if (page.browseId.startsWith(IosRegularYouTube.ARTIST_PREFIX)) {
+                                                iosText("YouTube 업로드", "YouTube uploads")
+                                            } else null,
                                         )
                                     }
                                     is IosPage.Mood -> MoodGenrePlaylistsScreen(
@@ -1668,7 +1687,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         LaunchedEffect(sessionVersion, retry) {
                                             playlists = UiState.Loading
                                             try {
-                                                playlists = UiState.Success(IosRegularYouTube.accountPlaylists())
+                                                playlists = UiState.Success(IosRegularYouTube.accountPlaylists { cards ->
+                                                    playlists = UiState.Success(cards)
+                                                })
                                             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                                                 throw cancelled
                                             } catch (failure: Exception) {
@@ -1895,8 +1916,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 onFocusHandled = {},
                                 onSongClick = { songs, i ->
                                     focusManager.clearFocus()
-                                    songs.getOrNull(i)?.takeUnless { it.isRegularYouTube }?.let(::recordSong)
-                                    playSelection(songs, i)
+                                    songs.getOrNull(i)?.let { picked ->
+                                        if (searchSource == 3) playSelection(listOf(picked), 0)
+                                        else {
+                                            if (!picked.isRegularYouTube) recordSong(picked)
+                                            playSelection(songs, i)
+                                        }
+                                    }
                                 },
                                 onSongLongPress = { menuSong = it },
                                 onSongSwipe = ::swipe,
@@ -1919,7 +1945,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 suggestions = if (searchSource == 0) suggestions else emptyList(),
                                 typeaheadResults = if (searchSource == 0) typeahead else emptyList(),
                                 onSubmit = ::submitSearch,
-                                onSuggestionClick = ::searchFor,
+                                onSuggestionClick = { term ->
+                                    if (searchSource == 3) {
+                                        focusManager.clearFocus()
+                                        onQueryChange(term)
+                                        searchRegularYouTube(recordHistory = true)
+                                    } else searchFor(term)
+                                },
                                 onHistoryClick = { e ->
                                     focusManager.clearFocus()
                                     val s = e.toSong()
@@ -1929,8 +1961,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         else -> openDetail(e.id, e.title, e.subtitle, e.artworkUrl)
                                     }
                                 },
-                                onHistoryRemove = IosSearchHistory::remove,
-                                onHistoryClear = IosSearchHistory::clear,
+                                onHistoryRemove = if (searchSource == 3) IosSearchHistory::removeYouTube else IosSearchHistory::remove,
+                                onHistoryClear = if (searchSource == 3) IosSearchHistory::clearYouTube else IosSearchHistory::clear,
                                 onTypeaheadLongPress = { menuSong = it },
                                 sourceSwitcher = {
                                     SegmentedControl(
@@ -1973,6 +2005,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 topPadding = 60.dp,
                                 showSourceSwitcherWhileSearching = true,
                                 showFilters = searchSource != 3,
+                                emptyPrompt = if (searchSource == 3) stringResource(Res.string.search_regular_youtube_empty) else null,
+                                noResultsMessage = if (searchSource == 3) {
+                                    stringResource(Res.string.search_regular_youtube_no_results, query.trim())
+                                } else null,
+                                recentQueries = if (searchSource == 3 && query.isBlank()) youtubeHistory else emptyList(),
                             )
                         }
                             SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = barHeight))
@@ -2571,7 +2608,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             sheetMotion.close()
                                             openDetail(id, song.albumName.orEmpty(), song.artist, song.thumbnailUrl, BrowseType.ALBUM)
                                         },
-                                        onOpenArtist = { id, name -> openSongArtist(song, id, name, fromPlayer = true) },
+                                        onOpenArtist = { id, name -> openSongArtist(song, id, name) },
                                         onOpenPlaybackSource = {},
                                         onListenTogether = {
                                             sheetMotion.close()
