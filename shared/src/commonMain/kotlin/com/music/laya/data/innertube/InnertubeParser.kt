@@ -698,8 +698,9 @@ object InnertubeParser {
             val byline = legacy.o("shortBylineText") ?: legacy.o("longBylineText")
             val artist = byline.webText()
             if (legacy.s("isPlayable") == "false" && artist == null) return null
+            val (cleanTitle, cleanArtist) = cleanVideoTitle(title, artist.orEmpty())
             return Song(
-                videoId = id, title = title, artist = artist.orEmpty(),
+                videoId = id, title = cleanTitle, artist = cleanArtist,
                 artistId = byline.a("runs").orEmpty().firstNotNullOfOrNull {
                     it.o("navigationEndpoint").o("browseEndpoint").s("browseId")?.takeIf(::isYouTubeChannelId)
                 },
@@ -722,12 +723,43 @@ object InnertubeParser {
         val duration = image?.let { collectRenderers(it, "thumbnailBadgeViewModel") }?.firstNotNullOfOrNull {
             it.s("text")?.takeIf(WEB_VIDEO_DURATION::matches)
         }
+        val (cleanTitle, cleanArtist) = cleanVideoTitle(title, artist.orEmpty())
         return Song(
-            videoId = id, title = title, artist = artist.orEmpty(),
+            videoId = id, title = cleanTitle, artist = cleanArtist,
             artistId = artistId,
             thumbnailUrl = image.o("image").a("sources").best(),
             durationText = duration, isRegularYouTube = true,
         )
+    }
+
+    private val VIDEO_TAG = Regex(
+        """\s*[\[(【]\s*(?:official\s+)?(?:m/?v|music\s+video|video|audio|lyrics?(?:\s+video)?|visuali[sz]er|""" +
+            """performance\s+video|official|special\s+video|teaser|4k|hd)\s*[\])】]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TRAILING_TAG = Regex(
+        """\s+(?:official\s+)?(?:m/?v|music\s+video|lyric\s+video|official\s+(?:video|audio))\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val QUOTED = Regex("""['‘’“”"「]([^'‘’“”"」]{1,80})['‘’“”"」]""")
+
+    /**
+     * A regular YouTube upload's title and channel as a song's: "[MV] ", "(Official Video)", "M/V" and the like
+     * dropped, a leading "Artist - " removed, "Artist 'Song' MV" read as the quoted song, and " - Topic" taken off the
+     * channel. "(feat. …)" and other parts of the song's own name stay. Only rows from youtube.com go through this.
+     */
+    fun cleanVideoTitle(title: String, channel: String): Pair<String, String> {
+        val artist = channel.removeSuffix(" - Topic").trim()
+        var t = title.replace(VIDEO_TAG, " ").replace(TRAILING_TAG, "").replace(Regex("\\s+"), " ").trim()
+        fun squash(value: String) = value.lowercase().filter(Char::isLetterOrDigit)
+        val dash = Regex("""^(.+?)\s+[-–—]\s+(.+)$""").find(t)
+        if (dash != null && artist.isNotEmpty() && squash(dash.groupValues[1]).let { it.isNotEmpty() && (it in squash(artist) || squash(artist) in it) }) {
+            t = dash.groupValues[2].trim()
+        } else if (artist.isNotEmpty() && squash(t).startsWith(squash(artist).take(4))) {
+            // "KiiiKiii 키키 'DANCING ALONE' MV": the song is the quoted part after the artist's name.
+            QUOTED.find(t)?.groupValues?.get(1)?.trim()?.takeIf { it.length >= 2 }?.let { t = it }
+        }
+        return (t.ifBlank { title }) to artist
     }
 
     private fun JsonElement?.webText(): String? =

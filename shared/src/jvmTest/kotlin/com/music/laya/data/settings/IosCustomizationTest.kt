@@ -25,7 +25,7 @@ class IosCustomizationTest {
     @Test fun buildDefaultAppliesUntilTheListenerSavesAPlaybackChoice() {
         val store = MapSettings()
         IosCustomization.install(store, "ko", defaultRegularYouTubeOnly = true)
-        assertEquals(IosPlaybackMode.REGULAR_YOUTUBE, IosCustomization.playbackMode.value)
+        assertEquals(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS, IosCustomization.playbackMode.value)
         assertFalse(store.hasKey("ios_regular_youtube_only"))
 
         store.putBoolean("ios_regular_youtube_only", false)

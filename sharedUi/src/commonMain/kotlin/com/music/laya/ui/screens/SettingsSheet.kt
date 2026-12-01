@@ -167,7 +167,7 @@ private val IosPlaybackMode.label get() = when (this) {
 private val IosPlaybackMode.shortLabel get() = when (this) {
     IosPlaybackMode.YOUTUBE_MUSIC -> Res.string.ios_playback_youtube_music
     IosPlaybackMode.REGULAR_YOUTUBE -> Res.string.route_short_youtube
-    IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS -> Res.string.route_short_youtube_lossless
+    IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS -> Res.string.route_short_youtube
 }
 
 /** What the route changes, shown under its choice: the regular YouTube routes turn some things off. */
@@ -455,7 +455,8 @@ fun SettingsScreen(
             SearchableSettingsGroup(search, SettingsCategory.SOURCES, header = stringResource(Res.string.settings_route_header)) {
                 if (onIosPlaybackModeChange != null) {
                     val title = stringResource(Res.string.ios_playback_mode)
-                    val modes = listOf(IosPlaybackMode.YOUTUBE_MUSIC, IosPlaybackMode.REGULAR_YOUTUBE, IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+                    // Two routes: YouTube uses the lossless sources when any are on, and goes straight to YouTube when not.
+                    val modes = listOf(IosPlaybackMode.YOUTUBE_MUSIC, IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
                     row(title, "youtube", "youtube music", "addon", "lossless", "route", "재생 경로") {
                         SettingsRow(
                             icon = Icons.Rounded.SmartDisplay,
@@ -464,7 +465,7 @@ fun SettingsScreen(
                         )
                         SegmentedControl(
                             options = modes.map { stringResource(it.shortLabel) },
-                            selectedIndex = modes.indexOf(iosPlaybackMode),
+                            selectedIndex = modes.indexOf(iosPlaybackMode).coerceAtLeast(0),
                             onSelect = { onIosPlaybackModeChange(modes[it]) },
                             modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
                         )

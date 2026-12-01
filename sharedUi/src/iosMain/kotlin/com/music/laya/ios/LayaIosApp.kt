@@ -802,6 +802,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 }
                 val songs = mutableListOf<Song>()
                 val knownMusic = mutableSetOf<String>()
+                // The same song liked on both sides comes back under two IDs (the catalogue track and a video):
+                // shown once, keyed by its cleaned title and artist.
+                val knownSongs = mutableSetOf<String>()
+                fun songKey(song: Song): String {
+                    fun squash(value: String) = value.lowercase().removeSuffix(" - topic").filter(Char::isLetterOrDigit)
+                    return squash(song.title) + "|" + squash(song.artist.substringBefore(',').substringBefore('&'))
+                }
                 fun stillOpen() = IosAuth.sessionVersion.value == session && opening in stack
                 suspend fun loadPages(fetch: suspend (String?) -> IosRegularYouTube.LibraryTracks): Int {
                     val seen = mutableSetOf<String>()
@@ -812,7 +819,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         val next = fetch(token)
                         if (!stillOpen()) break
                         received += next.received
-                        val added = if (likes) next.songs.filter { knownMusic.add(it.videoId) } else next.songs
+                        val added = if (likes) next.songs.filter { knownMusic.add(it.videoId) && knownSongs.add(songKey(it)) } else next.songs
                         songs += added
                         if (added.isNotEmpty()) update(UiState.Success(songs.toList()))
                         token = next.next?.takeIf(seen::add)

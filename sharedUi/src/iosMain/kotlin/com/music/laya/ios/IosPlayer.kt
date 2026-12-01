@@ -818,7 +818,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     /** AutoPlay: on the last track, append the radio for it (Android's loadAutoplayTracks, minus party and module sources). */
     private fun topUpAutoplay() {
-        val seed = song?.takeUnless(::usesRegularYouTube) ?: return
+        // YouTube mode too: the radio comes from YouTube Music's catalogue (its lists route) and each track is then
+        // played through regular YouTube like any other. Leaving it off ended the music at the queue's end.
+        val seed = song ?: return
         val inParty = ListenTogether.state.value
         if (mixContinuation != null && !inParty.inParty) {
             if (queue.lastIndex - index <= 1) loadMixPage()
@@ -1681,7 +1683,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         lastListenTickAt = now
         song?.let { ListeningRecorder.onSample(it, durationMs) }
         // The account's history (PlaybackService's sampler): registers the play once audible, then reports watch time.
-        song?.takeUnless(::usesRegularYouTube)?.let { s ->
+        // YouTube mode too: the tracking request goes by YouTube Music's (lists) route, so with the proxy on it is
+        // answered even where the music itself is blocked; without one it is declined and nothing is recorded.
+        song?.let { s ->
             trackedSec = position.positionMs / 1000
             PlaybackTracker.onPlaying(s)
             PlaybackTracker.onProgress(s.videoId, trackedSec)

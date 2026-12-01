@@ -131,6 +131,27 @@ internal object IosRegularYouTube {
     // older URL does not invalidate a replacement already prepared for the same song.
     private val prepared = MutableStateFlow<Map<String, Prepared>>(emptyMap())
 
+    // Song ID → the ID that actually played it (a blocked release's current upload or near match), kept across
+    // launches. Capped: the oldest entries go once it grows past ALIAS_LIMIT.
+    private const val ALIAS_KEY = "laya_regular_youtube_aliases"
+    private const val ALIAS_LIMIT = 500
+
+    private fun aliases(): Map<String, String> =
+        (platform.Foundation.NSUserDefaults.standardUserDefaults.dictionaryForKey(ALIAS_KEY) as? Map<*, *>)
+            ?.entries?.mapNotNull { (k, v) -> (k as? String)?.let { key -> (v as? String)?.let { key to it } } }?.toMap()
+            .orEmpty()
+
+    private fun savedAlias(songId: String): String? = aliases()[songId]?.takeIf(videoIdPattern::matches)
+
+    private fun saveAlias(songId: String, playedId: String) {
+        val next = (aliases() - songId).entries.toList().takeLast(ALIAS_LIMIT - 1).associate { it.key to it.value } + (songId to playedId)
+        platform.Foundation.NSUserDefaults.standardUserDefaults.setObject(next, ALIAS_KEY)
+    }
+
+    private fun forgetAlias(songId: String) {
+        platform.Foundation.NSUserDefaults.standardUserDefaults.setObject(aliases() - songId, ALIAS_KEY)
+    }
+
     suspend fun channelForArtist(song: Song, browseId: String?, name: String): String? {
         browseId?.takeIf(InnertubeParser::isYouTubeChannelId)?.let { return it }
         fun matches(author: String?): Boolean {
@@ -478,10 +499,13 @@ internal object IosRegularYouTube {
                         val duration = video.label("lengthText") ?: return
                         val byline = video.obj("ownerText") ?: video.obj("shortBylineText")
                         val thumbnail = video.obj("thumbnail")?.array("thumbnails")?.lastOrNull() as? JsonObject
+                        val (cleanTitle, cleanArtist) = InnertubeParser.cleanVideoTitle(
+                            title, video.label("ownerText") ?: video.label("shortBylineText").orEmpty(),
+                        )
                         val song = Song(
                             videoId = id,
-                            title = title,
-                            artist = video.label("ownerText") ?: video.label("shortBylineText").orEmpty(),
+                            title = cleanTitle,
+                            artist = cleanArtist,
                             artistId = byline?.array("runs").orEmpty().firstNotNullOfOrNull {
                                 (it as? JsonObject)?.obj("navigationEndpoint")?.obj("browseEndpoint")
                                     ?.text("browseId")?.takeIf(InnertubeParser::isYouTubeChannelId)
@@ -555,6 +579,20 @@ internal object IosRegularYouTube {
             prepared.update { entries -> if (entries[song.videoId] === previous) entries - song.videoId else entries }
         }
 
+        // A song whose own video is blocked here was found playing under another ID once: try that first, so only the
+        // first play pays for the search (the in-memory cache above is lost when the app closes).
+        if (remembered == null) savedAlias(song.videoId)?.let { alias ->
+            val response = playerResponse(alias, visitor)
+            val audio = if (response.playability() == "OK" && response.obj("videoDetails")?.text("videoId") == alias) {
+                pickAdaptiveAudio(response, lowQuality)
+            } else null
+            if (audio != null && probeAudio(audio, song.videoId)) {
+                TrackLog.d("Laya", "Regular YouTube: playing saved replacement $alias", about = song.videoId)
+                return Resolved(alias, audio)
+            }
+            TrackLog.d("Laya", "Regular YouTube: saved replacement $alias no longer plays", about = song.videoId)
+            forgetAlias(song.videoId)
+        }
         val videoId = song.videoId.takeIf(videoIdPattern::matches) ?: matchVideo(song)
             ?: throw StreamResolver.PermanentlyUnplayableException("This track has no verified match on YouTube")
         val initial = playerResponse(videoId, visitor)
@@ -591,6 +629,7 @@ internal object IosRegularYouTube {
         if (!probeAudio(picked, song.videoId)) {
             throw StreamResolver.PermanentlyUnplayableException("YouTube did not serve a playable audio range")
         }
+        if (selectedId != song.videoId) saveAlias(song.videoId, selectedId)
         return Resolved(selectedId, picked)
     }
 

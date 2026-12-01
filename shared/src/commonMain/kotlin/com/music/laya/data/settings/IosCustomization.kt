@@ -53,10 +53,13 @@ object IosCustomization {
             flow.value = settings.getBoolean("$prefix$key", key in setOf("hide_party", "hide_video", "open_player"))
         }
         val savedMode = settings.getStringOrNull("${prefix}playback_mode")
-        playbackMode.value = IosPlaybackMode.entries.firstOrNull { it.name == savedMode }
+        // The two regular YouTube routes are one now: YouTube, using the lossless sources when any are on and going
+        // straight to YouTube when none are. A saved YouTube-only choice reads as it.
+        playbackMode.value = (IosPlaybackMode.entries.firstOrNull { it.name == savedMode }
             ?: if (settings.getBoolean("${prefix}regular_youtube_only", defaultRegularYouTubeOnly)) {
-                IosPlaybackMode.REGULAR_YOUTUBE
-            } else IosPlaybackMode.YOUTUBE_MUSIC
+                IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS
+            } else IosPlaybackMode.YOUTUBE_MUSIC)
+            .let { if (it == IosPlaybackMode.REGULAR_YOUTUBE) IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS else it }
         // Preserve an older decision to hide either part when merging the two switches.
         showLyricsProvider.value = settings.getBoolean("${prefix}show_lyrics_provider",
             settings.getBoolean("${prefix}show_lyrics_source", true) && settings.getBoolean("${prefix}show_lyrics_change", true))
@@ -76,7 +79,8 @@ object IosCustomization {
         cacheAutoClearDays.value = days
     }
 
-    fun setPlaybackMode(mode: IosPlaybackMode) {
+    fun setPlaybackMode(choice: IosPlaybackMode) {
+        val mode = if (choice == IosPlaybackMode.REGULAR_YOUTUBE) IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS else choice
         store?.putString("${prefix}playback_mode", mode.name)
         playbackMode.value = mode
     }

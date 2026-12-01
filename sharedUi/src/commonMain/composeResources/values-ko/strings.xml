@@ -1028,7 +1028,7 @@
     <string name="route_short_youtube_lossless">YouTube+무손실</string>
     <string name="route_effects_youtube_music">YouTube Music으로 재생하고, 무손실 소스에 같은 곡이 있으면 그쪽으로 바꿔요.</string>
     <string name="route_effects_youtube">일반 YouTube 영상의 음원으로만 재생해요. 다운로드한 곡은 쓰지 않고, 자동재생과 시청 기록은 꺼져요.</string>
-    <string name="route_effects_youtube_lossless">일반 YouTube로 곡을 찾고 Tidal·Qobuz 같은 무손실 소스로 재생해요. 자동재생과 시청 기록은 꺼져요.</string>
+    <string name="route_effects_youtube_lossless">일반 YouTube로 곡을 찾아요. Tidal·Qobuz·애드온 같은 음원 소스를 켜 두면 거기서 무손실로, 없으면 YouTube 소리로 재생해요. 자동재생과 시청 기록은 꺼져요.</string>
     <string name="settings_restart_pending">앱을 다시 열어야 적용돼요</string>
     <string name="settings_restart_pending_subtitle">바꾼 연결 설정은 앱을 다음에 열 때부터 적용돼요.</string>
     <string name="quit_app">앱 종료</string>

@@ -1033,7 +1033,7 @@
     <string name="route_short_youtube_lossless">YouTube + lossless</string>
     <string name="route_effects_youtube_music">Plays from YouTube Music and switches to a lossless source when one has the song.</string>
     <string name="route_effects_youtube">Plays the regular YouTube upload only. Downloads aren't used, and autoplay and watch history are off.</string>
-    <string name="route_effects_youtube_lossless">Finds songs on regular YouTube and plays them from lossless sources like Tidal and Qobuz. Autoplay and watch history are off.</string>
+    <string name="route_effects_youtube_lossless">Finds songs on regular YouTube and plays them from your lossless sources (Tidal, Qobuz, addons) when they have them, otherwise from YouTube. Autoplay and watch history are off.</string>
     <string name="settings_restart_pending">Reopen Laya to apply</string>
     <string name="settings_restart_pending_subtitle">The connection you changed takes effect the next time the app starts.</string>
     <string name="quit_app">Quit app</string>
