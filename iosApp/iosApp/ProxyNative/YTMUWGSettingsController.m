@@ -65,6 +65,8 @@ typedef NS_ENUM(NSInteger, WGCheckRow) { WGCheckCountry, WGCheckConnection, WGCh
     self.passField = [self field:YTMUWGHasStoredProxyPassword() ? WGLOC(@"WG_PASSWORD_SAVED", @"saved (leave empty to keep)") : WGLOC(@"WG_OPTIONAL", @"optional") text:nil];
     self.passField.secureTextEntry = YES;
     self.tableView.backgroundColor = WGPageColor();
+    self.tableView.sectionHeaderTopPadding = 0;
+    self.tableView.estimatedSectionFooterHeight = 40;
     self.tableView.separatorColor = WGRuleColor();
     self.view.tintColor = WGActionColor();
     for (UISwitch *toggle in @[self.enabledSwitch, self.forceSwitch, self.scopeSwitch]) {
@@ -578,6 +580,28 @@ static NSString *ErrorText(NSError *error) {
 
 - (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
     cell.backgroundColor = WGCardColor();
+    // Laya's rows: 17 pt titles, 15 pt grey subtitles (the result's monospaced text keeps its own size).
+    if (indexPath.section != WGSectionResult) {
+        cell.textLabel.font = [UIFont systemFontOfSize:17];
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
+    }
+}
+
+/// A section with no rows (the scope, now chosen in Settings; Advanced; the server rows under WireGuard) still left
+/// its header and footer gap, which showed as stretches of empty page between the cards.
+- (BOOL)wg_isEmptySection:(NSInteger)section {
+    return [self tableView:self.tableView numberOfRowsInSection:section] == 0;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
+    if ([self wg_isEmptySection:section]) return CGFLOAT_MIN;
+    // Laya's group header: 26 pt above the label, 8 below it.
+    return [self tableView:tableView titleForHeaderInSection:section].length ? 46 : 18;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    if ([self wg_isEmptySection:section]) return CGFLOAT_MIN;
+    return [self tableView:tableView titleForFooterInSection:section].length ? UITableViewAutomaticDimension : 8;
 }
 
 - (void)tableView:(UITableView *)tableView willDisplayHeaderView:(UIView *)view forSection:(NSInteger)section {
@@ -587,12 +611,12 @@ static NSString *ErrorText(NSError *error) {
     UIListContentConfiguration *content = (UIListContentConfiguration *)header.contentConfiguration;
     if ([content isKindOfClass:UIListContentConfiguration.class] && content.text.length) {
         content.text = content.text.uppercaseString;
-        content.textProperties.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        content.textProperties.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
         content.textProperties.color = WGSecondaryColor();
         header.contentConfiguration = content;
     } else {
         header.textLabel.text = header.textLabel.text.uppercaseString;
-        header.textLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        header.textLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
         header.textLabel.textColor = WGSecondaryColor();
     }
 }
