@@ -822,11 +822,24 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     }
 
     fun openDetail(id: String, title: String, subtitle: String = "", thumb: String? = null, type: BrowseType = BrowseType.OTHER) {
+        // YouTube mode without the lists proxy: YouTube Music's album page is blocked, so the same release's public
+        // youtube.com playlist is found by name and opened instead.
+        if (type == BrowseType.ALBUM && id.startsWith("MPREb") && !showDiscoveryTabs) {
+            scope.launch {
+                val found = runCatching { IosRegularYouTube.searchAlbums("$title $subtitle".trim()) }.getOrNull()?.firstOrNull()
+                if (found != null) openDetail(found.browseId, found.title, found.subtitle, found.thumbnailUrl ?: thumb, BrowseType.ALBUM)
+                else IosPlayerHost.showMessage(
+                    if (com.music.laya.data.settings.IosCustomization.language.value == "ko") "이 앨범을 YouTube에서 찾지 못했어요."
+                    else "Couldn't find this album on YouTube.",
+                )
+            }
+            return
+        }
         val base = loadingPage(id, title, subtitle, thumb, type)
         val opening = IosPage.Detail(base)
         stack = stack + opening
         val likes = id == IosRegularYouTube.LIKED_MUSIC || id == YtMusicRepository.LIKED_MUSIC
-        if (likes || IosRegularYouTube.isLibraryPlaylist(id)) {
+        if (likes || IosRegularYouTube.isLibraryPlaylist(id) || IosRegularYouTube.isAlbumPlaylist(id)) {
             val session = IosAuth.sessionVersion.value
             scope.launch {
                 fun update(songs: UiState<List<Song>>) {
@@ -870,6 +883,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     Result.failure(failure)
                 }
                 try {
+                    if (IosRegularYouTube.isAlbumPlaylist(id)) {
+                        // A release's youtube.com playlist: public, so no account or proxy.
+                        loadPages { IosRegularYouTube.albumTracks(id, it) }
+                        if (stillOpen() && songs.isEmpty()) update(UiState.Error(getString(Res.string.library_empty)))
+                        return@launch
+                    }
                     if (!likes) {
                         val account = IosRegularYouTube.libraryAccount()
                         loadPages { IosRegularYouTube.accountPlaylistTracks(account, id, it, knownMusic) }

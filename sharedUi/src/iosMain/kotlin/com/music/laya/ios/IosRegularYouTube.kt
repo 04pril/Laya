@@ -2,6 +2,10 @@
 
 package com.music.laya.ios
 
+import com.music.laya.data.model.BrowseType
+
+import com.music.laya.data.model.BrowseItem
+
 import com.music.laya.data.innertube.InnertubeParser
 import com.music.laya.data.innertube.RegularYouTubeSearchHit
 import com.music.laya.data.innertube.RegularYouTubeSearchRanking
@@ -60,6 +64,7 @@ import platform.Foundation.languageCode
 
 /** Ordinary YouTube search and public audio playback, independent of the YouTube Music account. */
 internal object IosRegularYouTube {
+    private const val MAX_ALBUMS = 6
     /** How far a near match's length may differ from the release's: an MV's intro or outro. */
     private const val NEAR_MATCH_SECONDS = 25
     private const val ORIGIN = "https://www.youtube.com"
@@ -278,8 +283,20 @@ internal object IosRegularYouTube {
     private fun titleAliases(title: String): Set<String> =
         titleParts(title).map { it.lowercase() }.toSet()
 
-    suspend fun search(query: String): List<SearchResult> {
-        val original = searchHits(searchResponse(query))
+    suspend fun search(query: String): List<SearchResult> = coroutineScope {
+        // Albums come from the songs' own results plus a second "<query> album" search asked alongside, listed under
+        // the songs; a slow or failed one leaves the songs as they are.
+        val albums = async {
+            try {
+                withTimeoutOrNull(2_500L) { searchAlbums(query) }.orEmpty()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        val originalResponse = searchResponse(query)
+        val original = searchHits(originalResponse)
         val followup = RegularYouTubeSearchRanking.followupQuery(query, original)
         val extra = if (followup == null) emptyList() else try {
             withTimeoutOrNull(1_500L) { searchHits(searchResponse(followup)) }.orEmpty()
@@ -288,11 +305,96 @@ internal object IosRegularYouTube {
         } catch (_: Exception) {
             emptyList()
         }
-        return RegularYouTubeSearchRanking.rank(query, original, extra).take(MAX_RESULTS)
+        val tracks = RegularYouTubeSearchRanking.rank(query, original, extra).take(MAX_RESULTS)
             .map { SearchResult.Track(it.song) }
+        val allAlbums = (albumsIn(originalResponse) + albums.await()).distinctBy { it.browseId }.take(MAX_ALBUMS)
+        tracks + allAlbums.map { SearchResult.Browse(it) }
     }
 
     internal fun isLibraryPlaylist(id: String) = id == LIKED_MUSIC || id.startsWith(PLAYLIST_PREFIX)
+
+    /** An album as YouTube itself keeps one: the release's auto-generated playlist (OLAK5uy_…), read without sign-in. */
+    internal const val ALBUM_PREFIX = "ytalbum:"
+    internal fun isAlbumPlaylist(id: String) = id.startsWith(ALBUM_PREFIX)
+
+    /**
+     * Albums for [query]: YouTube Music's album pages are blocked where its lists are, but every release also has a
+     * public playlist on youtube.com (OLAK5uy_…), which plays and lists without a proxy or an account. youtube.com's
+     * playlist filter leaves those out, so they come from a plain search for "<query> album": the album card at the
+     * top and the album lockups in the results.
+     */
+    suspend fun searchAlbums(query: String): List<BrowseItem> = albumsIn(searchResponse("$query album"))
+
+    private fun albumsIn(response: JsonObject): List<BrowseItem> {
+        val albums = linkedMapOf<String, BrowseItem>()
+        fun add(id: String?, rawTitle: String?, byline: String?, art: JsonElement?) {
+            if (id == null || !id.startsWith("OLAK5uy_") || id in albums || rawTitle.isNullOrBlank()) return
+            val artist = byline.orEmpty().removeSuffix(" - Topic").split(" • ").map { it.trim() }
+                .lastOrNull { it.isNotEmpty() && it != "앨범" && !it.equals("Album", ignoreCase = true) }.orEmpty()
+            val title = rawTitle.removePrefix("Album - ").removePrefix("앨범 - ")
+            albums[id] = BrowseItem(
+                browseId = ALBUM_PREFIX + id,
+                title = InnertubeParser.cleanVideoTitle(title, artist).first,
+                subtitle = artist,
+                thumbnailUrl = thumbnail(art),
+                type = BrowseType.ALBUM,
+            )
+        }
+        fun visit(node: JsonElement, depth: Int) {
+            if (depth > 40 || albums.size >= MAX_ALBUMS) return
+            when (node) {
+                is JsonObject -> {
+                    val watchCard = node.obj("universalWatchCardRenderer")
+                    val legacy = node.obj("playlistRenderer")
+                    val card = node.obj("lockupViewModel")
+                    when {
+                        watchCard != null -> {
+                            val header = watchCard.obj("header")?.obj("watchCardRichHeaderRenderer")
+                            val hero = watchCard.obj("callToAction")?.obj("watchCardHeroVideoRenderer")
+                            add(
+                                id = hero?.obj("navigationEndpoint")?.obj("watchPlaylistEndpoint")?.text("playlistId"),
+                                rawTitle = header?.label("title"),
+                                byline = header?.label("subtitle"),
+                                art = hero?.obj("heroImage")?.obj("singleHeroImageRenderer")?.get("thumbnail"),
+                            )
+                            watchCard.values.forEach { visit(it, depth + 1) }
+                        }
+                        legacy != null -> add(
+                            id = legacy.text("playlistId"),
+                            rawTitle = legacy.label("title"),
+                            byline = legacy.label("shortBylineText") ?: legacy.label("longBylineText"),
+                            art = legacy["thumbnails"] ?: legacy["thumbnail"],
+                        )
+                        card != null && card.text("contentId")?.startsWith("OLAK5uy_") == true -> {
+                            val metadata = card.obj("metadata")?.obj("lockupMetadataViewModel")
+                            add(
+                                id = card.text("contentId"),
+                                rawTitle = metadata?.obj("title")?.text("content"),
+                                byline = metadata?.obj("metadata")?.obj("contentMetadataViewModel")?.array("metadataRows")
+                                    ?.firstOrNull()?.let { it as? JsonObject }?.array("metadataParts")
+                                    ?.firstOrNull()?.let { it as? JsonObject }?.obj("text")?.text("content"),
+                                art = card["contentImage"],
+                            )
+                        }
+                        else -> node.values.forEach { visit(it, depth + 1) }
+                    }
+                }
+                is JsonArray -> node.forEach { visit(it, depth + 1) }
+                else -> Unit
+            }
+        }
+        visit(response, 0)
+        return albums.values.toList()
+    }
+
+    /** An album's tracks from its youtube.com playlist, a page at a time; no account. */
+    internal suspend fun albumTracks(id: String, next: String?): LibraryTracks {
+        val playlistId = id.removePrefix(ALBUM_PREFIX)
+        require(playlistIdPattern.matches(playlistId))
+        val response = guestBrowse(browseId = if (next == null) "VL$playlistId" else null, continuation = next)
+        val page = InnertubeParser.parseWebPlaylist(response)
+        return LibraryTracks(page.songs, page.continuation, received = page.songs.size)
+    }
 
     internal fun directPlaylistId(browseId: String): String? {
         if (!browseId.startsWith("VL")) return null
@@ -855,7 +957,31 @@ internal object IosRegularYouTube {
 
     private fun JsonObject.playability() = obj("playabilityStatus")?.text("status")
 
-    private suspend fun searchResponse(query: String): JsonObject {
+    private suspend fun guestBrowse(browseId: String?, continuation: String?): JsonObject {
+        val profile = YouTubeClient.WEB
+        val deviceLocale = NSLocale.currentLocale
+        val body = buildJsonObject {
+            put("context", buildJsonObject {
+                put("client", buildJsonObject {
+                    put("clientName", profile.clientName)
+                    put("clientVersion", profile.clientVersion)
+                    put("hl", deviceLocale.languageCode)
+                    deviceLocale.countryCode?.let { put("gl", it) }
+                })
+            })
+            browseId?.let { put("browseId", it) }
+            continuation?.let { put("continuation", it) }
+        }
+        return parseResponse(catalogHttp.post("$ORIGIN/youtubei/v1/browse?prettyPrint=false") {
+            contentType(ContentType.Application.Json)
+            header("Origin", ORIGIN)
+            header("X-YouTube-Client-Name", profile.clientId)
+            header("X-YouTube-Client-Version", profile.clientVersion)
+            setBody(body.toString())
+        })
+    }
+
+    private suspend fun searchResponse(query: String, params: String? = null): JsonObject {
         val profile = YouTubeClient.WEB
         val deviceLocale = NSLocale.currentLocale
         val body = buildJsonObject {
@@ -868,6 +994,7 @@ internal object IosRegularYouTube {
                 })
             })
             put("query", query)
+            params?.let { put("params", it) }
         }
         return parseResponse(catalogHttp.post("$ORIGIN/youtubei/v1/search?prettyPrint=false") {
             contentType(ContentType.Application.Json)
