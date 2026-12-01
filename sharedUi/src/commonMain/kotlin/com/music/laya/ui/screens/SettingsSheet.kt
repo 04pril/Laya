@@ -220,6 +220,7 @@ fun SettingsScreen(
     /** Closes the app so such a change applies; null where the platform can't. */
     onQuitApp: (() -> Unit)? = null,
     onOpenCategory: ((SettingsCategory) -> Unit)? = null,
+    scrollState: ScrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) },
 ) {
     val host = SettingsExtras.host
     val engineOptions = host.hasEngineOptions
@@ -345,7 +346,6 @@ fun SettingsScreen(
 
     // What is left after a keystroke is a different list, and the offset the
     // last one was scrolled to means nothing in it.
-    val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
     var isFirstSearchComposition by remember { mutableStateOf(true) }
     LaunchedEffect(searchQuery) {
         if (isFirstSearchComposition) {

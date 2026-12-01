@@ -61,7 +61,7 @@ struct ComposeView: UIViewControllerRepresentable {
 }
 
 /// Owns the status bar style for the Compose screen: light icons over dark content, dark over light.
-final class StatusBarHost: UIViewController {
+final class StatusBarHost: UIViewController, UIGestureRecognizerDelegate {
     private weak var content: UIViewController?
     var light = true { didSet { setNeedsStatusBarAppearanceUpdate() } }
     override var preferredStatusBarStyle: UIStatusBarStyle { light ? .lightContent : .darkContent }
@@ -70,17 +70,33 @@ final class StatusBarHost: UIViewController {
         // Shows through the (non-opaque) Compose canvas while it resizes on rotation; otherwise systemBackground, white in light mode.
         view.backgroundColor = .black
         addChild(child)
-        child.view.frame = view.bounds
-        child.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(child.view)
+        scrollToTopProbe.frame = view.bounds
+        scrollToTopProbe.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(scrollToTopProbe)
+        scrollToTopProbe.addSubview(child.view)
+        scrollToTopProbe.layoutContent(child.view)
         child.didMove(toParent: self)
         content = child
-        // Compose draws without UIScrollViews, so a tap on the status bar had nothing to scroll. This one point of
-        // scroll view at the corner takes it and tells the app (LayaScrollToTop), which scrolls the open page.
-        view.addSubview(scrollToTopProbe)
+        // UIKit sends the system tap to the native container. This also handles taps that the window
+        // receives directly in the status area.
+        let tap = UITapGestureRecognizer(target: self, action: #selector(statusBarTapped))
+        tap.delegate = self
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
     }
 
-    private let scrollToTopProbe = ScrollToTopProbe(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+    private let scrollToTopProbe = ScrollToTopProbe()
+
+    @objc private func statusBarTapped() { ScrollToTopProbe.sendRequest() }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        let point = touch.location(in: view)
+        guard let window = view.window, let statusBar = window.windowScene?.statusBarManager,
+              !statusBar.isStatusBarHidden else { return false }
+        let statusFrame = view.convert(statusBar.statusBarFrame, from: window.screen.coordinateSpace)
+        if statusFrame.contains(point) { return true }
+        return point.y < view.convert(window.safeAreaLayoutGuide.layoutFrame, from: window).minY
+    }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -102,7 +118,7 @@ final class StatusBarHost: UIViewController {
         IosExpandedPhone.shared.update(left: Double(frame.minX - bounds.minX), top: Double(frame.minY - bounds.minY),
                                        right: Double(bounds.maxX - frame.maxX), bottom: Double(bounds.maxY - frame.maxY),
                                        unfolded: min(bounds.width, bounds.height) >= 600)
-        if content.view.frame != bounds { content.view.frame = bounds }
+        scrollToTopProbe.layoutContent(content.view)
     }
 
     override func viewSafeAreaInsetsDidChange() {
@@ -114,21 +130,40 @@ final class StatusBarHost: UIViewController {
 /// The window's only scrollsToTop scroll view: kept just off its top, so iOS offers it the status bar tap, which it
 /// passes on instead of moving.
 final class ScrollToTopProbe: UIScrollView, UIScrollViewDelegate {
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    init() {
+        super.init(frame: .zero)
         backgroundColor = .clear
+        contentInsetAdjustmentBehavior = .never
         showsVerticalScrollIndicator = false
         showsHorizontalScrollIndicator = false
+        delaysContentTouches = false
+        canCancelContentTouches = false
+        panGestureRecognizer.isEnabled = false
+        pinchGestureRecognizer?.isEnabled = false
+        keyboardDismissMode = .none
         scrollsToTop = true
-        contentSize = CGSize(width: frame.width, height: frame.height + 2)
-        contentOffset = CGPoint(x: 0, y: 1)
         delegate = self
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    func layoutContent(_ child: UIView) {
+        // Give UIKit a scroll view just off the top and compensate for its offset so Compose
+        // keeps its full edge-to-edge viewport. Compose handles all user scrolling itself.
+        let size = CGSize(width: bounds.width, height: bounds.height + 2)
+        if contentSize != size { contentSize = size }
+        let offset = CGPoint(x: 0, y: 1)
+        if contentOffset != offset { contentOffset = offset }
+        let childFrame = CGRect(origin: offset, size: bounds.size)
+        if child.frame != childFrame { child.frame = childFrame }
+    }
+
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
-        NotificationCenter.default.post(name: Notification.Name("LayaScrollToTop"), object: nil)
+        Self.sendRequest()
         return false
+    }
+
+    static func sendRequest() {
+        NotificationCenter.default.post(name: Notification.Name("LayaScrollToTop"), object: nil)
     }
 }

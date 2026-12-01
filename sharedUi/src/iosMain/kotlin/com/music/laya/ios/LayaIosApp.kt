@@ -3,6 +3,7 @@ package com.music.laya.ios
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -110,6 +111,8 @@ import coil3.compose.AsyncImage
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.innertube.InnertubeParser
 import com.music.laya.data.innertube.PlaybackTracker
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
@@ -1383,14 +1386,6 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // tapped again while showing (as Apple Music's).
     val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     var focusSearch by remember { mutableStateOf(false) }
-    LaunchedEffect(focusSearch, tab) {
-        if (!focusSearch || tab != IosTab.Search) return@LaunchedEffect
-        // Not until the tab switch has finished: Search rises in a transition layer and is composed again in place
-        // once it lands, which drops a focus taken earlier (the keyboard came up and went straight back down).
-        kotlinx.coroutines.delay(SEARCH_FOCUS_AFTER_MS)
-        runCatching { searchFocus.requestFocus() }
-        focusSearch = false
-    }
     fun selectTab(index: Int) {
         val next = visibleTabs.getOrNull(index) ?: return
         val again = next == tab && stack.isEmpty()
@@ -1399,23 +1394,23 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         stack = emptyList()
         focusSearch = next == IosTab.Search && (again || query.isBlank())
     }
-    // A tap on the status bar, as any iOS scroll view answers: the open tab's list back to its top.
-    androidx.compose.runtime.DisposableEffect(tab) {
-        val observer = platform.Foundation.NSNotificationCenter.defaultCenter.addObserverForName(
-            "LayaScrollToTop", null, platform.Foundation.NSOperationQueue.mainQueue,
-        ) { _ ->
-            if (stack.isEmpty()) {
-                val list = when (tab) {
-                    IosTab.Home -> homeList
-                    IosTab.Explore -> exploreList
-                    IosTab.Radio -> mixesList
-                    IosTab.Library -> libraryList
-                    IosTab.Search -> searchList
-                }
-                scope.launch { list.animateScrollToItem(0) }
-            }
+    val scrollToTop = remember { MutableSharedFlow<Unit>(extraBufferCapacity = 1) }
+    DisposableEffect(scrollToTop, onboardingComplete) {
+        val center = platform.Foundation.NSNotificationCenter.defaultCenter
+        val observer = center.addObserverForName("LayaScrollToTop", null, platform.Foundation.NSOperationQueue.mainQueue) {
+            if (onboardingComplete && !nowPlayingOpen) scrollToTop.tryEmit(Unit)
         }
-        onDispose { platform.Foundation.NSNotificationCenter.defaultCenter.removeObserver(observer) }
+        onDispose { center.removeObserver(observer) }
+    }
+    LaunchedEffect(tab) {
+        val list = when (tab) {
+            IosTab.Home -> homeList
+            IosTab.Explore -> exploreList
+            IosTab.Radio -> mixesList
+            IosTab.Library -> libraryList
+            IosTab.Search -> searchList
+        }
+        scrollToTop.collectLatest { if (stack.isEmpty()) list.animateScrollToItem(0) }
     }
     val mixesPull = rememberPullToRefreshState()
     val tabs = remember(visibleTabs) { visibleTabs.map { it.item } }
@@ -1445,7 +1440,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         // One page of the stack (null: the tab's own page). A function of the page so the page under the
                         // top one can be drawn too, behind a back swipe or a push, as UINavigationController shows it.
                         val pageStates = rememberSaveableStateHolder()
-                        val renderPage: @Composable (IosPage?, IosTab) -> Unit = { top, pageTab ->
+                        val renderPage: @Composable (IosPage?, IosTab, Boolean) -> Unit = { top, pageTab, settled ->
                         // A detail page draws its own header up under the status bar (as Android's edge to edge does), so only the other pages are inset here.
                         // Pages that draw behind the status bar themselves (Android's edge-to-edge detail and Replay).
                         val onDetail = top is IosPage.Detail || top === IosPage.Replay
@@ -1562,7 +1557,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     IosPage.Settings, is IosPage.SettingsSection -> {
                                         val category = (top as? IosPage.SettingsSection)?.category
                                         settingsState.SaveableStateProvider(category?.name ?: "settings") {
+                                            val settingsScroll = rememberScrollState()
+                                            if (settled) LaunchedEffect(settingsScroll) {
+                                                scrollToTop.collectLatest { settingsScroll.animateScrollTo(0) }
+                                            }
                                             SettingsScreen(
+                                                scrollState = settingsScroll,
                                                 windowWidth = this@BoxWithConstraints.maxWidth,
                                                 signedIn = signedIn,
                                                 account = account,
@@ -1988,7 +1988,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     if (pageTab == IosTab.Search) {
+                                        // Request focus only on the field that stays mounted after the animation.
+                                        if (settled && focusSearch) LaunchedEffect(Unit) {
+                                            searchFocus.requestFocus()
+                                            focusSearch = false
+                                        }
                                         SearchField(
+                                            enabled = settled,
                                             query = query,
                                             onQueryChange = ::onQueryChange,
                                             onSubmit = ::submitSearch,
@@ -2121,9 +2127,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         // and a page Back returns to, come back where they were left.
                         fun stateKey(page: IosPage?, pageTab: IosTab, index: Int) = "${pageTab.ordinal}/$index/${page?.hashCode() ?: 0}"
                         @Composable
-                        fun Page(page: IosPage?, pageTab: IosTab, index: Int) {
+                        fun Page(page: IosPage?, pageTab: IosTab, index: Int, settled: Boolean = false) {
                             key(stateKey(page, pageTab, index)) {
-                                pageStates.SaveableStateProvider(stateKey(page, pageTab, index)) { renderPage(page, pageTab) }
+                                pageStates.SaveableStateProvider(stateKey(page, pageTab, index)) { renderPage(page, pageTab, settled) }
                             }
                         }
                         val moving by remember { derivedStateOf { pageShift.value > 0.5f || pageShift.value < -0.5f } }
@@ -2195,7 +2201,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 Box(Modifier.fillMaxSize().graphicsLayer {
                                     translationX = if (pendingPush) pageWidth else pageShift.value
                                 }.then(if (atRest) Modifier else Modifier.background(windowBackground))) {
-                                    Page(front, tab, frontIndex)
+                                    Page(front, tab, frontIndex, settled = atRest)
                                 }
                             }
                         }
@@ -2692,6 +2698,3 @@ private fun tabMotion(from: IosTab, to: IosTab): TabMotion = when {
 internal object IosSplashGate {
     val ready = kotlinx.coroutines.flow.MutableStateFlow(false)
 }
-
-/** Longer than a tab switch's spring (stiffness 500, no bounce), so Search's field has settled in place. */
-private const val SEARCH_FOCUS_AFTER_MS = 600L
