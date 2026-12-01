@@ -52,7 +52,8 @@ object IosLosslessBackground {
         // A session that ran out while the app was closed is reported (and its source switched off) like any other.
         LosslessProvider.all.forEach { it.session.reload() }
         IosLosslessReminders.install(MainScope())
-        // Experiment: try renewing early each time the app opens or comes back, at most every EARLY_GAP_MS a provider.
+        // Renew early each time the app opens or comes back (at most every EARLY_GAP_MS a provider): the session then
+        // lasts a full term from the last time the app was used, not from the last captcha.
         renewEarly()
         NSNotificationCenter.defaultCenter.addObserverForName(
             UIApplicationDidBecomeActiveNotification, null, NSOperationQueue.mainQueue,

@@ -145,8 +145,9 @@ class ZarzSession internal constructor(
     }
 
     /**
-     * Experiment: renews a session that still has more than its last hour left, to learn whether the broker accepts
-     * an early refresh and whether it moves the end. Logs the end before and after either way; refresh() logs the HTTP
+     * Renews a session that still has more than its last hour left. The broker accepts it and moves the end to a
+     * full session from now (checked on a device, 2026-12-01), so a session renewed each time the app is opened only
+     * runs out when the app goes unopened for a whole session. Logs the end before and after; refresh() logs the HTTP
      * status of a refusal. Nothing happens without a usable session.
      */
     suspend fun renewEarly() {

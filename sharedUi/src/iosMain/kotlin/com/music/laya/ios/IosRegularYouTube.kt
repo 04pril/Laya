@@ -59,6 +59,8 @@ import platform.Foundation.languageCode
 
 /** Ordinary YouTube search and public audio playback, independent of the YouTube Music account. */
 internal object IosRegularYouTube {
+    /** How far a near match's length may differ from the release's: an MV's intro or outro. */
+    private const val NEAR_MATCH_SECONDS = 25
     private const val ORIGIN = "https://www.youtube.com"
     private const val MAX_RESULTS = 30
     private const val MAX_RECORDING_CANDIDATES = 3
@@ -172,6 +174,19 @@ internal object IosRegularYouTube {
         fun isSameRelease(other: Recording, expectedTitle: Set<String>): Boolean =
             channel == other.channel && author == other.author && seconds == other.seconds &&
                 titleAliases(other.title) == expectedTitle
+
+        /**
+         * The same song by the same artist, not the same release: the title carries the release's (an MV's
+         * "[MV]" or "Official Video" around it is fine), the uploader is the artist or their Topic channel, and the
+         * length is within [NEAR_MATCH_SECONDS] (an MV's intro or outro).
+         */
+        fun isNearMatch(other: Recording, expectedTitle: Set<String>, artist: String): Boolean {
+            val by = other.author.removeSuffix(" - Topic").trim()
+            val sameArtist = channel == other.channel || by.equals(artist, ignoreCase = true) ||
+                normalizeNfkc(by).lowercase().replace(" ", "") == normalizeNfkc(artist).lowercase().replace(" ", "")
+            val sameSong = expectedTitle.all { part -> normalizeNfkc(other.title).lowercase().contains(part) }
+            return sameArtist && sameSong && kotlin.math.abs(other.seconds - seconds) <= NEAR_MATCH_SECONDS
+        }
     }
 
     // The same official title can list the Korean and English names in either order, with either name repeated.
@@ -649,19 +664,34 @@ internal object IosRegularYouTube {
         val aliases = titleAliases(title)
         if (aliases.isEmpty()) return null
         val checked = mutableSetOf(id)
+        // A playable upload of the same song that isn't the identical release (the official video on the artist's own
+        // channel, a few seconds longer): kept as a last resort, so a song YouTube blocks in its catalogue form still
+        // plays when no lossless source has it, instead of failing outright.
+        var nearMatch: Pair<String, JsonObject>? = null
         suspend fun verify(candidates: Sequence<String>): JsonObject? {
             for (candidate in candidates.filter { checked.add(it) }.take(MAX_RECORDING_CANDIDATES)) {
                 val latest = playerResponse(candidate, visitor)
                 val details = latest.recording()
-                if (latest.playability() == "OK" && latest.obj("videoDetails")?.text("videoId") == candidate &&
-                    details != null && recording.isSameRelease(details, aliases)
-                ) {
+                val playable = latest.playability() == "OK" && latest.obj("videoDetails")?.text("videoId") == candidate
+                if (playable && details != null && recording.isSameRelease(details, aliases)) {
                     TrackLog.d("Laya", "Regular YouTube: current public video ID $candidate", about = id)
                     return latest
                 }
-                TrackLog.d("Laya", "Regular YouTube: rejected current video candidate status=${latest.playability() ?: "missing"}", about = id)
+                if (playable && details != null && nearMatch == null && recording.isNearMatch(details, aliases, artist)) {
+                    nearMatch = candidate to latest
+                }
+                TrackLog.d(
+                    "Laya",
+                    "Regular YouTube: rejected current video candidate status=${latest.playability() ?: "missing"}" +
+                        (details?.let { " author=${it.author} length=${it.seconds}s (release ${recording.seconds}s)" } ?: ""),
+                    about = id,
+                )
             }
             return null
+        }
+        fun nearMatchOrNull(): JsonObject? = nearMatch?.let { (candidate, response) ->
+            TrackLog.d("Laya", "Regular YouTube: no identical release; playing near match $candidate", about = id)
+            response
         }
         // Use the same guest session that will play the resulting ID.
         val queries = (listOf("$title $artist") + titleParts(title).map { "$it $artist" } +
@@ -677,8 +707,8 @@ internal object IosRegularYouTube {
         // Some Topic audio uploads are listed in an artist's official release card only.
         val channel = parseResponse(playback.browse(YouTubeClient.WEB, browseId = recording.channel))
         val releaseTitles = setOf(aliases) + listOfNotNull(albumName?.let(::titleAliases)?.takeIf { it.isNotEmpty() })
-        val previews = channel["contents"]?.let { youtubeReleasePreviews(it, releaseTitles) } ?: return null
-        return verify(previews)
+        val previews = channel["contents"]?.let { youtubeReleasePreviews(it, releaseTitles) } ?: return nearMatchOrNull()
+        return verify(previews) ?: nearMatchOrNull()
     }
 
     private fun youtubeReleasePreviews(
