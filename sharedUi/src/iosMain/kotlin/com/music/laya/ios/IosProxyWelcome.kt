@@ -58,15 +58,8 @@ internal fun ColumnScope.IosProxyWelcome(
     }
 
     val savedKind = remember { native?.proxyKind() ?: "wireguard" }
-    var route by remember {
-        mutableStateOf(
-            when {
-                native == null || native.savedProxyMode() == IosAppProxyMode.Off -> FirstRunRoute.Direct
-                savedKind == "wireguard" -> FirstRunRoute.WireGuard
-                else -> FirstRunRoute.Server
-            },
-        )
-    }
+    // WireGuard only here: a proxy server is still set up under "More options", and "Skip" goes on without one.
+    val route = FirstRunRoute.WireGuard
     var wireGuard by remember { mutableStateOf(native?.wireGuardSummary()) }
     val server = remember { native?.proxyServer().orEmpty() }
     var serverKind by remember { mutableStateOf(savedKind.takeIf { it in SERVER_KINDS } ?: "http") }
@@ -74,7 +67,8 @@ internal fun ColumnScope.IosProxyWelcome(
     var port by remember { mutableStateOf(server.getOrElse(1) { "" }) }
     var user by remember { mutableStateOf(server.getOrElse(2) { "" }) }
     var password by remember { mutableStateOf("") }
-    var listsOnly by remember { mutableStateOf(native?.savedProxyMode() != IosAppProxyMode.AllTraffic) }
+    // Everything through the connection unless lists only was chosen before.
+    var listsOnly by remember { mutableStateOf(native?.savedProxyMode() == IosAppProxyMode.ListsOnly) }
     var problem by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -91,12 +85,6 @@ internal fun ColumnScope.IosProxyWelcome(
             style = MaterialTheme.typography.bodyLarge, color = Color.White.copy(alpha = 0.78f),
         )
         Spacer(Modifier.height(24.dp))
-
-        SegmentedControl(
-            options = listOf(iosText("직접 연결", "Direct"), "WireGuard", iosText("프록시 서버", "Proxy server")),
-            selectedIndex = route.ordinal,
-            onSelect = { route = FirstRunRoute.entries[it]; problem = null },
-        )
 
         when (route) {
             FirstRunRoute.Direct -> SetupCard {
@@ -149,11 +137,10 @@ internal fun ColumnScope.IosProxyWelcome(
             Spacer(Modifier.height(16.dp))
             Text(iosText("프록시를 거칠 범위", "What goes through it"), style = MaterialTheme.typography.titleSmall, color = Color.White)
             Spacer(Modifier.height(8.dp))
-            SegmentedControl(
-                options = listOf(iosText("목록만", "Lists"), iosText("전체", "Everything")),
-                selectedIndex = if (listsOnly) 0 else 1,
-                onSelect = { listsOnly = it == 0 },
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ChoiceButton(iosText("전체", "Everything"), selected = !listsOnly, Modifier.weight(1f)) { listsOnly = false }
+                ChoiceButton(iosText("목록만", "Lists only"), selected = listsOnly, Modifier.weight(1f)) { listsOnly = true }
+            }
             Spacer(Modifier.height(6.dp))
             Text(
                 if (listsOnly) iosText("홈·검색·보관함 목록만 프록시로 받고, 음악은 직접 받아요. 재생이 빨라요.",
@@ -182,6 +169,11 @@ internal fun ColumnScope.IosProxyWelcome(
     )
     Spacer(Modifier.height(4.dp))
     Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = {
+            applyFirstRun(FirstRunRoute.Direct, native, false, "", "", "", "", "", true, onProblem = { problem = it }, onDone = finish)
+        }) {
+            Text(iosText("건너뛰기", "Skip"), color = Color.White.copy(alpha = 0.7f))
+        }
         TextButton(onClick = { native?.showProxy() }) {
             Text(iosText("자세한 설정", "More options"), color = Color.White.copy(alpha = 0.7f))
         }
@@ -239,6 +231,20 @@ private fun SetupCard(content: @Composable ColumnScope.() -> Unit) {
     )
 }
 
+/** One of a pair of choices, drawn as the profile's import capsules: white when chosen. */
+@Composable
+private fun ChoiceButton(label: String, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        modifier = modifier.height(48.dp),
+        shape = RoundedCornerShape(percent = 50),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (selected) Color.White else Color.White.copy(alpha = 0.16f),
+            contentColor = if (selected) Color.Black else Color.White,
+        ),
+    ) { Text(label, maxLines = 1) }
+}
+
 @Composable
 private fun SetupButton(label: String, modifier: Modifier, onClick: () -> Unit) {
     Button(
@@ -270,7 +276,7 @@ private fun SetupField(value: String, onChange: (String) -> Unit, label: String,
 
 /**
  * From the sign-in gate: a short sheet with one action, importing a WireGuard .conf. Once imported the connection is
- * switched on (keeping a saved scope, lists only otherwise) and the same button applies it by reopening the app.
+ * switched on (keeping a saved scope, everything otherwise) and the same button applies it by reopening the app.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -301,7 +307,7 @@ internal fun IosWireGuardImportSheet(onDismiss: () -> Unit) {
                     if (imported == null) {
                         native?.pickWireGuardFile { error ->
                             if (error != null) { problem = error; return@pickWireGuardFile }
-                            val mode = native.savedProxyMode().takeUnless { it == IosAppProxyMode.Off } ?: IosAppProxyMode.ListsOnly
+                            val mode = native.savedProxyMode().takeUnless { it == IosAppProxyMode.Off } ?: IosAppProxyMode.AllTraffic
                             when (native.setYouTubeProxyMode(mode)) {
                                 IosCatalogProxyChange.NeedsSetup -> problem = cannotEnable
                                 else -> imported = native.wireGuardSummary()?.let { "$importedLabel · $it" } ?: importedLabel
