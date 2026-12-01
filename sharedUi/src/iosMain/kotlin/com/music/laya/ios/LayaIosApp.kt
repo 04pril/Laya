@@ -176,6 +176,7 @@ import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.MoodGenre
 import com.music.laya.data.model.withoutRepeatsOf
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.MusicVideoChoice
 import com.music.laya.ui.screens.HomeScreen
@@ -1331,6 +1332,17 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val explorePull = rememberPullToRefreshState()
     val libraryPull = rememberPullToRefreshState()
     val mixesList = rememberLazyListState()
+    /** A new playback route; search's answers came from the old one, so they are dropped when the source changes. */
+    fun changePlaybackMode(mode: IosPlaybackMode) {
+        if (mode.usesRegularYouTube != regularYouTube) {
+            regularJob?.cancel()
+            regularResults = null
+            suggestions = emptyList()
+            typeahead = emptyList()
+            searchSubmitted = false
+        }
+        player.setPlaybackMode(mode)
+    }
     // The search box's focus, asked for when the Search tab is opened (keyboard up at once, as YouTube Music's) or
     // tapped again while showing (as Apple Music's).
     val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -1538,16 +1550,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                 onProxySettings = { showConnectionSetup = true },
                                                 category = category,
                                                 iosPlaybackMode = playbackMode,
-                                                onIosPlaybackModeChange = { mode ->
-                                                    if (mode.usesRegularYouTube != regularYouTube) {
-                                                        regularJob?.cancel()
-                                                        regularResults = null
-                                                        suggestions = emptyList()
-                                                        typeahead = emptyList()
-                                                        searchSubmitted = false
-                                                    }
-                                                    player.setPlaybackMode(mode)
-                                                },
+                                                onIosPlaybackModeChange = { mode -> changePlaybackMode(mode) },
                                                 iosProxyScope = proxyMode.ordinal,
                                                 // Read with proxyMode so a change of scope re-asks the native side.
                                                 restartPending = proxyMode.let { native?.proxyRestartPending() == true },
@@ -1558,6 +1561,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                         catalogProxyNotice = host.setYouTubeProxyMode(wanted)
                                                             .takeUnless { it == IosCatalogProxyChange.Unchanged }
                                                         proxyMode = host.savedProxyMode()
+                                                        // Lists only sends the music direct, where YouTube Music blocks
+                                                        // songs in some regions: regular YouTube and lossless play it.
+                                                        if (proxyMode == IosAppProxyMode.ListsOnly) {
+                                                            changePlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+                                                        }
                                                     }
                                                 },
                                                 onOpenCategory = { stack = stack + IosPage.SettingsSection(it) },

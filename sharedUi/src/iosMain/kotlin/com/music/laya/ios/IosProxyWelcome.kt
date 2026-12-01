@@ -18,6 +18,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.music.laya.data.settings.IosCustomization
+import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.ui.onboarding.OnboardingTitle
 import com.music.laya.ui.onboarding.OnboardingPillButton
 import com.music.laya.ui.screens.SegmentedControl
@@ -210,6 +211,9 @@ private fun applyFirstRun(
     } else if (!hasProfile) {
         return onProblem(if (ko) "먼저 WireGuard 프로필을 가져오세요." else "Import a WireGuard profile first.")
     }
+    // Lists only leaves the music to a direct connection, where YouTube Music blocks songs in some regions: play
+    // through regular YouTube and the lossless sources instead.
+    if (listsOnly) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
     when (native.setYouTubeProxyMode(if (listsOnly) IosAppProxyMode.ListsOnly else IosAppProxyMode.AllTraffic)) {
         IosCatalogProxyChange.NeedsSetup -> onProblem(
             if (ko) "연결을 켤 수 없어요. 프로필이나 서버 정보를 확인해 주세요 (iOS 17 이상 필요)."
@@ -308,6 +312,7 @@ internal fun IosWireGuardImportSheet(onDismiss: () -> Unit) {
                         native?.pickWireGuardFile { error ->
                             if (error != null) { problem = error; return@pickWireGuardFile }
                             val mode = native.savedProxyMode().takeUnless { it == IosAppProxyMode.Off } ?: IosAppProxyMode.AllTraffic
+                            if (mode == IosAppProxyMode.ListsOnly) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
                             when (native.setYouTubeProxyMode(mode)) {
                                 IosCatalogProxyChange.NeedsSetup -> problem = cannotEnable
                                 else -> imported = native.wireGuardSummary()?.let { "$importedLabel · $it" } ?: importedLabel
