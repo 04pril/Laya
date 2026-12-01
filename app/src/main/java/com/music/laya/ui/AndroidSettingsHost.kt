@@ -286,23 +286,41 @@ object AndroidSettingsHost : SettingsHost {
         Toast.makeText(context, context.getString(R.string.image_cache_cleared), Toast.LENGTH_SHORT).show()
     }
 
-    /** Songs, canvas clips, artwork, and the share and remote-artwork leftovers; downloads stay. */
-    override fun clearAllCache() {
+    /** Both the shared Storage page and the beta convenience page use this owner-aware clear. */
+    override fun clearAllCache() = clearCaches()
+
+    fun clearCaches(notify: Boolean = true, onComplete: () -> Unit = {}) {
         val context = appContext ?: return
         val loader = SingletonImageLoader.get(context)
         loader.memoryCache?.clear()
-        AudioCache.clear {
-            Thread {
-                com.music.laya.data.canvas.CanvasCache.clear()
-                loader.diskCache?.clear()
-                // Artist pages' Apple art (and its video's address) and signatures: looked up afresh next visit.
-                com.music.laya.data.canvas.AppleArtistArtRepository.clear()
-                com.music.laya.data.canvas.ArtistSignatureRepository.clear()
-                listOf("remote_art", "shared").forEach { java.io.File(context.cacheDir, it).deleteRecursively() }
-            }.start()
-            Toast.makeText(context, context.getString(R.string.all_cache_cleared), Toast.LENGTH_SHORT).show()
+        val playing = com.music.laya.data.NerdStats.current.value?.mediaId
+        AudioCache.clear(keepMediaIds = setOfNotNull(playing)) {
+            scope.launch(Dispatchers.IO) {
+                var succeeded = false
+                try {
+                    com.music.laya.data.canvas.CanvasCache.clear()
+                    loader.diskCache?.clear()
+                    com.music.laya.data.canvas.AppleArtistArtRepository.clear()
+                    com.music.laya.data.canvas.ArtistSignatureRepository.clear()
+                    // Recent temporary files may be in use by a share or a translation now.
+                    val cutoff = System.currentTimeMillis() - 10 * 60_000L
+                    listOf("remote_art", "shared", "lyrics_translation").forEach { folder ->
+                        java.io.File(context.cacheDir, folder).walkBottomUp().filter { it.isFile && it.lastModified() < cutoff }.forEach { it.delete() }
+                    }
+                    com.music.laya.data.settings.IosCustomization.cacheClearedAtMs = System.currentTimeMillis()
+                    succeeded = true
+                } catch (failure: Exception) {
+                    com.music.laya.data.TrackLog.w("Laya", "Cache cleanup failed (${failure::class.simpleName})")
+                } finally {
+                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        if (notify) Toast.makeText(context, context.getString(if (succeeded) R.string.all_cache_cleared else R.string.unknown_error), Toast.LENGTH_SHORT).show()
+                        onComplete()
+                    }
+                }
+            }
         }
     }
+
 }
 
 /** "3 months of listening" — the unit a backup is actually measured in. */

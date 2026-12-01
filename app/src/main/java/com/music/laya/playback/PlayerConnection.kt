@@ -224,6 +224,7 @@ fun Song.toSongBundle(): Bundle = bundleOf(
     "artistId" to artistId,
     "albumId" to albumId,
     "albumName" to albumName,
+    "isRegularYouTube" to isRegularYouTube,
     "isVideo" to isVideo,
     "isVideoOrigin" to isVideoOrigin,
     "setVideoId" to setVideoId,
@@ -260,6 +261,7 @@ fun songFromBundle(b: Bundle): Song {
         artists = b.artistsFromBundle(),
         albumId = b.getString("albumId"),
         albumName = b.getString("albumName"),
+        isRegularYouTube = b.getBoolean("isRegularYouTube"),
         isVideo = b.getBoolean("isVideo"),
         isVideoOrigin = b.getBoolean("isVideoOrigin"),
         setVideoId = b.getString("setVideoId"),
@@ -459,6 +461,7 @@ fun MediaItem.toSong() = Song(
     albumName = mediaMetadata.albumTitle?.toString(),
     isExplicit = mediaMetadata.extras?.takeIf { it.containsKey(EXTRA_EXPLICIT) }
         ?.getBoolean(EXTRA_EXPLICIT),
+    isRegularYouTube = mediaMetadata.extras?.getBoolean("laya.regularYouTube") == true,
     isVideo = mediaMetadata.extras?.getBoolean(EXTRA_IS_VIDEO) == true,
     isVideoOrigin = mediaMetadata.extras?.getBoolean(EXTRA_VIDEO_ORIGIN) == true ||
         mediaMetadata.extras?.getBoolean(EXTRA_IS_VIDEO) == true,
@@ -665,6 +668,7 @@ private fun Song.pickedMixQuery(configId: String): String {
 }
 
 fun Song.toMediaItem(): MediaItem {
+    com.music.laya.data.innertube.RegularYouTube.register(this)
     val sourceTrack = SourceRegistry.parseTrackKey(videoId)
     // A row from search or a playlist carries no file of its own, but the track
     // may still be on disk from a download — see [Downloads.saved].
@@ -765,7 +769,7 @@ fun Song.toMediaItem(): MediaItem {
                 if (queueTier != QueueTier.CONTEXT || queueEntryId != null || fromAutoplay ||
                     offlineUri != null || durationText != null ||
                     artistId != null || albumId != null || setVideoId != null ||
-                    isExplicit != null || isVideo || isVideoOrigin || radioName != null ||
+                    isExplicit != null || isVideo || isVideoOrigin || isRegularYouTube || radioName != null ||
                     sourceQuality != null ||
                     playbackSource != null || playbackSourceType != null || playbackSourceId != null
                 ) {
@@ -785,6 +789,7 @@ fun Song.toMediaItem(): MediaItem {
                             EXTRA_ALBUM_ID to albumId,
                             EXTRA_SET_VIDEO_ID to setVideoId,
                             EXTRA_EXPLICIT to isExplicit,
+                            "laya.regularYouTube" to isRegularYouTube,
                             EXTRA_IS_VIDEO to isVideo,
                             EXTRA_VIDEO_ORIGIN to isVideoOrigin,
                             EXTRA_SOURCE_QUALITY to sourceQuality,

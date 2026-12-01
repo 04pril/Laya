@@ -58,6 +58,9 @@ object WireGuardConfImporter {
         WireGuardProfileStore.saveValidated(context, profile)
         // commit() is synchronous. The helper process will kill this process
         // immediately after confirmation, so queued .apply() is not safe.
+        if (AppProxyStore.scope(context) == com.music.laya.data.AppProxyScope.OFF) {
+            AppProxyStore.saveScope(context, com.music.laya.data.AppProxyScope.ALL)
+        }
         AppProxyStore.save(
             context,
             AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 9),

@@ -288,7 +288,7 @@ object AudioCache {
     }
 
     /** Drops everything on disk. The listener asked; no grace period. */
-    fun clear(onComplete: () -> Unit = {}) {
+    fun clear(keepMediaIds: Set<String> = emptySet(), onComplete: () -> Unit = {}) {
         cancel()
         // The bookkeeping describes bytes that are about to stop existing: a
         // one-round-per-track claim over an entry that just got deleted starts
@@ -302,7 +302,8 @@ object AudioCache {
         analysisHeadWant.clear()
         renditionKeys.clear()
         scope.launch {
-            cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }
+            val keep = keepMediaIds.flatMap(::keysOf).toSet()
+            cache.keys.toList().filterNot { it in keep }.forEach { runCatching { cache.removeResource(it) } }
             _contentsChanged.value++
             withContext(Dispatchers.Main) { onComplete() }
         }

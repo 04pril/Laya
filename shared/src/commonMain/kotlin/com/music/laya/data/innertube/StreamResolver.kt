@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okio.IOException
@@ -37,6 +38,20 @@ import kotlin.concurrent.Volatile
  *     until bytes have been fetched from it. See [probe].
  */
 object StreamResolver {
+    /** Optional mobile public-YouTube route. Null keeps the platform's usual extraction. */
+    class ExternalStream(val stream: Stream, val headers: Map<String, String>)
+    @Volatile var externalResolve: (suspend (String, Int) -> ExternalStream?)? = null
+    @Volatile var externalRefused: ((String) -> Unit)? = null
+    private val externalHeaders = kotlinx.coroutines.flow.MutableStateFlow<Map<String, Map<String, String>>>(emptyMap())
+
+    private suspend fun external(videoId: String, ceiling: Int): Stream? {
+        val found = externalResolve?.invoke(videoId, ceiling) ?: return null
+        externalHeaders.update { old -> (old - found.stream.url).entries.toList().takeLast(63)
+            .associate { it.toPair() } + (found.stream.url to found.headers) }
+        NerdStats.onStreamPicked(videoId, found.stream.kbps)
+        return found.stream
+    }
+
     /** The bitrate ceiling in force — the phone's quality setting for the connection it is on. */
     @Volatile
     var maxKbps: () -> Int = { Int.MAX_VALUE }
@@ -63,6 +78,7 @@ object StreamResolver {
      */
     suspend fun resolve(videoId: String): String {
         StreamPlatform.init()
+        external(videoId, maxKbps())?.let { return it.url }
 
         recent[videoId]
             ?.takeIf { MonotonicClock.nowMs() - it.at < URL_TTL_MS }
@@ -391,7 +407,7 @@ object StreamResolver {
 
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
     fun mediaHeadersFor(url: String): Map<String, String> =
-        InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
+        externalHeaders.value[url] ?: InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
 
     private const val INNERTUBEX_ATTEMPTS = 3
 
@@ -489,7 +505,7 @@ object StreamResolver {
         maxKbps: Int,
         requireM4a: Boolean = false,
     ): Stream {
-        val stream = downloadStream(videoId, maxKbps, requireM4a)
+        val stream = external(videoId, maxKbps) ?: downloadStream(videoId, maxKbps, requireM4a)
         val allowed = if (requireM4a) setOf("m4a") else setOf("m4a", "webm")
         check(stream.downloadExtension in allowed) {
             "Can't save ${stream.mimeType} — try again"
@@ -712,6 +728,7 @@ object StreamResolver {
      */
     fun onPlaybackRefused(url: String, responseCode: Int) {
         if (responseCode !in REFUSAL_CODES) return
+        externalRefused?.invoke(url)
         // Only googlevideo's URLs say anything about the client that minted
         // them. A module's stream URL answering 404 is that server's business,
         // and must not bench a YouTube client.

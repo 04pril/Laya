@@ -47,6 +47,7 @@ import com.music.laya.data.model.MoodGenre
 import com.music.laya.data.model.MoodGenreSection
 import com.music.laya.data.model.PlaylistPrivacy
 import com.music.laya.data.model.SearchFilter
+import com.music.laya.data.innertube.RegularYouTube
 import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.ShelfItem
 import com.music.laya.data.model.KeyedMix
@@ -75,6 +76,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -104,7 +107,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /** What the Search tab searches: YouTube Music, or the Local Music folder on this device. */
-enum class SearchSource { YOUTUBE, LIBRARY, ADDONS }
+enum class SearchSource { YOUTUBE, LIBRARY, ADDONS, REGULAR_YOUTUBE }
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -116,6 +119,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _home = MutableStateFlow<UiState<List<HomeShelf>>>(UiState.Loading)
     val home: StateFlow<UiState<List<HomeShelf>>> = _home.asStateFlow()
+
+    fun setPlaybackMode(mode: com.music.laya.data.settings.IosPlaybackMode) {
+        val changed = com.music.laya.data.settings.IosCustomization.playbackMode.value != mode
+        com.music.laya.data.settings.IosCustomization.setPlaybackMode(mode)
+        if (!changed) return
+        StreamResolver.forgetResolved()
+        searchCache.evictAll()
+        _results.value = null
+        _suggestions.value = emptyList()
+        _typeaheadResults.value = emptyList()
+        setSearchSource(if (mode.usesRegularYouTube) SearchSource.REGULAR_YOUTUBE else SearchSource.YOUTUBE)
+        loadHome()
+        if (_signedIn.value) loadLibrary()
+    }
+
 
     /** Home's mood chips (Relax, Workout…), from the first page of the feed. */
     private val _homeChips = MutableStateFlow<List<MoodGenre>>(emptyList())
@@ -169,7 +187,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _homeRecentlyPlayedLoading = MutableStateFlow(false)
     val homeRecentlyPlayedLoading: StateFlow<Boolean> = _homeRecentlyPlayedLoading.asStateFlow()
+    val homeReady: StateFlow<Boolean> = combine(_home, _homeRecentlyPlayedLoading, AppSettings.onboardingComplete) { home, recents, complete ->
+        !complete || home !is UiState.Loading && !recents
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, !AppSettings.onboardingComplete.value)
     private val homeLoadGeneration = AtomicLong(0L)
+    private val _homeMusicUnavailable = MutableStateFlow(false)
+    val homeMusicUnavailable: StateFlow<Boolean> = _homeMusicUnavailable.asStateFlow()
+
+    private suspend fun showOfflineHomeRecents(identity: String?, generation: Long) {
+        val recent = com.music.laya.data.stats.ListeningStats.recentTracks(20)
+        if (!isCurrentHomeLoad(identity, generation)) return
+        val cards = recent.map { ShelfItem(it.title, it.artist, it.art, videoId = it.id, browseId = null) }
+        if (cards.isNotEmpty()) publishHomeShelves(listOf(HomeShelf("Recents", cards)), prepend = true)
+        if (_home.value !is UiState.Success) _home.value = UiState.Success(emptyList())
+    }
+
 
     private val _explore = MutableStateFlow<UiState<List<MoodGenreSection>>>(UiState.Loading)
     val explore: StateFlow<UiState<List<MoodGenreSection>>> = _explore.asStateFlow()
@@ -238,7 +270,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val typeaheadResults: StateFlow<List<SearchResult>> = _typeaheadResults.asStateFlow()
 
     /** Where the Search tab looks — see [setSearchSource]. */
-    private val _searchSource = MutableStateFlow(SearchSource.YOUTUBE)
+    private val _searchSource = MutableStateFlow(if (com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube) SearchSource.REGULAR_YOUTUBE else SearchSource.YOUTUBE)
     val searchSource: StateFlow<SearchSource> = _searchSource.asStateFlow()
 
     /**
@@ -367,6 +399,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val artist: String,
         val durationMs: Long,
         val album: String?,
+        val regularYouTube: Boolean = false,
     )
 
     private var currentLyricsRequest: LyricsRequest? = null
@@ -379,7 +412,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * than leaving the last answer sitting on a player that would now find a
      * different one.
      */
-    private var lyricsFor: Pair<String, Set<LyricsSource>>? = null
+    private var lyricsFor: Triple<String, Set<LyricsSource>, Boolean>? = null
 
     /**
      * Called as the playing track changes; cheap no-op when already loaded.
@@ -398,13 +431,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         durationMs: Long,
         album: String? = null,
         localUri: String? = null,
+        regularYouTube: Boolean = false,
     ) {
         val sources = if (AppSettings.syncedLyrics.value) {
-            AppSettings.lyricsSources.value
+            AppSettings.lyricsSources.value.let { if (regularYouTube) it - LyricsSource.YOUTUBE_MUSIC else it }
         } else {
             emptySet()
         }
-        val key = videoId to sources
+        val key = Triple(videoId, sources, regularYouTube)
         if (lyricsFor == key) return
         // The duration lands a beat after the track, and a database match needs
         // it. Turned away here rather than inside the job below: claiming the
@@ -417,7 +451,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         lyricsFor = key
         lyricsGeneration += 1
         val generation = lyricsGeneration
-        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album)
+        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album, regularYouTube)
         // A provider picked by hand for this track earlier, kept across leaving it and coming back.
         selectedLyricsSource = LyricsPicks[videoId]?.takeIf { it in sources }
         manualLyricsJobs.values.forEach(Job::cancel)
@@ -482,6 +516,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun selectLyricsProvider(source: LyricsSource) {
         val request = currentLyricsRequest ?: return
+        if (request.regularYouTube && source == LyricsSource.YOUTUBE_MUSIC) return
         LyricsPicks[request.videoId] = source
         when (_lyricsProviderStates.value[source]) {
             LyricsProviderState.FOUND -> {
@@ -1794,13 +1829,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     YtMusicRepository.home()
                         .onSuccess { feed ->
                             if (!isCurrentHomeLoad(identity, generation)) return@onSuccess
+                            _homeMusicUnavailable.value = false
                             homeContinuation = feed.continuation
                             _homeChips.value = feed.chips
                             publishHomeShelves(feed.shelves)
                         }
                         .onFailure { failure ->
-                            if (isCurrentHomeLoad(identity, generation) && _home.value !is UiState.Success) {
-                                _home.value = UiState.Error(failure.friendly())
+                            if (isCurrentHomeLoad(identity, generation)) {
+                                _homeMusicUnavailable.value = failure is com.music.laya.data.innertube.YouTubeMusicUnavailableException
+                                if (_homeMusicUnavailable.value && RegularYouTube.libraryDirect) {
+                                    showOfflineHomeRecents(identity, generation)
+                                } else if (_home.value !is UiState.Success) _home.value = UiState.Error(failure.friendly())
                             }
                         }
                 } finally {
@@ -1842,6 +1881,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun homeShelfRequestSettled(identity: String?, generation: Long) {
         if (!isCurrentHomeLoad(identity, generation)) return
         _homePendingShelves.value = (_homePendingShelves.value - 1).coerceAtLeast(0)
+        if (_homePendingShelves.value == 0 && _home.value is UiState.Loading) _home.value = UiState.Success(emptyList())
     }
 
     private fun isCurrentHomeLoad(identity: String?, generation: Long) =
@@ -1867,14 +1907,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Refreshes the core feed without blanking the current Play page first. */
     private suspend fun refreshHome(identity: String?) = coroutineScope {
         val recent = if (_signedIn.value) async { YtMusicRepository.homeRecentlyPlayed() } else null
-        YtMusicRepository.home().onSuccess { feed ->
+        val homeResult = YtMusicRepository.home()
+        homeResult.onSuccess { feed ->
             if (identity != listenerKey()) return@onSuccess
+            _homeMusicUnavailable.value = false
             homeContinuation = feed.continuation
             _homeChips.value = feed.chips
             homeSeenTitles.clear()
             val shelves = feed.shelves.withoutRepeatsOf(emptyList())
                 .filter { homeSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
             if (shelves.isNotEmpty()) _home.value = UiState.Success(shelves)
+        }
+        if (homeResult.exceptionOrNull() is com.music.laya.data.innertube.YouTubeMusicUnavailableException && identity == listenerKey()) {
+            _homeMusicUnavailable.value = true
+            if (RegularYouTube.libraryDirect) showOfflineHomeRecents(identity, homeLoadGeneration.get())
         }
         recent?.await()?.onSuccess { shelf ->
             if (identity == listenerKey()) shelf?.let { publishHomeShelves(listOf(it), prepend = true) }
@@ -1928,7 +1974,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             },
             onFailure = { UiState.Error(it.friendly()) },
         )
-        if (identity == listenerKey()) _library.value = next
+        val direct = com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube || _homeMusicUnavailable.value
+        if (direct && next is UiState.Error) {
+            try {
+                val cards = com.music.laya.data.innertube.RegularYouTube.accountPlaylists()
+                if (identity == listenerKey()) _library.value = UiState.Success(LibraryPage(emptyList(), emptyList(),
+                    listOf(HomeShelf(YtMusicRepository.PLAYLISTS_SHELF, cards))))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { if (identity == listenerKey()) _library.value = next }
+        } else if (identity == listenerKey()) _library.value = next
     }
 
     /**
@@ -2179,7 +2233,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Points the Search tab at YouTube Music or at the Local Music folder.
+     * Points Search at the selected catalogue, local library or addons.
      *
      * The query carries over: whatever is in the field is answered again by
      * the source just picked, so flipping is a way to compare the two rather
@@ -2188,12 +2242,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setSearchSource(source: SearchSource) {
         if (_searchSource.value == source) return
         _searchSource.value = source
+        newestRequestId.incrementAndGet()
+        searchSession = null
+        _searchLoadingMore.value = false
+        _results.value = null
         _suggestions.value = emptyList()
         _typeaheadResults.value = emptyList()
         _searchScrollReset.value += 1
         when (source) {
             SearchSource.LIBRARY -> loadLibrarySongs()
-            SearchSource.YOUTUBE -> submitSearch()
+            SearchSource.YOUTUBE, SearchSource.REGULAR_YOUTUBE -> if (_query.value.isNotBlank()) submitSearch()
             SearchSource.ADDONS -> if (_query.value.isNotBlank()) submitSearch()
         }
     }
@@ -2239,16 +2297,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val filter: SearchFilter,
         val requestId: Long,
         val anonymous: Boolean = true,
+        val source: SearchSource,
     )
 
-    private fun cacheKey(query: String, filter: SearchFilter) = "${filter.name}:$query"
+    private fun cacheKey(query: String, filter: SearchFilter, source: SearchSource) = "${source.name}:${filter.name}:$query"
 
     /**
      * The results of the longest earlier query this one starts with — near
      * enough to leave up while the narrower search runs.
      */
-    private fun prefixMatch(query: String, filter: SearchFilter): List<SearchResult>? {
-        val prefix = "${filter.name}:"
+    private fun prefixMatch(query: String, filter: SearchFilter, source: SearchSource): List<SearchResult>? {
+        val prefix = "${source.name}:${filter.name}:"
         return searchCache.snapshot()
             .filterKeys { it.startsWith(prefix) && query.startsWith(it.removePrefix(prefix), true) }
             .maxByOrNull { it.key.length }
@@ -2271,7 +2330,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _searchScrollReset.value += 1
         searchSession = null
         _searchLoadingMore.value = false
-        searchRequests.tryEmit(SearchRequest(query, _filter.value, id, anonymous))
+        searchRequests.tryEmit(SearchRequest(query, _filter.value, id, anonymous, _searchSource.value))
     }
 
     /**
@@ -2296,12 +2355,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun startSearchPipeline() = viewModelScope.launch {
         searchRequests
             .collectLatest { request ->
-                val key = cacheKey(request.query, request.filter)
+                if (request.requestId != newestRequestId.get()) return@collectLatest
+                val key = cacheKey(request.query, request.filter, request.source)
                 // Something to look at immediately: the exact answer if this
                 // query has been run before, otherwise the closest earlier
                 // one. Only fall back to a spinner with neither.
                 val exact = searchCache.get(key)
-                val cached = exact?.rows ?: prefixMatch(request.query, request.filter)
+                val cached = exact?.rows ?: prefixMatch(request.query, request.filter, request.source)
                 _results.value = cached?.let { UiState.Success(it) } ?: UiState.Loading
                 // An explicit submit still has to reach the server even when
                 // an anonymous lookup cached the same query: that call is what
@@ -2320,7 +2380,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // see [SourceResolver.substituteForYouTube] — which upgrades
                 // the ones it holds without any of them having to be a
                 // separate row to pick between.
-                val result = YtMusicRepository.searchPage(request.query, request.filter, request.anonymous)
+                val result = if (request.source == SearchSource.REGULAR_YOUTUBE) {
+                    runCatching { YtMusicRepository.SearchPage(com.music.laya.data.innertube.RegularYouTube.search(request.query), null) }
+                } else YtMusicRepository.searchPage(request.query, request.filter, request.anonymous)
                 // A search that has been superseded shouldn't land on screen,
                 // whether it succeeded or failed.
                 if (request.requestId != newestRequestId.get()) return@collectLatest
@@ -2337,6 +2399,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * continuation was the reason a search sat on a spinner for seconds.
      */
     fun loadMoreSearchResults() {
+        if (_searchSource.value != SearchSource.YOUTUBE) return
         val session = searchSession ?: return
         val token = session.continuation ?: return
         if (_searchLoadingMore.value) return
@@ -2676,6 +2739,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun openYouTubePlaylist(id: String, title: String, subtitle: String, art: String?) {
+        val identity = listenerKey()
+        _detailStack.value += DetailPage(id, title, subtitle, art, UiState.Loading, BrowseType.PLAYLIST)
+        viewModelScope.launch {
+            fun publish(state: UiState<List<Song>>) {
+                if (identity != listenerKey()) return
+                _detailStack.value = _detailStack.value.map { if (it.browseId == id) it.copy(songs = state, continuation = null) else it }
+            }
+            try {
+                val songs = com.music.laya.data.innertube.RegularYouTube.allLibrarySongs(id) { publish(UiState.Success(it)) }
+                publish(if (songs.isEmpty()) UiState.Error(text(R.string.library_empty)) else UiState.Success(songs))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) {
+                val existing = _detailStack.value.lastOrNull { it.browseId == id }?.songs
+                if (existing !is UiState.Success) publish(UiState.Error(failure.friendly()))
+            }
+        }
+    }
+
     fun openDetail(
         browseId: String,
         title: String,
@@ -2694,6 +2776,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ) return
         if (browseId.startsWith(SPOTIFY_PAGE_PREFIX)) {
             openSpotifyPage(browseId, title, subtitle, thumbnailUrl)
+            return
+        }
+        val publicPlaylist = com.music.laya.data.innertube.RegularYouTube.directPlaylistId(browseId)
+        if (com.music.laya.data.innertube.RegularYouTube.isLibraryPlaylist(browseId) ||
+            (com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube || _homeMusicUnavailable.value) && publicPlaylist != null) {
+            openYouTubePlaylist(publicPlaylist ?: browseId, title, subtitle, thumbnailUrl)
             return
         }
         val resolved = browseTypeOf(browseId, type)
@@ -3219,7 +3307,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 is UiState.Success -> Result.success(local.data)
                 is UiState.Error -> Result.failure(IllegalStateException(local.message))
                 UiState.Loading -> Result.failure(IllegalStateException(text(R.string.no_tracks_here)))
-                null -> YtMusicRepository.allSongs(browseId)
+                null -> if (com.music.laya.data.innertube.RegularYouTube.isLibraryPlaylist(browseId)) {
+                    runCatching { com.music.laya.data.innertube.RegularYouTube.allLibrarySongs(browseId) }
+                } else YtMusicRepository.allSongs(browseId)
             }
             onResult(result.map { it.withArtwork(artworkFallback) })
         }
@@ -3359,6 +3449,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val stored = GoogleAccountSession(
                 accountId = accountId,
                 cookie = session.cookie,
+                youTubeCookie = session.youTubeCookie ?: previous?.youTubeCookie,
                 name = account.name,
                 email = account.email,
                 profiles = profiles,

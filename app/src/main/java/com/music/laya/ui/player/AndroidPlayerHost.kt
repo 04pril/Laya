@@ -123,7 +123,8 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
 
     override val supportsExpandedPlayerLayout: Boolean get() = true
     override val expandedPlayerByAspect: Boolean get() = true
-    override val portraitBottomPadding get() = 4.dp
+    override val portraitBottomPadding get() = 0.dp
+    override val portraitArtworkTopReserve get() = 26.dp
     override val outputCaptionGap get() = 0.dp
     override val prominentOutputCaption get() = true
     override val outputCaptionAlignment get() = androidx.compose.ui.Alignment.Center

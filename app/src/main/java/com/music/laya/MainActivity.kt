@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.Toast
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -41,6 +42,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -64,6 +67,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.LocalOverscrollFactory
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
@@ -117,6 +121,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalDensity
@@ -163,6 +168,8 @@ import com.music.laya.data.settings.MusicVideoChoice
 import com.music.laya.data.settings.LibrarySort
 import com.music.laya.data.settings.ThemeMode
 import com.music.laya.ui.components.AccountProfileSelector
+import com.music.laya.ui.navigation.PageStack
+import com.music.laya.ui.navigation.PageBackGesture
 import com.music.laya.ui.navigation.AppDestination
 import com.music.laya.ui.navigation.AppRoute
 import com.music.laya.ui.components.SpotifyImportAlert
@@ -274,6 +281,7 @@ import com.music.laya.ui.components.SearchField
 import com.music.laya.sharedui.resources.Res as SharedRes
 import com.music.laya.sharedui.resources.home_sections
 import com.music.laya.sharedui.resources.player_preferences
+import com.music.laya.sharedui.resources.search_regular_youtube_hint
 import com.music.laya.sharedui.resources.search_hint
 import com.music.laya.sharedui.resources.search_addons_hint
 import com.music.laya.sharedui.resources.search_library_hint
@@ -466,7 +474,8 @@ class MainActivity : AppCompatActivity() {
                             com.music.laya.ui.components.SplashLogo.GRADIENT
                         }
                     }
-                    com.music.laya.ui.components.ColdStartSplash(splashLogo)
+                    val splashModel: MainViewModel = viewModel()
+                    com.music.laya.ui.components.ColdStartSplash(splashLogo, waitFor = splashModel.homeReady)
                 }
                 }
             }
@@ -541,6 +550,8 @@ private fun LayaApp(
     viewModel: MainViewModel = viewModel(),
 ) {
     val context = LocalContext.current
+    val pageFocus = LocalFocusManager.current
+    val pageBackGesture = remember { PageBackGesture() }
     val carConnected by com.music.laya.playback.CarConnectionState.connected.collectAsStateWithLifecycle()
     val keepCarScreenOn by com.music.laya.data.settings.IosCustomization.keepCarScreenOn.collectAsStateWithLifecycle()
     val keepAwakeView = androidx.compose.ui.platform.LocalView.current
@@ -568,7 +579,8 @@ private fun LayaApp(
     }
     // Recording the backdrop layer costs a draw pass, so it only runs when a
     // liquid-glass surface (the nav bar or artwork-page back button) can sample it.
-    val glassActive = LocalLiquidGlassEnabled.current && isGlassSupported()
+    val glassLayout = LocalLiquidGlassEnabled.current
+    val glassActive = glassLayout && isGlassSupported()
     // "Reduce dynamic blur" keeps the glass bar's *shape* — the folding
     // now-playing-and-tabs component is a layout, not an effect, and dropping
     // back to the two stacked bars would be answering a question about material
@@ -582,6 +594,13 @@ private fun LayaApp(
     // and the page is a sibling of the bar rather than a child.
     val navBarScroll = rememberFloatingTabBarScrollConnection()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val playbackMode by com.music.laya.data.settings.IosCustomization.playbackMode.collectAsStateWithLifecycle()
+    var showConnectionSetup by remember { mutableStateOf(false) }
+    var savedProxyScope by remember { mutableStateOf(com.music.laya.proxy.AppProxyStore.scope(context)) }
+    val showDiscoveryTabs = !playbackMode.usesRegularYouTube || savedProxyScope == com.music.laya.data.AppProxyScope.LISTS_ONLY
+    val visibleTabIds = remember(showDiscoveryTabs) { (TAB_HOME..TAB_SEARCH).filter { showDiscoveryTabs || it !in listOf(TAB_EXPLORE, TAB_RADIO) } }
+    LaunchedEffect(visibleTabIds) { if (selectedTab !in visibleTabIds) selectedTab = TAB_HOME }
+
     /**
      * Whether the player's sheet is up. The player is always a full-screen
      * take-over raised over the page, on every window size — the library
@@ -817,6 +836,7 @@ private fun LayaApp(
     )
 
     val homeState by viewModel.home.collectAsStateWithLifecycle()
+    val homeMusicUnavailable by viewModel.homeMusicUnavailable.collectAsStateWithLifecycle()
     val homeLoadingMore by viewModel.homeLoadingMore.collectAsStateWithLifecycle()
     val homeRecentlyPlayedLoading by viewModel.homeRecentlyPlayedLoading.collectAsStateWithLifecycle()
 
@@ -1160,7 +1180,7 @@ private fun LayaApp(
     // the track already playing rather than only the next one.
     val syncedLyricsEnabled by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
-    LaunchedEffect(player.song?.videoId, player.durationMs, syncedLyricsEnabled, lyricsSources) {
+    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, player.durationMs, syncedLyricsEnabled, lyricsSources) {
         player.song?.let {
             viewModel.loadLyrics(
                 it.videoId,
@@ -1174,6 +1194,7 @@ private fun LayaApp(
                 player.durationMs.takeIf { ms -> ms > 0L } ?: it.durationMillis(),
                 it.albumName,
                 it.localUri,
+                regularYouTube = it.isRegularYouTube,
             )
         }
     }
@@ -1268,15 +1289,15 @@ private fun LayaApp(
     // while it is on the navigation stack instead.
     val detailListStates = remember { mutableMapOf<String, LazyListState>() }
     val detailListState = topDetail?.browseId?.let { browseId ->
-        detailListStates.getOrPut(browseId) { LazyListState() }
+        detailListStates.getOrPut(AppDestination.Release(browseId, depth = detailStack.lastIndex).key) { LazyListState() }
     } ?: remember { LazyListState() }
     // A device folder's tab and selection, kept the same way and for the same
     // reason: an album opened from the folder replaces its page until Back.
     val localFolderStates = remember { mutableMapOf<String, LocalFolderState>() }
     LaunchedEffect(detailStack.map { it.browseId }) {
-        val open = detailStack.mapTo(HashSet()) { it.browseId }
+        val open = detailStack.mapIndexed { index, page -> AppDestination.Release(page.browseId, depth = index).key }.toSet()
         detailListStates.keys.retainAll(open)
-        localFolderStates.keys.retainAll(open)
+        localFolderStates.keys.retainAll(detailStack.map { it.browseId }.toSet())
     }
     // Each pushed page's saved state (see the page switcher below), held while
     // the page is on the stack and dropped as it leaves it, so the next visit
@@ -1284,8 +1305,8 @@ private fun LayaApp(
     val pageStates = rememberSaveableStateHolder()
     val pageKeysSeen = remember { mutableSetOf<String>() }
     val livePageKeys = navigator.entries.map { AppDestination.Route(it).key } +
-        detailStack.map { AppDestination.Release(it.browseId).key }
-    LaunchedEffect(livePageKeys) {
+        detailStack.mapIndexed { index, page -> AppDestination.Release(page.browseId, depth = index).key }
+    val cleanPageStates: () -> Unit = {
         val gone = pageKeysSeen.filter { it !in livePageKeys }
         gone.forEach(pageStates::removeState)
         pageKeysSeen.removeAll(gone.toSet())
@@ -1511,6 +1532,7 @@ private fun LayaApp(
      * Shared by the track menu's row and the player's audio/video toggle.
      */
     fun versionToggleFor(song: Song): (() -> Unit)? {
+        if (song.isRegularYouTube || playbackMode.usesRegularYouTube) return null
         if (!hasAlternateVersion || controller?.currentMediaItem?.mediaId != song.videoId) return null
         // An in-flight optimistic swap is read off [optimisticVersionSong], so
         // a switch asked for mid-switch describes the version actually
@@ -1709,8 +1731,9 @@ private fun LayaApp(
     // Start with the video MediaItem so the main player is populated at once,
     // then resolve its catalogue counterpart behind the loading indicators.
     // A failed/identical match simply resumes this untouched video.
-    LaunchedEffect(player.song?.videoId, preferMusicOnly) {
+    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, preferMusicOnly, playbackMode) {
         val song = player.song ?: return@LaunchedEffect
+        if (song.isRegularYouTube || playbackMode.usesRegularYouTube) return@LaunchedEffect
         // Not a video the listener just switched to on purpose.
         if (preferMusicOnly && song.isVideo && song.videoId != keepVideoId && song.videoId != convertedVideoId) {
             switchToMusicOnly(song, pauseWhileResolving = true)
@@ -1723,9 +1746,9 @@ private fun LayaApp(
     // each member on their own cut of what is supposed to be one song — see
     // [ListenTogether] and the matching guard server-side in
     // [PlaybackService.smoothSwapCurrentTrackVersion].
-    LaunchedEffect(player.song?.videoId, convertedAudioId, convertedVideoId, partyState.inParty) {
+    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, convertedAudioId, convertedVideoId, partyState.inParty, playbackMode) {
         val song = player.song
-        if (song == null || partyState.inParty) {
+        if (song == null || song.isRegularYouTube || playbackMode.usesRegularYouTube || partyState.inParty) {
             hasAlternateVersion = false
             return@LaunchedEffect
         }
@@ -2308,7 +2331,9 @@ private fun LayaApp(
     // Shared by the Library tab itself and by a shelf's "Show all" page, so a
     // card opens the same way from either.
     val onLibraryItemClick: (ShelfItem) -> Unit = { item ->
-        item.browseId?.let { id ->
+        if (item.browseId == com.music.laya.data.innertube.RegularYouTube.LIBRARY_PLAYLISTS) {
+            navigator.push(AppRoute.YouTubePlaylists)
+        } else item.browseId?.let { id ->
             if (id == SPOTIFY_BROWSE_ID) {
                 navigator.push(AppRoute.Spotify)
                 return@let
@@ -2530,6 +2555,31 @@ private fun LayaApp(
         replay.summary?.takeUnless { it.isEmpty }?.cards(context).orEmpty()
     }
 
+    fun openSongArtist(track: Song, id: String?, name: String, fromPlayer: Boolean = false) {
+        if (track.isRegularYouTube || playbackMode.usesRegularYouTube) {
+            scope.launch {
+                val channel = try { com.music.laya.data.innertube.RegularYouTube.channelForArtist(track, id, name) }
+                catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (_: Exception) { null }
+                if (fromPlayer && (!showNowPlaying || controller?.currentMediaItem?.mediaId != track.videoId ||
+                    controller?.currentMediaItem?.toSong()?.queueEntryId != track.queueEntryId)) return@launch
+                val opened = channel != null && runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/channel/$channel")))
+                }.isSuccess
+                if (!opened) Toast.makeText(context,
+                    if (context.resources.configuration.locales[0].language == "ko") "$name YouTube 채널을 열 수 없어요." else "Could not open the YouTube channel for $name.", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            dismissPlayer()
+            if (id != null) viewModel.openDetail(id, name, context.getString(R.string.artist), null, BrowseType.ARTIST)
+            else scope.launch {
+                val found = YtMusicRepository.findArtistPageId(name).getOrNull()
+                if (found != null) viewModel.openDetail(found, name, context.getString(R.string.artist), null, BrowseType.ARTIST)
+                else Toast.makeText(context, context.getString(R.string.couldnt_find, name), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     // ---- The track in the player ----
     // Whatever started this track knew its title and its artwork, but rarely
     // which album or artist page it belongs to. Fill that in while the player
@@ -2537,11 +2587,12 @@ private fun LayaApp(
     // mini player still costs nothing.
     val playerShowing = showNowPlaying
     var links by remember { mutableStateOf<Song?>(null) }
-    LaunchedEffect(player.song?.videoId, playerShowing) {
+    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, playerShowing, playbackMode) {
         links = null
         linksLoading = false
         if (!playerShowing) return@LaunchedEffect
         val current = player.song ?: return@LaunchedEffect
+        if (current.isRegularYouTube || playbackMode.usesRegularYouTube) return@LaunchedEffect
         if (current.albumId != null && current.artistId != null) return@LaunchedEffect
         linksLoading = true
         links = YtMusicRepository.trackLinks(current.videoId).getOrNull()
@@ -2676,9 +2727,9 @@ private fun LayaApp(
             repeatMode = player.repeatMode,
             shuffleEnabled = shuffleEnabled,
             autoplayEnabled = autoplayEnabled,
-            signedIn = signedIn,
+            signedIn = signedIn && !song.isRegularYouTube,
             likeStatus = likeStatuses[song.videoId] ?: LikeStatus.INDIFFERENT,
-            onToggleLike = { viewModel.toggleLike(song.videoId) },
+            onToggleLike = { if (!song.isRegularYouTube) viewModel.toggleLike(song.videoId) },
             // The service owns both the queue and the Shuffle state. Keeping
             // the toggle on that side prevents the UI from changing the icon
             // before its asynchronous reorder command has actually landed.
@@ -2748,37 +2799,7 @@ private fun LayaApp(
             //
             // No artwork: this track's cover isn't the artist's
             // picture, and the page fills its own in once loaded.
-            onOpenArtist = { id, name ->
-                dismissPlayer()
-                if (id != null) {
-                    viewModel.openDetail(
-                        id,
-                        name,
-                        context.getString(R.string.artist),
-                        null,
-                        BrowseType.ARTIST,
-                    )
-                } else {
-                    scope.launch {
-                        val found = YtMusicRepository.findArtistPageId(name).getOrNull()
-                        if (found != null) {
-                            viewModel.openDetail(
-                                found,
-                                name,
-                                context.getString(R.string.artist),
-                                null,
-                                BrowseType.ARTIST,
-                            )
-                        } else {
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.couldnt_find, name),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                    }
-                }
-            },
+            onOpenArtist = { id, name -> openSongArtist(song, id, name, fromPlayer = true) },
             onOpenPlaybackSource = openSource@{
                 val sourceType = displayedSong.playbackSourceType ?: PlaybackSourceType.QUEUE
                 val sourceTitle = displayedSong.playbackSource
@@ -2879,7 +2900,17 @@ private fun LayaApp(
         // drawn over a page, then the alerts drawn over everything. Each sheet
         // and dialog further down registers its own handler as it opens, and
         // so outranks all of these while it is up.
-        BackHandler(enabled = canGoBack, onBack = goBack)
+        PredictiveBackHandler(enabled = canGoBack) { events ->
+            try {
+                events.collect { pageBackGesture.dragTo(it.progress) }
+                pageFocus.clearFocus()
+                pageBackGesture.commit()
+                goBack()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                withContext(kotlinx.coroutines.NonCancellable) { pageBackGesture.cancel() }
+                throw cancelled
+            }
+        }
         // An artist page's shelf opened in place: back folds it before it
         // leaves the page. Only while that page is the one on screen.
         BackHandler(enabled = detail != null && detailActiveShelf != null) { detailActiveShelf = null }
@@ -2905,67 +2936,21 @@ private fun LayaApp(
         // one child it always had and changes nothing.
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
-                // The pages over Melo's colour background, as one source for the frost and the glass.
-                Box(
-                    Modifier
-                        .hazeSource(hazeState)
-                        .then(
-                            // Not under "reduce dynamic blur": nothing samples the layer
-                            // then, and recording a whole page into one for no reader is
-                            // the cost that setting exists to remove.
-                            if (glassActive && glassSamplesBackdrop) Modifier.layerBackdrop(appBackdrop) else Modifier,
-                        ),
-                ) {
-                    // In a layer of its own, so its drift redraws only itself, not the page over it.
-                    com.music.laya.ui.theme.AmbientBackgroundLayer(ambientBackground, Modifier.matchParentSize())
-                AnimatedContent(
-                    // Whatever is on top of the back stack — see [AppNavigator].
-                    targetState = when {
-                        visibleEntry != null -> AppDestination.Route(visibleEntry)
-                        detail != null -> AppDestination.Release(detail.browseId)
-                        else -> AppDestination.Tab(selectedTab)
-                    },
-                    // A route's entry is copied when the release pages under it
-                    // change, which is not a different page.
-                    contentKey = { it.key },
-                    // Tabs swap outright; everything else crossfades.
-                    //
-                    // A tab is not a place you travel to — the bar is the whole
-                    // navigation and it carries its own movement — so a fade
-                    // between two of them only ever reads as a stutter. And it
-                    // cannot read as anything else: neither page paints a
-                    // background, so a crossfade dissolves both through to the
-                    // window and the switch dips through a dimmer frame in the
-                    // middle. Pushing a page or raising Settings is a real
-                    // change of context and keeps the fade.
-                    //
-                    // "Show all" swapping with the Library tab underneath it is
-                    // the same case as a tab swap, not a pushed page: it's still
-                    // that tab, just laid out as a grid instead of a row, sharing
-                    // its background rather than painting its own — so this one
-                    // pair gets the tab's no-fade swap too, in both directions, or
-                    // the dip through a dim frame shows up on every hold of a
-                    // card there. A card opened *from* the grid is a real page
-                    // and keeps the fade, same as one opened from the row.
-                    transitionSpec = {
-                        val initial = initialState
-                        val target = targetState
-                        val tabSwap = initial is AppDestination.Tab && target is AppDestination.Tab
-                        val libraryTab = AppDestination.Tab(TAB_LIBRARY)
-                        fun AppDestination.isShowAll() =
-                            (this as? AppDestination.Route)?.entry?.route is AppRoute.LibraryShowAll
-                        val libraryShowAllSwap = (initial.isShowAll() && target == libraryTab) ||
-                            (target.isShowAll() && initial == libraryTab)
-                        if (tabSwap || libraryShowAllSwap) {
-                            EnterTransition.None togetherWith ExitTransition.None
-                        } else {
-                            fadeIn(tween(180)) togetherWith fadeOut(tween(180))
-                        }
-                    },
-                        // Every page's scroll passes through here, so the glass bar
-                        // collapses on all of them without each one having to know about it.
-                        modifier = if (glassActive) Modifier.nestedScroll(navBarScroll) else Modifier,
-                    label = "content",
+                // Chrome must stay outside the layer it samples, or Android's RenderNode tree cycles.
+                Box(Modifier.fillMaxSize()) {
+                PageStack(
+                    pages = navigator.destinations(selectedTab, detailStack),
+                    keyOf = { it.key },
+                    tabOf = { (it as AppDestination.Tab).index },
+                    searchTab = TAB_SEARCH,
+                    reduceMotion = reducePlayerMotion,
+                    gesture = pageBackGesture,
+                    canSwipeBack = !showNowPlaying && detailActiveShelf == null,
+                    onBack = { pageFocus.clearFocus(); goBack() },
+                    onSettled = cleanPageStates,
+                    background = {},
+                    modifier = if (glassLayout) Modifier.nestedScroll(navBarScroll) else Modifier,
+
                 ) { destination ->
                     // Every branch below reads `destination` rather than the
                     // stack that produced it. The two are the same thing only
@@ -2976,7 +2961,7 @@ private fun LayaApp(
                     val key = destination.key
                     val pageRoute = (destination as? AppDestination.Route)?.entry?.route
                     val live = (destination as? AppDestination.Release)?.let { release ->
-                        detailStack.lastOrNull()?.takeIf { it.browseId == release.browseId }
+                        detailStack.lastOrNull { it.browseId == release.browseId } ?: release.snapshot
                     }
                     // Held for the same reason, one step further on: a popped
                     // page is off the stack before it has finished animating
@@ -2986,14 +2971,35 @@ private fun LayaApp(
                     val held = remember(key) { mutableStateOf(live) }
                     if (live != null) held.value = live
                     val page = held.value
+                    // The page and its chrome move together, including while another page is on top.
+                    val route = pageRoute
+                    val detail = page
+                    val selectedTab = (destination as? AppDestination.Tab)?.index ?: selectedTab
+                    val isLocalDetail = detail?.browseId.isDeviceFolder()
+                    val isReleaseDetail = detail != null && !isLocalDetail && detail.type != BrowseType.ARTIST
                     // This state belongs to this AnimatedContent slot, not to
                     // whichever detail happens to be at the top of the stack
                     // while the slot is fading out.
                     val pageDetailListState = remember(key) {
                         detailListStates.getOrPut(key) { LazyListState() }
                     }
-                    val pageContent: @Composable () -> Unit = {
-                        if (pageRoute == AppRoute.History) {
+                    if (destination !is AppDestination.Tab) pageKeysSeen += key
+                    Box(Modifier.fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                        .hazeSource(hazeState)
+                        .then(if (glassSamplesBackdrop) Modifier.layerBackdrop(appBackdrop) else Modifier)) {
+                        com.music.laya.ui.theme.AmbientBackgroundLayer(ambientBackground, Modifier.matchParentSize())
+                        // Create content inside its own state scope. Passing a separately captured
+                        // page lambda can retain the departing page after an optimized tab switch.
+                        pageStates.SaveableStateProvider(key) {
+                        if (pageRoute == AppRoute.YouTubePlaylists) {
+                            com.music.laya.ui.screens.RegularYouTubeLibrary(
+                                identity = viewModel.activeAccountId.collectAsStateWithLifecycle().value,
+                                saved = (libraryState as? UiState.Success)?.data?.shelves?.firstOrNull { it.title == YtMusicRepository.PLAYLISTS_SHELF }?.items.orEmpty(),
+                                padding = listPadding,
+                                onOpen = { item -> item.browseId?.let { viewModel.openDetail(it, item.title, item.subtitle, item.thumbnailUrl, BrowseType.PLAYLIST) } },
+                            )
+                        } else if (pageRoute == AppRoute.History) {
                             HistoryScreen(
                                 state = historyState,
                                 listState = historyListState,
@@ -3172,7 +3178,23 @@ private fun LayaApp(
                                 onEditSignatureApi = { editingSignatureApi = true },
                                 onPlayerPreferences = { navigator.push(AppRoute.PlayerPreferences) },
                                 onHomeLayout = { navigator.push(AppRoute.HomeLayout) },
-                                onProxySettings = { context.startActivity(Intent(context, com.music.laya.proxy.AppProxySettingsActivity::class.java)) },
+                                onProxySettings = { showConnectionSetup = true },
+                                iosPlaybackMode = playbackMode,
+                                onIosPlaybackModeChange = viewModel::setPlaybackMode,
+                                iosProxyScope = savedProxyScope.ordinal,
+                                onIosProxyScopeChange = { index ->
+                                    val wanted = com.music.laya.data.AppProxyScope.entries[index]
+                                    com.music.laya.proxy.AppProxyStore.saveScope(context, wanted)
+                                    savedProxyScope = wanted
+                                    if (wanted == com.music.laya.data.AppProxyScope.LISTS_ONLY) {
+                                        viewModel.setPlaybackMode(com.music.laya.data.settings.IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+                                    }
+                                    if (wanted != com.music.laya.data.AppProxyScope.OFF && com.music.laya.proxy.AppProxyStore.read(context).kind == com.music.laya.data.AppProxyKind.DIRECT) {
+                                        showConnectionSetup = true
+                                    }
+                                },
+                                restartPending = savedProxyScope != com.music.laya.data.Http.proxyScope,
+                                onQuitApp = { com.music.laya.proxy.AppProxyRelaunchActivity.restartFrom(context as android.app.Activity) },
                                 category = (pageRoute as? AppRoute.SettingsSection)?.category,
                                 onOpenCategory = { navigator.push(AppRoute.SettingsSection(it)) },
                                 contentPadding = listPadding,
@@ -3405,11 +3427,11 @@ private fun LayaApp(
                                 isPlaying = player.isPlaying,
                                 title = stringResource(R.string.listen_now),
                                 signedIn = signedIn,
-                                onProxy = { context.startActivity(Intent(context, com.music.laya.proxy.AppProxySettingsActivity::class.java)) },
+                                onProxy = { showConnectionSetup = true },
                                 proxyLabel = if (context.resources.configuration.locales[0].language == "ko") "프록시 설정" else "Proxy settings",
                                 onSignIn = { webSession = WebSessionMode.SIGN_IN },
                                 onItemClick = { item, shelfTitle ->
-                                    val song = shelfSong(item)
+                                    val song = shelfSong(item)?.let { if (homeMusicUnavailable && shelfTitle == "Recents") it.copy(isRegularYouTube = true) else it }
                                     // Hoisted because ShelfItem lives in :shared, and
                                     // Kotlin will not smart-cast a public nullable
                                     // property declared in another module.
@@ -3516,7 +3538,7 @@ private fun LayaApp(
                             TAB_SEARCH -> SearchScreen(
                                 query = query,
                                 onQueryChange = viewModel::onQueryChange,
-                                filter = filter,
+                                filter = if (searchSource == SearchSource.REGULAR_YOUTUBE) SearchFilter.ALL else filter,
                                 currentSong = player.song,
                                 isPlaying = player.isPlaying,
                                 onFilterChange = viewModel::onFilterChange,
@@ -3531,7 +3553,7 @@ private fun LayaApp(
                                 // order — play the one tapped and build a station from it.
                                 onSongClick = { songs, index ->
                                     songs.getOrNull(index)?.let { song ->
-                                        viewModel.recordEntity(SearchHistoryEntity(
+                                        if (!song.isRegularYouTube) viewModel.recordEntity(SearchHistoryEntity(
                                             id = song.videoId,
                                             title = song.title,
                                             subtitle = song.artist.ifEmpty { "" },
@@ -3601,9 +3623,9 @@ private fun LayaApp(
                                         )
                                     }
                                 },
-                                history = searchHistory,
-                                suggestions = searchSuggestions,
-                                typeaheadResults = viewModel.typeaheadResults.collectAsStateWithLifecycle().value,
+                                history = if (searchSource == SearchSource.REGULAR_YOUTUBE) emptyList() else searchHistory,
+                                suggestions = if (searchSource == SearchSource.YOUTUBE) searchSuggestions else emptyList(),
+                                typeaheadResults = viewModel.typeaheadResults.collectAsStateWithLifecycle().value.takeIf { searchSource == SearchSource.YOUTUBE }.orEmpty(),
                                 onSubmit = viewModel::submitSearch,
                                 // Suggestions land in search history via searchFor → recordSearch.
                                 // History items (onHistoryClick) navigate/play without re-logging.
@@ -3650,6 +3672,7 @@ private fun LayaApp(
                                             stringResource(R.string.search_source_youtube),
                                             stringResource(R.string.library),
                                             stringResource(R.string.search_source_addons),
+                                            "YouTube",
                                         ),
                                         selectedIndex = searchSource.ordinal,
                                         onSelect = { index -> onSearchSourceChange(SearchSource.entries[index]) },
@@ -3719,27 +3742,33 @@ private fun LayaApp(
                                 onRefresh = { viewModel.refresh(MainViewModel.Feed.LIBRARY) },
                                 pullState = libraryPull,
                                 contentPadding = listPadding,
-                                links = libraryLinks(),
+                                links = libraryLinks(directYouTube = playbackMode.usesRegularYouTube || homeMusicUnavailable),
                                 deviceItems = libraryDeviceItems(downloadedReleases) + localPlaylistItems,
                             )
                         }
                     }
-                    // A pushed page keeps its saved state — a scroll position,
-                    // a search typed into Settings — for as long as it is on
-                    // the stack, so coming back to it finds it as it was left.
-                    // Tabs keep theirs hoisted above, as they always have.
-                    if (destination is AppDestination.Tab) {
-                        pageContent()
-                    } else {
-                        pageKeysSeen += key
-                        pageStates.SaveableStateProvider(key, pageContent)
                     }
-                }
-                }
+
 
                 // The top-bar footprint is transparent on every page so the
                 // shared app-level gradient is continuous; its controls float
                 // as separate circles in both the glass and blur materials.
+                val pageApple = remember(detail?.title, detail?.type, appleArtVersion) {
+                    detail?.takeIf { it.type == BrowseType.ARTIST }?.let { AppleArtistArtRepository.cached(it.title) }
+                }
+                val detailPalette = rememberArtworkPalette(pageApple?.heroUrl ?: detail?.thumbnailUrl, keyColors = pageApple?.keyColors())
+                val detailScrolled by remember(pageDetailListState, detailTitleDrop) { derivedStateOf {
+                    pageDetailListState.firstVisibleItemIndex > 0 || pageDetailListState.firstVisibleItemScrollOffset > detailTitleDrop
+                } }
+                val currentListState = when (selectedTab) {
+                    TAB_HOME -> homeListState
+                    TAB_EXPLORE -> if (selectedMoodGenre == null) exploreListState else moodGenreListState
+                    TAB_LIBRARY -> libraryListState
+                    else -> searchListState
+                }
+                val scrolled by remember(currentListState) { derivedStateOf {
+                    currentListState.firstVisibleItemIndex > 0 || currentListState.firstVisibleItemScrollOffset > 24
+                } }
                 val isDetailVisible = detail != null &&
                     (detail.type == BrowseType.ALBUM ||
                         detail.type == BrowseType.PLAYLIST ||
@@ -3760,7 +3789,7 @@ private fun LayaApp(
                 // under the bar and needs the cover.
                 val artistListState = detail
                     ?.takeIf { isDetailVisible && it.type == BrowseType.ARTIST }
-                    ?.let { detailListStates.getOrPut(it.browseId) { LazyListState() } }
+                    ?.let { pageDetailListState }
                 val topFadeAlpha by remember(artistListState) {
                     derivedStateOf {
                         val list = artistListState ?: return@derivedStateOf 1f
@@ -3782,6 +3811,7 @@ private fun LayaApp(
 
                 FrostedTopBar(
                     title = when (route) {
+                        AppRoute.YouTubePlaylists -> com.music.laya.ui.androidText("YouTube 재생목록", "YouTube playlists")
                         AppRoute.Spotify -> stringResource(R.string.spotify)
                         AppRoute.Discord -> "Discord"
                         AppRoute.History -> stringResource(R.string.history)
@@ -3845,6 +3875,7 @@ private fun LayaApp(
                             val keyboard = LocalSoftwareKeyboardController.current
                             LaunchedEffect(searchFocusRequested) {
                                 if (searchFocusRequested) {
+                                    kotlinx.coroutines.delay(600)
                                     searchFieldFocus.requestFocus()
                                     keyboard?.show()
                                     searchFocusRequested = false
@@ -3860,6 +3891,8 @@ private fun LayaApp(
                                         SharedRes.string.search_library_hint
                                     } else if (searchSource == SearchSource.ADDONS) {
                                         SharedRes.string.search_addons_hint
+                                    } else if (searchSource == SearchSource.REGULAR_YOUTUBE) {
+                                        SharedRes.string.search_regular_youtube_hint
                                     } else {
                                         SharedRes.string.search_hint
                                     },
@@ -4144,6 +4177,9 @@ private fun LayaApp(
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
 
+                } // PageStack: the page, top controls and artwork fades move as one.
+                } // Shared page backdrop
+
                 // Whichever bar is drawing reports its height here, for the
                 // guard to read at layout — never in composition, see the guard.
                 val floatingBarsHeight = remember { mutableIntStateOf(0) }
@@ -4155,23 +4191,22 @@ private fun LayaApp(
                 // One tab handler, whichever bar is drawing it.
                 // A tab is a fresh start: everything pushed over the old one —
                 // routes and release pages alike — goes with it.
-                val onTabSelected: (Int) -> Unit = { index ->
+                val onTabSelected: (Int) -> Unit = { visibleIndex ->
+                    val index = visibleTabIds[visibleIndex]
+                    val again = index == selectedTab && navigator.entries.isEmpty() && detailStack.isEmpty()
+                    pageFocus.clearFocus()
                     navigator.clear()
                     viewModel.closeMoodGenre()
                     selectedTab = index
 
-                    // Every search tab tap resets the field, focuses it, and opens
-                    // the keyboard through SearchScreen's focus request.
-                    if (index == TAB_SEARCH) {
-                        viewModel.onQueryChange("")
-                        searchFocusRequested = true
-                    }
+                    // Match iOS: preserve a query, focus an empty Search or a deliberate re-tap.
+                    if (index == TAB_SEARCH && (again || query.isBlank())) searchFocusRequested = true
                 }
 
                 // AutoMix's artwork transition in whichever mini player is up; owned
                 // here, once, where the queue is known.
                 val miniAutoMixArtwork = rememberMiniAutoMixArtwork(player.song, player.queue, player.queueIndex)
-                if (glassActive) Column(
+                if (glassLayout) Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .widthIn(max = FLOATING_BAR_MAX_WIDTH)
@@ -4185,8 +4220,8 @@ private fun LayaApp(
                     // and the pair folds together on scroll. See [GlassNavBar].
                     CompositionLocalProvider(LocalMiniAutoMixArtwork provides miniAutoMixArtwork) {
                     GlassNavBar(
-                        tabs = tabs,
-                        selectedIndex = selectedTab,
+                        tabs = visibleTabIds.map { tabs[it] },
+                        selectedIndex = visibleTabIds.indexOf(selectedTab).coerceAtLeast(0),
                         onTabSelected = onTabSelected,
                         scrollConnection = navBarScroll,
                         song = player.song,
@@ -4253,8 +4288,8 @@ private fun LayaApp(
                         Spacer(Modifier.height(8.dp))
                     }
                     FloatingBottomBar(
-                        tabs = tabs,
-                        selectedIndex = selectedTab,
+                        tabs = visibleTabIds.map { tabs[it] },
+                        selectedIndex = visibleTabIds.indexOf(selectedTab).coerceAtLeast(0),
                         hazeState = hazeState,
                         onTabSelected = onTabSelected,
                     )
@@ -4267,6 +4302,26 @@ private fun LayaApp(
         // app: it is left out while that window shows, and comes back up when it goes.
         val inPictureInPicture by com.music.laya.ui.player.VideoPictureInPicture.active.collectAsStateWithLifecycle()
         val playerRaised = showNowPlaying && playerSong != null && !inPictureInPicture
+
+        if (showConnectionSetup) {
+            BackHandler { showConnectionSetup = false; savedProxyScope = com.music.laya.proxy.AppProxyStore.scope(context) }
+            Box(Modifier.fillMaxSize()
+                .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xFF1C1C1E), Color.Black)))
+                .then(Modifier.clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) {})
+                .windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 24.dp)) {
+                Column(Modifier.fillMaxSize()) {
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                        IconButton(onClick = { showConnectionSetup = false; savedProxyScope = com.music.laya.proxy.AppProxyStore.scope(context) }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = context.getString(R.string.close), tint = Color.White)
+                        }
+                    }
+                    ProxyWelcome(autoContinue = false) {
+                        showConnectionSetup = false
+                        savedProxyScope = com.music.laya.proxy.AppProxyStore.scope(context)
+                    }
+                }
+            }
+        }
 
         // ---- Now Playing ----
         if (playerRaised) {
@@ -4451,7 +4506,7 @@ private fun LayaApp(
             // way to get there. Ask as the menu opens, the way the player
             // backfills its own track — the player's copy is already kept in
             // sync above, so it is left alone here.
-            val needsLinks = !fromPlayer && heldSong.localUri == null &&
+            val needsLinks = !fromPlayer && !heldSong.isRegularYouTube && !playbackMode.usesRegularYouTube && heldSong.localUri == null &&
                 heldSong.videoId.isNotBlank() &&
                 (heldSong.albumId == null || heldSong.artistId == null)
             var menuLinks by remember(heldSong.videoId) { mutableStateOf<Song?>(null) }
@@ -4497,7 +4552,9 @@ private fun LayaApp(
             // rating it comes back with is more authoritative than anything
             // the library feed knew — so the menu asks as it opens.
             val songMenu by viewModel.songMenu.collectAsStateWithLifecycle()
-            LaunchedEffect(song.videoId) { viewModel.loadSongMenu(song.videoId) }
+            LaunchedEffect(song.videoId, song.isRegularYouTube) {
+                viewModel.loadSongMenu(song.videoId.takeUnless { song.isRegularYouTube })
+            }
             // "Remove from this playlist" is only a sentence on a playlist
             // page the account can actually edit, and only for a row that
             // carries the per-entry id a removal is expressed in.
@@ -4515,11 +4572,11 @@ private fun LayaApp(
             SongActionsSheet(
                 song = song,
                 presentation = presentation,
-                signedIn = signedIn,
+                signedIn = signedIn && !song.isRegularYouTube,
                 likeStatus = likeStatuses[song.videoId] ?: LikeStatus.INDIFFERENT,
                 onPlayNext = { playNext(song); songActions = null },
                 onAddToQueue = { addToQueue(song); songActions = null },
-                onStartRadio = { startRadio(song); songActions = null },
+                onStartRadio = if (song.isRegularYouTube) null else ({ startRadio(song); songActions = null }),
                 // Stays open: the row it replaces itself with is the
                 // progress, and closing the sheet would hide the only
                 // answer to "did that work?".
@@ -4609,7 +4666,8 @@ private fun LayaApp(
                     )
                 },
                 onOpenArtist = { id ->
-                    openPage(id, song.artist, context.getString(R.string.artist), BrowseType.ARTIST)
+                    songActions = null
+                    openSongArtist(song, id, song.artist, fromPlayer)
                 },
                 // The player backfills its own track; any other row is
                 // looked up as the menu opens — see `needsLinks` above.
@@ -5126,7 +5184,7 @@ private fun LayaApp(
                 onSignIn = { webSession = WebSessionMode.SIGN_IN },
                 onFinish = AppSettings::setOnboardingComplete,
                 beforeName = if (com.music.laya.proxy.AppProxyStore.configured(context)) null else {
-                    { next -> ProxyWelcome(next) }
+                    { next -> ProxyWelcome(onContinue = next) }
                 },
             )
         }
