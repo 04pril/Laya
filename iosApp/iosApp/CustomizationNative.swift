@@ -83,6 +83,68 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         return proxySettingsMatchLaunch() ? .unchanged : .restartrequired
     }
     func proxyRestartPending() -> Bool { !proxySettingsMatchLaunch() }
+
+    // MARK: - Connection setup from Laya's own screens (the first-run step)
+
+    func proxyKind() -> String { YTMUWGSettingKind() }
+
+    func proxyServer() -> [String] {
+        let server = YTMUWGSettingExternalProxy()
+        return [server["host"] as? String ?? "", server["port"] as? String ?? "", server["username"] as? String ?? ""]
+    }
+
+    func proxyPasswordSaved() -> Bool { YTMUWGHasStoredProxyPassword() }
+
+    func wireGuardSummary() -> String? {
+        guard let profile = YTMUWGStoredProfileSummary() else { return nil }
+        let endpoint = profile["endpoint"] as? String ?? "-"
+        let addresses = (profile["addresses"] as? [String])?.joined(separator: ", ") ?? "-"
+        return "\(endpoint) · \(addresses)"
+    }
+
+    /// Imports a WireGuard profile from the clipboard and selects WireGuard; nil when it worked, else why not.
+    func importWireGuardFromClipboard() -> String? {
+        guard let text = UIPasteboard.general.string, !text.isEmpty, text.count <= 65536 else {
+            return Self.importHint
+        }
+        return importWireGuard(text, fromPasteboard: true)
+    }
+
+    /// Lets the user pick a .conf file and imports it; [done] gets nil when it worked, else why not.
+    func pickWireGuardFile(done: @escaping (String?) -> Void) {
+        DispatchQueue.main.async {
+            let picker = UIDocumentPickerViewController(documentTypes: ["public.data", "public.text", "public.item"], in: .import)
+            picker.allowsMultipleSelection = false
+            let delegate = WireGuardFilePicker { [weak self] text in
+                done(text.map { self?.importWireGuard($0, fromPasteboard: false) ?? nil } ?? Self.importHint)
+            }
+            WireGuardFilePicker.current = delegate
+            picker.delegate = delegate
+            var presenter = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController
+            while let next = presenter?.presentedViewController { presenter = next }
+            presenter?.present(picker, animated: true)
+        }
+    }
+
+    /// Saves a proxy server (http, https or socks5) as the connection; nil when it worked, else why not.
+    func saveProxyServer(kind: String, host: String, port: String, username: String, password: String?) -> String? {
+        var reason: NSString?
+        let keep: String? = (password ?? "").isEmpty ? (username.isEmpty ? "" : nil) : password
+        return YTMUWGSaveConnection(kind, host, port, username, keep, &reason) ? nil : (reason as String? ?? "")
+    }
+
+    private static let importHint = "Choose a standard WireGuard .conf (64 KB or smaller). OpenVPN profiles are not supported."
+
+    private func importWireGuard(_ text: String, fromPasteboard: Bool) -> String? {
+        var reason: NSString?
+        guard YTMUWGImportProfile(text, &reason) else { return (reason as String?) ?? Self.importHint }
+        // The private key lives in the Keychain only: not left on the clipboard.
+        if fromPasteboard { UIPasteboard.general.string = "" }
+        var kindReason: NSString?
+        _ = YTMUWGSaveConnection(YTMUWGKindWireGuard, nil, nil, nil, nil, &kindReason)
+        return nil
+    }
     func quitApp() { exit(0) }
     func showProxy() {
         DispatchQueue.main.async {
@@ -146,5 +208,30 @@ final class CarScreenAwake {
         let car = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .carAudio }
             || UIScreen.screens.contains { $0.traitCollection.userInterfaceIdiom == .carPlay }
         IosScreenAwake.shared.car(keep: enabled && car && UIApplication.shared.applicationState == .active)
+    }
+}
+
+/// Reads the picked .conf, then removes the picker's copy so the private key exists only in the Keychain.
+final class WireGuardFilePicker: NSObject, UIDocumentPickerDelegate {
+    static var current: WireGuardFilePicker?
+    private let done: (String?) -> Void
+
+    init(done: @escaping (String?) -> Void) { self.done = done }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        defer { Self.current = nil }
+        guard let url = urls.first else { return done(nil) }
+        let scoped = url.startAccessingSecurityScopedResource()
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let data = size <= 65536 ? try? Data(contentsOf: url) : nil
+        if scoped { url.stopAccessingSecurityScopedResource() }
+        if url.path.hasPrefix(NSTemporaryDirectory()) || url.path.contains("/tmp/") || url.path.contains("-Inbox/") {
+            try? FileManager.default.removeItem(at: url)
+        }
+        done(data.flatMap { String(data: $0, encoding: .utf8) })
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        Self.current = nil
     }
 }

@@ -38,6 +38,19 @@ interface IosCustomizationNative {
     fun proxyRestartPending(): Boolean
     /** Closes the app, for a change that only takes effect on the next launch. */
     fun quitApp()
+    /** The saved connection kind: wireguard, http, https or socks5. */
+    fun proxyKind(): String
+    /** The saved proxy server: host, port, user name (never the password). */
+    fun proxyServer(): List<String>
+    fun proxyPasswordSaved(): Boolean
+    /** The imported WireGuard profile's endpoint and addresses, or null without one. */
+    fun wireGuardSummary(): String?
+    /** Null when the clipboard's profile was imported (and WireGuard selected), else why not. */
+    fun importWireGuardFromClipboard(): String?
+    /** Shows a file picker for a .conf; [done] gets null when it was imported, else why not. */
+    fun pickWireGuardFile(done: (String?) -> Unit)
+    /** Saves an http, https or socks5 server as the connection; null when saved, else why not. */
+    fun saveProxyServer(kind: String, host: String, port: String, username: String, password: String?): String?
     fun configureBrowser(store: WKWebsiteDataStore): Boolean
     fun applyLanguage(language: String)
     fun setCarScreenOn(enabled: Boolean)

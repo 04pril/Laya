@@ -278,6 +278,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val regularYouTube = playbackMode.usesRegularYouTube
     val native = IosNative.host
     var proxyMode by remember(native) { mutableStateOf(native?.savedProxyMode() ?: IosAppProxyMode.Off) }
+    var showConnectionSetup by remember { mutableStateOf(false) }
+    var showWireGuardSheet by remember { mutableStateOf(false) }
     // The WireGuard screen can switch the connection on or off; read the saved mode again when it closes.
     androidx.compose.runtime.DisposableEffect(native) {
         val observer = platform.Foundation.NSNotificationCenter.defaultCenter.addObserverForName(
@@ -1533,7 +1535,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                     "Lyrics, buttons, downloads and CarPlay",
                                                 ),
                                                 onHomeLayout = { stack = stack + IosPage.HomeLayout },
-                                                onProxySettings = { IosNative.host?.showProxy() },
+                                                onProxySettings = { showConnectionSetup = true },
                                                 category = category,
                                                 iosPlaybackMode = playbackMode,
                                                 onIosPlaybackModeChange = { mode ->
@@ -2259,7 +2261,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     if (loginGate) androidx.compose.material3.AlertDialog(
                         onDismissRequest = { loginGate = false },
                         title = { Text(iosText("로그인", "Sign in")) },
-                        text = { TextButton(onClick = { IosNative.host?.showProxy() }) { Text(iosText("WireGuard / 프록시 설정", "WireGuard / proxy settings")) } },
+                        text = { TextButton(onClick = { loginGate = false; showWireGuardSheet = true }) { Text(iosText("WireGuard / 프록시 설정", "WireGuard / proxy settings")) } },
                         confirmButton = { TextButton(onClick = { if (IosNative.host?.proxyReady() != false) { loginGate = false; showLogin = true } else catalogProxyNotice = IosCatalogProxyChange.RestartRequired }) { Text(iosText("Google 로그인", "Google sign-in")) } },
                         dismissButton = { TextButton(onClick = { loginGate = false }) { Text(iosText("취소", "Cancel")) } },
                     )
@@ -2303,6 +2305,39 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         )
                     }
                     if (showLanguage) IosLanguagePicker { showLanguage = false }
+                    if (showWireGuardSheet) IosWireGuardImportSheet(
+                        onDismiss = {
+                            showWireGuardSheet = false
+                            native?.let { proxyMode = it.savedProxyMode() }
+                        },
+                    )
+                    // The connection step of the welcome, opened over the app from settings.
+                    if (showConnectionSetup) {
+                        Box(
+                            Modifier.fillMaxSize()
+                                .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xFF1C1C1E), Color.Black)))
+                                .pointerInput(Unit) {}
+                                .windowInsetsPadding(WindowInsets.safeDrawing)
+                                .padding(horizontal = 24.dp),
+                        ) {
+                            Column(Modifier.fillMaxSize()) {
+                                Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                                    androidx.compose.material3.IconButton(onClick = {
+                                        showConnectionSetup = false
+                                        native?.let { proxyMode = it.savedProxyMode() }
+                                    }) {
+                                        androidx.compose.material3.Icon(
+                                            Icons.AutoMirrored.Rounded.ArrowBack, iosText("닫기", "Close"), tint = Color.White,
+                                        )
+                                    }
+                                }
+                                IosProxyWelcome(autoContinue = false) {
+                                    showConnectionSetup = false
+                                    native?.let { proxyMode = it.savedProxyMode() }
+                                }
+                            }
+                        }
+                    }
                     menuSong?.let { held ->
                         val pinnedOriginals by IosOriginalVersion.pinned.collectAsState()
                         val logShareError = iosText("재생 로그를 공유할 수 없어요", "Could not share the playback log")
