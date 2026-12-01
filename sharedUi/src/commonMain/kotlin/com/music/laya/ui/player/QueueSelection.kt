@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -159,26 +161,25 @@ internal fun Modifier.queueBarSurface(shape: Shape, hazeState: HazeState): Modif
     val reduceDynamicBlur by PlayerSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     return clip(shape)
         .then(
-            // A frosted light pane over the player's own colours, like the player's other glass controls; the dark
-            // tint it had read as a black slab on the artwork-coloured player.
-            // Not HazeMaterials: given no colour it tints with the dark surface, which read as a grey slab.
+            // The player's own capsule (shuffle / repeat / autoplay): its tint at 12%, no border. A light blur under it
+            // keeps a row scrolled behind from showing through; not HazeMaterials, which tints with the dark surface.
             if (reduceDynamicBlur) {
-                Modifier.background(Color.White.copy(alpha = 0.10f))
+                Modifier.background(LocalPlayerTint.current.copy(alpha = 0.12f))
             } else {
                 Modifier
                     .optimizedHazeEffect(
                         state = hazeState,
                         style = HazeStyle(
                             backgroundColor = Color.Transparent,
-                            tints = listOf(HazeTint(Color.White.copy(alpha = 0.05f))),
-                            blurRadius = 24.dp,
+                            tints = emptyList(),
+                            blurRadius = 20.dp,
                             noiseFactor = 0f,
-                            fallbackTint = HazeTint(Color.White.copy(alpha = 0.10f)),
+                            fallbackTint = HazeTint(Color.Transparent),
                         ),
                     )
+                    .background(LocalPlayerTint.current.copy(alpha = 0.12f))
             },
         )
-        .border(0.5.dp, Color.White.copy(alpha = 0.16f), shape)
 }
 
 /** A removal the listener can take back; a new [id] restarts the notice's lifetime. */
@@ -258,8 +259,7 @@ internal fun QueueSelectionBar(
                 // A capsule, sized to its two actions: it sits above the player's controls, not at the
                 // screen's foot, so it takes no navigation-bar inset.
                 .queueBarSurface(RoundedCornerShape(percent = 50), hazeState)
-                .clickable(onClick = {})
-                .padding(horizontal = 6.dp, vertical = 4.dp),
+                .clickable(onClick = {}),
             contentAlignment = Alignment.Center,
         ) {
             // Capped so the actions stay grouped on tablets and wide windows.
@@ -269,6 +269,8 @@ internal fun QueueSelectionBar(
                         onAddToPlaylist(selected.map { it.song })
                         selection.clear()
                     }
+                    // The capsule's segment rule, as between shuffle, repeat and autoplay.
+                    Box(Modifier.width(1.dp).height(24.dp).background(LocalPlayerTint.current.copy(alpha = 0.20f)))
                 }
                 BulkActionButton(Icons.Rounded.Delete, stringResource(Res.string.queue_selection_remove), enabled) {
                     // One action at a time; a selection closed or restarted meanwhile is left alone.
@@ -294,10 +296,9 @@ private fun RowScope.BulkActionButton(icon: ImageVector, label: String, enabled:
     Row(
         modifier = Modifier
             .weight(1f)
-            .clip(RoundedCornerShape(percent = 50))
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .alpha(if (enabled) 1f else 0.38f)
-            .padding(horizontal = 8.dp, vertical = 11.dp),
+            .padding(horizontal = 8.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {

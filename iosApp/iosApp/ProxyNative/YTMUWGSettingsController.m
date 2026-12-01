@@ -9,6 +9,21 @@
 // Localized string with an English fallback for languages without the key.
 #define WGLOC(key, fallback) [NSBundle.ytmu_defaultBundle localizedStringForKey:key value:fallback table:nil]
 
+// Laya's own settings colours (LayaTheme): a black page, #1C1C1E cards, #2C2C2E rules, white controls, so this
+// screen reads as one of the app's settings pages rather than a stock UIKit sheet.
+static UIColor *WGDynamic(UInt32 dark, UInt32 light) {
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+        UInt32 rgb = traits.userInterfaceStyle == UIUserInterfaceStyleDark ? dark : light;
+        return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0 green:((rgb >> 8) & 0xFF) / 255.0 blue:(rgb & 0xFF) / 255.0 alpha:1];
+    }];
+}
+static UIColor *WGPageColor(void) { return WGDynamic(0x000000, 0xFFFFFF); }
+static UIColor *WGCardColor(void) { return WGDynamic(0x1C1C1E, 0xF2F2F7); }
+static UIColor *WGRuleColor(void) { return WGDynamic(0x2C2C2E, 0xE5E5EA); }
+static UIColor *WGSecondaryColor(void) { return WGDynamic(0x8E8E93, 0x6E6E73); }
+/** Action rows: the app's primary (white on dark), not iOS blue. */
+static UIColor *WGActionColor(void) { return UIColor.labelColor; }
+
 typedef NS_ENUM(NSInteger, WGSection) { WGSectionTunnel, WGSectionScope, WGSectionServer, WGSectionProfile, WGSectionChecks, WGSectionAdvanced, WGSectionResult, WGSectionCount };
 typedef NS_ENUM(NSInteger, WGCheckRow) { WGCheckCountry, WGCheckConnection, WGCheckScan, WGCheckCopy, WGCheckCount };
 
@@ -49,6 +64,15 @@ typedef NS_ENUM(NSInteger, WGCheckRow) { WGCheckCountry, WGCheckConnection, WGCh
     self.userField = [self field:WGLOC(@"WG_OPTIONAL", @"optional") text:server[@"username"]];
     self.passField = [self field:YTMUWGHasStoredProxyPassword() ? WGLOC(@"WG_PASSWORD_SAVED", @"saved (leave empty to keep)") : WGLOC(@"WG_OPTIONAL", @"optional") text:nil];
     self.passField.secureTextEntry = YES;
+    self.tableView.backgroundColor = WGPageColor();
+    self.tableView.separatorColor = WGRuleColor();
+    self.view.tintColor = WGActionColor();
+    for (UISwitch *toggle in @[self.enabledSwitch, self.forceSwitch, self.scopeSwitch]) {
+        // The app's switch: a white track with a black thumb when on.
+        toggle.onTintColor = UIColor.labelColor;
+        toggle.thumbTintColor = UIColor.systemBackgroundColor;
+    }
+    self.kindControl.selectedSegmentTintColor = WGDynamic(0x3A3A3C, 0xFFFFFF);
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 48;
@@ -190,7 +214,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
     cell.textLabel.numberOfLines = 0;
     cell.detailTextLabel.numberOfLines = 0;
-    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.detailTextLabel.textColor = WGSecondaryColor();
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     NSInteger row = indexPath.row;
 
@@ -219,7 +243,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     } else if (indexPath.section == WGSectionServer) {
         if (self.selectedWireGuard || row == 4) {
             cell.textLabel.text = WGLOC(@"WG_SAVE_CONNECTION", @"Save this connection type");
-            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.textLabel.textColor = WGActionColor();
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         } else {
             NSArray *labels = @[WGLOC(@"WG_SERVER", @"Server"), WGLOC(@"WG_PORT", @"Port"), WGLOC(@"WG_USERNAME", @"User name"), WGLOC(@"WG_PASSWORD", @"Password")];
@@ -240,7 +264,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
                                 WGLOC(@"WG_IMPORT_PASTEBOARD", @"Import from clipboard"),
                                 WGLOC(@"WG_DELETE_PROFILE", @"Delete profile")];
             cell.textLabel.text = titles[action];
-            cell.textLabel.textColor = action == 2 ? UIColor.systemRedColor : UIColor.systemBlueColor;
+            cell.textLabel.textColor = action == 2 ? UIColor.systemRedColor : WGActionColor();
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         }
     } else if (indexPath.section == WGSectionChecks) {
@@ -249,7 +273,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
                             WGLOC(@"WG_CHECK_SCAN", @"Scan transport classes of this version"),
                             WGLOC(@"WG_CHECK_COPY", @"Copy diagnostics")];
         cell.textLabel.text = titles[row];
-        cell.textLabel.textColor = self.busy && row < WGCheckCopy ? UIColor.secondaryLabelColor : UIColor.systemBlueColor;
+        cell.textLabel.textColor = self.busy && row < WGCheckCopy ? UIColor.secondaryLabelColor : WGActionColor();
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else if (indexPath.section == WGSectionAdvanced) {
         cell.textLabel.text = WGLOC(@"WG_FORCE_STACK", @"Force URLSession music loader (unverified versions)");
@@ -550,6 +574,39 @@ static NSString *ErrorText(NSError *error) {
     [self.tableView reloadData];
     [self alert:WGLOC(@"WG_COPIED_TITLE", @"Diagnostics copied")
         message:WGLOC(@"WG_COPIED", @"Only counters, HTTP status codes and error codes were copied. Keys, tokens, song URLs and full IP addresses are removed.")];
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
+    cell.backgroundColor = WGCardColor();
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayHeaderView:(UIView *)view forSection:(NSInteger)section {
+    // As the app's group headers: small, grey, upper case.
+    if (![view isKindOfClass:UITableViewHeaderFooterView.class]) return;
+    UITableViewHeaderFooterView *header = (UITableViewHeaderFooterView *)view;
+    UIListContentConfiguration *content = (UIListContentConfiguration *)header.contentConfiguration;
+    if ([content isKindOfClass:UIListContentConfiguration.class] && content.text.length) {
+        content.text = content.text.uppercaseString;
+        content.textProperties.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        content.textProperties.color = WGSecondaryColor();
+        header.contentConfiguration = content;
+    } else {
+        header.textLabel.text = header.textLabel.text.uppercaseString;
+        header.textLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        header.textLabel.textColor = WGSecondaryColor();
+    }
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayFooterView:(UIView *)view forSection:(NSInteger)section {
+    if (![view isKindOfClass:UITableViewHeaderFooterView.class]) return;
+    UITableViewHeaderFooterView *footer = (UITableViewHeaderFooterView *)view;
+    UIListContentConfiguration *content = (UIListContentConfiguration *)footer.contentConfiguration;
+    if ([content isKindOfClass:UIListContentConfiguration.class] && content.text.length) {
+        content.textProperties.color = WGSecondaryColor();
+        footer.contentConfiguration = content;
+    } else {
+        footer.textLabel.textColor = WGSecondaryColor();
+    }
 }
 
 @end

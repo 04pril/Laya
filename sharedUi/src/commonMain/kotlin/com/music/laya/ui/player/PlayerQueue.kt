@@ -698,8 +698,8 @@ internal fun InlineQueue(
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = PLAYER_GUTTER)
                     .onSizeChanged { footerHeight = with(density) { it.height.toDp() } }
-                    // Sits a little lower, over the queue's foot, so it covers less of the last row.
-                    .offset(y = 10.dp),
+                    // Down in the gap between the queue and the progress bar rather than over the last row.
+                    .offset(y = 30.dp),
             ) {
                 QueueUndoBar(undoNotice, reduceAnimation, hazeState) { notice ->
                     undoNotice = null

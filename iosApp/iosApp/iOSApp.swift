@@ -75,7 +75,12 @@ final class StatusBarHost: UIViewController {
         view.addSubview(child.view)
         child.didMove(toParent: self)
         content = child
+        // Compose draws without UIScrollViews, so a tap on the status bar had nothing to scroll. This one point of
+        // scroll view at the corner takes it and tells the app (LayaScrollToTop), which scrolls the open page.
+        view.addSubview(scrollToTopProbe)
     }
+
+    private let scrollToTopProbe = ScrollToTopProbe(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -103,5 +108,27 @@ final class StatusBarHost: UIViewController {
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         view.setNeedsLayout()
+    }
+}
+
+/// The window's only scrollsToTop scroll view: kept just off its top, so iOS offers it the status bar tap, which it
+/// passes on instead of moving.
+final class ScrollToTopProbe: UIScrollView, UIScrollViewDelegate {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        scrollsToTop = true
+        contentSize = CGSize(width: frame.width, height: frame.height + 2)
+        contentOffset = CGPoint(x: 0, y: 1)
+        delegate = self
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        NotificationCenter.default.post(name: Notification.Name("LayaScrollToTop"), object: nil)
+        return false
     }
 }

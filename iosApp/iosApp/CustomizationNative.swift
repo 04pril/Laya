@@ -82,15 +82,37 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         if needsSetup { return .needssetup }
         return proxySettingsMatchLaunch() ? .unchanged : .restartrequired
     }
+    func proxyRestartPending() -> Bool { !proxySettingsMatchLaunch() }
+    func quitApp() { exit(0) }
     func showProxy() {
         DispatchQueue.main.async {
             let controller = YTMUWGSettingsController()
-            controller.navigationItem.rightBarButtonItem = UIBarButtonItem(
-                systemItem: .done, primaryAction: UIAction { [weak controller] _ in controller?.dismiss(animated: true) })
+            // Opened like one of the app's own pages: full screen, a back arrow at the top left and a large title,
+            // over the same black page, instead of a sheet with a Done check.
+            controller.navigationItem.largeTitleDisplayMode = .always
+            controller.navigationItem.leftBarButtonItem = UIBarButtonItem(
+                image: UIImage(systemName: "arrow.left"),
+                primaryAction: UIAction { [weak controller] _ in
+                    controller?.dismiss(animated: true) {
+                        NotificationCenter.default.post(name: Notification.Name("LayaProxySettingsClosed"), object: nil)
+                    }
+                })
+            let navigation = UINavigationController(rootViewController: controller)
+            navigation.modalPresentationStyle = .fullScreen
+            navigation.navigationBar.prefersLargeTitles = true
+            navigation.navigationBar.tintColor = .label
+            let bar = UINavigationBarAppearance()
+            bar.configureWithOpaqueBackground()
+            bar.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? .black : .white }
+            bar.shadowColor = .clear
+            bar.largeTitleTextAttributes = [.font: UIFont.systemFont(ofSize: 34, weight: .heavy), .foregroundColor: UIColor.label]
+            bar.titleTextAttributes = [.font: UIFont.systemFont(ofSize: 17, weight: .semibold), .foregroundColor: UIColor.label]
+            navigation.navigationBar.standardAppearance = bar
+            navigation.navigationBar.scrollEdgeAppearance = bar
             var presenter = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
                 .flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController
             while let next = presenter?.presentedViewController { presenter = next }
-            presenter?.present(UINavigationController(rootViewController: controller), animated: true)
+            presenter?.present(navigation, animated: true)
         }
     }
 

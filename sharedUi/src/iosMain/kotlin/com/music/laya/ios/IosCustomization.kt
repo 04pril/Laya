@@ -34,6 +34,10 @@ interface IosCustomizationNative {
     fun proxyRoutingDiagnostics(): String
     fun regularYouTubeLibraryDirect(): Boolean
     fun showProxy()
+    /** The saved proxy settings differ from the ones this launch runs with: only reopening the app applies them. */
+    fun proxyRestartPending(): Boolean
+    /** Closes the app, for a change that only takes effect on the next launch. */
+    fun quitApp()
     fun configureBrowser(store: WKWebsiteDataStore): Boolean
     fun applyLanguage(language: String)
     fun setCarScreenOn(enabled: Boolean)
@@ -53,14 +57,26 @@ internal fun iosText(ko: String, en: String): String {
 
 @Composable
 internal fun IosLanguagePicker(onDismiss: () -> Unit) {
+    // Most labels follow at once; the rest (and the system's own strings) only after the app is opened again.
+    var changed by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    if (changed) {
+        AlertDialog(onDismissRequest = onDismiss,
+            title = { Text(iosText("앱 재시작 필요", "Restart required")) },
+            text = { Text(iosText("일부 화면은 앱을 다시 열어야 바뀐 언어로 보여요.", "Some screens switch language only after the app is reopened.")) },
+            confirmButton = { TextButton(onClick = { IosNative.host?.quitApp() }) { Text(iosText("앱 종료", "Quit app")) } },
+            dismissButton = { TextButton(onClick = onDismiss) { Text(iosText("나중에", "Later")) } },
+        )
+        return
+    }
     AlertDialog(onDismissRequest = onDismiss,
         title = { Text(iosText("앱 언어", "App language")) },
         text = { Column {
             listOf("ko" to "한국어", "en" to "English").forEach { (tag, name) ->
                 TextButton(onClick = {
+                    val before = Prefs.language.value
                     Prefs.setLanguage(tag)
                     IosNative.host?.applyLanguage(tag)
-                    onDismiss()
+                    if (tag != before) changed = true else onDismiss()
                 }) { Text(name) }
             }
         } }, confirmButton = {})

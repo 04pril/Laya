@@ -278,6 +278,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val regularYouTube = playbackMode.usesRegularYouTube
     val native = IosNative.host
     var proxyMode by remember(native) { mutableStateOf(native?.savedProxyMode() ?: IosAppProxyMode.Off) }
+    // The WireGuard screen can switch the connection on or off; read the saved mode again when it closes.
+    androidx.compose.runtime.DisposableEffect(native) {
+        val observer = platform.Foundation.NSNotificationCenter.defaultCenter.addObserverForName(
+            "LayaProxySettingsClosed", null, platform.Foundation.NSOperationQueue.mainQueue,
+        ) { _ -> native?.let { proxyMode = it.savedProxyMode() } }
+        onDispose { platform.Foundation.NSNotificationCenter.defaultCenter.removeObserver(observer) }
+    }
     DisposableEffect(native) {
         val center = platform.Foundation.NSNotificationCenter.defaultCenter
         val token = center.addObserverForName(
@@ -1322,6 +1329,36 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val explorePull = rememberPullToRefreshState()
     val libraryPull = rememberPullToRefreshState()
     val mixesList = rememberLazyListState()
+    // The search box's focus, asked for when the Search tab is opened (keyboard up at once, as YouTube Music's) or
+    // tapped again while showing (as Apple Music's).
+    val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    var focusSearch by remember { mutableStateOf(false) }
+    LaunchedEffect(focusSearch) {
+        if (!focusSearch) return@LaunchedEffect
+        // The field is composed on the frame after the tab switch.
+        repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+        runCatching { searchFocus.requestFocus() }
+        focusSearch = false
+    }
+    fun selectTab(index: Int) {
+        val again = index == tab && stack.isEmpty()
+        focusManager.clearFocus()
+        tab = index
+        stack = emptyList()
+        if (index == 4 && (again || query.isBlank())) focusSearch = true
+    }
+    // A tap on the status bar, as any iOS scroll view answers: the open tab's list back to its top.
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        val observer = platform.Foundation.NSNotificationCenter.defaultCenter.addObserverForName(
+            "LayaScrollToTop", null, platform.Foundation.NSOperationQueue.mainQueue,
+        ) { _ ->
+            if (stack.isEmpty()) {
+                val list = when (tab) { 0 -> homeList; 1 -> exploreList; 2 -> mixesList; 3 -> libraryList; 4 -> searchList; else -> null }
+                list?.let { scope.launch { it.animateScrollToItem(0) } }
+            }
+        }
+        onDispose { platform.Foundation.NSNotificationCenter.defaultCenter.removeObserver(observer) }
+    }
     val mixesPull = rememberPullToRefreshState()
     val tabs = remember {
         listOf(
@@ -1510,6 +1547,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                     player.setPlaybackMode(mode)
                                                 },
                                                 iosProxyScope = proxyMode.ordinal,
+                                                // Read with proxyMode so a change of scope re-asks the native side.
+                                                restartPending = proxyMode.let { native?.proxyRestartPending() == true },
+                                                onQuitApp = native?.let { host -> { host.quitApp() } },
                                                 onIosProxyScopeChange = native?.let { host ->
                                                     { scope ->
                                                         val wanted = IosAppProxyMode.entries[scope.coerceIn(0, 2)]
@@ -1914,6 +1954,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                 },
                                             ),
                                             modifier = Modifier.weight(1f),
+                                            focusRequester = searchFocus,
                                             trailing = {
                                                 VoiceSearchButton(
                                                     onPartial = ::onQueryChange,
@@ -2174,7 +2215,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     if (!duo.active) GlassNavBar(
                         tabs = tabs,
                         selectedIndex = tab,
-                        onTabSelected = { focusManager.clearFocus(); tab = it; stack = emptyList() },
+                        onTabSelected = ::selectTab,
                         scrollConnection = navBarScroll,
                         song = song,
                         isPlaying = player.isPlaying,
@@ -2219,7 +2260,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         onDismissRequest = { loginGate = false },
                         title = { Text(iosText("로그인", "Sign in")) },
                         text = { TextButton(onClick = { IosNative.host?.showProxy() }) { Text(iosText("WireGuard / 프록시 설정", "WireGuard / proxy settings")) } },
-                        confirmButton = { TextButton(onClick = { if (IosNative.host?.proxyReady() != false) { loginGate = false; showLogin = true } else IosPlayerHost.showMessage(if (com.music.laya.data.settings.IosCustomization.language.value == "ko") "앱을 다시 열어 프록시 설정을 적용하세요." else "Reopen the app to apply proxy settings.") }) { Text(iosText("Google 로그인", "Google sign-in")) } },
+                        confirmButton = { TextButton(onClick = { if (IosNative.host?.proxyReady() != false) { loginGate = false; showLogin = true } else catalogProxyNotice = IosCatalogProxyChange.RestartRequired }) { Text(iosText("Google 로그인", "Google sign-in")) } },
                         dismissButton = { TextButton(onClick = { loginGate = false }) { Text(iosText("취소", "Cancel")) } },
                     )
                     catalogProxyNotice?.let { notice ->
@@ -2240,6 +2281,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         "Laya를 완전히 닫았다가 다시 열면 목록을 프록시로 불러옵니다.",
                                         "Fully close and reopen Laya to load lists through the proxy.",
                                     )
+                                    proxyMode == IosAppProxyMode.AllTraffic -> iosText(
+                                        "Laya를 완전히 닫았다가 다시 열면 모든 요청이 프록시를 거칩니다.",
+                                        "Fully close and reopen Laya to send everything through the proxy.",
+                                    )
                                     else -> iosText(
                                         "Laya를 완전히 닫았다가 다시 열면 앱 프록시가 꺼집니다.",
                                         "Fully close and reopen Laya to turn off the app proxy.",
@@ -2249,12 +2294,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             confirmButton = {
                                 TextButton(onClick = {
                                     catalogProxyNotice = null
-                                    if (needsSetup) IosNative.host?.showProxy()
-                                }) { Text(if (needsSetup) iosText("프록시 설정", "Proxy settings") else iosText("확인", "OK")) }
+                                    if (needsSetup) IosNative.host?.showProxy() else IosNative.host?.quitApp()
+                                }) { Text(if (needsSetup) iosText("프록시 설정", "Proxy settings") else iosText("앱 종료", "Quit app")) }
                             },
-                            dismissButton = if (needsSetup) ({
+                            dismissButton = {
                                 TextButton(onClick = { catalogProxyNotice = null }) { Text(iosText("나중에", "Later")) }
-                            }) else null,
+                            },
                         )
                     }
                     if (showLanguage) IosLanguagePicker { showLanguage = false }
@@ -2507,7 +2552,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     GlassTabRail(
                         tabs = tabs,
                         selectedIndex = tab,
-                        onTabSelected = { focusManager.clearFocus(); tab = it; stack = emptyList() },
+                        onTabSelected = ::selectTab,
                         modifier = Modifier.align(if (duo.railOnRight) Alignment.BottomEnd else Alignment.BottomStart)
                             .windowInsetsPadding(com.music.laya.ui.components.floatingBarInsets)
                             .padding(

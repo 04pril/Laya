@@ -215,6 +215,10 @@ fun SettingsScreen(
     /** iOS's in-app proxy scope: 0 off, 1 lists only, 2 all traffic. */
     iosProxyScope: Int = 0,
     onIosProxyScopeChange: ((Int) -> Unit)? = null,
+    /** A connection change saved but not yet in effect: it applies on the next launch. */
+    restartPending: Boolean = false,
+    /** Closes the app so such a change applies; null where the platform can't. */
+    onQuitApp: (() -> Unit)? = null,
     onOpenCategory: ((SettingsCategory) -> Unit)? = null,
 ) {
     val host = SettingsExtras.host
@@ -367,7 +371,15 @@ fun SettingsScreen(
             color = MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 14.dp),
         )
-        LaunchedEffect(page) { scrollState.scrollTo(0) }
+        // Back to the top only when this screen switches page itself. Coming back to a page (iOS pushes each category,
+        // and the front page is recomposed on return) restores where it was scrolled to instead of jumping up.
+        var scrolledPage by rememberSaveable { mutableStateOf(page?.name) }
+        LaunchedEffect(page) {
+            if (page?.name != scrolledPage) {
+                scrolledPage = page?.name
+                scrollState.scrollTo(0)
+            }
+        }
         if (page == null || search.searching) SearchField(
             query = searchQuery,
             onQueryChange = { searchQuery = it },
@@ -481,6 +493,20 @@ fun SettingsScreen(
                             selectedIndex = iosProxyScope.coerceIn(0, 2),
                             onSelect = onIosProxyScopeChange,
                             modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 14.dp),
+                        )
+                    }
+                }
+                if (restartPending && onQuitApp != null) {
+                    val title = stringResource(Res.string.settings_restart_pending)
+                    row(title, "restart", "proxy", "재시작") {
+                        SettingsRow(
+                            title = title,
+                            subtitle = stringResource(Res.string.settings_restart_pending_subtitle),
+                            trailing = {
+                                androidx.compose.material3.TextButton(onClick = onQuitApp) {
+                                    Text(stringResource(Res.string.quit_app), color = MaterialTheme.colorScheme.error)
+                                }
+                            },
                         )
                     }
                 }
