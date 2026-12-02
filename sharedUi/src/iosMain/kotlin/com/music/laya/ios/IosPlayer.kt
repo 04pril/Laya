@@ -1144,6 +1144,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private var swapFrom: Pair<String, Opened>? = null
 
     override fun onSourceSwap(applied: Boolean) {
+        // The engine drops the queued next track when it lines a swap up (insertSwap), on the understanding that it
+        // is queued again once the swap settles; nothing did, so the track after a mid-song upgrade (YouTube → Tidal)
+        // was never queued and the end became a fresh start with a gap. Resolving it is cheap: the copy is reused.
+        if (!IosCast.active && !handing) preResolveNext()
         val from = swapFrom ?: return
         swapFrom = null
         if (applied) return
