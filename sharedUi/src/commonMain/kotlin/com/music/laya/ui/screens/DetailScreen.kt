@@ -307,6 +307,11 @@ fun DetailScreen(
      */
     onToggleLibrary: (() -> Unit)? = null,
     /**
+     * Whether a page with no library control still shows the greyed-out plus. False where the page can never be
+     * saved (the account's own playlist, opened from youtube.com), so a dead button isn't promised.
+     */
+    showLibraryPlaceholder: Boolean = true,
+    /**
      * Subscribes to this artist's channel, or unsubscribes —
      * [DetailPage.subscription] says which way round. The artist page's answer
      * to [onToggleLibrary], and null in the same circumstances: a guest, or a
@@ -570,6 +575,7 @@ fun DetailScreen(
                         // A folder's credit says where its tracks live, not who made them.
                         onArtistClick = onArtistClick.takeIf { folder == null },
                         onToggleLibrary = onToggleLibrary,
+                        showLibraryPlaceholder = showLibraryPlaceholder,
                         onDownloadAll = (folder?.onDownload ?: onDownloadSongs)?.let { download -> { download(songs) } },
                     )
                 }
@@ -877,6 +883,7 @@ private fun ReleaseHeader(
     onShuffle: () -> Unit,
     onArtistClick: ((String, String) -> Unit)?,
     onToggleLibrary: (() -> Unit)?,
+    showLibraryPlaceholder: Boolean,
     /** The Cached songs folder's: saves every track on it to Downloads. Null hides it. */
     onDownloadAll: (() -> Unit)? = null,
 ) {
@@ -1056,7 +1063,7 @@ private fun ReleaseHeader(
                         haptic = if (library.saved) Haptic.ToggleOff else Haptic.ToggleOn,
                         size = RELEASE_SIDE_BUTTON,
                     )
-                } else {
+                } else if (showLibraryPlaceholder) {
                     // Shown but greyed out for a guest, rather than leaving a
                     // hole beside Play.
                     CircleIconButton(

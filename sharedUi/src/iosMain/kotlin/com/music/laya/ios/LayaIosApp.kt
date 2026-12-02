@@ -851,6 +851,20 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         val likes = id == IosRegularYouTube.LIKED_MUSIC || id == YtMusicRepository.LIKED_MUSIC
         if (likes || IosRegularYouTube.isLibraryPlaylist(id) || IosRegularYouTube.isAlbumPlaylist(id)) {
             val session = IosAuth.sessionVersion.value
+            // The Save (+) button, as the account sees it on youtube.com; none on its own playlists.
+            if (!likes && signedIn) scope.launch {
+                val state = try {
+                    IosRegularYouTube.savedState(id)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    TrackLog.w("Laya", "Regular YouTube: save state unavailable (${failure::class.simpleName})")
+                    null
+                }
+                if (state != null && IosAuth.sessionVersion.value == session && opening in stack) {
+                    opening.page = opening.page.copy(library = state)
+                }
+            }
             scope.launch {
                 fun update(songs: UiState<List<Song>>) {
                     opening.page = opening.page.copy(songs = songs)
@@ -1516,8 +1530,17 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             page = page,
                                             // Both are the account's, so a guest isn't shown the buttons.
                                             onToggleLibrary = page.library?.takeIf { signedIn }?.let { lib ->
-                                                { toggle(!lib.saved, { saved = it }) { YtMusicRepository.setSaved(lib.playlistId, !lib.saved) } }
+                                                {
+                                                    val regular = IosRegularYouTube.pagePlaylistId(page.browseId) != null
+                                                    toggle(!lib.saved, { saved = it }) {
+                                                        if (regular) runCatching { IosRegularYouTube.setSaved(lib.playlistId, !lib.saved) }
+                                                        else YtMusicRepository.setSaved(lib.playlistId, !lib.saved)
+                                                    }
+                                                }
                                             },
+                                            // youtube.com pages show the plus only once YouTube offers a Save button.
+                                            showLibraryPlaceholder = !IosRegularYouTube.isLibraryPlaylist(page.browseId) &&
+                                                !IosRegularYouTube.isAlbumPlaylist(page.browseId),
                                             onToggleSubscription = page.subscription?.takeIf { signedIn }?.let { sub ->
                                                 { toggle(!sub.subscribed, { subscribed = it }) { YtMusicRepository.setSubscribed(sub.channelId, !sub.subscribed) } }
                                             },

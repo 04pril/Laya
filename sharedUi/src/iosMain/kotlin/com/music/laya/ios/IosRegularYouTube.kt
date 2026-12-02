@@ -533,6 +533,37 @@ internal object IosRegularYouTube {
         })
     }
 
+    /** The youtube.com playlist ID behind a regular YouTube page: one of the account's playlists, or an album's. */
+    internal fun pagePlaylistId(id: String): String? = when {
+        id.startsWith(PLAYLIST_PREFIX) -> id.removePrefix(PLAYLIST_PREFIX)
+        id.startsWith(ALBUM_PREFIX) -> id.removePrefix(ALBUM_PREFIX)
+        else -> null
+    }?.takeIf(playlistIdPattern::matches)
+
+    /**
+     * Whether the account has saved the playlist behind a regular YouTube page, read from the page's own Save button
+     * as the account sees it. Null where YouTube offers no Save button: the account's own playlists, which are in the
+     * library already.
+     */
+    suspend fun savedState(id: String): com.music.laya.data.model.LibraryState? {
+        val playlistId = pagePlaylistId(id) ?: return null
+        val response = accountRequest(libraryAccount(), "browse", "browseId", "VL$playlistId")
+        val header = response["header"] ?: return null
+        val legacy = objects(header).mapNotNull { it.obj("toggleButtonRenderer") }
+            .firstOrNull { it.obj("defaultIcon")?.text("iconType") == "PLAYLIST_ADD" }
+        val toggled = legacy?.text("isToggled") ?: objects(header).mapNotNull { it.obj("toggleButtonViewModel") }
+            .firstOrNull { "PLAYLIST_ADD" in it.toString() }?.text("isToggled")
+            ?: return null
+        return com.music.laya.data.model.LibraryState(playlistId, toggled == "true")
+    }
+
+    /** Saves the playlist to the account's library, or takes it out, as youtube.com's Save button does. */
+    suspend fun setSaved(playlistId: String, saved: Boolean) {
+        accountRequest(libraryAccount(), if (saved) "like/like" else "like/removelike", null, null, extra = {
+            putJsonObject("target") { put("playlistId", playlistId) }
+        })
+    }
+
     /** The account's playlists it can add to, as (title, playlist ID): the regular YouTube picker's list. */
     suspend fun playlistsForAdding(): List<Pair<String, String>> =
         accountPlaylists {}.mapNotNull { item ->
