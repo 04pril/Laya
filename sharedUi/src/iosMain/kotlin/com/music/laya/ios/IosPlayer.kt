@@ -114,8 +114,13 @@ private const val SUBSTITUTE_TIMEOUT_MS = 20_000L
 private const val OTHER_SOURCE_TIMEOUT_MS = 8_000L
 /** Android's UPGRADE_MIN_REMAINING_MS: an upgrade this close to the end is not worth the swap. */
 private const val UPGRADE_MIN_REMAINING_MS = 20_000L
-/** Android's DirectSourceGate.WINDOW_MS: how far ahead of a transition the next track may be resolved. */
-private const val DIRECT_WINDOW_MS = 25_000L
+/**
+ * How far ahead of a transition the next track is resolved under Direct Source Stream. Android's gate uses 25 s, but
+ * here the lookup (up to [SUBSTITUTE_TIMEOUT_MS]) and YouTube's answer come first, and the engine wants the next item
+ * 45 s ahead to buffer it; started 25 s out, the next track landed after the end and the join became a gap. No audio
+ * is fetched earlier because of this: the engine still builds the item only when it is near.
+ */
+private const val DIRECT_WINDOW_MS = 75_000L
 /** Android's DirectSourceGate.LOOKUP_TIMEOUT_MS: how long a start waits on the sources before YouTube. */
 private const val DIRECT_LOOKUP_TIMEOUT_MS = 15_000L
 private const val DIRECT_MISS_KEPT_MS = 30 * 60_000L
@@ -1790,7 +1795,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         // download went straight to YouTube even with the track on Tidal, and to silence when YouTube had none.
         if (!allowsAddons(failed) || !offSite.remove(failed.videoId)) return recover(failed, "$message ($httpStatus)", httpStatus)
         val via = NerdStats.exactSourceFor(failed.videoId) ?: "source"
-        playingOpened?.takeIf { it.first == failed.videoId }?.second?.configId?.let { config ->
+        // Our own loopback HLS server not answering (-1004 on 127.0.0.1) is not the source's fault: no penalty.
+        val loopbackDown = "-1004" in message &&
+            playingOpened?.takeIf { it.first == failed.videoId }?.second?.url?.let(IosLongStream::isLoopback) == true
+        playingOpened?.takeIf { it.first == failed.videoId && !loopbackDown }?.second?.configId?.let { config ->
             failedSources.add(config)
             PlaybackFailures.record(config, playbackMatchTarget(failed)) // and skipped for this track for an hour
             // Never started there, and not a rate limit: if another source now plays it, the fault was this source's
