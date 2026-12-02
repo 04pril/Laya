@@ -52,8 +52,12 @@ object DirectSourceGate {
 
     private const val TAG = "Laya"
 
-    /** How far ahead of a transition the next track may be resolved and read ahead. */
-    const val WINDOW_MS = 25_000L
+    /**
+     * How far ahead of a transition the next track may be resolved and read ahead. 45 s rather than BitChord's
+     * 25 s: the lookup alone may take [LOOKUP_TIMEOUT_MS], and a YouTube fallback after it then had about ten
+     * seconds to resolve and buffer before the end, which a slow network missed (iOS measured the same gap).
+     */
+    const val WINDOW_MS = 45_000L
 
     /**
      * How long playback waits for the sources before falling back to YouTube.
