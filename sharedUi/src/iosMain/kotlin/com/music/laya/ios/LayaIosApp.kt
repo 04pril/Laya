@@ -345,9 +345,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     fun startRadio(song: Song) {
         if (com.music.laya.data.listentogether.ListenTogether.state.value.controlsLocked) return
         scope.launch {
-            val seed = com.music.laya.playback.youtubeSeedFor(song)
-            val related = seed?.let { YtMusicRepository.radio(it).getOrNull() }.orEmpty()
-                .filter { it.videoId != seed && it.videoId != song.videoId }
+            val seed = if (song.isRegularYouTube) song.videoId else com.music.laya.playback.youtubeSeedFor(song)
+            // A regular YouTube row's radio is youtube.com's own mix for the video, as its autoplay.
+            val related = if (song.isRegularYouTube) {
+                runCatching { IosRegularYouTube.autoplay(song) }.getOrDefault(emptyList()).map { it.copy(isRegularYouTube = true) }
+            } else {
+                seed?.let { YtMusicRepository.radio(it).getOrNull() }.orEmpty()
+            }.filter { it.videoId != seed && it.videoId != song.videoId }
                 .distinctBy { it.videoId }
             if (related.isEmpty()) {
                 val ko = com.music.laya.data.settings.IosCustomization.language.value == "ko"
@@ -621,13 +625,19 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // Likes: optimistic via LikeState, rolled back if YouTube refuses (MainViewModel.setLike).
     val likes by LikeState.overrides.collectAsState()
     fun isLiked(id: String) = likes[id] == LikeStatus.LIKE
+    // A regular YouTube track rates on www.youtube.com (one rating per video, shared with YouTube Music).
+    suspend fun rateOn(id: String, status: LikeStatus): Result<Unit> {
+        val regular = player.song?.takeIf { it.videoId == id }?.isRegularYouTube
+            ?: menuSong?.takeIf { it.videoId == id }?.isRegularYouTube ?: false
+        return if (regular) runCatching { IosRegularYouTube.rate(id, status) } else YtMusicRepository.rate(id, status).map { }
+    }
     fun toggleLike(id: String) {
         val previous = likes[id] ?: LikeStatus.INDIFFERENT
         val next = if (previous == LikeStatus.LIKE) LikeStatus.INDIFFERENT else LikeStatus.LIKE
         LikeState.set(id, next)
         scope.launch {
             val session = IosAuth.sessionVersion.value
-            YtMusicRepository.rate(id, next).onSuccess {
+            rateOn(id, next).onSuccess {
                 if (next == LikeStatus.LIKE && session == IosAuth.sessionVersion.value) {
                     val likedSong = player.song?.takeIf { it.videoId == id } ?: menuSong?.takeIf { it.videoId == id }
                         ?: YtMusicRepository.trackLinks(id).getOrNull()
@@ -641,7 +651,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         val previous = likes[id] ?: LikeStatus.INDIFFERENT
         val next = if (previous == LikeStatus.DISLIKE) LikeStatus.INDIFFERENT else LikeStatus.DISLIKE
         LikeState.set(id, next)
-        scope.launch { YtMusicRepository.rate(id, next).onFailure { LikeState.set(id, previous) } }
+        scope.launch { rateOn(id, next).onFailure { LikeState.set(id, previous) } }
         // Android skips ahead when the playing track is the one just disliked.
         if (next == LikeStatus.DISLIKE && player.song?.videoId == id) player.next()
     }
@@ -2475,15 +2485,15 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             },
                             onPlayNext = { player.playNext(m) },
                             onAddToQueue = { player.addToQueue(m) },
-                            onStartRadio = if (m.isRegularYouTube) null else ({ startRadio(m) }),
+                            onStartRadio = { startRadio(m) },
                             // Pushed over whatever is under the player, which closes so the page is seen.
                             onOpenAlbum = { sheetMotion.close(); openDetail(it, m.albumName ?: m.title, m.artist, m.thumbnailUrl, BrowseType.ALBUM) },
                             onOpenArtist = { openSongArtist(m, it, m.artist) },
-                            liked = if (signedIn && !m.isRegularYouTube) isLiked(m.videoId) else null,
+                            liked = if (signedIn) isLiked(m.videoId) else null,
                             onToggleLike = { toggleLike(m.videoId) },
-                            disliked = if (signedIn && !m.isRegularYouTube) isDisliked(m.videoId) else null,
+                            disliked = if (signedIn) isDisliked(m.videoId) else null,
                             onToggleDislike = { toggleDislike(m.videoId) },
-                            onAddToPlaylist = if (signedIn && !m.isRegularYouTube) ({ playlistTarget = m }) else null,
+                            onAddToPlaylist = if (signedIn) ({ playlistTarget = m }) else null,
                             onSongInfo = { infoTarget = m },
                             onRemoveFromHistory = if (menuFromHistory && YtMusicRepository.canRemoveFromHistory(m.videoId)) {
                                 { removeFromHistory(listOf(m)) }
@@ -2597,10 +2607,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         repeatMode = repeat,
                                         shuffleEnabled = shuffle,
                                         autoplayEnabled = autoplay,
-                                        signedIn = signedIn && !song.isRegularYouTube,
+                                        signedIn = signedIn,
                                         accountName = account?.name,
                                         likeStatus = if (isLiked(song.videoId)) LikeStatus.LIKE else LikeStatus.INDIFFERENT,
-                                        onToggleLike = { if (!song.isRegularYouTube) toggleLike(song.videoId) },
+                                        onToggleLike = { toggleLike(song.videoId) },
                                         onPlayPause = player::togglePlayPause,
                                         onNext = player::next,
                                         onPrevious = player::previous,

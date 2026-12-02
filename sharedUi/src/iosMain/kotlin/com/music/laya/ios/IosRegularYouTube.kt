@@ -422,10 +422,11 @@ internal object IosRegularYouTube {
     private suspend fun accountRequest(
         account: IosAccount,
         endpoint: String,
-        field: String,
-        value: String,
+        field: String?,
+        value: String?,
         language: String? = null,
         params: String? = null,
+        extra: (kotlinx.serialization.json.JsonObjectBuilder.() -> Unit)? = null,
     ): JsonObject {
         val profile = YouTubeClient.WEB
         val channel = account.activeProfile
@@ -447,8 +448,9 @@ internal object IosRegularYouTube {
                     channel?.dataSyncId?.let { put("onBehalfOfUser", it) }
                 }
             }
-            put(field, value)
+            if (field != null) put(field, value)
             params?.let { put("params", it) }
+            extra?.invoke(this)
         }
         val response = parseResponse(libraryHttp.post("$ORIGIN/youtubei/v1/$endpoint") {
             contentType(ContentType.Application.Json)
@@ -513,6 +515,41 @@ internal object IosRegularYouTube {
             videoId = null,
             browseId = browseId,
         )
+    }
+
+    /**
+     * Like, dislike or clear a rating on www.youtube.com, as the signed-in account. YouTube and YouTube Music share
+     * one rating per video, so this is the same like YouTube Music shows; it is sent here because a regular
+     * YouTube row is used where the YouTube Music API may be closed to the account (no proxy in a blocked region).
+     */
+    suspend fun rate(videoId: String, status: com.music.laya.data.model.LikeStatus) {
+        val endpoint = when (status) {
+            com.music.laya.data.model.LikeStatus.LIKE -> "like/like"
+            com.music.laya.data.model.LikeStatus.DISLIKE -> "like/dislike"
+            else -> "like/removelike"
+        }
+        accountRequest(libraryAccount(), endpoint, null, null, extra = {
+            putJsonObject("target") { put("videoId", videoId) }
+        })
+    }
+
+    /** The account's playlists it can add to, as (title, playlist ID): the regular YouTube picker's list. */
+    suspend fun playlistsForAdding(): List<Pair<String, String>> =
+        accountPlaylists {}.mapNotNull { item ->
+            val id = item.browseId?.takeIf { it.startsWith(PLAYLIST_PREFIX) }?.removePrefix(PLAYLIST_PREFIX)
+            id?.let { item.title to it }
+        }
+
+    /** Adds [videoIds] to the account's playlist [playlistId] on www.youtube.com (shared with YouTube Music). */
+    suspend fun addToPlaylist(playlistId: String, videoIds: List<String>) {
+        val response = accountRequest(libraryAccount(), "browse/edit_playlist", null, null, extra = {
+            put("playlistId", playlistId)
+            put("actions", JsonArray(videoIds.map { id ->
+                buildJsonObject { put("action", "ACTION_ADD_VIDEO"); put("addedVideoId", id) }
+            }))
+        })
+        val status = response.text("status")
+        check(status == null || status == "STATUS_SUCCEEDED") { "YouTube did not add the video ($status)" }
     }
 
     internal suspend fun accountPlaylists(onPage: (List<ShelfItem>) -> Unit): List<ShelfItem> {

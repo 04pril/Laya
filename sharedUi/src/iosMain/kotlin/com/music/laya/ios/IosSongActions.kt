@@ -149,7 +149,15 @@ internal fun IosPlaylistPicker(song: Song, onDismiss: () -> Unit, notify: (Strin
 internal fun IosPlaylistPicker(songs: List<Song>, onDismiss: () -> Unit, notify: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     var query by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf("") }
-    val playlists by produceState<List<UserPlaylist>?>(null) { value = YtMusicRepository.userPlaylists().getOrDefault(emptyList()) }
+    // Regular YouTube rows go through www.youtube.com, where the account's playlists are the same ones: the YouTube
+    // Music API may be closed to it (no proxy in a blocked region).
+    val regular = songs.isNotEmpty() && songs.all { it.isRegularYouTube }
+    val playlists by produceState<List<UserPlaylist>?>(null) {
+        value = if (regular) {
+            runCatching { IosRegularYouTube.playlistsForAdding() }.getOrDefault(emptyList())
+                .map { (title, id) -> UserPlaylist(playlistId = id, title = title, subtitle = "", thumbnailUrl = null) }
+        } else YtMusicRepository.userPlaylists().getOrDefault(emptyList())
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(iosText("플레이리스트에 추가", "Add to playlist")) },
@@ -162,7 +170,9 @@ internal fun IosPlaylistPicker(songs: List<Song>, onDismiss: () -> Unit, notify:
                     PickRow(p.title) {
                         onDismiss()
                         scope.launch {
-                            YtMusicRepository.addToPlaylist(p.playlistId, songs.map { it.videoId }.distinct())
+                            val ids = songs.map { it.videoId }.distinct()
+                            (if (regular) runCatching { IosRegularYouTube.addToPlaylist(p.playlistId, ids) }
+                                else YtMusicRepository.addToPlaylist(p.playlistId, ids))
                                 .onSuccess { notify(if (com.music.laya.data.settings.IosCustomization.language.value == "ko") "${p.title}에 추가했습니다" else "Added to ${p.title}") }
                                 .onFailure { notify(if (com.music.laya.data.settings.IosCustomization.language.value == "ko") "${p.title}에 추가하지 못했습니다" else "Couldn't add to ${p.title}") }
                         }
