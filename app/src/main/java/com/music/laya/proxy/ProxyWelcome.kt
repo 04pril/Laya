@@ -38,7 +38,9 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
     val context = LocalContext.current
     val importer = rememberWireGuardImportUiState(activateOnImport = false)
     val coroutineScope = rememberCoroutineScope()
-    var scope by remember { mutableStateOf(if (AppProxyStore.configured(context)) AppProxyStore.scope(context) else AppProxyScope.ALL) }
+    // As on iOS: everything unless lists only was chosen before. A saved "none" still opens on Everything, so the
+    // WireGuard import is what this step shows first.
+    var scope by remember { mutableStateOf(if (AppProxyStore.configured(context) && AppProxyStore.scope(context) == AppProxyScope.LISTS_ONLY) AppProxyScope.LISTS_ONLY else AppProxyScope.ALL) }
     var hasProfile by remember { mutableStateOf(WireGuardProfileStore.hasProfile(context)) }
     var error by remember { mutableStateOf<String?>(null) }
     var clipboardProfileUpdated by remember { mutableStateOf(false) }
@@ -67,6 +69,7 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(AppProxyScope.ALL to androidText("전체", "Everything"), AppProxyScope.LISTS_ONLY to androidText("목록만", "Lists only"), AppProxyScope.OFF to androidText("사용 안 함", "None")).forEach { (choice, label) ->
                 Button(onClick = { scope = choice; error = null }, modifier = Modifier.weight(1f).height(48.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp),
                     shape = RoundedCornerShape(percent = 50), colors = ButtonDefaults.buttonColors(
                         containerColor = if (scope == choice) Color.White else Color.White.copy(alpha = .16f),
                         contentColor = if (scope == choice) Color.Black else Color.White)) {
@@ -80,7 +83,9 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
             AppProxyScope.OFF -> androidText("프록시 없이 바로 연결해요.", "Connects without a proxy.")
             AppProxyScope.ALL -> androidText("음악을 포함한 모든 요청이 프록시를 거쳐요.", "Everything, music included, goes through it.")
         }, style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = .6f))
-        androidx.compose.animation.AnimatedVisibility(visible = scope != AppProxyScope.OFF) {
+        androidx.compose.animation.AnimatedVisibility(visible = scope != AppProxyScope.OFF,
+            enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
+            exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut()) {
             Column(Modifier.padding(top = 16.dp).fillMaxWidth().background(Color.White.copy(alpha = .10f), RoundedCornerShape(14.dp)).padding(16.dp)) {
                 Text(androidText("WireGuard 프로필", "WireGuard profile"), style = MaterialTheme.typography.titleSmall, color = Color.White)
                 Spacer(Modifier.height(8.dp))
@@ -112,7 +117,9 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
                 }
             }
         }
-        androidx.compose.animation.AnimatedVisibility(visible = scope == AppProxyScope.OFF) {
+        androidx.compose.animation.AnimatedVisibility(visible = scope == AppProxyScope.OFF,
+            enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
+            exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut()) {
             Column(Modifier.padding(top = 16.dp).fillMaxWidth().background(Color.White.copy(alpha = .10f), RoundedCornerShape(14.dp)).padding(16.dp)) {
                 Text(androidText("외부 VPN으로 로그인하세요", "Sign in through a VPN app"), style = MaterialTheme.typography.titleSmall, color = Color.White)
                 Text(androidText("한국에서는 YouTube Music 목록이 막혀 있어서, 로그인할 때는 휴대폰의 VPN 앱을 다른 나라로 켜 두세요. 나중에 설정 › 음원과 연결에서 프록시를 켤 수 있어요.",
