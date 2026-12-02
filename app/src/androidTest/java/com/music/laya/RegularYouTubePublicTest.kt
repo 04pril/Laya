@@ -15,6 +15,22 @@ import org.junit.runner.RunWith
 /** Opt-in network smoke test: -e layaLiveYouTube true. Never requires an account. */
 @RunWith(AndroidJUnit4::class)
 class RegularYouTubePublicTest {
+    @Test fun publicAlbumArtistAndMixResolveWithoutAnAccount() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("layaLiveYouTube") == "true")
+        withTimeout(90_000) {
+            val hits = RegularYouTube.search("NewJeans Get Up")
+            val albums = hits.filterIsInstance<SearchResult.Browse>().map { it.item }
+            val album = albums.first { RegularYouTube.isAlbumPlaylist(it.browseId) }
+            val tracks = RegularYouTube.allLibrarySongs(album.browseId)
+            assertTrue("Album has playable public rows", tracks.isNotEmpty() && tracks.all { it.isRegularYouTube })
+            val seed = tracks.first()
+            val artist = RegularYouTube.artist(seed, seed.artistId, seed.artist)
+            assertTrue("Channel has playable uploads", artist?.songs?.any { it.isRegularYouTube } == true)
+            val mix = RegularYouTube.autoplay(seed)
+            assertTrue("Mix has new recommendations", mix.isNotEmpty() && mix.all { it.videoId != seed.videoId })
+        }
+    }
+
     @Test fun publicSearchReturnsPlayableAudioAndReusesItsPreparedUrl() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("layaLiveYouTube") == "true")
         val originalLocale = java.util.Locale.getDefault()

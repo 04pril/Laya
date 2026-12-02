@@ -36,6 +36,7 @@ class AndroidNavigationRegressionTest {
     private fun find(label: String, timeout: Long = 15_000): AccessibilityNodeInfo? {
         val until = SystemClock.uptimeMillis() + timeout
         do {
+            if (android.os.Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.clearCache()
             val all = nodes(instrumentation.uiAutomation.rootInActiveWindow).asReversed().filter { it.isVisibleToUser }
             fun bottom(node: AccessibilityNodeInfo) = Rect().also(node::getBoundsInScreen).bottom
             (all.filter { it.text?.toString() == label }.maxByOrNull(::bottom)
@@ -60,6 +61,24 @@ class AndroidNavigationRegressionTest {
         SystemClock.sleep(settle)
     }
 
+    private fun dismissSearchKeyboard() {
+        var visible = false
+        fun readIme() = instrumentation.runOnMainSync {
+            val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                .filterIsInstance<MainActivity>().first()
+            visible = androidx.core.view.ViewCompat.getRootWindowInsets(activity.window.decorView)
+                ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
+        }
+        val showDeadline = SystemClock.uptimeMillis() + 10_000
+        do { readIme(); if (!visible) SystemClock.sleep(100) } while (!visible && SystemClock.uptimeMillis() < showDeadline)
+        assertTrue("Settled Search must show its keyboard", visible)
+        instrumentation.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+        val hideDeadline = SystemClock.uptimeMillis() + 10_000
+        do { SystemClock.sleep(100); readIme() } while (visible && SystemClock.uptimeMillis() < hideDeadline)
+        assertFalse("Dismissed keyboard must release the tab bar", visible)
+        instrumentation.uiAutomation.waitForIdle(350, 5000)
+    }
+
     private fun dragLibraryToSearch() {
         val start = Rect().also { find("보관함")!!.getBoundsInScreen(it) }
         val end = Rect().also { find("검색")!!.getBoundsInScreen(it) }
@@ -74,14 +93,14 @@ class AndroidNavigationRegressionTest {
             SystemClock.sleep(40)
         }
         assertNotNull("Dragging must open Search using the current tab geometry", find("YouTube Music"))
-        instrumentation.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-        SystemClock.sleep(500)
+        dismissSearchKeyboard()
     }
 
-    private fun checkScope(scope: AppProxyScope) {
+    private fun checkScope(scope: AppProxyScope, glass: Boolean = true) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("layaUiFixture") == "true")
+        val previousGlass = AppSettings.liquidGlass.value
         val previous = AppProxyStore.scope(context)
-        instrumentation.runOnMainSync { AppSettings.setOnboardingComplete(); AppProxyStore.saveScope(context, scope) }
+        instrumentation.runOnMainSync { AppSettings.setOnboardingComplete(); AppSettings.setLiquidGlass(glass); AppProxyStore.saveScope(context, scope) }
         try {
             finishPages()
             val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
@@ -101,22 +120,26 @@ class AndroidNavigationRegressionTest {
                 }
                 tap("보관함", 900)
                 dragLibraryToSearch()
-                repeat(4) {
+                repeat(if (glass) 4 else 1) {
                     tap("보관함", 900)
                     assertNotNull("Library body must be visible", find("다운로드"))
-                    tap("계정 전환")
+                    tap("설정")
                     assertNotNull("Settings replaces Library", find("음원과 연결"))
                     tap("검색", 900)
                     assertNotNull("Search replaces Settings/Library", find("YouTube Music"))
                     assertNotNull(find("YouTube"))
-                    instrumentation.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-                    SystemClock.sleep(500)
+                    dismissSearchKeyboard()
                 }
         } finally {
             finishPages()
             val keep = InstrumentationRegistry.getArguments().getString("keepProxyScope")?.let(AppProxyScope::valueOf)
             AppProxyStore.saveScope(context, keep ?: previous)
+            instrumentation.runOnMainSync { AppSettings.setLiquidGlass(previousGlass) }
         }
+    }
+
+    @Test fun plainBarRoutesTapsAndDragsForEveryScope() {
+        AppProxyScope.entries.forEach { checkScope(it, glass = false) }
     }
 
     @Test fun allProxyKeepsFiveTabsAndRoutesTouchesToTheRightPages() = checkScope(AppProxyScope.ALL)

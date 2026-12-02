@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class WebPlaylistParserTest {
     @Test
@@ -46,6 +47,39 @@ class WebPlaylistParserTest {
         val page = InnertubeParser.parseWebPlaylist(root)
         assertEquals(listOf("example1234", "example1234"), page.songs.map { it.videoId })
         assertNull(page.continuation)
+    }
+
+    @Test
+    fun readsMixRowsWithoutIncludingTheViewCountInTheArtist() {
+        val row = Json.parseToJsonElement("""
+            {"playlistPanelVideoRenderer":{"videoId":"example1234",
+                "title":{"simpleText":"Artist - Track (Official Video)"},
+                "longBylineText":{"runs":[
+                    {"text":"Artist","navigationEndpoint":{"browseEndpoint":{"browseId":"UCabcdefghijklmnopqrstuv"}}},
+                    {"text":" • 2M views"}
+                ]},"lengthText":{"simpleText":"3:07"}
+            }}
+        """)
+        val song = checkNotNull(InnertubeParser.parseWebVideoRow(row))
+        assertEquals("Track", song.title)
+        assertEquals("Artist", song.artist)
+        assertEquals("UCabcdefghijklmnopqrstuv", song.artistId)
+        assertEquals("3:07", song.durationText)
+        assertTrue(song.isRegularYouTube)
+    }
+
+    @Test
+    fun readsChannelUploadsAndIgnoresNonVideoCards() {
+        val row = Json.parseToJsonElement("""
+            {"gridVideoRenderer":{"videoId":"example1234","title":{"simpleText":"Track"},
+                "thumbnail":{"thumbnails":[{"url":"https://i.ytimg.com/art.jpg"}]},
+                "lengthText":{"simpleText":"3:15"}}}
+        """)
+        val song = checkNotNull(InnertubeParser.parseWebVideoRow(row))
+        assertEquals("3:15", song.durationText)
+        assertEquals("https://i.ytimg.com/art.jpg", song.thumbnailUrl)
+        val album = Json.parseToJsonElement(lockup("example1234").replace("LOCKUP_CONTENT_TYPE_VIDEO", "LOCKUP_CONTENT_TYPE_ALBUM"))
+        assertNull(InnertubeParser.parseWebVideoRow(album))
     }
 
     private fun lockup(id: String) = """

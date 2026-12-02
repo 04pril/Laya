@@ -3196,6 +3196,7 @@ class PlaybackService : MediaLibraryService() {
                 if (!autoplayEnabled(activeParty) ||
                     activePlayer.repeatMode == Player.REPEAT_MODE_ALL ||
                     activePlayer.currentMediaItem?.mediaId != current.videoId ||
+                    activePlayer.currentMediaItem?.queueEntryId != current.queueEntryId ||
                     (activeParty.inParty && autoplaySupplierId(activeParty) != activeParty.you?.memberId)
                 ) {
                     return@launch
@@ -3222,6 +3223,7 @@ class PlaybackService : MediaLibraryService() {
                 if (!autoplayEnabled(latestParty) ||
                     latestPlayer.repeatMode == Player.REPEAT_MODE_ALL ||
                     latestPlayer.currentMediaItem?.mediaId != current.videoId ||
+                    latestPlayer.currentMediaItem?.queueEntryId != current.queueEntryId ||
                     (latestParty.inParty && autoplaySupplierId(latestParty) != latestParty.you?.memberId)
                 ) {
                     return@launch

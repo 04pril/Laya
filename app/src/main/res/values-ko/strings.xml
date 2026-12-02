@@ -1236,4 +1236,8 @@
     <string name="direct_source_stream">음원 출처에서 바로 재생</string>
     <string name="direct_source_stream_subtitle">YouTube보다 우선하는 출처에서 처음부터 재생하며, 곡 중간에 음원을 바꾸지 않습니다</string>
     <string name="direct_source_stream_in_party">함께 듣기에 참여하는 동안에는 꺼집니다</string>
+    <string name="youtube_uploads">YouTube 업로드</string>
+    <string name="youtube_artist_missing">이 아티스트의 YouTube 채널을 찾지 못했어요.</string>
+    <string name="youtube_no_uploads">표시할 공개 영상이 없어요.</string>
+    <string name="youtube_album_missing">이 앨범을 YouTube에서 찾지 못했어요.</string>
 </resources>

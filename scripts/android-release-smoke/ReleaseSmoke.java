@@ -62,6 +62,62 @@ public final class ReleaseSmoke extends Instrumentation {
       if(n.isScrollable() || n.getCollectionInfo()!=null) return true;
     return false;
   }
+  private AccessibilityNodeInfo settingsRow(String title) {
+    getUiAutomation().clearCache();
+    for (AccessibilityNodeInfo node : tree()) {
+      if (node.isVisibleToUser() && title.contentEquals(String.valueOf(node.getText())) && inResults(node)) {
+        android.graphics.Rect bounds = new android.graphics.Rect();
+        node.getBoundsInScreen(bounds);
+        android.util.DisplayMetrics metrics = getContext().getResources().getDisplayMetrics();
+        if (bounds.centerY() > 100 * metrics.density && bounds.centerY() < metrics.heightPixels - 120 * metrics.density) return node;
+      }
+    }
+    return null;
+  }
+
+  private void scrollSettings(boolean forward) throws Exception {
+    for (AccessibilityNodeInfo node : tree()) {
+      if (node.isScrollable() && node.performAction(forward
+          ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) break;
+    }
+    Thread.sleep(550);
+  }
+
+  private void inspectSettings() throws Exception {
+    String[][] pages = {
+      {"음원과 연결", "재생 경로"}, {"재생", "음원 버전 우선"}, {"플레이어", "플레이어 및 편의 설정"},
+      {"홈", "홈 섹션 편집"}, {"테마와 앱", "테마"}, {"다운로드와 저장 공간", "다운로드 음질"},
+      {"내 데이터", "Replay"}, {"고급 및 실험적 옵션", "스마트 오디오 정렬"}
+    };
+    for (String[] page : pages) {
+      getUiAutomation().waitForIdle(350, 5000);
+      AccessibilityNodeInfo row = settingsRow(page[0]);
+      for (int attempt = 0; row == null && attempt < 5; attempt++) {
+        scrollSettings(true);
+        getUiAutomation().waitForIdle(400, 5000);
+        row = settingsRow(page[0]);
+      }
+      if (row == null) throw new AssertionError("Missing settings row " + page[0] + ": " + describe());
+      // Request the row again after scrolling and verify it has stopped moving before tapping.
+      android.graphics.Rect before = new android.graphics.Rect(), after = new android.graphics.Rect();
+      for (int sample = 0; sample < 8; sample++) {
+        row.getBoundsInScreen(before);
+        Thread.sleep(200);
+        row = settingsRow(page[0]);
+        if (row == null) throw new AssertionError("Settings row moved offscreen: " + page[0]);
+        row.getBoundsInScreen(after);
+        if (before.equals(after)) break;
+        if (sample == 7) throw new AssertionError("Settings row did not settle: " + page[0]);
+      }
+      report("Click Settings / " + page[0] + " at " + after);
+      clickNode(row);
+      waitLabel(page[1]);
+      report("PASS Settings / " + page[0] + " -> " + page[1]);
+      getUiAutomation().performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+      Thread.sleep(850);
+    }
+  }
+
   private MediaController controller() {
     MediaSessionManager manager=(MediaSessionManager)getContext().getSystemService(Context.MEDIA_SESSION_SERVICE);
     for(MediaController c:manager.getActiveSessions(null)) if("com.music.laya".equals(c.getPackageName())) return c;
@@ -97,7 +153,7 @@ public final class ReleaseSmoke extends Instrumentation {
       for(int cycle=0; cycle<3; cycle++) {
         if(label("일반 YouTube 검색")!=null) getUiAutomation().performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
         click("보관함"); waitLabel("다운로드");
-        click("계정 전환"); waitLabel("음원과 연결");
+        click("설정"); waitLabel("음원과 연결");
         click("검색"); waitLabel("YouTube Music"); waitLabel("YouTube");
         report("PASS touch Library -> Settings -> Search cycle "+cycle);
         getUiAutomation().performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK); Thread.sleep(500);
@@ -105,8 +161,7 @@ public final class ReleaseSmoke extends Instrumentation {
       if("true".equals(arguments.getString("navigationOnly"))) {
         result.putString("stream","RELEASE SMOKE PASSED\n"); finish(Activity.RESULT_OK,result); return;
       }
-      click("홈"); click("계정 전환"); click("음원과 연결"); waitLabel("재생 경로");
-      getUiAutomation().performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK); Thread.sleep(900); waitLabel("음원과 연결");
+      click("홈"); click("설정"); inspectSettings();
       click("검색"); click("YouTube");
       report("PASS release Home -> Settings -> Sources -> Back -> public Search");
       AccessibilityNodeInfo field=null;

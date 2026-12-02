@@ -881,7 +881,7 @@ private fun SharedTransitionScope.ExpandedTabs(
                         .fillMaxWidth()
                         .onSizeChanged { rowSize = it }
                         .layerBackdrop(tabRow)
-                        .pointerInput(tabs.map { it.key }, tabStepPx, isRtl) {
+                        .pointerInput(tabs.map { it.key }, tabStepPx, isRtl, selectedTabIndex >= 0) {
                             if (currentSelectedTabIndex < 0 || tabStepPx <= 0f) return@pointerInput
 
                             // In tab order, whichever way the row runs.
@@ -896,12 +896,6 @@ private fun SharedTransitionScope.ExpandedTabs(
                                 },
                                 onDragCancel = { pill.release(currentSelectedTabIndex) },
                                 onDragEnd = {
-                                    val ratio = totalDrag / tabStepPx
-                                    val shift = when {
-                                        ratio > 0.35f -> maxOf(1, ratio.roundToInt())
-                                        ratio < -0.35f -> minOf(-1, ratio.roundToInt())
-                                        else -> 0
-                                    }
                                     val absoluteIndexFloat = (dragStartIndex + totalDrag / tabStepPx)
                                         .coerceIn(0f, tabs.lastIndex.toFloat())
                                     val newIndex = absoluteIndexFloat.roundToInt()

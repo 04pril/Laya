@@ -281,6 +281,8 @@ import com.music.laya.ui.components.SearchField
 import com.music.laya.sharedui.resources.Res as SharedRes
 import com.music.laya.sharedui.resources.home_sections
 import com.music.laya.sharedui.resources.player_preferences
+import com.music.laya.sharedui.resources.search_regular_youtube_empty
+import com.music.laya.sharedui.resources.search_regular_youtube_no_results
 import com.music.laya.sharedui.resources.search_regular_youtube_hint
 import com.music.laya.sharedui.resources.search_hint
 import com.music.laya.sharedui.resources.search_addons_hint
@@ -655,6 +657,8 @@ private fun LayaApp(
      * What the in-app browser is open for, or null while it is closed —
      * signing in, or picking a channel in YouTube Music's own Accounts list.
      */
+    var showLoginOptions by remember { mutableStateOf(false) }
+    var showLoginImport by remember { mutableStateOf(false) }
     var webSession by remember { mutableStateOf<WebSessionMode?>(null) }
     // Replay: the page (a route on the back stack — see [AppNavigator]), the
     // stories over it, and the share sheet over those. Closing one has to
@@ -910,6 +914,7 @@ private fun LayaApp(
     val lyricsSource by viewModel.lyricsSource.collectAsStateWithLifecycle()
     val lyricsChecked by viewModel.lyricsChecked.collectAsStateWithLifecycle()
     val lyricsProviderStates by viewModel.lyricsProviderStates.collectAsStateWithLifecycle()
+    val youtubeSearchHistory by viewModel.youtubeSearchHistory.collectAsStateWithLifecycle()
     val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
     val searchSuggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val searchLoadingMore by viewModel.searchLoadingMore.collectAsStateWithLifecycle()
@@ -2554,20 +2559,10 @@ private fun LayaApp(
         replay.summary?.takeUnless { it.isEmpty }?.cards(context).orEmpty()
     }
 
-    fun openSongArtist(track: Song, id: String?, name: String, fromPlayer: Boolean = false) {
+    fun openSongArtist(track: Song, id: String?, name: String) {
         if (track.isRegularYouTube || playbackMode.usesRegularYouTube) {
-            scope.launch {
-                val channel = try { com.music.laya.data.innertube.RegularYouTube.channelForArtist(track, id, name) }
-                catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                catch (_: Exception) { null }
-                if (fromPlayer && (!showNowPlaying || controller?.currentMediaItem?.mediaId != track.videoId ||
-                    controller?.currentMediaItem?.toSong()?.queueEntryId != track.queueEntryId)) return@launch
-                val opened = channel != null && runCatching {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/channel/$channel")))
-                }.isSuccess
-                if (!opened) Toast.makeText(context,
-                    if (context.resources.configuration.locales[0].language == "ko") "$name YouTube 채널을 열 수 없어요." else "Could not open the YouTube channel for $name.", Toast.LENGTH_SHORT).show()
-            }
+            dismissPlayer()
+            viewModel.openYouTubeArtist(track, id, name)
         } else {
             dismissPlayer()
             if (id != null) viewModel.openDetail(id, name, context.getString(R.string.artist), null, BrowseType.ARTIST)
@@ -2798,7 +2793,7 @@ private fun LayaApp(
             //
             // No artwork: this track's cover isn't the artist's
             // picture, and the page fills its own in once loaded.
-            onOpenArtist = { id, name -> openSongArtist(song, id, name, fromPlayer = true) },
+            onOpenArtist = { id, name -> openSongArtist(song, id, name) },
             onOpenPlaybackSource = openSource@{
                 val sourceType = displayedSong.playbackSourceType ?: PlaybackSourceType.QUEUE
                 val sourceTitle = displayedSong.playbackSource
@@ -2833,7 +2828,7 @@ private fun LayaApp(
                         replayLandingPage = ReplayStoryPage.INTRO
                         navigator.push(AppRoute.Replay)
                     }
-                    PlaybackSourceType.EXPLORE -> selectedTab = TAB_EXPLORE
+                    PlaybackSourceType.EXPLORE -> selectedTab = if (TAB_EXPLORE in visibleTabIds) TAB_EXPLORE else TAB_HOME
                     PlaybackSourceType.SHARED_LINK -> {
                         val id = sourceId ?: return@openSource
                         context.startActivity(
@@ -2966,13 +2961,13 @@ private fun LayaApp(
                     // redraw itself as its own replacement — which then fades
                     // out from under the identical copy fading in behind it.
                     val key = destination.key
-                    val isForegroundPage = key == pageDestinations.last().key
+                    val isForegroundPage = key == pageDestinations.last().key && com.music.laya.ui.navigation.LocalPageSettled.current
                     val pageRoute = (destination as? AppDestination.Route)?.entry?.route
                     LaunchedEffect(key) {
                         if (BuildConfig.DEBUG) android.util.Log.d("LayaNavigation", "composed $key route=$pageRoute")
                     }
                     val live = (destination as? AppDestination.Release)?.let { release ->
-                        detailStack.lastOrNull { it.browseId == release.browseId } ?: release.snapshot
+                        detailStack.getOrNull(release.depth)?.takeIf { it.browseId == release.browseId } ?: release.snapshot
                     }
                     // Held for the same reason, one step further on: a popped
                     // page is off the stack before it has finished animating
@@ -3100,10 +3095,7 @@ private fun LayaApp(
                                 signedIn = signedIn,
                                 account = account,
                                 channelName = selectedChannelName,
-                                onSignIn = {
-                                    navigator.clear()
-                                    webSession = WebSessionMode.SIGN_IN
-                                },
+                                onSignIn = { showLoginOptions = true },
                                 onSwitchChannel = {
                                     viewModel.loadChannels()
                                     showAccountSelector = true
@@ -3134,10 +3126,7 @@ private fun LayaApp(
                                     activeJamInviteCode = null
                                     activeJamInviteServer = null
                                 },
-                                onSignIn = {
-                                    navigator.clear()
-                                    webSession = WebSessionMode.SIGN_IN
-                                },
+                                onSignIn = { showLoginOptions = true },
                                 contentPadding = listPadding,
                                 onEditServer = { editingPartyServer = true },
                             )
@@ -3167,10 +3156,7 @@ private fun LayaApp(
                                 windowWidth = windowWidth,
                                 signedIn = signedIn,
                                 account = account,
-                                onSignIn = {
-                                    navigator.clear()
-                                    webSession = WebSessionMode.SIGN_IN
-                                },
+                                onSignIn = { showLoginOptions = true },
                                 onSignOut = { viewModel.signOut() },
                                 onAccountScrobbling = { navigator.push(AppRoute.AccountScrobbling) },
                                 onEqualizer = { navigator.push(AppRoute.Equalizer) },
@@ -3333,6 +3319,7 @@ private fun LayaApp(
                             val reordering = reorderTarget?.takeIf { it.browseId == page.browseId }
                             DetailScreen(
                                 page = page,
+                                artistTracksTitle = if (page.browseId.startsWith(com.music.laya.data.innertube.RegularYouTube.ARTIST_PREFIX)) stringResource(R.string.youtube_uploads) else null,
                                 currentSong = player.song,
                                 isPlaying = player.isPlaying,
                                 listState = pageDetailListState,
@@ -3341,6 +3328,12 @@ private fun LayaApp(
                                 // Album/playlist playback hands the page snapshot to
                                 // the service, which then owns continuation loading.
                                 onSongClick = ::playDetailSongs,
+                                onDownloadSongs = if (folder == null) ({ songs ->
+                                    startDownload(songs.filterNot { it.isUnresolvedSpotify }, DownloadTarget(
+                                        id = page.browseId, title = page.title, subtitle = page.subtitle,
+                                        thumbnailUrl = page.thumbnailUrl, playlist = page.type == BrowseType.PLAYLIST,
+                                    ))
+                                }) else null,
                                 onSongLongPress = { openSongMenu(withAlbum(it)) },
                                 onSongSwipe = { onSongSwipe(withAlbum(it)) },
                                 onShuffle = { songs ->
@@ -3440,7 +3433,7 @@ private fun LayaApp(
                                 signedIn = signedIn,
                                 onProxy = { showConnectionSetup = true },
                                 proxyLabel = if (context.resources.configuration.locales[0].language == "ko") "프록시 설정" else "Proxy settings",
-                                onSignIn = { webSession = WebSessionMode.SIGN_IN },
+                                onSignIn = { showLoginOptions = true },
                                 onItemClick = { item, shelfTitle ->
                                     val song = shelfSong(item)?.let { if (homeMusicUnavailable && shelfTitle == "Recents") it.copy(isRegularYouTube = true) else it }
                                     // Hoisted because ShelfItem lives in :shared, and
@@ -3448,10 +3441,14 @@ private fun LayaApp(
                                     // property declared in another module.
                                     val browseId = item.browseId
                                     when {
-                                        song != null -> playRadio(
-                                            song,
-                                            QueueSource(shelfTitle, PlaybackSourceType.HOME),
-                                        )
+                                        song != null -> {
+                                            val shelf = (homeState as? UiState.Success)?.data?.firstOrNull { it.title == shelfTitle }
+                                            val tracks = shelf?.items.orEmpty().mapNotNull(shelfSong).map {
+                                                if (homeMusicUnavailable && shelfTitle == "Recents") it.copy(isRegularYouTube = true) else it
+                                            }
+                                            val index = tracks.indexOfFirst { it.videoId == song.videoId }
+                                            playFrom(if (index >= 0) tracks else listOf(song), index.coerceAtLeast(0), QueueSource(shelfTitle, PlaybackSourceType.HOME))
+                                        }
                                         browseId != null -> viewModel.openDetail(
                                             browseId = browseId,
                                             title = item.title,
@@ -3539,7 +3536,7 @@ private fun LayaApp(
                                     },
                                     onItemLongPress = onShelfLongPress,
                                     onRetry = viewModel::loadMixes,
-                                    onSignIn = { webSession = WebSessionMode.SIGN_IN },
+                                    onSignIn = { showLoginOptions = true },
                                     moodStations = moodStationsState,
                                     refreshing = MainViewModel.Feed.MIXES in refreshing,
                                     onRefresh = { viewModel.refresh(MainViewModel.Feed.MIXES) },
@@ -3577,7 +3574,7 @@ private fun LayaApp(
                                 onSongLongPress = openSongMenu,
                                 onSongSwipe = onSongSwipe,
                                 onTopResultPlay = { song ->
-                                    viewModel.recordEntity(SearchHistoryEntity(
+                                    if (!song.isRegularYouTube) viewModel.recordEntity(SearchHistoryEntity(
                                         id = song.videoId,
                                         title = song.title,
                                         subtitle = song.artist.ifEmpty { "" },
@@ -3587,7 +3584,7 @@ private fun LayaApp(
                                     playRadio(song, QueueSource(searchLabel, PlaybackSourceType.SEARCH))
                                 },
                                 onTopResultPlaylist = { song ->
-                                    viewModel.recordEntity(SearchHistoryEntity(
+                                    if (!song.isRegularYouTube) viewModel.recordEntity(SearchHistoryEntity(
                                         id = song.videoId,
                                         title = song.title,
                                         subtitle = song.artist.ifEmpty { "" },
@@ -3598,7 +3595,7 @@ private fun LayaApp(
                                     playlistTarget = song
                                 },
                                 onBrowseClick = { item ->
-                                    viewModel.recordEntity(SearchHistoryEntity(
+                                    if (searchSource != SearchSource.REGULAR_YOUTUBE) viewModel.recordEntity(SearchHistoryEntity(
                                         id = item.browseId,
                                         title = item.title,
                                         subtitle = item.subtitle.ifBlank { "" },
@@ -3634,6 +3631,9 @@ private fun LayaApp(
                                         )
                                     }
                                 },
+                                recentQueries = if (searchSource == SearchSource.REGULAR_YOUTUBE && query.isBlank()) youtubeSearchHistory else emptyList(),
+                                emptyPrompt = if (searchSource == SearchSource.REGULAR_YOUTUBE) org.jetbrains.compose.resources.stringResource(SharedRes.string.search_regular_youtube_empty) else null,
+                                noResultsMessage = if (searchSource == SearchSource.REGULAR_YOUTUBE) org.jetbrains.compose.resources.stringResource(SharedRes.string.search_regular_youtube_no_results, query.trim()) else null,
                                 history = if (searchSource == SearchSource.REGULAR_YOUTUBE) emptyList() else searchHistory,
                                 suggestions = if (searchSource == SearchSource.YOUTUBE) searchSuggestions else emptyList(),
                                 typeaheadResults = viewModel.typeaheadResults.collectAsStateWithLifecycle().value.takeIf { searchSource == SearchSource.YOUTUBE }.orEmpty(),
@@ -3668,13 +3668,15 @@ private fun LayaApp(
                                         }
                                     }
                                 },
-                                onHistoryRemove = viewModel::removeSearch,
-                                onHistoryClear = viewModel::clearSearchHistory,
+                                onHistoryRemove = if (searchSource == SearchSource.REGULAR_YOUTUBE) com.music.laya.data.settings.SearchHistory::removeYouTube else viewModel::removeSearch,
+                                onHistoryClear = if (searchSource == SearchSource.REGULAR_YOUTUBE) com.music.laya.data.settings.SearchHistory::clearYouTube else viewModel::clearSearchHistory,
                                 onTypeaheadLongPress = openSongMenu,
                                 contentPadding = listPadding,
                                 topPadding = topBarContentPadding(),
                                 // The field is in the top bar; see the bar's accessory.
                                 showField = false,
+                                showFilters = searchSource != SearchSource.REGULAR_YOUTUBE,
+                                showSourceSwitcherWhileSearching = true,
                                 // The settings page's own two-state selector, so the
                                 // app has one look for "pick one of these".
                                 sourceSwitcher = {
@@ -3747,7 +3749,7 @@ private fun LayaApp(
                                         },
                                     )
                                 },
-                                onSignIn = { webSession = WebSessionMode.SIGN_IN },
+                                onSignIn = { showLoginOptions = true },
                                 onRetry = viewModel::loadLibrary,
                                 refreshing = MainViewModel.Feed.LIBRARY in refreshing,
                                 onRefresh = { viewModel.refresh(MainViewModel.Feed.LIBRARY) },
@@ -3775,6 +3777,7 @@ private fun LayaApp(
                     TAB_HOME -> homeListState
                     TAB_EXPLORE -> if (selectedMoodGenre == null) exploreListState else moodGenreListState
                     TAB_LIBRARY -> libraryListState
+                    TAB_RADIO -> mixesListState
                     else -> searchListState
                 }
                 val scrolled by remember(currentListState) { derivedStateOf {
@@ -3886,14 +3889,13 @@ private fun LayaApp(
                             val keyboard = LocalSoftwareKeyboardController.current
                             LaunchedEffect(searchFocusRequested, isForegroundPage) {
                                 if (searchFocusRequested && isForegroundPage) {
-                                    kotlinx.coroutines.delay(600)
-                                    if (!searchFocusRequested) return@LaunchedEffect
                                     searchFieldFocus.requestFocus()
                                     keyboard?.show()
                                     searchFocusRequested = false
                                 }
                             }
                             SearchField(
+                                enabled = isForegroundPage,
                                 query = query,
                                 onQueryChange = viewModel::onQueryChange,
                                 onSubmit = viewModel::submitSearch,
@@ -4170,10 +4172,7 @@ private fun LayaApp(
                                 onClick = {
                                     searchFocusRequested = false
                                     pageFocus.clearFocus()
-                                    if (signedIn) {
-                                        viewModel.loadChannels()
-                                        showAccountSelector = true
-                                    } else navigator.push(AppRoute.Settings)
+                                    navigator.push(AppRoute.Settings)
                                 },
                                 onSwipeProfile = { forward -> viewModel.stepProfile(forward) },
                             )
@@ -4212,6 +4211,7 @@ private fun LayaApp(
                     navigator.clear()
                     viewModel.closeMoodGenre()
                     selectedTab = index
+                    if (again && index != TAB_SEARCH) scope.launch { currentListState.animateScrollToItem(0) }
 
                     // Match iOS: preserve a query, focus an empty Search or a deliberate re-tap.
                     searchFocusRequested = index == TAB_SEARCH && (again || query.isBlank())
@@ -4683,7 +4683,7 @@ private fun LayaApp(
                 },
                 onOpenArtist = { id ->
                     songActions = null
-                    openSongArtist(song, id, song.artist, fromPlayer)
+                    openSongArtist(song, id, song.artist)
                 },
                 // The player backfills its own track; any other row is
                 // looked up as the menu opens — see `needsLinks` above.
@@ -5197,13 +5197,30 @@ private fun LayaApp(
                     ListenTogether.nickname().ifBlank { account?.name.orEmpty() }
                 },
                 onNameChosen = ListenTogether::setNickname,
-                onSignIn = { webSession = WebSessionMode.SIGN_IN },
+                onSignIn = { showLoginOptions = true },
                 onFinish = AppSettings::setOnboardingComplete,
                 beforeName = if (com.music.laya.proxy.AppProxyStore.configured(context)) null else {
                     { next -> ProxyWelcome(onContinue = next) }
                 },
             )
         }
+
+        if (showLoginOptions) androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showLoginOptions = false },
+            title = { Text(stringResource(R.string.sign_in)) },
+            text = {
+                TextButton(onClick = { showLoginOptions = false; showLoginImport = true }) {
+                    Text(com.music.laya.ui.androidText("WireGuard / 프록시 설정", "WireGuard / proxy settings"))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLoginOptions = false; webSession = WebSessionMode.SIGN_IN }) {
+                    Text(com.music.laya.ui.androidText("Google 로그인", "Google sign-in"))
+                }
+            },
+            dismissButton = { TextButton(onClick = { showLoginOptions = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+        if (showLoginImport) com.music.laya.proxy.SignInWireGuardSheet { showLoginImport = false }
 
         // ---- Google sign-in (full screen WebView) ----
         webSession?.let { mode ->

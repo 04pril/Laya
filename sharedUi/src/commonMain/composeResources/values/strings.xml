@@ -593,6 +593,8 @@
     <string name="search_source_youtube">YouTube</string>
     <string name="search_source_yt_music">YT Music</string>
     <string name="search_regular_youtube_hint">Search regular YouTube</string>
+    <string name="search_regular_youtube_empty">Search YouTube by song title or artist.</string>
+    <string name="search_regular_youtube_no_results">No YouTube results for “%1$s”.</string>
     <string name="remove">Remove</string>
     <string name="save">Save</string>
     <string name="artist_signatures_test_failed">Could not reach the API at that URL</string>

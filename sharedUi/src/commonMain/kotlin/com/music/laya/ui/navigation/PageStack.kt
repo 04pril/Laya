@@ -17,6 +17,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
+val LocalPageSettled = compositionLocalOf { true }
+
 /** Shared by the system's predictive back and the in-app edge swipe. */
 @Stable
 class PageBackGesture {
@@ -105,6 +107,7 @@ fun <T> PageStack(
     LaunchedEffect(keys, reduceMotion) {
         if (!pending) {
             // Live data can change without changing the page (e.g. an album finishes loading).
+            change = null
             shown = pages
             settled()
             return@LaunchedEffect
@@ -159,7 +162,9 @@ fun <T> PageStack(
                 translationY = placement.second
             }) {
                 background()
-                content(page)
+                CompositionLocalProvider(LocalPageSettled provides (activeChange == null && !gesture.active)) {
+                    content(page)
+                }
                 if (placement.third > 0f) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = placement.third)))
             }
         }

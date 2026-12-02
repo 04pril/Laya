@@ -19,7 +19,7 @@ internal fun RegularYouTubeLibrary(identity: String?, saved: List<ShelfItem>, pa
     var retry by remember { mutableIntStateOf(0) }
     LaunchedEffect(identity, retry) {
         state = UiState.Loading
-        state = try { UiState.Success(RegularYouTube.accountPlaylists()) }
+        state = try { UiState.Success(RegularYouTube.accountPlaylists { state = UiState.Success(it) }) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: Exception) { UiState.Error(failure.message.orEmpty()) }
     }

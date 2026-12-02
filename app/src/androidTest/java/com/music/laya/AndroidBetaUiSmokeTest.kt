@@ -40,7 +40,7 @@ class AndroidBetaUiSmokeTest {
             SystemClock.sleep(900)
         }
         assertNotNull("Home tab must appear", find("홈"))
-        click("계정 전환")
+        click("설정")
         assertNotNull("Shared Sources category must appear", find("음원과 연결"))
         click("음원과 연결")
         assertNotNull("Playback route must be wired", find("재생 경로"))

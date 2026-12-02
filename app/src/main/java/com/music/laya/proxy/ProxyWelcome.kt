@@ -36,11 +36,12 @@ import com.music.laya.sharedui.resources.ic_logo
 @Composable
 fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Unit) {
     val context = LocalContext.current
-    val importer = rememberWireGuardImportUiState()
+    val importer = rememberWireGuardImportUiState(activateOnImport = false)
     val coroutineScope = rememberCoroutineScope()
-    var scope by remember { mutableStateOf(AppProxyStore.scope(context).takeUnless { it == AppProxyScope.OFF } ?: AppProxyScope.ALL) }
+    var scope by remember { mutableStateOf(if (AppProxyStore.configured(context)) AppProxyStore.scope(context) else AppProxyScope.ALL) }
     var hasProfile by remember { mutableStateOf(WireGuardProfileStore.hasProfile(context)) }
     var error by remember { mutableStateOf<String?>(null) }
+    var clipboardProfileUpdated by remember { mutableStateOf(false) }
     var importingClipboard by remember { mutableStateOf(false) }
     val latestContinue by rememberUpdatedState(onContinue)
     LaunchedEffect(autoContinue) {
@@ -86,7 +87,7 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
                 Text(if (hasProfile) androidText("저장된 WireGuard 프로필", "Saved WireGuard profile") else androidText("아직 가져온 프로필이 없어요. 표준 .conf 파일을 가져오세요.", "No profile yet. Import a standard .conf file."),
                     style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = .7f))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { AppProxyStore.saveScope(context, scope); importer.openConf() }, enabled = !importer.importing, modifier = Modifier.weight(1f),
+                    Button(onClick = importer.openConf, enabled = !importer.importing, modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(percent = 50), colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = .16f), contentColor = Color.White)) {
                         Text(androidText("파일에서 가져오기", "From a file"), color = Color.White)
                     }
@@ -100,10 +101,9 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
                                     ?: throw IllegalArgumentException()
                                 withContext(Dispatchers.IO) {
                                     WireGuardProfileStore.saveValidated(context, text)
-                                    AppProxyStore.save(context, AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 9))
-                                    AppProxyStore.saveScope(context, scope)
                                 }
                                 hasProfile = true
+                                clipboardProfileUpdated = true
                             } catch (_: Exception) { error = importError }
                             finally { importingClipboard = false }
                         }
@@ -131,7 +131,7 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
             if (scope == AppProxyScope.LISTS_ONLY) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
             if (scope != AppProxyScope.OFF) AppProxyStore.save(context, AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 9))
             else AppProxyStore.save(context, AppProxyRoute.DIRECT)
-            if (scope != Http.proxyScope || scope != AppProxyScope.OFF && !AppWireGuard.isReady || importer.restartRequired) importer.confirmRestart()
+            if (scope != Http.proxyScope || scope != AppProxyScope.OFF && !AppWireGuard.isReady || scope != AppProxyScope.OFF && (importer.restartRequired || clipboardProfileUpdated)) importer.confirmRestart()
             else onContinue()
         }
     }, primary = true, enabled = !importer.importing && !importingClipboard)
@@ -144,4 +144,28 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
         }) { Text(name, color = Color.White) }
     }
     Spacer(Modifier.height(16.dp))
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SignInWireGuardSheet(onDismiss: () -> Unit) {
+    val importer = rememberWireGuardImportUiState()
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Color(0xFF1C1C1E)) {
+        Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(androidText("WireGuard로 연결", "Connect with WireGuard"), style = MaterialTheme.typography.titleLarge, color = Color.White)
+            Text(if (importer.restartRequired) androidText("가져왔어요", "Imported") else
+                androidText("WireGuard .conf 파일을 가져오면 목록을 그 연결로 불러와요.", "Import a WireGuard .conf file to load lists through it."),
+                style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = .7f))
+            importer.error?.let { Text(it, color = Color(0xFFFF6B6B)) }
+            Spacer(Modifier.height(4.dp))
+            Button(onClick = if (importer.restartRequired) importer.confirmRestart else importer.openConf,
+                enabled = !importer.importing, modifier = Modifier.fillMaxWidth().height(52.dp),
+                shape = RoundedCornerShape(percent = 50),
+                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)) {
+                Text(if (importer.restartRequired) androidText("적용하고 앱 다시 열기", "Apply and reopen") else
+                    androidText("WireGuard 파일 가져오기", "Import WireGuard file"), style = MaterialTheme.typography.titleMedium)
+            }
+        }
+    }
 }

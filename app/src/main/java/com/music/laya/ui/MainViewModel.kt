@@ -284,6 +284,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var addonSearchJob: Job? = null
 
     /** The words typed into the Addons search before, newest first. */
+    val youtubeSearchHistory = SearchHistory.youtubeRecent
     val addonSearchHistory: StateFlow<List<String>> = SearchHistory.addonRecent
 
     fun removeAddonSearch(query: String) = SearchHistory.removeAddonQuery(query)
@@ -2143,6 +2144,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * a blank placeholder.
      */
     fun searchFor(term: String) {
+        if (_searchSource.value == SearchSource.REGULAR_YOUTUBE) SearchHistory.recordYouTube(term)
         _query.value = term
         searchSubmitted = true
         _suggestions.value = emptyList()
@@ -2198,6 +2200,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             runAddonSearch(q)
             return
         }
+        if (_searchSource.value == SearchSource.REGULAR_YOUTUBE) SearchHistory.recordYouTube(q)
         runSearch(anonymous = false)
     }
 
@@ -2251,7 +2254,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _searchScrollReset.value += 1
         when (source) {
             SearchSource.LIBRARY -> loadLibrarySongs()
-            SearchSource.YOUTUBE, SearchSource.REGULAR_YOUTUBE -> if (_query.value.isNotBlank()) submitSearch()
+            SearchSource.REGULAR_YOUTUBE -> if (_query.value.isNotBlank()) {
+                searchSubmitted = true
+                runSearch()
+            }
+            SearchSource.YOUTUBE -> if (_query.value.isNotBlank()) submitSearch()
             SearchSource.ADDONS -> if (_query.value.isNotBlank()) submitSearch()
         }
     }
@@ -2739,21 +2746,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun openYouTubePlaylist(id: String, title: String, subtitle: String, art: String?) {
+    fun openYouTubeArtist(song: Song, artistId: String?, name: String) {
+        val opening = DetailPage(RegularYouTube.ARTIST_PREFIX + (artistId ?: song.videoId), name, text(R.string.artist), null, UiState.Loading, BrowseType.ARTIST)
+        _detailStack.value += opening
+        viewModelScope.launch {
+            val page = try {
+                val artist = RegularYouTube.artist(song, artistId, name)
+                if (artist == null) opening.copy(songs = UiState.Error(text(R.string.youtube_artist_missing)))
+                else opening.copy(thumbnailUrl = artist.artwork, description = artist.description,
+                    songs = if (artist.songs.isEmpty()) UiState.Error(text(R.string.youtube_no_uploads)) else UiState.Success(artist.songs))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) { opening.copy(songs = UiState.Error(failure.friendly())) }
+            _detailStack.value = _detailStack.value.map { if (it === opening) page else it }
+        }
+    }
+
+    private fun openYouTubePlaylist(id: String, title: String, subtitle: String, art: String?, type: BrowseType) {
         val identity = listenerKey()
-        _detailStack.value += DetailPage(id, title, subtitle, art, UiState.Loading, BrowseType.PLAYLIST)
+        var displayed = DetailPage(id, title, subtitle, art, UiState.Loading, type)
+        _detailStack.value += displayed
         viewModelScope.launch {
             fun publish(state: UiState<List<Song>>) {
                 if (identity != listenerKey()) return
-                _detailStack.value = _detailStack.value.map { if (it.browseId == id) it.copy(songs = state, continuation = null) else it }
+                val updated = displayed.copy(songs = state)
+                _detailStack.value = _detailStack.value.map { if (it === displayed) updated else it }
+                displayed = updated
             }
             try {
-                val songs = com.music.laya.data.innertube.RegularYouTube.allLibrarySongs(id) { publish(UiState.Success(it)) }
+                val playlist = if (id.startsWith("MPREb")) {
+                    RegularYouTube.searchAlbums("$title $subtitle".trim()).firstOrNull {
+                        it.title.equals(title, ignoreCase = true)
+                    }?.browseId ?: error(text(R.string.youtube_album_missing))
+                } else id
+                val songs = RegularYouTube.allLibrarySongs(playlist) { publish(UiState.Success(it)) }
                 publish(if (songs.isEmpty()) UiState.Error(text(R.string.library_empty)) else UiState.Success(songs))
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
-                val existing = _detailStack.value.lastOrNull { it.browseId == id }?.songs
-                if (existing !is UiState.Success) publish(UiState.Error(failure.friendly()))
+                if (displayed.songs !is UiState.Success) publish(UiState.Error(failure.friendly()))
             }
         }
     }
@@ -2778,10 +2807,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             openSpotifyPage(browseId, title, subtitle, thumbnailUrl)
             return
         }
-        val publicPlaylist = com.music.laya.data.innertube.RegularYouTube.directPlaylistId(browseId)
+        if (RegularYouTube.isAlbumPlaylist(browseId) || (browseId.startsWith("MPREb") &&
+                com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube &&
+                com.music.laya.data.Http.proxyScope == com.music.laya.data.AppProxyScope.OFF)) {
+            openYouTubePlaylist(browseId, title, subtitle, thumbnailUrl, BrowseType.ALBUM)
+            return
+        }
+        val publicPlaylist = RegularYouTube.directPlaylistId(browseId)
         if (com.music.laya.data.innertube.RegularYouTube.isLibraryPlaylist(browseId) ||
             (com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube || _homeMusicUnavailable.value) && publicPlaylist != null) {
-            openYouTubePlaylist(publicPlaylist ?: browseId, title, subtitle, thumbnailUrl)
+            openYouTubePlaylist(publicPlaylist ?: browseId, title, subtitle, thumbnailUrl, BrowseType.PLAYLIST)
             return
         }
         val resolved = browseTypeOf(browseId, type)
@@ -3307,7 +3342,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 is UiState.Success -> Result.success(local.data)
                 is UiState.Error -> Result.failure(IllegalStateException(local.message))
                 UiState.Loading -> Result.failure(IllegalStateException(text(R.string.no_tracks_here)))
-                null -> if (com.music.laya.data.innertube.RegularYouTube.isLibraryPlaylist(browseId)) {
+                null -> if (RegularYouTube.isLibraryPlaylist(browseId) || RegularYouTube.isAlbumPlaylist(browseId)) {
                     runCatching { com.music.laya.data.innertube.RegularYouTube.allLibrarySongs(browseId) }
                 } else YtMusicRepository.allSongs(browseId)
             }

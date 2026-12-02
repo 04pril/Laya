@@ -76,3 +76,28 @@ Page content now stays in the normal composition with fresh destination captures
 The optimized beta 2 APK separately passed the external touch probe with Everything selected: five tabs visible; three Library → Settings → Search cycles; public YouTube search; actual playback; seek; pause/resume. The real-account login cancellation path is guarded in source but is not claimed as a live account test.
 
 Version `1.9.7-beta.2`, code `51`, tag `android-v1.9.7-beta.2`. Asset `Laya-1.9.7-beta.2-android-arm64-v8a.apk`: 105,918,917 bytes; SHA-256 `33836c31e8367d2413ad4270076964f37d5c816d77f12814c22ea1b438d5a6a5`. Uses the same test certificate as beta 1 and embeds signed Wear OS build 51.
+
+## Android beta 3 audit against iOS beta 50
+
+The release comparison uses iOS tag `ios-v1.9.7-beta.50` at `4b7562c0`. The earlier table records the beta 47 baseline. Beta 48 changed scroll and search focus. Beta 49 added public search history, artist uploads, direct autoplay and progressive private lists. Beta 50 added public release playlists. The handset comparison covered the following entry points.
+
+| Surface | Android path and checks |
+| --- | --- |
+| Launch, Home, Explore and Radio | Both hosts call the shared splash and feed composables. Home wires dial inputs, section editing and saved ordering. Tapping a shelf song now passes the shelf's tracks in order. Explore and Radio use separate list states. |
+| Bottom bar and page transitions | Proxy scope alone selects 5/5/3 logical destinations. Checked both glass and plain handlers, physical tap and drag, reselect, back, mini-player and repeated visits. The plain bar now reads current drag geometry, layout direction, selection and callbacks. |
+| Upper controls | Profile uses the iOS 28 dp avatar and 18 dp fallback glyph inside an IconButton. Tap opens Settings under either account state. Account switching remains on the account page. Floating Back uses the default IconButton dimensions. The search field only accepts focus on its settled foreground page. |
+| Settings | Shared category order, category push/pop, sources, playback route, restart control, Home editing, appearance, player preferences, storage, account and advanced rows were compared at their host call sites. Device-specific service, media and watch entries use Android implementations. |
+| Search | All four sources stay accessible after submission. Public YouTube has its own query history, removal, empty states and unfiltered results. Tapping an album opens its public track list. Albums and tracks use distinct identities. |
+| Artist, album and queue | Public channel details open inside Laya. Public albums paginate without a session. Direct playback requests a public mix. Lists only tries the Music catalogue first. The playback service checks the queue-entry identity again before appending recommendations. Release pages expose the download action. |
+| Library | Direct account playlists publish after each page. Liked music merges the Music and ordinary YouTube lists, deduplicates recordings and scans liked videos when both lists are sparse. Existing saved cookies remain account-scoped. |
+| Proxy and login | Compared first launch, Settings, the advanced Android editor and the sign-in entry point. The file picker can be cancelled without changing the active scope. Importing from the welcome screen stages a profile until Apply. The sign-in sheet supports importing a WireGuard file. |
+| Lossless, offline and player | Traced foreground renewal, expiry alarms, broker refusal and preservation of a valid session, playback, queue identity, cache and download entry points. The shared renewal suite uses a controlled transport. |
+| Platform integrations | MediaBrowser tests cover the Android Auto root, items, pagination and search notification. Reviewed shared player, lyrics, artwork, theme, Replay, recognition, party, widget and Wear entry points. Hardware routing, account interactions and other OEM layouts need separate device evidence. |
+
+The iOS status bar is a system gesture surface. Android provides scroll-to-top by tapping the active feed tab. No system notification-shade gesture is intercepted. Android's native typography, safe insets and platform-specific actions can still affect measured geometry. A source comparison does not establish a pixel match on every device.
+
+The optimized beta 3 ARM64 APK passed three physical Library → Settings → Search cycles, all eight settings category visits with distinct body assertions, live public search, Media3 playback, seek and pause/resume. The category probe refreshes accessibility bounds after scrolling, before injecting touch input. The signed phone and its embedded signed Wear app are version code 52 and use the beta 2 test certificate. Phone SHA-256 is `e8ff735b7a7bd69ae75279433cc119de1b6fa56980247cdba6a1579e24cba47a`.
+
+JVM totals were 1,139 Android, 318 shared and 90 shared UI cases, with zero failures and one previously skipped case. Android TV and shared iOS simulator ARM64 compilation passed. Real signed-in private lists, an external WireGuard peer, a live authorized lossless account renewal, physical Auto/Cast/Bluetooth playback and OEM devices remain outside this emulator run.
+
+The complete Android 16/API 36 instrumentation suite passed all 20 tests, including live public album, artist and mix requests. Tests injected taps and drags for every scope with both bar styles and verified the Search keyboard opened and dismissed. The iPhone simulator Search reference was inspected visually. The iOS source comparison uses the tagged beta 50 tree.
