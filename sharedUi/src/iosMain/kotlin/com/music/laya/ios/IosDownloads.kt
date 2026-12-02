@@ -7,6 +7,7 @@ import com.music.laya.data.model.artworkAt
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.innertube.PlayerClient
 import com.music.laya.data.innertube.StreamResolver
+import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.UiState
@@ -323,6 +324,10 @@ internal object IosDownloads {
     /** The stream to keep: a source's file when one is storable, else YouTube's AAC under the quality's ceiling. */
     private suspend fun routeFor(song: Song, quality: DownloadQuality): Route {
         fromSources(song, quality)?.let { return it }
+        // A regular YouTube row (search, YouTube likes and playlists) is kept the way it plays: the guest
+        // www.youtube.com player's AAC, which needs no YouTube Music access. The account's own uploads are not
+        // public there, so they take the signed-in path below.
+        if (song.isRegularYouTube && !UploadedTracks.contains(song.videoId)) return regularRoute(song, quality)
         val ytId = youtubeSeedFor(song) ?: error(getString(Res.string.download_no_youtube_match))
         // m4a only: AVPlayer can't play the WebM/Opus rungs.
         val stream = StreamResolver.resolveForDownload(ytId, quality.maxKbps, requireM4a = true)
@@ -330,6 +335,18 @@ internal object IosDownloads {
             ?.takeIf { it.isFinite() && it > 0 }?.let { kotlin.math.round(it * 1000).toLong() }
         return Route("m4a", if (stream.kbps > 0) "AAC · ${stream.kbps} kbps" else null, durationMs) { sink, progress ->
             fetchRanged(stream.url, sink, progress)
+        }
+    }
+
+    private suspend fun regularRoute(song: Song, quality: DownloadQuality): Route {
+        val audio = IosRegularYouTube.resolve(song, lowQuality = quality == DownloadQuality.STANDARD)
+        val durationMs = Url(audio.url).parameters["dur"]?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it > 0 }?.let { kotlin.math.round(it * 1000).toLong() }
+        // Some videos have no AAC-only stream and play from the progressive MP4; it is kept as it plays.
+        val progressive = audio.mime == "video/mp4"
+        val badge = if (!progressive && audio.kbps > 0) "AAC · ${audio.kbps} kbps" else null
+        return Route(if (progressive) "mp4" else "m4a", badge, durationMs) { sink, progress ->
+            fetchRanged(audio.url, sink, progress, audio.headers, audio.length)
         }
     }
 
@@ -372,9 +389,11 @@ internal object IosDownloads {
     // ---- Fetching -----------------------------------------------------------
 
     /** googlevideo paces one long GET to playback speed but serves bounded ranges at line rate, hence ranges (as Android's Downloader.fetch). */
-    private suspend fun fetchRanged(url: String, sink: BufferedSink, progress: (Long, Long) -> Unit) {
-        val headers = StreamResolver.mediaHeadersFor(url)
-        val total = Url(url).parameters["clen"]?.toLongOrNull()?.takeIf { it > 0 } ?: client.get(url) {
+    private suspend fun fetchRanged(
+        url: String, sink: BufferedSink, progress: (Long, Long) -> Unit,
+        headers: Map<String, String> = StreamResolver.mediaHeadersFor(url), knownLength: Long = -1L,
+    ) {
+        val total = knownLength.takeIf { it > 0 } ?: Url(url).parameters["clen"]?.toLongOrNull()?.takeIf { it > 0 } ?: client.get(url) {
             headers.forEach { (k, v) -> header(k, v) }
             header("Range", "bytes=0-0")
         }.headers["Content-Range"]?.substringAfter('/', "")?.toLongOrNull() ?: error(getString(Res.string.download_no_length))

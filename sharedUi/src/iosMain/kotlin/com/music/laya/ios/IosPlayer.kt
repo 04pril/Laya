@@ -1002,15 +1002,17 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      */
     private suspend fun open(song: Song, patient: Boolean): Opened {
         val direct = usesRegularYouTube(song)
-        if (direct && !allowsAddons(song)) return regularYouTube(song)
-        // A downloaded copy always wins: no lookup, no network (a bad file falls back to the stream like any failed source).
+        // A downloaded copy always wins, in every playback mode: no lookup, no network (a bad file falls back to
+        // the stream like any failed source).
         IosDownloads.fileUrl(song.videoId)?.let { url ->
             val mime = when (url.substringAfterLast('.')) {
                 "flac" -> "audio/flac"; "wav" -> "audio/wav"; "aiff" -> "audio/aiff"; "mp3" -> "audio/mpeg"; "aac" -> "audio/aac"
+                "mp4" -> "video/mp4"
                 else -> "audio/mp4"
             }
             return Opened(url, emptyMap(), mime, -1L, "Downloaded", fileDurationMs = IosDownloads.streamDurationMs(song.videoId))
         }
+        if (direct && !allowsAddons(song)) return regularYouTube(song)
         // Reverted by hand: YouTube's own audio, whatever the track was queued from, until "Upgrade quality".
         if (IosOriginalVersion.isPinned(song.videoId)) {
             if (direct) return regularYouTube(song)

@@ -404,7 +404,7 @@ internal fun IosSongMenu(
             IosRemovalActions(song, playlistOwned, onCollectionChanged, onDismiss) { icon, label, enabled, onClick ->
                 ActionRow(icon, label, enabled, onClick)
             }
-            if (!song.isRegularYouTube) DownloadRow(song)
+            DownloadRow(song)
             Action(Icons.AutoMirrored.Rounded.PlaylistPlay, iosText("다음에 재생", "Play next"), onPlayNext)
             Action(Icons.AutoMirrored.Rounded.QueueMusic, iosText("재생 대기 목록에 추가", "Add to queue"), onAddToQueue)
             onStartRadio?.let { Action(Icons.Rounded.Radio, iosText("라디오 시작", "Start radio"), it) }
