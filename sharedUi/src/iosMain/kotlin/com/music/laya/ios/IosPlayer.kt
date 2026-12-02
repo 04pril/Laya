@@ -21,6 +21,8 @@ import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.innertube.PlaybackTracker
 import com.music.laya.data.innertube.PlayerClient
 import com.music.laya.data.innertube.StreamResolver
+import com.music.laya.data.innertube.Innertube
+import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.QueueEntryIdentity
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
@@ -98,6 +100,9 @@ import com.music.laya.sharedui.resources.cant_cast_track
 import com.music.laya.sharedui.resources.couldnt_play_song
 import com.music.laya.sharedui.resources.no_better_copy
 import com.music.laya.sharedui.resources.switch_to_youtube_failed
+
+/** A real YouTube video ID: the only kind an upload has (an addon's track key is not one). */
+private val UPLOAD_ID = Regex("[A-Za-z0-9_-]{11}")
 
 /** Android's rule: googlevideo in bounded ranges (it throttles one long read), any other host in one open request. */
 private fun chunkBytesFor(url: String) = PlayerClient.rangeBytesFor(url)
@@ -886,10 +891,31 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             IosPlaybackMode.YOUTUBE_MUSIC -> ""
         }
         TrackLog.d("Laya", "Regular YouTube: resolving$mode", about = song.videoId)
+        // The account's own YouTube Music uploads are private: the guest www.youtube.com player answers "video
+        // unavailable" whatever the region (#69). Only the signed-in, upload-hinted resolver can open them.
+        if (UploadedTracks.contains(song.videoId)) {
+            TrackLog.d("Laya", "Regular YouTube: own upload; asking the signed-in resolver", about = song.videoId)
+            return youtube(song.videoId)
+        }
         val audio = try {
             IosRegularYouTube.resolve(song, AppSettings.effectiveAudioQuality == AudioQuality.LOW)
         } catch (unavailable: StreamResolver.PermanentlyUnplayableException) {
             TrackLog.w("Laya", "Regular YouTube: ${unavailable.message}", about = song.videoId)
+            // Signed in, a refused video may be an upload the list it came from never flagged: ask once as one.
+            if (!Innertube.cookie.isNullOrBlank() && UPLOAD_ID.matches(song.videoId)) {
+                UploadedTracks.mark(song.videoId)
+                try {
+                    return youtube(song.videoId).also {
+                        TrackLog.d("Laya", "Regular YouTube: playing it as the account's own upload", about = song.videoId)
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    UploadedTracks.forget(song.videoId)
+                    throw cancelled
+                } catch (failure: Exception) {
+                    UploadedTracks.forget(song.videoId)
+                    TrackLog.w("Laya", "Regular YouTube: not playable as an upload either (${failure::class.simpleName})", about = song.videoId)
+                }
+            }
             throw unavailable
         }
         val encoding = if (audio.mime == "video/mp4") "AAC in MP4" else "AAC at ${audio.kbps} kbps"
