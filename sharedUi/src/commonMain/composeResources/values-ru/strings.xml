@@ -970,4 +970,8 @@
     <string name="direct_source_stream">Прямой поток из источника</string>
     <string name="direct_source_stream_subtitle">Воспроизводить из источников выше YouTube с первой ноты, без смены посреди трека</string>
     <string name="direct_source_stream_in_party">Выключено, пока вы в комнате «Слушать вместе»</string>
+    <string name="pipeline_decoder">Декодер</string>
+    <string name="pipeline_dsp">DSP</string>
+    <string name="pipeline_eq_preset">Пресет эквалайзера</string>
+    <string name="pipeline_stereo_expand">Расширение стерео</string>
 </resources>

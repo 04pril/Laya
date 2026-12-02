@@ -950,4 +950,8 @@
     <string name="direct_source_stream">Streaming langsung dari sumber</string>
     <string name="direct_source_stream_subtitle">Putar dari sumber di atas YouTube sejak nada pertama, tanpa beralih di tengah lagu</string>
     <string name="direct_source_stream_in_party">Nonaktif selama kamu di pesta Dengar bersama</string>
+    <string name="pipeline_decoder">Dekoder</string>
+    <string name="pipeline_dsp">DSP</string>
+    <string name="pipeline_eq_preset">Preset EQ</string>
+    <string name="pipeline_stereo_expand">Perluasan stereo</string>
 </resources>

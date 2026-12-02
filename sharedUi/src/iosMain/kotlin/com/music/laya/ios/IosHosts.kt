@@ -212,7 +212,7 @@ internal object IosPlayerHost : PlayerHost {
     }
 
     @Composable
-    override fun AudioPipelineDialog(hazeState: HazeState, isPlaying: Boolean, onDismiss: () -> Unit) = IosAudioPipeline(hazeState, onDismiss)
+    override fun AudioPipelineDialog(hazeState: HazeState, isPlaying: Boolean, onDismiss: () -> Unit) = IosAudioPipeline(hazeState, isPlaying, onDismiss)
 }
 
 private object IosPlayerSettings : PlayerSettingsSource {

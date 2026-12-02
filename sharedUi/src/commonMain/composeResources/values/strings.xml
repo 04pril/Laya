@@ -1043,4 +1043,8 @@
     <string name="home_lead_large_subtitle">The first section under the Speed Dial with big cards</string>
     <string name="lossless_auto_reverify">Verify again at launch</string>
     <string name="lossless_auto_reverify_subtitle">When a Tidal or Qobuz session ran out, ask for the check when the app opens and switch the source back on</string>
+    <string name="pipeline_decoder">Decoder</string>
+    <string name="pipeline_dsp">DSP</string>
+    <string name="pipeline_eq_preset">EQ Preset</string>
+    <string name="pipeline_stereo_expand">Stereo Expand</string>
 </resources>

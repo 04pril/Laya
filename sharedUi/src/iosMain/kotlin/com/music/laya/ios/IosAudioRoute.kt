@@ -130,61 +130,12 @@ internal fun IosRoutePicker(modifier: Modifier) {
     )
 }
 
-private fun rateText(hz: Int) = "${((hz / 100.0).toInt() / 10.0).toString().removeSuffix(".0")} kHz"
+internal fun rateText(hz: Int) = "${((hz / 100.0).toInt() / 10.0).toString().removeSuffix(".0")} kHz"
 
 /** The session's output rate, for the pipeline row and dialog. */
 internal fun outputRateHz(): Int? = IosRoute.info()?.rateHz?.takeIf { it > 0 }
 
 internal fun outputSummary(): String = outputRateHz()?.let(::rateText) ?: ""
-
-/** Audio Pipeline on iOS: what the engine and session actually know. Sections that Android fills from Android-only telemetry (decoder, DSP, USB, Bluetooth codec) are left out rather than faked. */
-@Composable
-internal fun IosAudioPipeline(hazeState: HazeState, onDismiss: () -> Unit) {
-    val stats by NerdStats.current.collectAsStateWithLifecycle()
-    val outputs = rememberCurrentOutputs()
-    val route = IosRoute.info()
-    val none = "—"
-    val inRate = stats?.sampleRateHz
-    val outRate = outputRateHz()
-    val lossless = stats?.isLossless == true
-    PlayerDrawer(hazeState = hazeState, title = stringResource(Res.string.audio_pipeline), onDismiss = onDismiss) {
-        Section(stringResource(Res.string.pipeline_track_info)) {
-            Line(stringResource(Res.string.pipeline_source), stats?.sourceName ?: none)
-            Line(stringResource(Res.string.pipeline_format), NerdStats.codecLabel(stats?.mimeType) ?: stats?.mimeType ?: none)
-            Line(stringResource(Res.string.pipeline_bit_depth), if (lossless) stats?.bitDepth?.let { "$it-bit" } ?: none else none)
-            Line(stringResource(Res.string.pipeline_sample_rate), inRate?.let(::rateText) ?: none)
-            Line(stringResource(Res.string.pipeline_bitrate), stats?.bitrateKbps?.let { "$it kbps" } ?: none)
-            Line(stringResource(Res.string.pipeline_channels), when (val c = stats?.channels) { null -> none; 1 -> stringResource(Res.string.mono); 2 -> stringResource(Res.string.stereo); else -> stringResource(Res.string.pipeline_surround_channels, c) })
-        }
-        Section(stringResource(Res.string.pipeline_resampler)) {
-            Line(stringResource(Res.string.pipeline_io_rate), if (inRate != null && outRate != null) "${rateText(inRate)} → ${rateText(outRate)}" else none)
-        }
-        Section(stringResource(Res.string.pipeline_output_device)) {
-            Line(stringResource(Res.string.pipeline_device_name), outputs.firstOrNull { it.isActive }?.let { it.name.ifBlank { stringResource(Res.string.ios_speaker_name) } } ?: none)
-            Line(stringResource(Res.string.pipeline_route), route?.portType?.ifBlank { null } ?: none)
-            Line(stringResource(Res.string.pipeline_sample_rate), outRate?.let(::rateText) ?: none)
-            Line(stringResource(Res.string.pipeline_channels), route?.channels?.takeIf { it > 0 }?.toString() ?: none)
-            Line(stringResource(Res.string.pipeline_io_buffer), route?.ioBufferMs?.takeIf { it > 0 }?.let { "$it ms" } ?: none)
-        }
-    }
-}
-
-@Composable
-private fun Section(title: String, content: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
-        Text(iosLabel(title).uppercase(), color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.W600)
-        Spacer(Modifier.height(6.dp))
-        content()
-    }
-}
-
-@Composable
-private fun Line(label: String, value: String) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
-        Text(iosLabel(label) + ": ", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
-        Text(value, color = Color.White.copy(alpha = 0.82f), fontSize = 12.5.sp, style = MaterialTheme.typography.bodySmall)
-    }
-}
 
 /** Rasterize SF Symbols once per route and draw them in the SAME Compose layer as the player.
  * A UIImageView behind the transparent/blurred Compose surface was sampled as a corrupt black tile.

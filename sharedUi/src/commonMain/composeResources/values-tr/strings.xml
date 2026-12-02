@@ -958,4 +958,8 @@
     <string name="direct_source_stream">Doğrudan kaynaktan akış</string>
     <string name="direct_source_stream_subtitle">YouTube'un üstündeki kaynaklardan ilk notadan itibaren çal, şarkı ortasında geçiş yok</string>
     <string name="direct_source_stream_in_party">Birlikte dinle partisindeyken kapalı</string>
+    <string name="pipeline_decoder">Kod Çözücü</string>
+    <string name="pipeline_dsp">DSP</string>
+    <string name="pipeline_eq_preset">EQ Ön Ayarı</string>
+    <string name="pipeline_stereo_expand">Stereo Genişletme</string>
 </resources>

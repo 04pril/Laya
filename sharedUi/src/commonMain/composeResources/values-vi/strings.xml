@@ -950,4 +950,8 @@
     <string name="direct_source_stream">Phát trực tiếp từ nguồn</string>
     <string name="direct_source_stream_subtitle">Phát từ các nguồn xếp trên YouTube ngay từ nốt đầu, không đổi giữa bài</string>
     <string name="direct_source_stream_in_party">Tắt khi bạn đang trong phòng Nghe cùng nhau</string>
+    <string name="pipeline_decoder">Bộ giải mã</string>
+    <string name="pipeline_dsp">DSP</string>
+    <string name="pipeline_eq_preset">Cài đặt sẵn EQ</string>
+    <string name="pipeline_stereo_expand">Mở rộng âm thanh nổi</string>
 </resources>
