@@ -2993,7 +2993,11 @@ private fun LayaApp(
                     Box(Modifier.fillMaxSize()
                         .background(MaterialTheme.colorScheme.background)
                         .hazeSource(hazeState)
-                        .then(if (glassSamplesBackdrop) Modifier.layerBackdrop(appBackdrop) else Modifier)) {
+                        // Only the top page records the glass backdrop. Every page shares the one
+                        // layer, so a page underneath (or leaving) recording into it too left the
+                        // page on top drawing the other page's last frame: Settings and every other
+                        // pushed page showed the tab they were opened from.
+                        .then(if (glassSamplesBackdrop && key == pageDestinations.last().key) Modifier.layerBackdrop(appBackdrop) else Modifier)) {
                         com.music.laya.ui.theme.AmbientBackgroundLayer(ambientBackground, Modifier.matchParentSize())
                         // Create content inside its own state scope. Passing a separately captured
                         // page lambda can retain the departing page after an optimized tab switch.
