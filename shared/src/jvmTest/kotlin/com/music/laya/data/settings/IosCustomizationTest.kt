@@ -101,4 +101,28 @@ class IosCustomizationTest {
         assertEquals(34, IosCustomization.koreanSize.value)
     }
 
+    @Test fun cacheClearOnLaunchPersistsAndRunsOnTheFirstLaunch() {
+        val store = MapSettings()
+        IosCustomization.install(store, "en")
+        IosCustomization.setCacheAutoClearDays(IosCustomization.CACHE_CLEAR_ON_LAUNCH)
+
+        IosCustomization.install(store, "en")
+        assertEquals(IosCustomization.CACHE_CLEAR_ON_LAUNCH, IosCustomization.cacheAutoClearDays.value)
+        assertTrue(IosCustomization.shouldClearCacheAtLaunch(100L))
+        IosCustomization.cacheClearedAtMs = 100L
+        assertTrue(IosCustomization.shouldClearCacheAtLaunch(101L))
+
+        IosCustomization.setCacheAutoClearDays(0)
+        assertFalse(IosCustomization.shouldClearCacheAtLaunch(86_400_100L))
+    }
+
+    @Test fun existingDailySettingKeepsItsFullDayInterval() {
+        val store = MapSettings().apply { putInt("android_cache_auto_clear_days", 1) }
+        IosCustomization.install(store, "en", keyPrefix = "android_")
+        assertFalse(IosCustomization.shouldClearCacheAtLaunch(100L))
+        assertEquals(100L, IosCustomization.cacheClearedAtMs)
+        assertFalse(IosCustomization.shouldClearCacheAtLaunch(86_400_099L))
+        assertTrue(IosCustomization.shouldClearCacheAtLaunch(86_400_100L))
+    }
+
 }

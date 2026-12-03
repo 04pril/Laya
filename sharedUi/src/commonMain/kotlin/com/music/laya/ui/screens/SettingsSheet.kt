@@ -144,6 +144,7 @@ import com.music.laya.data.settings.AutomixPerformanceMode
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.DownloadQuality
 import com.music.laya.data.settings.IosPlaybackMode
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.ThemeMode
 import com.music.laya.data.settings.HomeDialSource
 import com.music.laya.data.settings.HomeDialTileStyle
@@ -201,8 +202,6 @@ fun SettingsScreen(
     onSpotifyCanvasAuth: (() -> Unit)? = null,
     onAppLanguage: (() -> Unit)? = null,
     onEditSignatureApi: (() -> Unit)? = null,
-    onPlayerPreferences: (() -> Unit)? = null,
-    playerPreferencesSubtitle: String? = null,
     onHomeLayout: (() -> Unit)? = null,
     showDockSettings: Boolean = false,
     onProxySettings: (() -> Unit)? = null,
@@ -225,6 +224,7 @@ fun SettingsScreen(
     scrollState: ScrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) },
 ) {
     val host = SettingsExtras.host
+    val mobilePreferences = IosCustomization.installed
     val engineOptions = host.hasEngineOptions
     val qualityOptions = host.hasQualityOptions
     val crossfadeOption = host.hasCrossfade
@@ -658,6 +658,14 @@ fun SettingsScreen(
                     subtitle = "Music/Laya".takeIf { exportDownloads },
                 )
             }
+            if (mobilePreferences) {
+                val title = stringResource(Res.string.settings_download_liked_songs)
+                val subtitle = stringResource(Res.string.settings_download_liked_songs_subtitle)
+                row(title, subtitle, "liked songs", "offline", "좋아요한 음악") {
+                    val checked by IosCustomization.downloadLikes.collectAsStateWithLifecycle()
+                    SettingsPreferenceToggle(title, checked, host.rememberDownloadLikedSongsChange(), subtitle)
+                }
+            }
         }
 
         SearchableSettingsGroup(search, SettingsCategory.PLAYBACK, header = stringResource(Res.string.playback)) {
@@ -1089,15 +1097,7 @@ fun SettingsScreen(
             }
         }
 
-        // The player page: the player's own preferences (iOS: lyrics font, buttons, CarPlay), then cover and lyrics.
         SearchableSettingsGroup(search, SettingsCategory.PLAYER, header = stringResource(Res.string.settings_player_cover)) {
-            if (onPlayerPreferences != null) {
-                val title = stringResource(Res.string.player_preferences)
-                val subtitle = playerPreferencesSubtitle ?: stringResource(Res.string.android_player_preferences_subtitle)
-                row(title, subtitle, "font", "가사", "lyrics", "좋아요", "Android Auto", "CarPlay") {
-                    SettingsRow(icon = Icons.Rounded.Tune, title = title, subtitle = subtitle, onClick = onPlayerPreferences)
-                }
-            }
             // Left out where the player won't honour it: a window too wide for
             // the player to fill and too narrow to stand a page beside it keeps
             // the sleeve either way. A docked pane is a phone's width, so it does
@@ -1289,9 +1289,9 @@ fun SettingsScreen(
             // Nothing to choose between while the feature is off, and the
             // sources are third-party services being reached on the user's
             // connection — which is the part worth being able to narrow.
-            if (syncedLyrics) {
+            if (syncedLyrics || mobilePreferences) {
                 val lyricsBlurTitle = stringResource(Res.string.blur_unfocused_lyrics)
-                row(lyricsBlurTitle, "lyrics", "blur") {
+                row(lyricsBlurTitle, "lyrics blur", "가사 흐림 효과") {
                     SettingsRow(
                         icon = Icons.Rounded.BlurOn,
                         title = lyricsBlurTitle,
@@ -1309,6 +1309,8 @@ fun SettingsScreen(
                         onClick = { AppSettings.setLyricsBlur(!lyricsBlur) },
                     )
                 }
+            }
+            if (syncedLyrics) {
                 if (onLyricsSources != null) {
                     val lyricsSourcesTitle = stringResource(Res.string.lyrics_sources)
                     row(lyricsSourcesTitle, "lyrics", "lrclib", "musixmatch") {
@@ -1358,6 +1360,23 @@ fun SettingsScreen(
                             onClick = onTranslationLanguage,
                         )
                     }
+                }
+            }
+            if (mobilePreferences) {
+                val providerTitle = stringResource(Res.string.settings_show_lyrics_provider)
+                row(providerTitle, "lyrics source", "가사 제공처", "가사 변경") {
+                    SettingsPreferenceToggle(providerTitle, "show_lyrics_provider", IosCustomization.showLyricsProvider)
+                }
+                val separateFontsTitle = stringResource(Res.string.settings_separate_lyrics_fonts)
+                row(separateFontsTitle, "Korean", "Latin", "한글 글꼴", "영문 글꼴") {
+                    SettingsPreferenceToggle(separateFontsTitle, "separate_fonts", IosCustomization.separateFonts)
+                }
+                val fontTitle = stringResource(Res.string.settings_lyrics_font)
+                val sizeTitle = stringResource(Res.string.settings_lyrics_font_size)
+                val weightTitle = stringResource(Res.string.settings_lyrics_font_weight)
+                val previewTitle = stringResource(Res.string.settings_lyrics_font_preview)
+                row(fontTitle, sizeTitle, weightTitle, previewTitle, "가사 폰트", "글자 크기", "글자 굵기", "lyrics font", "font size", "font weight") {
+                    LyricsFontSettings()
                 }
             }
         }
@@ -1670,6 +1689,23 @@ fun SettingsScreen(
                     onClick = { confirmClearAllCache = true },
                 )
             }
+            if (mobilePreferences) {
+                val title = stringResource(Res.string.settings_auto_clear_cache)
+                val intervals = cacheClearOptions()
+                row(title, "cache", "auto clear", "캐시 자동 삭제", "캐시 자동 정리", *intervals.values.toTypedArray()) {
+                    AutoClearCacheSetting(title, intervals)
+                }
+            }
+        }
+
+        host.carIntegrationName?.let { carIntegration ->
+            SearchableSettingsGroup(search, SettingsCategory.ADVANCED, header = carIntegration) {
+                val title = stringResource(Res.string.settings_car_screen_awake)
+                row(title, "screen awake", "화면 자동 잠금") {
+                    val checked by IosCustomization.keepCarScreenOn.collectAsStateWithLifecycle()
+                    SettingsPreferenceToggle(title, checked, host::setKeepCarScreenOn)
+                }
+            }
         }
 
         // Only in a build that carries the watch app — see app/build.gradle.kts.
@@ -1826,6 +1862,20 @@ fun SettingsScreen(
         }
 
         SearchableSettingsGroup(search, SettingsCategory.PLAYER, header = stringResource(Res.string.settings_player_controls)) {
+            if (mobilePreferences) {
+                val hidePartyTitle = stringResource(Res.string.settings_hide_listen_together_button)
+                row(hidePartyTitle, "party button", "listen together", "같이 듣기") {
+                    SettingsPreferenceToggle(hidePartyTitle, "hide_party", IosCustomization.hideParty)
+                }
+                val hideVideoTitle = stringResource(Res.string.settings_hide_video_button)
+                row(hideVideoTitle, "video button", "동영상 버튼") {
+                    SettingsPreferenceToggle(hideVideoTitle, "hide_video", IosCustomization.hideVideo)
+                }
+                val openPlayerTitle = stringResource(Res.string.settings_open_player_on_song)
+                row(openPlayerTitle, "open player", "full player", "노래 선택", "전체화면") {
+                    SettingsPreferenceToggle(openPlayerTitle, "open_player", IosCustomization.openPlayer)
+                }
+            }
             val hideVolumeBarTitle = stringResource(Res.string.hide_volume_bar)
             row(hideVolumeBarTitle, "volume", "player") {
                 SettingsRow(

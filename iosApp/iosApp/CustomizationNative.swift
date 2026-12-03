@@ -96,13 +96,6 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
 
     func proxyKind() -> String { YTMUWGSettingKind() }
 
-    func proxyServer() -> [String] {
-        let server = YTMUWGSettingExternalProxy()
-        return [server["host"] as? String ?? "", server["port"] as? String ?? "", server["username"] as? String ?? ""]
-    }
-
-    func proxyPasswordSaved() -> Bool { YTMUWGHasStoredProxyPassword() }
-
     func wireGuardSummary() -> String? {
         guard let profile = YTMUWGStoredProfileSummary() else { return nil }
         let endpoint = profile["endpoint"] as? String ?? "-"
@@ -135,13 +128,6 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         }
     }
 
-    /// Saves a proxy server (http, https or socks5) as the connection; nil when it worked, else why not.
-    func saveProxyServer(kind: String, host: String, port: String, username: String, password: String?) -> String? {
-        var reason: NSString?
-        let keep: String? = (password ?? "").isEmpty ? (username.isEmpty ? "" : nil) : password
-        return YTMUWGSaveConnection(kind, host, port, username, keep, &reason) ? nil : (reason as String? ?? "")
-    }
-
     private static let importHint = "Choose a standard WireGuard .conf (64 KB or smaller). OpenVPN profiles are not supported."
 
     private func importWireGuard(_ text: String, fromPasteboard: Bool) -> String? {
@@ -158,9 +144,19 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         UserDefaults.standard.removeObject(forKey: "LayaProxyLaunchGuard")
         exit(0)
     }
-    func showProxy() {
+    func showProxy(mode: IosAppProxyMode?) {
         DispatchQueue.main.async {
             let controller = YTMUWGSettingsController()
+            controller.parseServerAddress = { text in
+                guard let address = ProxyServerAddress.companion.parse(text: text) else { return nil }
+                return [address.scheme, address.host, String(address.port)]
+            }
+            if let mode {
+                controller.requestedCatalogOnly = NSNumber(value: mode == .listsonly)
+            }
+            controller.didEnableListsOnly = {
+                IosCustomization.shared.setPlaybackMode(choice: .regularYoutubeWithAddons)
+            }
             // Opened like one of the app's own pages: full screen, a back arrow at the top left and a large title,
             // over the same black page, instead of a sheet with a Done check.
             controller.navigationItem.largeTitleDisplayMode = .always

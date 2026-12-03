@@ -32,9 +32,10 @@ object IosCustomization {
     val koreanWeight = MutableStateFlow(800)
     val latinSize = MutableStateFlow(34)
     val latinWeight = MutableStateFlow(800)
-    /** Days between automatic cache clears on iOS, one of [CACHE_AUTO_CLEAR_DAYS]; 0 is off (#27). */
+    /** Days between automatic cache clears. Zero is off; [CACHE_CLEAR_ON_LAUNCH] clears at each launch. */
     val cacheAutoClearDays = MutableStateFlow(0)
-    val CACHE_AUTO_CLEAR_DAYS = listOf(0, 1, 7, 30)
+    const val CACHE_CLEAR_ON_LAUNCH = -1
+    val CACHE_AUTO_CLEAR_DAYS = listOf(0, CACHE_CLEAR_ON_LAUNCH, 1, 7, 30)
 
     fun install(
         settings: Settings,
@@ -77,6 +78,18 @@ object IosCustomization {
         if (days !in CACHE_AUTO_CLEAR_DAYS) return
         store?.putInt("${prefix}cache_auto_clear_days", days)
         cacheAutoClearDays.value = days
+    }
+
+    fun shouldClearCacheAtLaunch(nowMs: Long): Boolean {
+        val days = cacheAutoClearDays.value
+        if (days == CACHE_CLEAR_ON_LAUNCH) return true
+
+        val last = cacheClearedAtMs
+        if (last == 0L) {
+            cacheClearedAtMs = nowMs
+            return false
+        }
+        return days > 0 && nowMs - last >= days * 86_400_000L
     }
 
     fun setPlaybackMode(choice: IosPlaybackMode) {

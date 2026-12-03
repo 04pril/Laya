@@ -76,6 +76,7 @@ import com.music.laya.R
 import com.music.laya.data.LocalMediaRepository
 import com.music.laya.data.listentogether.ListenTogether
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.sources.DeviceCodecs
 import com.music.laya.data.stats.Backup
 import com.music.laya.playback.AudioCache
@@ -157,6 +158,25 @@ object AndroidSettingsHost : SettingsHost {
     )
 
     override val hasDownloads get() = true
+    override val carIntegrationName = "Android Auto"
+
+    @Composable
+    override fun rememberDownloadLikedSongsChange(): (Boolean) -> Unit {
+        val context = LocalContext.current
+        val permission = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+        val requestPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) IosCustomization.set("download_likes", IosCustomization.downloadLikes, true)
+        }
+        return { enabled ->
+            if (enabled && com.music.laya.download.DownloadStore.needsLegacyPermission() &&
+                androidx.core.content.ContextCompat.checkSelfPermission(context, permission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermission.launch(permission)
+            } else {
+                IosCustomization.set("download_likes", IosCustomization.downloadLikes, enabled)
+            }
+        }
+    }
     override val hasSongCache get() = true
     override val hasCacheFolder get() = true
     override val hasBackgroundService get() = true
@@ -287,7 +307,9 @@ object AndroidSettingsHost : SettingsHost {
     }
 
     /** Songs, canvas clips, artwork, and the share and remote-artwork leftovers; downloads stay. */
-    override fun clearAllCache() {
+    override fun clearAllCache() = clearCaches()
+
+    fun clearCaches(notify: Boolean = true) {
         val context = appContext ?: return
         val loader = SingletonImageLoader.get(context)
         loader.memoryCache?.clear()
@@ -299,8 +321,9 @@ object AndroidSettingsHost : SettingsHost {
                 com.music.laya.data.canvas.AppleArtistArtRepository.clear()
                 com.music.laya.data.canvas.ArtistSignatureRepository.clear()
                 listOf("remote_art", "shared").forEach { java.io.File(context.cacheDir, it).deleteRecursively() }
+                IosCustomization.cacheClearedAtMs = System.currentTimeMillis()
             }.start()
-            Toast.makeText(context, context.getString(R.string.all_cache_cleared), Toast.LENGTH_SHORT).show()
+            if (notify) Toast.makeText(context, context.getString(R.string.all_cache_cleared), Toast.LENGTH_SHORT).show()
         }
     }
 }

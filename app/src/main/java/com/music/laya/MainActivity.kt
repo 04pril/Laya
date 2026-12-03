@@ -273,7 +273,6 @@ import com.music.laya.ui.screens.SegmentedControl
 import com.music.laya.ui.components.SearchField
 import com.music.laya.sharedui.resources.Res as SharedRes
 import com.music.laya.sharedui.resources.home_sections
-import com.music.laya.sharedui.resources.player_preferences
 import com.music.laya.sharedui.resources.search_hint
 import com.music.laya.sharedui.resources.search_addons_hint
 import com.music.laya.sharedui.resources.search_library_hint
@@ -3137,8 +3136,6 @@ private fun LayaApp(
                                     .takeIf { com.music.laya.recognition.canOfferTile },
                                 onAddShortcut = { com.music.laya.recognition.offerTile(context) },
                             )
-                        } else if (pageRoute == AppRoute.PlayerPreferences) {
-                            com.music.laya.ui.AndroidCustomizationSettings(contentPadding = listPadding)
                         } else if (pageRoute == AppRoute.HomeLayout) {
                             com.music.laya.ui.screens.HomeLayoutScreen(
                                 feed = (homeState as? UiState.Success)?.data.orEmpty(),
@@ -3170,7 +3167,6 @@ private fun LayaApp(
                                 onSpotifyCanvasAuth = { showSpotifyCanvasAuth = true },
                                 onAppLanguage = { showAppLanguage = true },
                                 onEditSignatureApi = { editingSignatureApi = true },
-                                onPlayerPreferences = { navigator.push(AppRoute.PlayerPreferences) },
                                 onHomeLayout = { navigator.push(AppRoute.HomeLayout) },
                                 onProxySettings = { context.startActivity(Intent(context, com.music.laya.proxy.AppProxySettingsActivity::class.java)) },
                                 category = (pageRoute as? AppRoute.SettingsSection)?.category,
@@ -3795,7 +3791,6 @@ private fun LayaApp(
                         AppRoute.Settings -> stringResource(R.string.settings)
                         is AppRoute.SettingsSection -> org.jetbrains.compose.resources.stringResource(route.category.title)
                         AppRoute.HomeLayout -> org.jetbrains.compose.resources.stringResource(SharedRes.string.home_sections)
-                        AppRoute.PlayerPreferences -> org.jetbrains.compose.resources.stringResource(SharedRes.string.player_preferences)
                         AppRoute.Replay -> stringResource(R.string.replay)
                         null -> when {
                             detail != null && detailActiveShelf != null -> detailActiveShelf?.title.orEmpty()

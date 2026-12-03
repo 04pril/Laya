@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.music.laya.data.AppProxyKind
 import com.music.laya.data.AppProxyRoute
+import com.music.laya.data.settings.ProxyServerAddress
 import com.music.laya.ui.androidText
 import com.music.laya.ui.screens.SettingsGroup
 import com.music.laya.ui.screens.SettingsRow
@@ -30,8 +31,12 @@ class AppProxySettingsActivity : AppCompatActivity() {
             var username by remember { mutableStateOf(initial.username) }
             // Reuse the saved password only for the same proxy and user name.
             var password by remember { mutableStateOf("") }
-            val sameLogin = kind == initial.kind && host.trim().equals(initial.host, ignoreCase = true) &&
-                port.toIntOrNull() == initial.port && username.trim() == initial.username
+            val serverAddress = ProxyServerAddress.parse(host)
+            val serverKind = serverAddress?.let { AppProxyKind.valueOf(it.scheme.uppercase()) } ?: kind
+            val serverHost = serverAddress?.host ?: host.trim()
+            val serverPort = serverAddress?.port ?: port.trim().toIntOrNull()
+            val sameLogin = serverKind == initial.kind && serverHost.equals(initial.host, ignoreCase = true) &&
+                serverPort == initial.port && username.trim() == initial.username
             var error by remember { mutableStateOf(false) }
             var restart by remember { mutableStateOf(false) }
             val importer = rememberWireGuardImportUiState()
@@ -63,9 +68,9 @@ class AppProxySettingsActivity : AppCompatActivity() {
                         }
                     } else if (kind != AppProxyKind.DIRECT) {
                         Column(Modifier.padding(horizontal = 24.dp)) {
-                            OutlinedTextField(host, { host = it; error = false }, label = { Text(androidText("서버 주소", "Server host")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(host, { host = it; error = false }, label = { Text(androidText("서버 주소 또는 URL", "Server host or URL")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                             Spacer(Modifier.height(12.dp))
-                            OutlinedTextField(port, { port = it; error = false }, label = { Text(androidText("포트", "Port")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            if (serverAddress == null) OutlinedTextField(port, { port = it; error = false }, label = { Text(androidText("포트", "Port")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                             Spacer(Modifier.height(12.dp))
                             OutlinedTextField(username, { username = it; error = false },
                                 label = { Text(androidText("사용자 이름 (선택)", "User name (optional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -92,7 +97,7 @@ class AppProxySettingsActivity : AppCompatActivity() {
                                     sameLogin -> initial.password
                                     else -> ""
                                 }
-                                AppProxyRoute(kind, host.trim(), port.toIntOrNull() ?: 0, username = user, password = pass)
+                                AppProxyRoute(serverKind, serverHost, serverPort ?: 0, username = user, password = pass)
                             }
                         }
                         if (kind == AppProxyKind.WIREGUARD_LOCAL && !WireGuardProfileStore.hasProfile(this@AppProxySettingsActivity)) error = true

@@ -54,6 +54,12 @@ internal object IosSettingsHost : SettingsHost {
     override val hasLiquidGlassOption = false
     override val party = IosParty.info
     override val hasDownloads = true
+    override val carIntegrationName = "CarPlay"
+
+    override fun setKeepCarScreenOn(enabled: Boolean) {
+        super.setKeepCarScreenOn(enabled)
+        IosNative.host?.setCarScreenOn(enabled)
+    }
     override val hasSongCache = true
     override val hasExportDownloads = false // no shared Music folder on iOS; downloads stay in the app
     override val musicVideoInMiniPlayer = true
@@ -78,14 +84,15 @@ internal object IosSettingsHost : SettingsHost {
     /** Songs, assembled analysis tracks, canvas and artist clips, artwork, artist art and signature answers, HTTP responses; downloads stay. */
     override fun clearAllCache() {
         IosSongCache.clear()
-        clearImages()
-        MainScope().launch(kotlinx.coroutines.Dispatchers.Default) {
-            IosClipCache.clear()
-            com.music.laya.data.canvas.AppleArtistArtRepository.clear()
-            com.music.laya.data.canvas.ArtistSignatureRepository.clear()
+        MainScope().launch {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                IosClipCache.clear()
+                com.music.laya.data.canvas.AppleArtistArtRepository.clear()
+                com.music.laya.data.canvas.ArtistSignatureRepository.clear()
+            }
+            IosCacheCleaner.clear()
+            IosPlayerHost.showMessage(Res.string.all_cache_cleared)
         }
-        platform.Foundation.NSURLCache.sharedURLCache.removeAllCachedResponses()
-        IosPlayerHost.showMessage(Res.string.all_cache_cleared)
     }
 
     private fun clearImages() {
