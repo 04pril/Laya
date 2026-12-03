@@ -329,6 +329,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.layout.onSizeChanged
 import com.music.laya.ui.player.LocalPlayerDock
 import com.music.laya.ui.player.PlayerDock
+import com.music.laya.ui.screens.ARTIST_TRACKS_PAGE_PREFIX
 import com.music.laya.ui.screens.DetailScreen
 import com.music.laya.ui.screens.sortedForDetail
 import com.music.laya.ui.screens.ExploreScreen
@@ -3293,9 +3294,9 @@ private fun LayaApp(
                                     return
                                 }
                                 val source = QueueSource(
-                                    page.title,
+                                    if (page.browseId.startsWith(ARTIST_TRACKS_PAGE_PREFIX)) page.subtitle else page.title,
                                     PlaybackSourceType.BROWSE,
-                                    page.browseId,
+                                    page.browseId.removePrefix(ARTIST_TRACKS_PAGE_PREFIX),
                                 )
                                 val selected = songs.getOrNull(index)
                                 val pageSongKeys =
@@ -3336,6 +3337,7 @@ private fun LayaApp(
                                 listState = pageDetailListState,
                                 activeShelf = detailActiveShelf,
                                 onActiveShelfChange = { detailActiveShelf = it },
+                                onShowAllArtistSongs = viewModel::openArtistTracks,
                                 // Album/playlist playback hands the page snapshot to
                                 // the service, which then owns continuation loading.
                                 onSongClick = ::playDetailSongs,

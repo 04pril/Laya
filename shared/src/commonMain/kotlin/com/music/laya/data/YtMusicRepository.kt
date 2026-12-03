@@ -962,9 +962,9 @@ object YtMusicRepository {
      * nobody is watching — the library sync, an artist's back catalogue. For
      * anything a screen is waiting on, use [browseSongs] and [moreSongs].
      */
-    private suspend fun songsPaged(browseId: String): List<Song> {
+    private suspend fun songsPaged(browseId: String, params: String? = null): List<Song> {
         val out = LinkedHashMap<String, Song>()
-        var response = Innertube.browse(browseId)
+        var response = Innertube.browse(browseId, params)
         if (browseId.startsWith("MPREb")) {
             val albumRows = InnertubeParser.collectSongsDeep(response).size
             albumPlaylistOf(response, albumRows)?.let { response = it }
@@ -978,7 +978,8 @@ object YtMusicRepository {
             (shelf?.songs ?: InnertubeParser.collectSongsDeep(response)).forEach { out[it.videoId] = it }
             val token = shelf?.continuation ?: InnertubeParser.continuationToken(response)
             if (token == null || page++ >= MAX_PAGES) break
-            response = runCatching { Innertube.browseContinuation(token) }.getOrNull() ?: break
+            response = runCatching { Innertube.browseContinuation(token) }
+                .onFailure { if (it is CancellationException) throw it }.getOrNull() ?: break
         }
         return out.values.toList()
     }
@@ -1201,8 +1202,9 @@ object YtMusicRepository {
         val page = InnertubeParser.parseArtistPage(Innertube.browse(browseId))
         coroutineScope {
             val fullSongsDeferred = async {
-                page.moreSongsBrowseId?.let { playlistId ->
-                    runCatching { songsPaged(playlistId) }.getOrNull()
+                page.moreSongsBrowseId?.let { songsBrowseId ->
+                    runCatching { songsPaged(songsBrowseId, page.moreSongsParams) }
+                        .onFailure { if (it is CancellationException) throw it }.getOrNull()
                 }
             }
             val shelvesDeferred = page.sections.map { shelf ->

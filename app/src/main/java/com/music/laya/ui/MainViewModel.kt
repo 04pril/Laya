@@ -2746,6 +2746,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun openArtistTracks(page: DetailPage) {
+        if (_detailStack.value.lastOrNull()?.browseId != page.browseId) {
+            _detailStack.value += page
+        }
+    }
+
     fun openYouTubeArtist(song: Song, artistId: String?, name: String) {
         val opening = DetailPage(RegularYouTube.ARTIST_PREFIX + (artistId ?: song.videoId), name, text(R.string.artist), null, UiState.Loading, BrowseType.ARTIST)
         _detailStack.value += opening
