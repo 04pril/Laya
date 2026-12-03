@@ -350,6 +350,17 @@ object Innertube {
     private fun authUserFor(session: SessionScope?): String =
         channelOverride?.authUser ?: session?.authUser ?: "0"
 
+    /** Identity of the selected library for authenticated player requests. */
+    internal fun playbackAccount(): ChannelSelection {
+        val session = scope
+        val selected = channelOverride
+        return if (selected == null) {
+            ChannelSelection(session?.pageId, session?.dataSyncId, session?.authUser ?: "0")
+        } else {
+            ChannelSelection(selected.pageId, selected.dataSyncId, selected.authUser ?: session?.authUser ?: "0")
+        }
+    }
+
     /**
      * The WEB_REMIX version to claim, live if the shell has been read.
      *
