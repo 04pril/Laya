@@ -217,6 +217,7 @@ class ZarzSession internal constructor(
             "$BASE/bootstrap?app_version=${appVersion.encodeURLParameter()}&install_id=${record.installId}",
             null,
             emptyMap(),
+            useAppProxyWhenEnabled = true,
         )
         if (response.code !in 200..299) throw ZarzException("Verification service returned HTTP ${response.code}")
         val body = parse(response)
@@ -245,7 +246,10 @@ class ZarzSession internal constructor(
             put("app_version", appVersion)
             put("platform", PLATFORM)
         }.toString()
-        val response = send("POST", "$BASE/session/exchange", body, mapOf("Content-Type" to "application/json"))
+        val response = send(
+            "POST", "$BASE/session/exchange", body, mapOf("Content-Type" to "application/json"),
+            useAppProxyWhenEnabled = true,
+        )
         if (response.code !in 200..299) throw ZarzException("Verification was not accepted (HTTP ${response.code})")
         val fields = parse(response)
         if (fields.str("session_id").isBlank() || fields.str("session_secret").isBlank()) {
@@ -329,7 +333,13 @@ class ZarzSession internal constructor(
         }.onFailure { TrackLog.w(TAG, "$appVersion: session refresh failed: ${it.message}") }.getOrDefault(false)
     }
 
-    private suspend fun send(method: String, url: String, body: String?, headers: Map<String, String>): HttpResponse =
+    private suspend fun send(
+        method: String,
+        url: String,
+        body: String?,
+        headers: Map<String, String>,
+        useAppProxyWhenEnabled: Boolean = false,
+    ): HttpResponse =
         withContext(ioDispatcher) {
             execute(
                 HttpRequest(
@@ -339,6 +349,7 @@ class ZarzSession internal constructor(
                     body = body?.encodeToByteArray(),
                     contentType = if (body != null) "application/json" else null,
                     callTimeoutMs = CALL_TIMEOUT_MS,
+                    useAppProxyWhenEnabled = useAppProxyWhenEnabled,
                 ),
             )
         }
