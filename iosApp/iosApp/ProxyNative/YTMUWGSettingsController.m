@@ -89,6 +89,14 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     }
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.openDiagnostics) return;
+    self.openDiagnostics = NO;
+    NSIndexPath *row = [NSIndexPath indexPathForRow:WGCheckCountry inSection:WGSectionChecks];
+    [self.tableView scrollToRowAtIndexPath:row atScrollPosition:UITableViewScrollPositionTop animated:NO];
+}
+
 - (UITextField *)field:(NSString *)placeholder text:(NSString *)text {
     UITextField *field = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 200, 34)];
     field.placeholder = placeholder;
@@ -290,6 +298,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         }
     } else if (indexPath.section == WGSectionChecks) {
+        cell.accessibilityTraits |= UIAccessibilityTraitButton;
         NSArray *titles = @[WGLOC(@"WG_CHECK_COUNTRY", @"Check country and exit IP"),
                             WGLOC(@"WG_CHECK_CONNECTION", @"Run connection diagnostics (DNS · HTTPS · 206)"),
                             WGLOC(@"WG_CHECK_SCAN", @"Scan transport classes of this version"),

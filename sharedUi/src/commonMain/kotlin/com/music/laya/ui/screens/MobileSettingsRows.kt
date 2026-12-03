@@ -105,6 +105,7 @@ internal fun AutoClearCacheSetting(title: String, intervals: Map<Int, String>) {
 internal fun LyricsFontSettings() {
     val pending = remember { mutableStateMapOf<String, Int>() }
     val separate by IosCustomization.separateFonts.collectAsStateWithLifecycle()
+    val textColor = MaterialTheme.colorScheme.onSurfaceVariant
 
     @Composable
     fun value(key: String, preference: MutableStateFlow<Int>): Int {
@@ -115,7 +116,7 @@ internal fun LyricsFontSettings() {
     @Composable
     fun fontSlider(label: String, key: String, preference: MutableStateFlow<Int>, range: IntRange, step: Int) {
         val shownValue = value(key, preference)
-        Text("$label · $shownValue", style = MaterialTheme.typography.bodyLarge)
+        Text("$label · $shownValue", color = textColor, style = MaterialTheme.typography.bodyLarge)
         Slider(
             value = shownValue.toFloat(),
             onValueChange = { pending[key] = (it / step).roundToInt() * step },
@@ -127,7 +128,7 @@ internal fun LyricsFontSettings() {
 
     @Composable
     fun font(label: String, sizeKey: String, size: MutableStateFlow<Int>, weightKey: String, weight: MutableStateFlow<Int>) {
-        Text(label, style = MaterialTheme.typography.titleSmall)
+        Text(label, color = textColor, style = MaterialTheme.typography.titleSmall)
         fontSlider(stringResource(Res.string.settings_lyrics_font_size), sizeKey, size, 18..52, step = 1)
         fontSlider(stringResource(Res.string.settings_lyrics_font_weight), weightKey, weight, 100..900, step = 100)
     }
@@ -144,8 +145,24 @@ internal fun LyricsFontSettings() {
         val koWeight = if (separate) value("korean_weight", IosCustomization.koreanWeight) else value("font_weight", IosCustomization.fontWeight)
         val latinSize = if (separate) value("latin_size", IosCustomization.latinSize) else koSize
         val latinWeight = if (separate) value("latin_weight", IosCustomization.latinWeight) else koWeight
-        Text(stringResource(Res.string.settings_lyrics_font_preview), style = MaterialTheme.typography.titleSmall)
-        Text("지금 이 순간을 기억해", fontSize = koSize.sp, fontWeight = FontWeight(koWeight), lineHeight = (koSize * 1.24f).sp)
-        Text("Remember this moment", fontSize = latinSize.sp, fontWeight = FontWeight(latinWeight), lineHeight = (latinSize * 1.24f).sp)
+        Text(
+            stringResource(Res.string.settings_lyrics_font_preview),
+            color = textColor,
+            style = MaterialTheme.typography.titleSmall,
+        )
+        Text(
+            "지금 이 순간을 기억해",
+            color = textColor,
+            fontSize = koSize.sp,
+            fontWeight = FontWeight(koWeight),
+            lineHeight = (koSize * 1.24f).sp,
+        )
+        Text(
+            "Remember this moment",
+            color = textColor,
+            fontSize = latinSize.sp,
+            fontWeight = FontWeight(latinWeight),
+            lineHeight = (latinSize * 1.24f).sp,
+        )
     }
 }

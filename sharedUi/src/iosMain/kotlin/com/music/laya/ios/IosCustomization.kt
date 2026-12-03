@@ -21,7 +21,7 @@ interface IosCustomizationNative {
     fun setYouTubeProxyMode(mode: IosAppProxyMode): IosCatalogProxyChange
     fun proxyRoutingDiagnostics(): String
     fun regularYouTubeLibraryDirect(): Boolean
-    fun showProxy(mode: IosAppProxyMode? = null)
+    fun showProxy(mode: IosAppProxyMode? = null, openDiagnostics: Boolean = false)
     /** The saved proxy settings differ from the ones this launch runs with: only reopening the app applies them. */
     fun proxyRestartPending(): Boolean
     /** Once, after the app closed itself at launch three times in a row with the proxy on and it was switched off. */
