@@ -38,9 +38,14 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
     val context = LocalContext.current
     val importer = rememberWireGuardImportUiState(activateOnImport = false)
     val coroutineScope = rememberCoroutineScope()
-    // As on iOS: everything unless lists only was chosen before. A saved "none" still opens on Everything, so the
-    // WireGuard import is what this step shows first.
-    var scope by remember { mutableStateOf(if (AppProxyStore.configured(context) && AppProxyStore.scope(context) == AppProxyScope.LISTS_ONLY) AppProxyScope.LISTS_ONLY else AppProxyScope.ALL) }
+    var savedRoute by remember { mutableStateOf(AppProxyStore.read(context)) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        savedRoute = AppProxyStore.read(context)
+        onPauseOrDispose {}
+    }
+    val externalRoute = savedRoute.kind in setOf(AppProxyKind.HTTP, AppProxyKind.HTTPS, AppProxyKind.SOCKS5)
+    val savedScope = remember { AppProxyStore.scope(context) }
+    var scope by remember { mutableStateOf(if (autoContinue && savedScope == AppProxyScope.OFF) AppProxyScope.ALL else savedScope) }
     var hasProfile by remember { mutableStateOf(WireGuardProfileStore.hasProfile(context)) }
     var error by remember { mutableStateOf<String?>(null) }
     var clipboardProfileUpdated by remember { mutableStateOf(false) }
@@ -83,7 +88,7 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
             AppProxyScope.OFF -> androidText("프록시 없이 바로 연결해요.", "Connects without a proxy.")
             AppProxyScope.ALL -> androidText("음악을 포함한 모든 요청이 프록시를 거쳐요.", "Everything, music included, goes through it.")
         }, style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = .6f))
-        androidx.compose.animation.AnimatedVisibility(visible = scope != AppProxyScope.OFF,
+        androidx.compose.animation.AnimatedVisibility(visible = scope != AppProxyScope.OFF && !externalRoute,
             enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
             exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut()) {
             Column(Modifier.padding(top = 16.dp).fillMaxWidth().background(Color.White.copy(alpha = .10f), RoundedCornerShape(14.dp)).padding(16.dp)) {
@@ -117,6 +122,14 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
                 }
             }
         }
+        if (scope != AppProxyScope.OFF && externalRoute) {
+            Text(
+                androidText("저장된 프록시 서버를 사용합니다.", "Uses the saved proxy server."),
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = .7f),
+                modifier = Modifier.padding(top = 16.dp),
+            )
+        }
         androidx.compose.animation.AnimatedVisibility(visible = scope == AppProxyScope.OFF,
             enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
             exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut()) {
@@ -130,21 +143,39 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
         (error ?: importer.error)?.let { Text(it, color = Color(0xFFFF6B6B), modifier = Modifier.padding(top = 12.dp)) }
         Spacer(Modifier.height(16.dp))
     }
-    val missingProfile = androidText("먼저 WireGuard 프로필을 가져와 주세요.", "Import a WireGuard profile first.")
-    OnboardingPillButton(if (scope == AppProxyScope.OFF) androidText("계속", "Continue") else androidText("적용하고 앱 다시 열기", "Apply and reopen"), {
-        if (scope != AppProxyScope.OFF && !hasProfile) error = missingProfile
-        else {
-            AppProxyStore.saveScope(context, scope)
-            if (scope == AppProxyScope.LISTS_ONLY) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
-            if (scope != AppProxyScope.OFF) AppProxyStore.save(context, AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 9))
-            else AppProxyStore.save(context, AppProxyRoute.DIRECT)
-            if (scope != Http.proxyScope || scope != AppProxyScope.OFF && !AppWireGuard.isReady || scope != AppProxyScope.OFF && (importer.restartRequired || clipboardProfileUpdated)) importer.confirmRestart()
-            else onContinue()
+    val missingProfile = androidText(
+        "WireGuard 프로필을 가져오거나 자세한 설정에서 프록시 서버를 설정해 주세요.",
+        "Import a WireGuard profile or set up a proxy server in More options.",
+    )
+    OnboardingPillButton(if (scope == AppProxyScope.OFF) androidText("계속", "Continue") else androidText("적용하고 앱 다시 열기", "Apply and reopen"), apply@{
+        val route = when {
+            scope == AppProxyScope.OFF -> AppProxyRoute.DIRECT
+            externalRoute -> savedRoute
+            !hasProfile -> {
+                error = missingProfile
+                return@apply
+            }
+            else -> AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 9)
         }
+        AppProxyStore.saveScope(context, scope)
+        if (scope == AppProxyScope.LISTS_ONLY) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+        if (route.kind == AppProxyKind.WIREGUARD_LOCAL || !AppProxyStore.configured(context)) {
+            AppProxyStore.save(context, route)
+        }
+        val routeChanged = if (route.kind == AppProxyKind.WIREGUARD_LOCAL) {
+            !AppWireGuard.isReady || importer.restartRequired || clipboardProfileUpdated
+        } else {
+            route != Http.configuredRoute
+        }
+        if (scope != Http.proxyScope || routeChanged) importer.confirmRestart() else onContinue()
     }, primary = true, enabled = !importer.importing && !importingClipboard)
     Spacer(Modifier.height(4.dp))
     Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { context.startActivity(Intent(context, AppProxySettingsActivity::class.java)) }) { Text(androidText("자세한 설정", "More options"), color = Color.White.copy(alpha = .7f)) }
+        TextButton(onClick = {
+            context.startActivity(Intent(context, AppProxySettingsActivity::class.java).apply {
+                if (scope != AppProxyScope.OFF) putExtra(AppProxySettingsActivity.EXTRA_PROXY_SCOPE, scope.name)
+            })
+        }) { Text(androidText("자세한 설정", "More options"), color = Color.White.copy(alpha = .7f)) }
         for ((tag, name) in listOf("ko" to "한국어", "en" to "English")) TextButton(onClick = {
             IosCustomization.setLanguage(tag)
             AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))

@@ -41,6 +41,8 @@ typedef NS_ENUM(NSInteger, WGCheckRow) { WGCheckCountry, WGCheckConnection, WGCh
 @property (nonatomic) BOOL busy;
 @end
 
+static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKindHTTP, YTMUWGKindHTTPS, YTMUWGKindSOCKS5]; }
+
 @implementation YTMUWGSettingsController
 
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
@@ -58,7 +60,9 @@ typedef NS_ENUM(NSInteger, WGCheckRow) { WGCheckCountry, WGCheckConnection, WGCh
     self.kindControl = [[UISegmentedControl alloc] initWithItems:@[@"WireGuard", @"HTTP", @"HTTPS", @"SOCKS5"]];
     [self.kindControl addTarget:self action:@selector(kindChanged) forControlEvents:UIControlEventValueChanged];
     NSDictionary *server = YTMUWGSettingExternalProxy();
-    self.hostField = [self field:@"proxy.example.com" text:server[@"host"]];
+    self.hostField = [self field:@"socks5h://proxy.example:1080" text:server[@"host"]];
+    self.hostField.keyboardType = UIKeyboardTypeURL;
+    self.hostField.accessibilityLabel = WGLOC(@"WG_SERVER_URL", @"Proxy server address");
     self.portField = [self field:@"8080" text:server[@"port"]];
     self.portField.keyboardType = UIKeyboardTypeNumberPad;
     self.userField = [self field:WGLOC(@"WG_OPTIONAL", @"optional") text:server[@"username"]];
@@ -79,6 +83,10 @@ typedef NS_ENUM(NSInteger, WGCheckRow) { WGCheckCountry, WGCheckConnection, WGCh
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 48;
     [self reloadState];
+    if (self.selectedWireGuard && !self.profile) {
+        self.kindControl.selectedSegmentIndex = [Kinds() indexOfObject:YTMUWGKindHTTP];
+        [self.tableView reloadData];
+    }
 }
 
 - (UITextField *)field:(NSString *)placeholder text:(NSString *)text {
@@ -91,8 +99,6 @@ typedef NS_ENUM(NSInteger, WGCheckRow) { WGCheckCountry, WGCheckConnection, WGCh
     field.clearButtonMode = UITextFieldViewModeWhileEditing;
     return field;
 }
-
-static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKindHTTP, YTMUWGKindHTTPS, YTMUWGKindSOCKS5]; }
 
 - (NSString *)selectedKind { return Kinds()[MAX(0, self.kindControl.selectedSegmentIndex)]; }
 - (BOOL)selectedWireGuard { return [self.selectedKind isEqualToString:YTMUWGKindWireGuard]; }
@@ -248,12 +254,26 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
             cell.textLabel.textColor = WGActionColor();
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         } else {
-            NSArray *labels = @[WGLOC(@"WG_SERVER", @"Server"), WGLOC(@"WG_PORT", @"Port"), WGLOC(@"WG_USERNAME", @"User name"), WGLOC(@"WG_PASSWORD", @"Password")];
+            NSArray *labels = @[WGLOC(@"WG_SERVER_URL", @"Proxy server address"), WGLOC(@"WG_PORT", @"Port"), WGLOC(@"WG_USERNAME", @"User name"), WGLOC(@"WG_PASSWORD", @"Password")];
             NSArray *fields = @[self.hostField, self.portField, self.userField, self.passField];
-            cell.textLabel.text = labels[row];
             UITextField *field = fields[row];
-            field.frame = CGRectMake(0, 0, MIN(220, self.view.bounds.size.width - 150), 34);
-            cell.accessoryView = field;
+            if (row == 0) {
+                field.textAlignment = NSTextAlignmentLeft;
+                field.translatesAutoresizingMaskIntoConstraints = NO;
+                [cell.contentView addSubview:field];
+                UILayoutGuide *margins = cell.contentView.layoutMarginsGuide;
+                [NSLayoutConstraint activateConstraints:@[
+                    [field.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
+                    [field.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
+                    [field.topAnchor constraintEqualToAnchor:margins.topAnchor],
+                    [field.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor],
+                    [field.heightAnchor constraintGreaterThanOrEqualToConstant:32],
+                ]];
+            } else {
+                cell.textLabel.text = labels[row];
+                field.frame = CGRectMake(0, 0, MIN(220, self.view.bounds.size.width - 150), 34);
+                cell.accessoryView = field;
+            }
         }
     } else if (indexPath.section == WGSectionProfile) {
         NSArray *rows = self.profileRows;
@@ -329,11 +349,49 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
 
 - (void)saveConnection {
     [self.view endEditing:YES];
-    NSString *password = self.passField.text.length ? self.passField.text : (self.userField.text.length ? nil : @"");
+    NSString *kind = self.selectedKind;
+    NSString *host = [self.hostField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *port = [self.portField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *username = [self.userField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    if (!self.selectedWireGuard && [host containsString:@"://"]) {
+        NSArray<NSString *> *parts = self.parseServerAddress ? self.parseServerAddress(host) : nil;
+        if (parts.count != 3) {
+            [self alert:WGLOC(@"WG_SAVE_FAILED", @"Could not save")
+                message:WGLOC(@"WG_INVALID_SERVER_URL", @"Enter a valid proxy address, including its port.")];
+            return;
+        }
+        kind = parts[0];
+        host = parts[1];
+        port = parts[2];
+    }
+
+    NSDictionary *savedServer = YTMUWGSettingExternalProxy();
+    BOOL sameLogin = [kind isEqualToString:YTMUWGSettingKind()] &&
+        [host caseInsensitiveCompare:savedServer[@"host"] ?: @""] == NSOrderedSame &&
+        port.integerValue == [savedServer[@"port"] integerValue] && [username isEqualToString:savedServer[@"username"] ?: @""];
+    NSString *password = self.passField.text;
+    if (!password.length) password = sameLogin && username.length ? nil : @"";
+    if (!self.selectedWireGuard && password.length && !username.length) {
+        [self alert:WGLOC(@"WG_SAVE_FAILED", @"Could not save")
+            message:WGLOC(@"WG_PROXY_USERNAME_REQUIRED", @"Enter a user name to use a password.")];
+        return;
+    }
+
     NSString *reason = nil;
-    if (!YTMUWGSaveConnection(self.selectedKind, self.hostField.text, self.portField.text, self.userField.text, password, &reason)) {
+    if (!YTMUWGSaveConnection(kind, host, port, username, password, &reason)) {
         [self alert:WGLOC(@"WG_SAVE_FAILED", @"Could not save") message:reason ?: @""];
         return;
+    }
+    if (self.requestedCatalogOnly && YTMUWGIsSupportedOS()) {
+        BOOL listsOnly = self.requestedCatalogOnly.boolValue;
+        YTMUWGSetCatalogProxyMode(YES, listsOnly);
+        if (listsOnly && self.didEnableListsOnly) self.didEnableListsOnly();
+        self.requestedCatalogOnly = nil;
+    }
+    if (![kind isEqualToString:YTMUWGKindWireGuard]) {
+        self.hostField.text = host;
+        self.portField.text = port;
+        self.userField.text = username;
     }
     self.passField.text = nil;
     self.passField.placeholder = YTMUWGHasStoredProxyPassword() ? WGLOC(@"WG_PASSWORD_SAVED", @"saved (leave empty to keep)") : WGLOC(@"WG_OPTIONAL", @"optional");
@@ -359,7 +417,14 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
         [self alert:WGLOC(@"WG_NO_PROFILE_TITLE", @"No profile") message:WGLOC(@"WG_NO_PROFILE", @"Import a WireGuard .conf file first.")];
         return;
     }
-    YTMUWGSetSettingEnabled(sender.on);
+    if (sender.on && self.requestedCatalogOnly) {
+        BOOL listsOnly = self.requestedCatalogOnly.boolValue;
+        YTMUWGSetCatalogProxyMode(YES, listsOnly);
+        if (listsOnly && self.didEnableListsOnly) self.didEnableListsOnly();
+        self.requestedCatalogOnly = nil;
+    } else {
+        YTMUWGSetSettingEnabled(sender.on);
+    }
     [self reloadState];
     [self offerRestart];
 }

@@ -1,6 +1,7 @@
 package com.music.laya.ui.screens
 
 import androidx.compose.runtime.Composable
+import com.music.laya.data.settings.IosCustomization
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +34,17 @@ interface SettingsHost {
     /** null hides the "system equaliser" row. */
     val openSystemEqualizer: (() -> Unit)? get() = null
     val hasDownloads: Boolean get() = false
+    val carIntegrationName: String? get() = null
+
+    fun setKeepCarScreenOn(enabled: Boolean) {
+        IosCustomization.set("keep_car_screen_on", IosCustomization.keepCarScreenOn, enabled)
+    }
+
+    @Composable
+    fun rememberDownloadLikedSongsChange(): (Boolean) -> Unit = { enabled ->
+        IosCustomization.set("download_likes", IosCustomization.downloadLikes, enabled)
+    }
+
     /** false hides "Export compatible downloads" (the Music/Laya folder), which only Android has. */
     val hasExportDownloads: Boolean get() = true
     /** Whether this platform's player implements Direct Source Stream (Android only). */

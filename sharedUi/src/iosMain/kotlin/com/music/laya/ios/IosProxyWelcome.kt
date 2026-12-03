@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -13,30 +12,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.ui.onboarding.OnboardingTitle
 import com.music.laya.ui.onboarding.OnboardingPillButton
-import com.music.laya.ui.screens.SegmentedControl
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.ic_logo
 import org.jetbrains.compose.resources.painterResource
 import kotlinx.coroutines.delay
 import platform.Foundation.NSUserDefaults
 
-/** How the app reaches YouTube on first run: directly, through a WireGuard profile, or through a proxy server. */
-private enum class FirstRunRoute { Direct, WireGuard, Server }
-
-private val SERVER_KINDS = listOf("http", "https", "socks5")
-
 /**
- * The welcome's connection step, set up here rather than in the separate WireGuard screen: pick the route, import
- * the profile or enter the server, choose what goes through it, and reopen the app to apply. Shares the welcome's
- * mesh, typography and capsules.
+ * The welcome's connection step chooses proxy scope and imports WireGuard profiles.
+ * More options opens the native settings for editing proxy servers.
  */
 @Composable
 internal fun ColumnScope.IosProxyWelcome(
@@ -58,19 +47,21 @@ internal fun ColumnScope.IosProxyWelcome(
         }
     }
 
-    val savedKind = remember { native?.proxyKind() ?: "wireguard" }
     var wireGuard by remember { mutableStateOf(native?.wireGuardSummary()) }
-    val server = remember { native?.proxyServer().orEmpty() }
-    var serverKind by remember { mutableStateOf(savedKind.takeIf { it in SERVER_KINDS } ?: "http") }
-    var host by remember { mutableStateOf(server.getOrElse(0) { "" }) }
-    var port by remember { mutableStateOf(server.getOrElse(1) { "" }) }
-    var user by remember { mutableStateOf(server.getOrElse(2) { "" }) }
-    var password by remember { mutableStateOf("") }
-    // Everything through the connection unless lists only was chosen before.
-    // 0 everything, 1 lists only, 2 no proxy. Everything unless lists only was chosen before.
-    var scope by remember { mutableIntStateOf(if (native?.savedProxyMode() == IosAppProxyMode.ListsOnly) 1 else 0) }
-    val listsOnly = scope == 1
-    val route = if (scope == 2) FirstRunRoute.Direct else FirstRunRoute.WireGuard
+    var scope by remember {
+        mutableIntStateOf(when (native?.savedProxyMode()) {
+            IosAppProxyMode.ListsOnly -> 1
+            IosAppProxyMode.Off -> if (autoContinue) 0 else 2
+            else -> 0
+        })
+    }
+    val mode = when (scope) {
+        1 -> IosAppProxyMode.ListsOnly
+        2 -> IosAppProxyMode.Off
+        else -> IosAppProxyMode.AllTraffic
+    }
+    val direct = mode == IosAppProxyMode.Off
+    val serverSaved = native?.proxyKind()?.let { it != "wireguard" } == true
     var problem by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -108,7 +99,7 @@ internal fun ColumnScope.IosProxyWelcome(
 
         // The profile folds away when no proxy is chosen and the sign-in note unfolds in its place.
         androidx.compose.animation.AnimatedVisibility(
-            visible = route == FirstRunRoute.Direct,
+            visible = direct,
             enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
             exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut(),
         ) { Column { SetupCard {
@@ -122,7 +113,7 @@ internal fun ColumnScope.IosProxyWelcome(
                 )
             } } }
         androidx.compose.animation.AnimatedVisibility(
-            visible = route == FirstRunRoute.WireGuard,
+            visible = !direct && !serverSaved,
             enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
             exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut(),
         ) { Column { SetupCard {
@@ -146,22 +137,13 @@ internal fun ColumnScope.IosProxyWelcome(
                     }
                 }
             } } }
-        if (route == FirstRunRoute.Server) SetupCard {
-                SegmentedControl(
-                    options = listOf("HTTP", "HTTPS", "SOCKS5"),
-                    selectedIndex = SERVER_KINDS.indexOf(serverKind).coerceAtLeast(0),
-                    onSelect = { serverKind = SERVER_KINDS[it] },
-                )
-                SetupField(host, { host = it }, iosText("서버 주소", "Server"), KeyboardType.Uri)
-                SetupField(port, { port = it.filter(Char::isDigit) }, iosText("포트", "Port"), KeyboardType.Number)
-                SetupField(user, { user = it }, iosText("사용자 이름 (선택)", "User name (optional)"), KeyboardType.Ascii)
-                SetupField(
-                    password, { password = it },
-                    if (native?.proxyPasswordSaved() == true) iosText("비밀번호 (저장됨, 비우면 유지)", "Password (saved; leave empty to keep)")
-                    else iosText("비밀번호 (선택)", "Password (optional)"),
-                    KeyboardType.Password, secret = true,
-                )
-            }
+        if (!direct && serverSaved) SetupCard {
+            Text(
+                iosText("저장된 프록시 서버를 사용합니다.", "Uses the saved proxy server."),
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.7f),
+            )
+        }
 
         problem?.let {
             Spacer(Modifier.height(12.dp))
@@ -171,11 +153,11 @@ internal fun ColumnScope.IosProxyWelcome(
     }
 
     OnboardingPillButton(
-        if (route == FirstRunRoute.Direct) iosText("계속", "Continue") else iosText("적용하고 앱 다시 열기", "Apply and reopen"),
+        if (direct) iosText("계속", "Continue") else iosText("적용하고 앱 다시 열기", "Apply and reopen"),
         {
             problem = null
             applyFirstRun(
-                route, native, wireGuard != null, serverKind, host, port, user, password, listsOnly,
+                mode, native,
                 onProblem = { problem = it }, onDone = finish,
             )
         },
@@ -183,7 +165,7 @@ internal fun ColumnScope.IosProxyWelcome(
     )
     Spacer(Modifier.height(4.dp))
     Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { native?.showProxy() }) {
+        TextButton(onClick = { native?.showProxy(mode.takeUnless { direct }) }) {
             Text(iosText("자세한 설정", "More options"), color = Color.White.copy(alpha = 0.7f))
         }
         TextButton(onClick = { IosCustomization.setLanguage("ko"); native?.applyLanguage("ko") }) { Text("한국어", color = Color.White) }
@@ -194,42 +176,22 @@ internal fun ColumnScope.IosProxyWelcome(
 
 /** Saves what the step chose and applies it: on now, or after quitting when the running launch differs. */
 private fun applyFirstRun(
-    route: FirstRunRoute,
+    mode: IosAppProxyMode,
     native: IosCustomizationNative?,
-    hasProfile: Boolean,
-    serverKind: String,
-    host: String,
-    port: String,
-    user: String,
-    password: String,
-    listsOnly: Boolean,
     onProblem: (String) -> Unit,
     onDone: () -> Unit,
 ) {
-    val ko = IosCustomization.language.value == "ko"
     if (native == null) return onDone()
-    if (route == FirstRunRoute.Direct) {
-        if (native.setYouTubeProxyMode(IosAppProxyMode.Off) == IosCatalogProxyChange.RestartRequired) native.quitApp() else onDone()
-        return
-    }
-    if (route == FirstRunRoute.Server) {
-        native.saveProxyServer(serverKind, host.trim(), port.trim(), user.trim(), password.ifEmpty { null })?.let {
-            return onProblem(it.ifBlank { if (ko) "서버 정보를 확인해 주세요." else "Check the server details." })
-        }
-    } else if (!hasProfile) {
-        return onProblem(if (ko) "먼저 WireGuard 프로필을 가져오세요." else "Import a WireGuard profile first.")
-    }
-    // Lists only leaves the music to a direct connection, where YouTube Music blocks songs in some regions: play
-    // through regular YouTube and the lossless sources instead.
-    if (listsOnly) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
-    when (native.setYouTubeProxyMode(if (listsOnly) IosAppProxyMode.ListsOnly else IosAppProxyMode.AllTraffic)) {
-        IosCatalogProxyChange.NeedsSetup -> onProblem(
-            if (ko) "연결을 켤 수 없어요. 프로필이나 서버 정보를 확인해 주세요 (iOS 17 이상 필요)."
-            else "Couldn't turn the connection on. Check the profile or server (requires iOS 17).",
+    val ko = IosCustomization.language.value == "ko"
+    val change = native.setYouTubeProxyMode(mode)
+    if (change == IosCatalogProxyChange.NeedsSetup) {
+        return onProblem(
+            if (ko) "WireGuard 프로필을 가져오거나 자세한 설정에서 프록시 서버를 설정해 주세요 (iOS 17 이상)."
+            else "Import a WireGuard profile or set up a proxy server in More options (iOS 17 or later).",
         )
-        IosCatalogProxyChange.RestartRequired -> native.quitApp()
-        else -> onDone()
     }
+    if (mode == IosAppProxyMode.ListsOnly) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+    if (change == IosCatalogProxyChange.RestartRequired) native.quitApp() else onDone()
 }
 
 /** A frosted card on the welcome's mesh, as the settings cards sit on their page. */
@@ -265,25 +227,6 @@ private fun SetupButton(label: String, modifier: Modifier, onClick: () -> Unit) 
         shape = RoundedCornerShape(percent = 50),
         colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.16f), contentColor = Color.White),
     ) { Text(label, maxLines = 1) }
-}
-
-@Composable
-private fun SetupField(value: String, onChange: (String) -> Unit, label: String, type: KeyboardType, secret: Boolean = false) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onChange,
-        label = { Text(label) },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = type, autoCorrectEnabled = false),
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-        modifier = Modifier.fillMaxWidth(),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-            focusedBorderColor = Color.White, unfocusedBorderColor = Color.White.copy(alpha = 0.3f),
-            focusedLabelColor = Color.White, unfocusedLabelColor = Color.White.copy(alpha = 0.6f),
-            cursorColor = Color.White,
-        ),
-    )
 }
 
 /**

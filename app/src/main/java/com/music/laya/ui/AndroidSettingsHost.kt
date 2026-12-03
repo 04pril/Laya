@@ -76,6 +76,7 @@ import com.music.laya.R
 import com.music.laya.data.LocalMediaRepository
 import com.music.laya.data.listentogether.ListenTogether
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.sources.DeviceCodecs
 import com.music.laya.data.stats.Backup
 import com.music.laya.playback.AudioCache
@@ -157,6 +158,25 @@ object AndroidSettingsHost : SettingsHost {
     )
 
     override val hasDownloads get() = true
+    override val carIntegrationName = "Android Auto"
+
+    @Composable
+    override fun rememberDownloadLikedSongsChange(): (Boolean) -> Unit {
+        val context = LocalContext.current
+        val permission = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+        val requestPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) IosCustomization.set("download_likes", IosCustomization.downloadLikes, true)
+        }
+        return { enabled ->
+            if (enabled && com.music.laya.download.DownloadStore.needsLegacyPermission() &&
+                androidx.core.content.ContextCompat.checkSelfPermission(context, permission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermission.launch(permission)
+            } else {
+                IosCustomization.set("download_likes", IosCustomization.downloadLikes, enabled)
+            }
+        }
+    }
     override val hasSongCache get() = true
     override val hasCacheFolder get() = true
     override val hasBackgroundService get() = true
@@ -286,10 +306,9 @@ object AndroidSettingsHost : SettingsHost {
         Toast.makeText(context, context.getString(R.string.image_cache_cleared), Toast.LENGTH_SHORT).show()
     }
 
-    /** Both the shared Storage page and the beta convenience page use this owner-aware clear. */
     override fun clearAllCache() = clearCaches()
 
-    fun clearCaches(notify: Boolean = true, onComplete: () -> Unit = {}) {
+    fun clearCaches(notify: Boolean = true) {
         val context = appContext ?: return
         val loader = SingletonImageLoader.get(context)
         loader.memoryCache?.clear()
@@ -307,15 +326,14 @@ object AndroidSettingsHost : SettingsHost {
                     listOf("remote_art", "shared", "lyrics_translation").forEach { folder ->
                         java.io.File(context.cacheDir, folder).walkBottomUp().filter { it.isFile && it.lastModified() < cutoff }.forEach { it.delete() }
                     }
-                    com.music.laya.data.settings.IosCustomization.cacheClearedAtMs = System.currentTimeMillis()
+                    IosCustomization.cacheClearedAtMs = System.currentTimeMillis()
                     succeeded = true
                 } catch (failure: Exception) {
                     com.music.laya.data.TrackLog.w("Laya", "Cache cleanup failed (${failure::class.simpleName})")
                 } finally {
                     kotlinx.coroutines.withContext(Dispatchers.Main) {
                         if (notify) Toast.makeText(context, context.getString(if (succeeded) R.string.all_cache_cleared else R.string.unknown_error), Toast.LENGTH_SHORT).show()
-                        onComplete()
-                    }
+                        }
                 }
             }
         }

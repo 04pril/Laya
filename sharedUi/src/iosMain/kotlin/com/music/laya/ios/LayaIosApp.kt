@@ -1553,7 +1553,6 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         contentPadding = PaddingValues(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 64.dp, bottom = barHeight),
                                         landingPage = replayLandingPage,
                                     )
-                                    IosPage.Customization -> IosCustomizationScreen(barHeight)
                                     IosPage.HomeLayout -> com.music.laya.ui.screens.HomeLayoutScreen(
                                         feed = (home as? UiState.Success)?.data.orEmpty(),
                                         profile = homePlaylistProfile,
@@ -1578,11 +1577,6 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                 onSpotifyCanvasAuth = { stack = stack + IosPage.Account },
                                                 onEditSignatureApi = { editingSignatureApi = true },
                                                 onAppLanguage = { showLanguage = true },
-                                                onPlayerPreferences = { stack = stack + IosPage.Customization },
-                                                playerPreferencesSubtitle = iosText(
-                                                    "가사, 하단 버튼, 다운로드 및 CarPlay",
-                                                    "Lyrics, buttons, downloads and CarPlay",
-                                                ),
                                                 onHomeLayout = { stack = stack + IosPage.HomeLayout },
                                                 onProxySettings = { showConnectionSetup = true },
                                                 category = category,
