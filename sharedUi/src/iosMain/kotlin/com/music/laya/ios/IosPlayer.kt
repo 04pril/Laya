@@ -1135,6 +1135,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             }
             return Opened(url, emptyMap(), mime, -1L, "Downloaded", fileDurationMs = IosDownloads.streamDurationMs(song.videoId))
         }
+        if (UploadedTracks.contains(song.videoId)) {
+            TrackLog.d("Laya", "YouTube Music: resolving the account's upload", about = song.videoId)
+            return youtube(song.videoId)
+        }
         if (direct && !allowsAddons(song)) return regularYouTube(song)
         // Reverted by hand: YouTube's own audio, whatever the track was queued from, until "Upgrade quality".
         if (IosOriginalVersion.isPinned(song.videoId)) {

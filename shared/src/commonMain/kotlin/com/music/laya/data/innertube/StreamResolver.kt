@@ -71,7 +71,9 @@ object StreamResolver {
         // A verdict, not a failure: asking again cannot change the answer, so
         // every caller after the first is told so without a request being sent.
         // See [rememberUnplayable] for why this is the fix for "stuck loading".
-        unplayableReason(videoId)?.let { throw PermanentlyUnplayableException(it) }
+        if (StreamPlatform.newPipeAvailable || !UploadedTracks.contains(videoId)) {
+            unplayableReason(videoId)?.let { throw PermanentlyUnplayableException(it) }
+        }
 
         val stream = coalescedResolve(videoId)
 
@@ -162,6 +164,11 @@ object StreamResolver {
      */
     fun onSessionChanged() {
         InnerTubeXResolver.onSessionChanged()
+        val pending = synchronized(inFlightLock) {
+            inFlight.values.toList().also { inFlight.clear() }
+        }
+        pending.forEach { it.cancel() }
+        recent.clear()
         unplayable.clear()
         UploadedTracks.clear()
     }
@@ -230,11 +237,13 @@ object StreamResolver {
 
     private suspend fun resolveUncached(videoId: String): Stream {
         val resolveStart = MonotonicClock.nowMs()
+        val privateUpload = UploadedTracks.contains(videoId) && !StreamPlatform.newPipeAvailable
         val stream = try {
             timed("$videoId InnerTubeX") {
                 innerTubeXStreamAllowingUploads(videoId, requireM4a = StreamPlatform.playbackRequiresM4a)
             }
                 ?: run {
+                    if (privateUpload) throw IOException("Could not play this upload from your YouTube Music library.")
                     TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
                     timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
                 }
@@ -278,6 +287,8 @@ object StreamResolver {
             // — ExoPlayer's, the service's, read-ahead's — are answered from
             // memory instead of each one asking InnerTubeX and extracting three
             // times against a refusal that is never going to soften.
+            // A public player cannot make an availability verdict for a private upload.
+            if (privateUpload) throw e
             (permanentReason(e) ?: refusedByYouTube(videoId))?.let { reason ->
                 rememberUnplayable(videoId, reason)
                 TrackLog.w(TAG, "$videoId is not playable: $reason; not asking again for 10 minutes")
@@ -376,6 +387,7 @@ object StreamResolver {
         if (known) {
             innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = true, playRefusedUpload = true)
                 ?.let { return it }
+            if (!StreamPlatform.newPipeAvailable) return null
             TrackLog.w(TAG, "$videoId is marked as an upload but did not resolve as one; trying an ordinary ask")
             return innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = false, escalateToUpload = false)
         }
