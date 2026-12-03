@@ -1529,6 +1529,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         }
                                         DetailScreen(
                                             page = page,
+                                            onShowAllArtistSongs = { tracks ->
+                                                if ((stack.lastOrNull() as? IosPage.Detail)?.page?.browseId != tracks.browseId) {
+                                                    stack = stack + IosPage.Detail(tracks)
+                                                }
+                                            },
                                             // Both are the account's, so a guest isn't shown the buttons.
                                             onToggleLibrary = page.library?.takeIf { signedIn }?.let { lib ->
                                                 {

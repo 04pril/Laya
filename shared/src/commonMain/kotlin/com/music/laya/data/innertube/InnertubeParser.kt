@@ -355,7 +355,7 @@ object InnertubeParser {
             .orEmpty()
 
         val songs = mutableListOf<Song>()
-        var moreSongs: String? = null
+        var moreSongs: JsonObject? = null
         val shelves = mutableListOf<HomeShelf>()
         val header = response["header"]
         // "Top songs" rows are billed by the page they sit on: the subtitle
@@ -364,13 +364,17 @@ object InnertubeParser {
 
         sections.forEach { section ->
             section.o("musicShelfRenderer")?.let { shelf ->
-                shelf.a("contents").orEmpty().forEach { row ->
+                val rows = shelf.a("contents").orEmpty().mapNotNull { row ->
                     parseResponsiveListItem(row.o("musicResponsiveListItemRenderer"), credit)
-                        ?.let(songs::add)
                 }
-                if (moreSongs == null) {
-                    moreSongs = shelf.o("title").a("runs")?.firstOrNull()
-                        .o("navigationEndpoint").o("browseEndpoint").s("browseId")
+                songs += rows
+                if (moreSongs == null && rows.isNotEmpty()) {
+                    moreSongs = shelf.o("bottomEndpoint").o("browseEndpoint")
+                        ?.takeIf { it.s("browseId") != null }
+                        ?: shelf.o("title").a("runs")?.firstNotNullOfOrNull { run ->
+                            run.o("navigationEndpoint").o("browseEndpoint")
+                                ?.takeIf { it.s("browseId") != null }
+                        }
                 }
             }
             section.o("musicCarouselShelfRenderer")?.let { carousel ->
@@ -405,8 +409,9 @@ object InnertubeParser {
             }
         }
         return ArtistPage(
-            songs, moreSongs, shelves,
+            songs, moreSongs.s("browseId"), shelves,
             thumbnailUrl = artistThumbnail(header),
+            moreSongsParams = moreSongs.s("params"),
             name = credit.artistName,
             description = parseDescription(response),
             subscriberCountText = subscriberCount(header),

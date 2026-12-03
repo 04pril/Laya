@@ -653,6 +653,8 @@ data class ArtistPage(
     val monthlyListenerCount: String? = null,
     /** The header's subscribe button, when the page carries one. */
     val subscription: SubscriptionState? = null,
+    /** Parameters for the linked top-songs browse request. */
+    val moreSongsParams: String? = null,
 )
 
 /**
