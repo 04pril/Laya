@@ -50,13 +50,8 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material3.CircularProgressIndicator
 import com.music.laya.ui.components.MessageState
-import androidx.compose.material.icons.filled.Explore
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Radio
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -149,7 +144,6 @@ import kotlinx.coroutines.withContext
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.data.model.UiState
 import com.music.laya.ui.LyricsProviderState
-import com.music.laya.ui.components.BottomTab
 import com.music.laya.ui.components.GlassNavBar
 import com.music.laya.ui.player.LocalMiniAutoMixArtwork
 import com.music.laya.ui.player.rememberMiniAutoMixArtwork
@@ -170,6 +164,7 @@ import com.music.laya.ui.player.NowPlayingScreen
 import com.music.laya.ui.player.QueueActions
 import com.music.laya.ui.screens.DetailScreen
 import com.music.laya.ui.screens.ExploreScreen
+import com.music.laya.ui.screens.localizedTab
 import com.music.laya.ui.screens.MixesScreen
 import com.music.laya.ui.screens.MoodGenrePlaylistsScreen
 import androidx.compose.foundation.shape.CircleShape
@@ -180,6 +175,8 @@ import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.MoodGenre
 import com.music.laya.data.model.withoutRepeatsOf
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.DockPreferences
+import com.music.laya.data.settings.DockTab
 import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.MusicVideoChoice
@@ -267,7 +264,6 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val artistLabel = stringResource(Res.string.artist_label)
     // The process singleton: a widget intent may have built it, queue restored, before any UI existed.
     val player = remember { IosPlayer.shared(engine) }
-    var selectedTab by remember { mutableStateOf(IosTab.Home) }
     var nowPlayingOpen by remember { mutableStateOf(false) }
     // Pushed pages (one global stack; a tab tap clears it) and the long-press menu.
     var stack by remember { mutableStateOf(emptyList<IosPage>()) }
@@ -283,12 +279,15 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val native = IosNative.host
     var proxyMode by remember(native) { mutableStateOf(native?.savedProxyMode() ?: IosAppProxyMode.Off) }
     val showDiscoveryTabs = !regularYouTube || proxyMode == IosAppProxyMode.ListsOnly
-    val visibleTabs = remember(showDiscoveryTabs) {
-        IosTab.entries.filter { showDiscoveryTabs || !it.isDiscovery }
+    val dockLayout by DockPreferences.layout.collectAsState()
+    val availableTabs = remember(showDiscoveryTabs) {
+        IosTab.entries.filter { showDiscoveryTabs || (it != IosTab.Explore && it != IosTab.Radio) }
     }
-    val tab = selectedTab.takeIf { it in visibleTabs } ?: IosTab.Home
-    LaunchedEffect(visibleTabs) {
-        if (selectedTab !in visibleTabs) selectedTab = IosTab.Home
+    val visibleTabs = remember(dockLayout, availableTabs) { dockLayout.visible(availableTabs) }
+    var selectedTab by remember { mutableStateOf(IosTab.Home.takeIf { it in visibleTabs } ?: visibleTabs.first()) }
+    val tab = selectedTab.takeIf { it in availableTabs } ?: visibleTabs.first()
+    LaunchedEffect(availableTabs) {
+        if (selectedTab !in availableTabs) selectedTab = visibleTabs.first()
     }
     var showConnectionSetup by remember { mutableStateOf(false) }
     var proxyCrashNotice by remember { mutableStateOf(native?.takeProxyCrashNotice() == true) }
@@ -1472,9 +1471,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         scrollToTop.collectLatest { if (stack.isEmpty()) list.animateScrollToItem(0) }
     }
     val mixesPull = rememberPullToRefreshState()
-    val tabs = remember(visibleTabs) { visibleTabs.map { it.item } }
+    val tabs = visibleTabs.map { it.localizedTab() }
+    val dockOrder = dockLayout.orderedTabs
     val selectedTabIndex = visibleTabs.indexOf(tab)
     val navBarScroll = rememberFloatingTabBarScrollConnection()
+    LaunchedEffect(dockLayout) { navBarScroll.expand() }
     var barHeight by remember { mutableStateOf(0.dp) }
     val density = LocalDensity.current
     val duo by IosExpandedPhone.insets
@@ -1677,6 +1678,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                     }
                                                 },
                                                 onOpenCategory = { stack = stack + IosPage.SettingsSection(it) },
+                                                showDockSettings = true,
                                             )
                                         }
                                     }
@@ -2171,7 +2173,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         val tabChange = tab != shownTab
                         val pendingPush = !tabChange && stack.size > shownDepth
                         val pendingPop = !tabChange && stack.size < shownDepth && !swipedOff && shownTop != null
-                        val tabDirection = if (tab > shownTab) 1f else -1f
+                        val tabDirection = if (dockOrder.indexOf(tab) > dockOrder.indexOf(shownTab)) 1f else -1f
                         LaunchedEffect(stack.size, tab) {
                             val depth = stack.size
                             val before = shownTop
@@ -2181,7 +2183,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 tab != beforeTab -> {
                                     val motion = tabMotion(from = beforeTab, to = tab)
                                     runningTabMotion = motion
-                                    val direction = if (tab > beforeTab) 1f else -1f
+                                    val direction = if (dockOrder.indexOf(tab) > dockOrder.indexOf(beforeTab)) 1f else -1f
                                     slideDir = direction
                                     outgoing = Triple(before, beforeTab, shownDepth - 1); outgoingIsTab = true
                                     pageShift.snapTo(when (motion) { TabMotion.Slide -> direction * pageWidth; TabMotion.Rise -> pageHeight; TabMotion.Drop -> 0f })
@@ -2353,6 +2355,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     if (duo.active && song == null) SideEffect { barHeight = 0.dp }
                     if (!duo.active) GlassNavBar(
                         tabs = tabs,
+                        tabKeys = visibleTabs,
+                        showLabels = dockLayout.showLabels,
+                        detachLastTab = visibleTabs.lastOrNull() == IosTab.Search,
                         selectedIndex = selectedTabIndex,
                         onTabSelected = ::selectTab,
                         scrollConnection = navBarScroll,
@@ -2765,15 +2770,7 @@ private fun Song.withLinks(extra: Song?): Song =
     if (extra == null || extra.videoId != videoId) this
     else copy(artistId = artistId ?: extra.artistId, albumId = albumId ?: extra.albumId, albumName = albumName ?: extra.albumName)
 
-private enum class IosTab(val item: BottomTab) {
-    Home(BottomTab("Home", Icons.Filled.Home)),
-    Explore(BottomTab("Explore", Icons.Filled.Explore)),
-    Radio(BottomTab("Radio", Icons.Filled.Radio)),
-    Library(BottomTab("Library", Icons.Filled.LibraryMusic)),
-    Search(BottomTab("Search", Icons.Filled.Search));
-
-    val isDiscovery: Boolean get() = this == Explore || this == Radio
-}
+private typealias IosTab = DockTab
 
 private enum class TabMotion { Slide, Rise, Drop }
 

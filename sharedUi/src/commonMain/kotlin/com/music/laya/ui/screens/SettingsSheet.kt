@@ -138,6 +138,7 @@ import com.music.laya.data.model.Account
 import com.music.laya.data.NerdStats
 import com.music.laya.data.canvas.ArtistSignatureRepository
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.DockPreferences
 import com.music.laya.data.settings.OutputPcmMode
 import com.music.laya.data.settings.AutomixPerformanceMode
 import com.music.laya.data.settings.AudioQuality
@@ -203,6 +204,7 @@ fun SettingsScreen(
     onPlayerPreferences: (() -> Unit)? = null,
     playerPreferencesSubtitle: String? = null,
     onHomeLayout: (() -> Unit)? = null,
+    showDockSettings: Boolean = false,
     onProxySettings: (() -> Unit)? = null,
     /**
      * The category this screen shows when the caller pushes categories as pages of its own (Laya's iOS
@@ -436,7 +438,7 @@ fun SettingsScreen(
             // Melo's order: what the app looks like, what you listen to, how the app behaves, and about it.
             for ((section, categories) in SETTINGS_SECTIONS) {
                 SettingsGroup(header = stringResource(section)) {
-                    categories.forEachIndexed { index, category ->
+                    categories.filter { showDockSettings || it != SettingsCategory.DOCK }.forEachIndexed { index, category ->
                         if (index > 0) RowDivider()
                         SettingsRow(
                             icon = category.icon,
@@ -923,6 +925,29 @@ fun SettingsScreen(
                         subtitle = stringResource(Res.string.equalizer_subtitle),
                         onClick = onEqualizer,
                     )
+                }
+            }
+        }
+
+        if (showDockSettings) {
+            val dockTitle = stringResource(Res.string.settings_dock)
+            val layout by DockPreferences.layout.collectAsStateWithLifecycle()
+            SearchableSettingsGroup(
+                search,
+                SettingsCategory.DOCK,
+                header = dockTitle.takeIf { page != SettingsCategory.DOCK },
+                footer = stringResource(Res.string.dock_tabs_hint),
+            ) {
+                val labelsTitle = stringResource(Res.string.dock_show_labels)
+                row(labelsTitle, "navigation", "tab names") {
+                    SettingsRow(
+                        title = labelsTitle,
+                        onClick = { DockPreferences.setShowLabels(!layout.showLabels) },
+                        trailing = { Switch(checked = layout.showLabels, onCheckedChange = DockPreferences::setShowLabels) },
+                    )
+                }
+                row(stringResource(Res.string.settings_dock_subtitle), "reorder", "show", "hide") {
+                    DockTabEditor(layout)
                 }
             }
         }
@@ -3107,6 +3132,7 @@ enum class SettingsCategory(val title: StringResource, val subtitle: StringResou
     PLAYBACK(Res.string.playback, Res.string.settings_category_playback_subtitle, Icons.Rounded.MusicNote),
     PLAYER(Res.string.settings_category_player, Res.string.settings_category_player_subtitle, Icons.Rounded.SmartDisplay),
     HOME(Res.string.settings_home, Res.string.settings_category_home_subtitle, Icons.Rounded.GridView),
+    DOCK(Res.string.settings_dock, Res.string.settings_dock_subtitle, Icons.Rounded.Apps),
     APPEARANCE(Res.string.settings_category_theme_app, Res.string.settings_category_appearance_subtitle, Icons.Rounded.Brightness4),
     STORAGE(Res.string.settings_category_storage_title, Res.string.settings_category_storage_subtitle, Icons.Rounded.Storage),
     YOUR_DATA(Res.string.your_data, Res.string.settings_category_data_subtitle, Icons.Rounded.FileUpload),
@@ -3115,7 +3141,7 @@ enum class SettingsCategory(val title: StringResource, val subtitle: StringResou
 
 private val SETTINGS_SECTIONS: List<Pair<StringResource, List<SettingsCategory>>> = listOf(
     Res.string.settings_section_listening to listOf(SettingsCategory.SOURCES, SettingsCategory.PLAYBACK),
-    Res.string.settings_section_look to listOf(SettingsCategory.PLAYER, SettingsCategory.HOME, SettingsCategory.APPEARANCE),
+    Res.string.settings_section_look to listOf(SettingsCategory.PLAYER, SettingsCategory.HOME, SettingsCategory.DOCK, SettingsCategory.APPEARANCE),
     Res.string.settings_section_keep to listOf(SettingsCategory.STORAGE, SettingsCategory.YOUR_DATA),
     Res.string.settings_section_about to listOf(SettingsCategory.ADVANCED),
 )

@@ -118,7 +118,13 @@ fun GlassNavBar(
     pull: MiniPlayerPull? = null,
     onDismissPlayer: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    /** Stable logical identities, independent of the visible positions. */
+    tabKeys: List<Any>? = null,
+    showLabels: Boolean = true,
+    detachLastTab: Boolean = true,
 ) {
+    val keys = tabKeys ?: remember(tabs.size) { tabs.indices.toList() }
+    require(keys.size == tabs.size && keys.distinct().size == keys.size)
     // Held for the same reason [tabs] is. The glass factory below closes over
     // this shape, and a fresh RoundedCornerShape each pass means a fresh factory
     // lambda, which the tab bar sees as a changed argument and recomposes on.
@@ -135,11 +141,8 @@ fun GlassNavBar(
     // handler out of the key.
     val currentOnTabSelected by rememberUpdatedState(onTabSelected)
 
-    // Search is the odd one out when collapsed: a circle of its own at the end
-    // of the row. It is the last tab in Laya's order, which is where the
-    // shape wants it anyway. Expanded, it is folded back into the pill, so the
-    // five tabs share one row instead of squeezing four beside a circle.
-    val standaloneIndex = tabs.lastIndex
+    // Search can detach when it is still the dock's last tab.
+    val standaloneIndex = if (detachLastTab && tabs.size > 1) tabs.lastIndex else -1
 
     // A factory, not a value — see the note in FloatingTabBar's header. Each of
     // the three surfaces gets its own glass modifier and so its own shape cache.
@@ -147,7 +150,7 @@ fun GlassNavBar(
     val glassSurface: @Composable () -> Modifier = { Modifier.liquidGlass(shape = pillShape, surfaceTint = barTint) }
 
     FloatingTabBar(
-        selectedTabKey = selectedIndex,
+        selectedTabKey = keys.getOrNull(selectedIndex),
         scrollConnection = scrollConnection,
         modifier = modifier
             .windowInsetsPadding(floatingBarInsets)
@@ -222,12 +225,12 @@ fun GlassNavBar(
         // inset the ripple.
         sizes = FloatingTabBarDefaults.sizes(
             tabBarContentPadding = PaddingValues(PILL_INSET),
-            tabExpandedContentPadding = PaddingValues(vertical = TAB_VERTICAL_PADDING),
+            tabExpandedContentPadding = PaddingValues(vertical = if (showLabels) TAB_VERTICAL_PADDING else 12.dp),
         ),
         // Held too: this is declared `Any?`, so a fresh list every pass is a
         // changed argument by identity and defeats skipping on its own.
-        contentKey = remember(selectedIndex, tabs, contentColor) {
-            listOf(selectedIndex, tabs, contentColor)
+        contentKey = remember(selectedIndex, tabs, contentColor, keys, showLabels, standaloneIndex) {
+            listOf(selectedIndex, tabs, contentColor, keys, showLabels, standaloneIndex)
         },
         mergeStandaloneWhenExpanded = true,
     ) {
@@ -247,7 +250,7 @@ fun GlassNavBar(
                 )
             }
             val title = @Composable {
-                Text(
+                if (showLabels) Text(
                     text = tab.label,
                     style = MaterialTheme.typography.labelSmall,
                     color = tint,
@@ -261,9 +264,9 @@ fun GlassNavBar(
             }
             if (index == standaloneIndex) {
                 // Titled for the expanded bar, where it is the pill's last tab.
-                standaloneTab(key = index, icon = icon, onClick = onClick, title = title)
+                standaloneTab(key = keys[index], icon = icon, onClick = onClick, title = title)
             } else {
-                tab(key = index, icon = icon, title = title, onClick = onClick)
+                tab(key = keys[index], icon = icon, title = title, onClick = onClick)
             }
         }
     }

@@ -1042,4 +1042,10 @@
     <string name="pipeline_dsp">DSP</string>
     <string name="pipeline_eq_preset">EQ 프리셋</string>
     <string name="pipeline_stereo_expand">스테레오 확장</string>
+    <string name="settings_dock">하단 독바</string>
+    <string name="settings_dock_subtitle">탭 표시, 순서, 이름</string>
+    <string name="dock_show_labels">탭 이름 표시</string>
+    <string name="dock_tab_home">홈</string>
+    <string name="dock_tabs_hint">손잡이를 끌어서 탭 순서를 바꿀 수 있어요. 일부 탭은 연결 설정에 따라 표시돼요.</string>
+    <string name="dock_reset">독바 기본값으로 복원</string>
 </resources>

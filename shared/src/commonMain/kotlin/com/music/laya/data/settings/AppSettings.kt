@@ -921,6 +921,7 @@ object AppSettings {
     fun init(settings: Settings, host: AppSettingsHost) {
         prefs = Prefs(settings)
         HomeLayoutPreferences.install(settings)
+        DockPreferences.install(settings)
         com.music.laya.data.sources.PlaybackFailures.install(settings)
         this.host = host
         readAll()
@@ -944,6 +945,7 @@ object AppSettings {
 
     private fun readAll() {
         HomeLayoutPreferences.reload()
+        DockPreferences.reload()
         migrateSingleQuality()
         audioQualityWifi.value = readQuality(KEY_QUALITY_WIFI)
         audioQualityCellular.value = readQuality(KEY_QUALITY_CELLULAR)
