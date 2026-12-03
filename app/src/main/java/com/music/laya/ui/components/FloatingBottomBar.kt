@@ -97,6 +97,7 @@ fun FloatingBottomBar(
     onTabSelected: (Int) -> Unit,
     hazeState: HazeState,
     modifier: Modifier = Modifier,
+    showLabels: Boolean = true,
 ) {
     val pillShape = RoundedCornerShape(percent = 50)
     val container = MaterialTheme.colorScheme.surface
@@ -176,7 +177,7 @@ fun FloatingBottomBar(
             .border(GLASS_EDGE_WIDTH, GLASS_EDGE_COLOR, pillShape)
             .padding(horizontal = PILL_INSET, vertical = PILL_INSET),
     ) {
-        if (tabWidthPx > 0f) {
+        if (tabWidthPx > 0f && selectedIndex >= 0) {
             Box(
                 modifier = Modifier
                     .width(with(density) { tabWidthPx.toDp() })
@@ -200,14 +201,14 @@ fun FloatingBottomBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .onSizeChanged { rowSize = it }
-                .pointerInput(n, tabStepPx, isRtl) {
+                .pointerInput(tabs, tabStepPx, isRtl) {
                     if (tabStepPx <= 0f) return@pointerInput
                     var totalDrag = 0f
-                    var dragStartIndex = currentSelectedIndex
+                    var dragStartIndex = currentSelectedIndex.coerceAtLeast(0)
                     detectHorizontalDragGestures(
                         onDragStart = {
                             totalDrag = 0f
-                            dragStartIndex = currentSelectedIndex
+                            dragStartIndex = currentSelectedIndex.coerceAtLeast(0)
                         },
                         onDragCancel = { dragOffset = 0f },
                         onDragEnd = {
@@ -248,6 +249,7 @@ fun FloatingBottomBar(
             tabs.forEachIndexed { index, tab ->
                 BottomBarItem(
                     tab = tab,
+                    showLabel = showLabels,
                     selected = index == selectedIndex,
                     glassSpec = glassSpec,
                     selectedTint = adaptiveTint,
@@ -263,6 +265,7 @@ fun FloatingBottomBar(
 @Composable
 private fun BottomBarItem(
     tab: BottomTab,
+    showLabel: Boolean,
     selected: Boolean,
     glassSpec: AnimationSpec<Float>,
     onClick: () -> Unit,
@@ -300,7 +303,7 @@ private fun BottomBarItem(
                 if (!selected) haptics.play(Haptic.Select)
                 onClick()
             }
-            .padding(vertical = TAB_VERTICAL_PADDING),
+            .padding(vertical = if (showLabel) TAB_VERTICAL_PADDING else 12.dp),
     ) {
         Icon(
             imageVector = tab.icon,
@@ -313,13 +316,15 @@ private fun BottomBarItem(
                     scaleY = scale
                 },
         )
-        Spacer(Modifier.height(TAB_ICON_LABEL_GAP))
-        Text(
-            text = tab.label,
-            style = MaterialTheme.typography.labelSmall,
-            color = tint,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (showLabel) {
+            Spacer(Modifier.height(TAB_ICON_LABEL_GAP))
+            Text(
+                text = tab.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }

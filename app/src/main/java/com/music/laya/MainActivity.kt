@@ -164,6 +164,8 @@ import kotlinx.coroutines.withContext
 import com.music.laya.data.model.durationMillis
 import com.music.laya.data.scrobbling.LastFM
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.DockPreferences
+import com.music.laya.ui.navigation.PhoneTabs
 import com.music.laya.data.settings.MusicVideoChoice
 import com.music.laya.data.settings.LibrarySort
 import com.music.laya.data.settings.ThemeMode
@@ -595,12 +597,20 @@ private fun LayaApp(
     // rather than inside the bar because the page's scroll is what drives it,
     // and the page is a sibling of the bar rather than a child.
     val navBarScroll = rememberFloatingTabBarScrollConnection()
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val playbackMode by com.music.laya.data.settings.IosCustomization.playbackMode.collectAsStateWithLifecycle()
     var showConnectionSetup by remember { mutableStateOf(false) }
     var savedProxyScope by remember { mutableStateOf(com.music.laya.proxy.AppProxyStore.scope(context)) }
-    val visibleTabIds = remember(savedProxyScope) { com.music.laya.ui.navigation.PhoneTabs.visible(savedProxyScope) }
-    LaunchedEffect(visibleTabIds) { if (selectedTab !in visibleTabIds) selectedTab = TAB_HOME }
+    val dockLayout by DockPreferences.layout.collectAsStateWithLifecycle()
+    val availableTabIds = remember(savedProxyScope) { PhoneTabs.visible(savedProxyScope) }
+    val visibleTabIds = remember(dockLayout, availableTabIds) {
+        dockLayout.visible(availableTabIds.map(PhoneTabs::dockTab)).map(PhoneTabs::id)
+    }
+    val dockOrder = dockLayout.orderedTabs.map(PhoneTabs::id)
+    var selectedTab by rememberSaveable {
+        mutableIntStateOf(TAB_HOME.takeIf { it in visibleTabIds } ?: visibleTabIds.first())
+    }
+    LaunchedEffect(availableTabIds) { if (selectedTab !in availableTabIds) selectedTab = visibleTabIds.first() }
+    LaunchedEffect(dockLayout) { navBarScroll.expand() }
 
     /**
      * Whether the player's sheet is up. The player is always a full-screen
@@ -2828,7 +2838,7 @@ private fun LayaApp(
                         replayLandingPage = ReplayStoryPage.INTRO
                         navigator.push(AppRoute.Replay)
                     }
-                    PlaybackSourceType.EXPLORE -> selectedTab = if (TAB_EXPLORE in visibleTabIds) TAB_EXPLORE else TAB_HOME
+                    PlaybackSourceType.EXPLORE -> selectedTab = if (TAB_EXPLORE in availableTabIds) TAB_EXPLORE else TAB_HOME
                     PlaybackSourceType.SHARED_LINK -> {
                         val id = sourceId ?: return@openSource
                         context.startActivity(
@@ -2943,8 +2953,8 @@ private fun LayaApp(
                 PageStack(
                     pages = pageDestinations,
                     keyOf = { it.key },
-                    tabOf = { (it as AppDestination.Tab).index },
-                    searchTab = TAB_SEARCH,
+                    tabOf = { dockOrder.indexOf((it as AppDestination.Tab).index) },
+                    searchTab = dockOrder.indexOf(TAB_SEARCH),
                     reduceMotion = reducePlayerMotion,
                     gesture = pageBackGesture,
                     canSwipeBack = !showNowPlaying && detailActiveShelf == null,
@@ -3198,6 +3208,7 @@ private fun LayaApp(
                                 onQuitApp = { com.music.laya.proxy.AppProxyRelaunchActivity.restartFrom(context as android.app.Activity) },
                                 category = (pageRoute as? AppRoute.SettingsSection)?.category,
                                 onOpenCategory = { navigator.push(AppRoute.SettingsSection(it)) },
+                                showDockSettings = true,
                                 contentPadding = listPadding,
                             )
                         } else if (page != null) {
@@ -4241,7 +4252,9 @@ private fun LayaApp(
                     GlassNavBar(
                         tabs = visibleTabIds.map { tabs[it] },
                         tabKeys = visibleTabIds,
-                        selectedIndex = visibleTabIds.indexOf(selectedTab).coerceAtLeast(0),
+                        detachLastTab = visibleTabIds.lastOrNull() == TAB_SEARCH,
+                        selectedIndex = visibleTabIds.indexOf(selectedTab),
+                        showLabels = dockLayout.showLabels,
                         onTabSelected = onTabSelected,
                         scrollConnection = navBarScroll,
                         song = player.song,
@@ -4309,7 +4322,8 @@ private fun LayaApp(
                     }
                     FloatingBottomBar(
                         tabs = visibleTabIds.map { tabs[it] },
-                        selectedIndex = visibleTabIds.indexOf(selectedTab).coerceAtLeast(0),
+                        selectedIndex = visibleTabIds.indexOf(selectedTab),
+                        showLabels = dockLayout.showLabels,
                         hazeState = hazeState,
                         onTabSelected = onTabSelected,
                     )
@@ -6036,8 +6050,8 @@ private const val SEEK_END_GUARD_MS = 1_000L
  */
 private val DETAIL_TITLE_DROP = 320.dp
 
-private const val TAB_HOME = com.music.laya.ui.navigation.PhoneTabs.HOME
-private const val TAB_EXPLORE = com.music.laya.ui.navigation.PhoneTabs.EXPLORE
-private const val TAB_RADIO = com.music.laya.ui.navigation.PhoneTabs.RADIO
-private const val TAB_LIBRARY = com.music.laya.ui.navigation.PhoneTabs.LIBRARY
-private const val TAB_SEARCH = com.music.laya.ui.navigation.PhoneTabs.SEARCH
+private const val TAB_HOME = PhoneTabs.HOME
+private const val TAB_EXPLORE = PhoneTabs.EXPLORE
+private const val TAB_RADIO = PhoneTabs.RADIO
+private const val TAB_LIBRARY = PhoneTabs.LIBRARY
+private const val TAB_SEARCH = PhoneTabs.SEARCH
