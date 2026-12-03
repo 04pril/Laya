@@ -50,6 +50,7 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
     var error by remember { mutableStateOf<String?>(null) }
     var clipboardProfileUpdated by remember { mutableStateOf(false) }
     var importingClipboard by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(false) }
     val latestContinue by rememberUpdatedState(onContinue)
     LaunchedEffect(autoContinue) {
         if (autoContinue && AppProxyStore.configured(context) &&
@@ -171,16 +172,22 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
     }, primary = true, enabled = !importer.importing && !importingClipboard)
     Spacer(Modifier.height(4.dp))
     Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = { showDiagnostics = true }) {
+            Text(androidText("연결 진단", "Connection diagnostics"), color = Color.White)
+        }
         TextButton(onClick = {
             context.startActivity(Intent(context, AppProxySettingsActivity::class.java).apply {
                 if (scope != AppProxyScope.OFF) putExtra(AppProxySettingsActivity.EXTRA_PROXY_SCOPE, scope.name)
             })
         }) { Text(androidText("자세한 설정", "More options"), color = Color.White.copy(alpha = .7f)) }
+    }
+    Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
         for ((tag, name) in listOf("ko" to "한국어", "en" to "English")) TextButton(onClick = {
             IosCustomization.setLanguage(tag)
             AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
         }) { Text(name, color = Color.White) }
     }
+    if (showDiagnostics) ProxyConnectionDiagnostics(scope, onDismiss = { showDiagnostics = false })
     Spacer(Modifier.height(16.dp))
 }
 

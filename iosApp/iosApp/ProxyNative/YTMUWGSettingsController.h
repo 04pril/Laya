@@ -5,5 +5,6 @@
 @interface YTMUWGSettingsController : UITableViewController <UIDocumentPickerDelegate, NSURLSessionDelegate>
 @property (nonatomic, copy, nullable) NSArray<NSString *> * _Nullable (^parseServerAddress)(NSString * _Nonnull address);
 @property (nonatomic, copy, nullable) NSNumber *requestedCatalogOnly;
+@property (nonatomic) BOOL openDiagnostics;
 @property (nonatomic, copy, nullable) void (^didEnableListsOnly)(void);
 @end

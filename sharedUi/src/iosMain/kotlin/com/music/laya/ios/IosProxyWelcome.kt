@@ -165,9 +165,14 @@ internal fun ColumnScope.IosProxyWelcome(
     )
     Spacer(Modifier.height(4.dp))
     Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = { native?.showProxy(openDiagnostics = true) }) {
+            Text(iosText("연결 진단", "Connection diagnostics"), color = Color.White)
+        }
         TextButton(onClick = { native?.showProxy(mode.takeUnless { direct }) }) {
             Text(iosText("자세한 설정", "More options"), color = Color.White.copy(alpha = 0.7f))
         }
+    }
+    Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = { IosCustomization.setLanguage("ko"); native?.applyLanguage("ko") }) { Text("한국어", color = Color.White) }
         TextButton(onClick = { IosCustomization.setLanguage("en"); native?.applyLanguage("en") }) { Text("English", color = Color.White) }
     }

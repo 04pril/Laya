@@ -144,9 +144,10 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         UserDefaults.standard.removeObject(forKey: "LayaProxyLaunchGuard")
         exit(0)
     }
-    func showProxy(mode: IosAppProxyMode?) {
+    func showProxy(mode: IosAppProxyMode?, openDiagnostics: Bool) {
         DispatchQueue.main.async {
             let controller = YTMUWGSettingsController()
+            controller.openDiagnostics = openDiagnostics
             controller.parseServerAddress = { text in
                 guard let address = ProxyServerAddress.companion.parse(text: text) else { return nil }
                 return [address.scheme, address.host, String(address.port)]
