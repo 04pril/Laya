@@ -55,6 +55,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
 import com.music.laya.data.model.LibraryState
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
@@ -750,9 +751,14 @@ fun DetailScreen(
                             MessageState(stringResource(Res.string.nothing_matches, query))
                         }
                     }
+                    // Spotify fills in the video ID after the row is already visible. In playlist
+                    // order the source position identifies the same row throughout matching.
+                    val useSpotifyPositions = page.browseId.startsWith(SPOTIFY_PAGE_PREFIX) && songSort == SongSort.DEFAULT
                     itemsIndexed(
                         items = matches,
-                        key = { _, entry -> "${entry.index}_${entry.value.videoId}" },
+                        key = { _, entry ->
+                            if (useSpotifyPositions) "spotify_${entry.index}" else "${entry.index}_${entry.value.videoId}"
+                        },
                     ) { position, entry ->
                         val song = entry.value
                         val isCurrent = isCurrentRow(song)

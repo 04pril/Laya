@@ -1006,9 +1006,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         if (id.startsWith(SPOTIFY_PAGE_PREFIX)) {
             scope.launch {
                 loadSpotifyPage(id) { change ->
-                    val open = stack.any { it is IosPage.Detail && it.page.browseId == id }
-                    if (open) stack = stack.map { if (it is IosPage.Detail && it.page.browseId == id) IosPage.Detail(change(it.page)) else it }
-                    open
+                    // Matching tracks updates the open page without replacing its scroll state.
+                    if (opening in stack) {
+                        opening.page = change(opening.page)
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
             return
