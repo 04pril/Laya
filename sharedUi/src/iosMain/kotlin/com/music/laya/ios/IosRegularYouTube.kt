@@ -14,6 +14,7 @@ import com.music.laya.data.TrackLog
 import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.ShelfItem
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.PlaylistPrivacy
 import com.music.laya.data.model.durationMillis
 import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.platform.currentTimeMillis
@@ -93,6 +94,7 @@ internal object IosRegularYouTube {
     private val libraryHttp = observedIosHttpClient(catalog = false, onRoute = { path, route ->
         val operation = when {
             path == "/youtubei/v1/browse" -> "library list"
+            path == "/youtubei/v1/playlist/create" -> "playlist creation"
             path.startsWith("/youtubei/v1/like/") -> "rating"
             else -> "liked video metadata"
         }
@@ -585,6 +587,23 @@ internal object IosRegularYouTube {
             val id = item.browseId?.takeIf { it.startsWith(PLAYLIST_PREFIX) }?.removePrefix(PLAYLIST_PREFIX)
             id?.let { item.title to it }
         }
+
+    suspend fun createPlaylist(title: String, privacy: PlaylistPrivacy): String {
+        val response = accountRequest(libraryAccount(), "playlist/create", null, null, extra = {
+            put("title", title)
+            put("description", "")
+            put("privacyStatus", privacy.apiValue)
+        })
+        response.obj("error")?.let { failure ->
+            error(failure.text("message") ?: "YouTube refused the playlist")
+        }
+        val id = response.text("playlistId")
+            ?: objects(response).firstNotNullOfOrNull { it.text("playlistId") }
+            ?: objects(response).firstNotNullOfOrNull {
+                it.obj("browseEndpoint")?.text("browseId")?.takeIf { id -> id.startsWith("VL") }?.removePrefix("VL")
+            }
+        return id?.takeIf(playlistIdPattern::matches) ?: error("YouTube did not return the new playlist ID")
+    }
 
     /** Adds [videoIds] to the account's playlist [playlistId] on www.youtube.com (shared with YouTube Music). */
     suspend fun addToPlaylist(playlistId: String, videoIds: List<String>) {
