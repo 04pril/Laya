@@ -675,13 +675,25 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         queueChanged()
     }
 
-    fun cycleRepeat() = AppSettings.setRepeatMode(
-        when (AppSettings.repeatMode.value) {
+    fun cycleRepeat() {
+        val previousNext = autoNext()
+        AppSettings.setRepeatMode(when (AppSettings.repeatMode.value) {
             RepeatModes.OFF -> RepeatModes.ALL
             RepeatModes.ALL -> RepeatModes.ONE
             else -> RepeatModes.OFF
-        },
-    )
+        })
+        if (song == null || autoNext() == previousNext) return
+
+        nextJob?.cancel()
+        if (IosCast.active) return castReconcile()
+
+        // AVQueuePlayer can advance on its own before onEnded sees the new mode.
+        // Remove the old successor now, even if it is on the other deck.
+        preloaded = -1
+        queuedOpened = null
+        engine.clearNext(cancelTransition = true)
+        if (pendingMs == null && !handing) preResolveNext()
+    }
 
     private fun usesRegularYouTube(song: Song): Boolean =
         song.isRegularYouTube || IosCustomization.playbackMode.value.usesRegularYouTube
@@ -1131,13 +1143,15 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private suspend fun resolveInto(song: Song, next: Boolean) = withContext(ioDispatcher) {
         val o = open(song, patient = next)
         try {
-        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            // Commit the resolved item on the same thread that cancels or replaces the queue.
+            withContext(Dispatchers.Main.immediate) {
+                hand(song, o, next)
+                if (!next) watchUpgrade(song, o)
+            }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             o.pending?.cancel()
             throw cancelled
         }
-        hand(song, o, next)
-        if (!next) watchUpgrade(song, o)
     }
 
     /** Gives the engine [o] and records what it is, for Karaoke and the nerd stats. */

@@ -11,7 +11,8 @@ interface AudioEngine {
 
     /** Queue the track after the current one so it starts gaplessly, even with the screen locked. */
     fun setNext(url: String, headers: Map<String, String>, mimeType: String, contentLength: Long, chunkBytes: Long, fileDurationMs: Long)
-    fun clearNext()
+    /** Clear the upcoming item, optionally aborting an in-progress handoff. */
+    fun clearNext(cancelTransition: Boolean = false)
 
     /**
      * Replace the playing track with another copy of it at the same position, without stopping the audio: the copy loads in

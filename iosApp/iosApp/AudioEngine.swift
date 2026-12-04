@@ -462,7 +462,12 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         Self.assetQueue.async { asset.cancelLoading() }
     }
 
-    func clearNext() { onMain { self.clearNextOnMain() } }
+    func clearNext(cancelTransition: Bool) {
+        onMain {
+            if cancelTransition { self.cancelFade() }
+            self.clearNextOnMain()
+        }
+    }
 
     private func clearNextOnMain() {
         if let f = fade, !f.swapped { return }
