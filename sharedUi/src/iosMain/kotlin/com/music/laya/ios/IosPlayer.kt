@@ -70,6 +70,7 @@ import com.music.laya.ui.player.handoffPlayerVersion
 import com.music.laya.ui.player.VersionPlaybackMode
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -112,6 +113,10 @@ private const val MAX_RECOVERIES = 3
 
 /** Most AutoPlay tracks queued ahead at once, same as Android's MAX_QUEUED_AUTOPLAY. */
 private const val MAX_AUTOPLAY = 10
+private const val AUTOPLAY_LOOKUP_TIMEOUT_MS = 6_000L
+// Music radio can spend 12 seconds checking the recommendations for AI-generated songs.
+private const val MUSIC_AUTOPLAY_LOOKUP_TIMEOUT_MS = 20_000L
+private const val AUTOPLAY_RETRY_DELAY_MS = 2_000L
 
 /** How long a source ranked above YouTube gets before a track starts on YouTube regardless (Android's SUBSTITUTE_TIMEOUT_MS). */
 private const val SUBSTITUTE_TIMEOUT_MS = 20_000L
@@ -216,6 +221,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private var nextJob: Job? = null
     private var upgradeJob: Job? = null
     private var autoplayJob: Job? = null
+    private var autoplayEndJob: Job? = null
     private var mixContinuation: String? = null
     private var mixPageJob: Job? = null
     private val loadedMixTokens = mutableSetOf<String>()
@@ -502,11 +508,15 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
     fun previous() = intent { if (hasPrevious) start(index - 1) else rawSeek(0) }
     fun jumpTo(i: Int) = intent { if (i in queue.indices) start(i) }
-    fun togglePlayPause() = setPlaying(!isPlaying)
+    fun togglePlayPause() = setPlaying(!isPlaying && autoplayEndJob?.isActive != true)
     fun setPlaying(play: Boolean) {
         if (party.handleLockedPlayPause(play)) return
         val at = pendingMs
-        if (!play) { cancelAutoMixVisual(); pauseOut() } else if (at != null) start(index, at) else resumeOut()
+        if (!play) {
+            if (cancelAutoplayWait()) finishAtQueueEnd()
+            cancelAutoMixVisual()
+            pauseOut()
+        } else if (at != null) start(index, at) else resumeOut()
         party.onLocalIntent()
     }
 
@@ -559,6 +569,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         castReconcileJob?.cancel(); castLoading = null
         versionSwitching = false; upgrading = false; playingFromSource = false; handing = false
         startJob?.cancel(); nextJob?.cancel(); upgradeJob?.cancel(); autoplayJob?.cancel()
+        cancelAutoplayWait()
         resetMix()
         playingOpened = null; swapFrom = null
         queuedOpened = null; versionOpened.clear(); offSite.clear(); streams.clear()
@@ -720,6 +731,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         nextJob?.cancel()
         upgradeJob?.cancel()
         autoplayJob?.cancel()
+        cancelAutoplayWait()
         castReconcileJob?.cancel()
         versionSwitching = false
         playingFromSource = false
@@ -752,7 +764,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     fun setAutoplay(on: Boolean) {
         if (ListenTogether.state.value.inParty) return ListenTogether.setAutoplay(on)
         AppSettings.setAutoplay(on)
-        if (on) topUpAutoplay()
+        if (on) topUpAutoplay() else autoplayJob?.cancel()
     }
 
     // ---- Listen Together: the party's writes to the engine, which are never intents ----
@@ -838,47 +850,99 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         return true
     }
 
-    /** Append recommendations when the last queued track starts. */
-    private fun topUpAutoplay() {
-        val seed = song ?: return
+    private fun canTopUpAutoplay(seed: Song): Boolean {
+        if (seed.queueEntryId != song?.queueEntryId || index != queue.lastIndex ||
+            AppSettings.repeatMode.value == RepeatModes.ALL
+        ) return false
+        val inParty = ListenTogether.state.value
+        // Only the elected member supplies recommendations to a party.
+        return if (inParty.inParty) {
+            inParty.playback.autoplayEnabled && inParty.you?.memberId == partyAutoplaySupplier(inParty)
+        } else mixContinuation == null && AppSettings.autoplay.value
+    }
+
+    /** Append recommendations while the last queued track plays, or when it ends with the list still empty. */
+    private fun topUpAutoplay(): Job? {
+        val seed = song ?: return null
         val inParty = ListenTogether.state.value
         if (mixContinuation != null && !inParty.inParty) {
             if (queue.lastIndex - index <= 1) loadMixPage()
-            return
+            return null
         }
-        // A party has one AutoPlay supplier, elected the way Android does; the others wait for its queue.
-        if (inParty.inParty && (!inParty.playback.autoplayEnabled || inParty.you?.memberId != partyAutoplaySupplier(inParty))) return
-        if (!inParty.inParty && !AppSettings.autoplay.value || AppSettings.repeatMode.value == RepeatModes.ALL ||
-            index != queue.lastIndex || autoplayJob?.isActive == true
-        ) return
+        if (!canTopUpAutoplay(seed)) return null
+        autoplayJob?.takeIf { it.isActive }?.let { return it }
         val regular = usesRegularYouTube(seed) && !inParty.inParty
         val directFirst = regular && IosNative.host?.savedProxyMode() != IosAppProxyMode.ListsOnly
-        autoplayJob = scope.launch {
-            suspend fun musicMix() = youtubeSeedFor(seed)?.let { YtMusicRepository.radio(it).getOrNull() }.orEmpty()
-            suspend fun youtubeMix() = try {
-                withTimeoutOrNull(6_000) { IosRegularYouTube.autoplay(seed) }.orEmpty()
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        suspend fun recommendations(source: String, timeoutMs: Long, load: suspend () -> List<Song>): List<Song> {
+            val candidates = try {
+                withTimeoutOrNull(timeoutMs) { load() } ?: run {
+                    TrackLog.w("Laya", "AutoPlay: $source recommendations timed out", about = seed.videoId)
+                    emptyList()
+                }
+            } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                TrackLog.w("Laya", "Regular YouTube autoplay could not load (${failure::class.simpleName})", about = seed.videoId)
+                TrackLog.w("Laya", "AutoPlay: $source recommendations failed (${failure::class.simpleName})", about = seed.videoId)
                 emptyList()
             }
-            val related = when {
-                directFirst -> youtubeMix()
-                regular -> musicMix().ifEmpty { youtubeMix() }
-                else -> musicMix()
-            }
-            if (song?.queueEntryId != seed.queueEntryId || index != queue.lastIndex ||
-                (!inParty.inParty && !AppSettings.autoplay.value) || AppSettings.repeatMode.value == RepeatModes.ALL
-            ) return@launch
-            val extra = QueueBuilder.extend(queue, related, MAX_AUTOPLAY)
-            if (extra.isEmpty()) return@launch
-            if (regular) TrackLog.d("Laya", "Regular YouTube autoplay: queued ${extra.size} recommendations", about = seed.videoId)
-            queue = queue + extra.map { it.asQueueEntry(QueueTier.AUTOPLAY) }
-            announce()
-            preResolveNext()
-            party.onLocalIntent()
+            return QueueBuilder.extend(queue, candidates, MAX_AUTOPLAY)
         }
+        suspend fun musicMix() = recommendations("YouTube Music", MUSIC_AUTOPLAY_LOOKUP_TIMEOUT_MS) {
+            youtubeSeedFor(seed)?.let { YtMusicRepository.radio(it).getOrThrow() }.orEmpty()
+        }
+        suspend fun youtubeMix() = recommendations("YouTube", AUTOPLAY_LOOKUP_TIMEOUT_MS) { IosRegularYouTube.autoplay(seed) }
+
+        return scope.launch {
+            repeat(2) { attempt ->
+                if (!canTopUpAutoplay(seed)) return@launch
+                val extra = when {
+                    directFirst -> youtubeMix()
+                    regular -> musicMix().ifEmpty { if (canTopUpAutoplay(seed)) youtubeMix() else emptyList() }
+                    else -> musicMix()
+                }
+                if (!canTopUpAutoplay(seed)) return@launch
+                if (extra.isNotEmpty()) {
+                    TrackLog.d("Laya", "AutoPlay: queued ${extra.size} recommendations", about = seed.videoId)
+                    queue = queue + extra.map { it.asQueueEntry(QueueTier.AUTOPLAY) }
+                    IosPlayerStore.saveQueue(queue, index)
+                    announce()
+                    // At the end the engine has no item to queue against; the waiter starts it as the current track.
+                    if (autoplayEndJob?.isActive != true) preResolveNext()
+                    party.onLocalIntent()
+                    return@launch
+                }
+                TrackLog.d("Laya", "AutoPlay: no usable recommendations (attempt ${attempt + 1})", about = seed.videoId)
+                if (attempt == 0) delay(AUTOPLAY_RETRY_DELAY_MS)
+            }
+        }.also { autoplayJob = it }
+    }
+
+    private fun cancelAutoplayWait(): Boolean {
+        val job = autoplayEndJob ?: return false
+        autoplayEndJob = null
+        job.cancel()
+        isLoading = false
+        return true
+    }
+
+    private fun continueAutoplay(advance: () -> Unit): Boolean {
+        if (ListenTogether.state.value.inParty) return false
+        if (autoplayEndJob?.isActive == true) return true
+        val seed = song ?: return false
+        val job = topUpAutoplay() ?: return false
+        TrackLog.d("Laya", "AutoPlay: waiting for recommendations at queue end", about = seed.videoId)
+        isPlaying = false
+        isLoading = true
+        autoplayEndJob = scope.launch {
+            job.join()
+            autoplayEndJob = null
+            isLoading = false
+            if (song?.queueEntryId == seed.queueEntryId && !ListenTogether.state.value.inParty) {
+                advance()
+                party.onLocalIntent()
+            }
+        }
+        return true
     }
 
     fun seekFraction(f: Float) { if (durationMs > 0) seekTo((f * durationMs).toLong()) }
@@ -1474,8 +1538,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         // A track starting: what the last one's versions were playing is no longer wanted.
         versionOpened.clear()
         val song = queue.getOrNull(i) ?: return
+        cancelAutoplayWait()
         swapFrom = null
-        if (song.queueEntryId != this.song?.queueEntryId) { failedSources.clear(); unproven = null }
+        if (song.queueEntryId != this.song?.queueEntryId) {
+            autoplayJob?.cancel()
+            failedSources.clear()
+            unproven = null
+        }
         ListeningRecorder.onStopped() // as PlaybackService on a transition: repeat-one's second pass must not continue the first
         // YouTube history: close the outgoing play. A retry of the same track mid-way (recover) is not a new play.
         if (fromMs == 0L || song.videoId != this.song?.videoId) { PlaybackTracker.onTrackChanged(trackedSec); trackedSec = 0 }
@@ -1584,6 +1653,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     }
                 } else upcoming
                 resolveInto(next, next = true)
+            }.onFailure { failure ->
+                if (failure !is CancellationException) {
+                    TrackLog.w("Laya", "Next track preparation failed (${failure::class.simpleName})", about = upcoming.videoId)
+                }
             }
         }
     }
@@ -1625,6 +1698,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     internal fun castBegan(resumed: Boolean) {
         val s = song ?: return
+        cancelAutoplayWait()
         val playing = isPlaying
         val at = pendingMs ?: position.positionMs
         engine.pause()
@@ -1704,7 +1778,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             if (isPlaying) { engine.pause(); IosCast.native?.play() }
             return
         }
-        if (handing && isLoading) return
+        if ((handing && isLoading) || autoplayEndJob?.isActive == true) return
         song?.let { playbackLog.progress(it.videoId, positionMs, durationMs, isPlaying, isBuffering) }
         if (isPlaying) unproven?.let { (id, configs) ->
             val now = song
@@ -1789,23 +1863,30 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         IosPlayerHost.outputFormat.value = com.music.laya.ui.player.OutputFormatUi(outputSummary(), (outputRateHz() ?: 0) > 48_000)
     }
 
+    private fun finishAtQueueEnd() {
+        isPlaying = false
+        isLoading = false
+        PlaybackTracker.onPlaybackFinished(trackedSec)
+        IosScrobbler.onStopped()
+    }
+
     override fun onEnded() {
         if (IosCast.active) return
         song?.let { playbackLog.event(it.videoId, "track ended positionMs=${position.positionMs}") }
         if (sleepAfterTrack) { cancelSleep(); isPlaying = false; PlaybackTracker.onPlaybackFinished(trackedSec); IosScrobbler.onStopped(); return }
         fun advance() = autoNext().let {
-            if (it >= 0) start(it) else {
-                isPlaying = false
-                PlaybackTracker.onPlaybackFinished(trackedSec)
-                IosScrobbler.onStopped()
-            }
+            if (it >= 0) start(it) else finishAtQueueEnd()
         }
-        if (autoNext() >= 0 || !continueMix(::advance)) advance()
+        if (autoNext() >= 0 || (!continueMix(::advance) && !continueAutoplay(::advance))) advance()
         party.onLocalIntent()
     }
 
     override fun onAdvancedToNext() {
         if (IosCast.active || preloaded !in queue.indices) return
+        if (preloaded != index) {
+            cancelAutoplayWait()
+            autoplayJob?.cancel()
+        }
         failedSources.clear()
         unproven = null
         swapFrom = null
