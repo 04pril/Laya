@@ -1322,4 +1322,6 @@
     <string name="youtube_artist_missing">Could not find this artist’s YouTube channel.</string>
     <string name="youtube_no_uploads">There are no public videos to show.</string>
     <string name="youtube_album_missing">Could not find this album on YouTube.</string>
+    <string name="reset_replay">Reset Replay</string>
+    <string name="reset_replay_confirmation">Delete all Replay listening statistics on this device?</string>
 </resources>

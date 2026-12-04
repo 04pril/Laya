@@ -1213,6 +1213,9 @@ class PlaybackService : MediaLibraryService() {
             // stage switches to that track on its own at the boundary.
             activeLoudness().nextMediaId = nextMediaIdOf(exoPlayer)
             if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                if (timeline.isEmpty && boundedContextWindow != null && !ListenTogether.state.value.inParty) {
+                    clearBoundedContext()
+                }
                 speakers.onLocalQueueChanged()
                 saveQueueSnapshot(exoPlayer)
                 refreshCustomLayouts()
@@ -6203,7 +6206,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Capture logical state and only the materialized bounded projection. */
     private fun saveBoundedContextSnapshot(player: ExoPlayer, immediately: Boolean = false) {
-        if (ListenTogether.state.value.inParty) return
+        if (player.mediaItemCount == 0 || ListenTogether.state.value.inParty) return
         val window = boundedContextWindow ?: return
         val context = boundedContextRegistry.snapshot() ?: return
         val source = boundedContextSource ?: return

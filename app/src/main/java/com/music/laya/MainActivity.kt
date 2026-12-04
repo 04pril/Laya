@@ -2564,7 +2564,10 @@ private fun LayaApp(
     // See [rememberReplayState].
     val replayOpen = route == AppRoute.Replay || replayStory != null || showReplayShare ||
         (selectedTab == TAB_LIBRARY && detail == null && route == null)
-    val (replay, setReplayPeriod) = rememberReplayState(replayOpen)
+    var replayResetVersion by remember { mutableIntStateOf(0) }
+    var showReplayReset by rememberSaveable { mutableStateOf(false) }
+    var replayResetting by remember { mutableStateOf(false) }
+    val (replay, setReplayPeriod) = rememberReplayState(replayOpen, replayResetVersion)
     val replayCards = remember(replay.summary) {
         replay.summary?.takeUnless { it.isEmpty }?.cards(context).orEmpty()
     }
@@ -3077,6 +3080,9 @@ private fun LayaApp(
                                     replaySharePage = null
                                     showReplayShare = true
                                 },
+                                onReset = if (!replayResetting && (replay.memberSince != null || replay.summary?.isEmpty == false)) {
+                                    { showReplayReset = true }
+                                } else null,
                                 contentPadding = listPadding,
                                 listState = replayListState,
                                 landingPage = replayLandingPage,
@@ -4477,6 +4483,40 @@ private fun LayaApp(
                     }
                 }
             }
+        }
+
+        if (showReplayReset) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showReplayReset = false },
+                title = { Text(stringResource(R.string.reset_replay)) },
+                text = { Text(stringResource(R.string.reset_replay_confirmation)) },
+                dismissButton = {
+                    TextButton(onClick = { showReplayReset = false }) { Text(stringResource(R.string.cancel)) }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showReplayReset = false
+                        if (!replayResetting) {
+                            replayResetting = true
+                            scope.launch {
+                                try {
+                                    com.music.laya.data.stats.ListeningRecorder.onStopped()
+                                    com.music.laya.data.stats.ListeningStats.reset()
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (failure: Exception) {
+                                    showQueueNotice(context.getString(R.string.something_went_wrong))
+                                } finally {
+                                    replayResetVersion++
+                                    replayResetting = false
+                                }
+                            }
+                        }
+                    }) {
+                        Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
+                    }
+                },
+            )
         }
 
         // ---- Replay stories ----

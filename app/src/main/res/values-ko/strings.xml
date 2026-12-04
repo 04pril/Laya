@@ -1240,4 +1240,6 @@
     <string name="youtube_artist_missing">이 아티스트의 YouTube 채널을 찾지 못했어요.</string>
     <string name="youtube_no_uploads">표시할 공개 영상이 없어요.</string>
     <string name="youtube_album_missing">이 앨범을 YouTube에서 찾지 못했어요.</string>
+    <string name="reset_replay">Replay 초기화</string>
+    <string name="reset_replay_confirmation">이 기기의 Replay 청취 통계를 모두 삭제할까요?</string>
 </resources>
