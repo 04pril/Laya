@@ -218,6 +218,8 @@ import com.music.laya.data.sources.SourceRegistry
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.sharedui.resources.search_addons_none
 import com.music.laya.ui.onboarding.OnboardingScreen
 import androidx.compose.animation.EnterTransition
@@ -249,6 +251,7 @@ import com.music.laya.sharedui.resources.artist_label
 import com.music.laya.sharedui.resources.couldnt_find
 import com.music.laya.sharedui.resources.downloaded_songs
 import com.music.laya.sharedui.resources.listen_now
+import com.music.laya.sharedui.resources.rating_failed
 import com.music.laya.sharedui.resources.something_went_wrong
 
 private fun ShelfItem.toSong() = videoId?.let {
@@ -621,38 +624,49 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         }
     }
 
-    // Likes: optimistic via LikeState, rolled back if YouTube refuses (MainViewModel.setLike).
     val likes by LikeState.overrides.collectAsState()
+    val pendingRatings = remember { mutableSetOf<Pair<Int, String>>() }
     fun isLiked(id: String) = likes[id] == LikeStatus.LIKE
-    // A regular YouTube track rates on www.youtube.com (one rating per video, shared with YouTube Music).
-    suspend fun rateOn(id: String, status: LikeStatus): Result<Unit> {
-        val regular = player.song?.takeIf { it.videoId == id }?.isRegularYouTube
-            ?: menuSong?.takeIf { it.videoId == id }?.isRegularYouTube ?: false
-        return if (regular) runCatching { IosRegularYouTube.rate(id, status) } else YtMusicRepository.rate(id, status).map { }
-    }
-    fun toggleLike(id: String) {
-        val previous = likes[id] ?: LikeStatus.INDIFFERENT
-        val next = if (previous == LikeStatus.LIKE) LikeStatus.INDIFFERENT else LikeStatus.LIKE
+    fun isDisliked(id: String) = likes[id] == LikeStatus.DISLIKE
+
+    fun toggleRating(track: Song, requested: LikeStatus) {
+        val id = track.videoId
+        val session = IosAuth.sessionVersion.value
+        val pending = session to id
+        if (!pendingRatings.add(pending)) return
+        val previous = LikeState.overrides.value[id] ?: LikeStatus.INDIFFERENT
+        val next = if (previous == requested) LikeStatus.INDIFFERENT else requested
+        val useRegularSource = !UploadedTracks.contains(id) &&
+            (track.isRegularYouTube || IosCustomization.playbackMode.value.usesRegularYouTube)
+        val serviceName = if (useRegularSource) "YouTube" else "YouTube Music"
+        val playingEntry = player.song?.takeIf { it.videoId == id }?.queueEntryId
         LikeState.set(id, next)
         scope.launch {
-            val session = IosAuth.sessionVersion.value
-            rateOn(id, next).onSuccess {
-                if (next == LikeStatus.LIKE && session == IosAuth.sessionVersion.value) {
-                    val likedSong = player.song?.takeIf { it.videoId == id } ?: menuSong?.takeIf { it.videoId == id }
-                        ?: YtMusicRepository.trackLinks(id).getOrNull()
-                    if (session == IosAuth.sessionVersion.value) likedSong?.let(IosLikedDownloads::liked)
+            try {
+                if (session != IosAuth.sessionVersion.value) return@launch
+                if (useRegularSource) IosRegularYouTube.rate(id, next)
+                else YtMusicRepository.rate(id, next).getOrThrow()
+            } catch (cancelled: CancellationException) {
+                if (session == IosAuth.sessionVersion.value) LikeState.set(id, previous)
+                throw cancelled
+            } catch (failure: Exception) {
+                TrackLog.w("Laya", "Rating $next failed on $serviceName: ${failure::class.simpleName}", about = id)
+                if (session == IosAuth.sessionVersion.value) {
+                    LikeState.set(id, previous)
+                    val message = getString(Res.string.rating_failed, friendly(failure))
+                    if (session == IosAuth.sessionVersion.value) IosPlayerHost.showMessage(message)
                 }
-            }.onFailure { if (session == IosAuth.sessionVersion.value) LikeState.set(id, previous) }
+                return@launch
+            } finally {
+                pendingRatings.remove(pending)
+            }
+            if (session != IosAuth.sessionVersion.value) return@launch
+            if (next == LikeStatus.LIKE) IosLikedDownloads.liked(track)
+            if (next == LikeStatus.DISLIKE && player.song?.let {
+                    it.videoId == id && it.queueEntryId == playingEntry
+                } == true
+            ) player.next()
         }
-    }
-    fun isDisliked(id: String) = likes[id] == LikeStatus.DISLIKE
-    fun toggleDislike(id: String) {
-        val previous = likes[id] ?: LikeStatus.INDIFFERENT
-        val next = if (previous == LikeStatus.DISLIKE) LikeStatus.INDIFFERENT else LikeStatus.DISLIKE
-        LikeState.set(id, next)
-        scope.launch { rateOn(id, next).onFailure { LikeState.set(id, previous) } }
-        // Android skips ahead when the playing track is the one just disliked.
-        if (next == LikeStatus.DISLIKE && player.song?.videoId == id) player.next()
     }
 
     // Home-screen widgets (IosWidgets), as Android's publishWidgetState and LikedWidgetSongs: what they draw, and
@@ -682,7 +696,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             player.song?.thumbnailUrl.artworkAt(com.music.laya.data.model.ROW_ART_PX)
     }
     LaunchedEffect(player) {
-        player.onRemoteLike = { player.song?.takeIf(::canLikeOnLockScreen)?.let { toggleLike(it.videoId) } }
+        player.onRemoteLike = {
+            scope.launch { player.song?.takeIf(::canLikeOnLockScreen)?.let { toggleRating(it, LikeStatus.LIKE) } }
+        }
         snapshotFlow { player.song.let { canLikeOnLockScreen(it) to (it != null && isLiked(it.videoId)) } }
             .distinctUntilChanged()
             .collect { (available, liked) -> player.setLockScreenLike(available, liked) }
@@ -720,7 +736,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     command == "toggle" -> player.togglePlayPause()
                     command == "next" -> player.next()
                     command == "previous" -> player.previous()
-                    command == "like" -> player.song?.takeIf { signedIn && it.localUri == null }?.let { toggleLike(it.videoId) }
+                    command == "like" -> player.song?.takeIf { signedIn && it.localUri == null }?.let { toggleRating(it, LikeStatus.LIKE) }
                     command == "shuffle" -> player.setShuffle(!AppSettings.shuffleEnabled.value)
                     command == "open" -> if (player.song != null) nowPlayingOpen = true
                     // The app icon's quick action.
@@ -2517,9 +2533,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             onOpenAlbum = { sheetMotion.close(); openDetail(it, m.albumName ?: m.title, m.artist, m.thumbnailUrl, BrowseType.ALBUM) },
                             onOpenArtist = { openSongArtist(m, it, m.artist) },
                             liked = if (signedIn) isLiked(m.videoId) else null,
-                            onToggleLike = { toggleLike(m.videoId) },
+                            onToggleLike = { toggleRating(m, LikeStatus.LIKE) },
                             disliked = if (signedIn) isDisliked(m.videoId) else null,
-                            onToggleDislike = { toggleDislike(m.videoId) },
+                            onToggleDislike = { toggleRating(m, LikeStatus.DISLIKE) },
                             onAddToPlaylist = if (signedIn) ({ playlistTarget = m }) else null,
                             onSongInfo = { infoTarget = m },
                             onRemoveFromHistory = if (menuFromHistory && YtMusicRepository.canRemoveFromHistory(m.videoId)) {
@@ -2637,7 +2653,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         signedIn = signedIn,
                                         accountName = account?.name,
                                         likeStatus = if (isLiked(song.videoId)) LikeStatus.LIKE else LikeStatus.INDIFFERENT,
-                                        onToggleLike = { toggleLike(song.videoId) },
+                                        onToggleLike = { toggleRating(song, LikeStatus.LIKE) },
                                         onPlayPause = player::togglePlayPause,
                                         onNext = player::next,
                                         onPrevious = player::previous,

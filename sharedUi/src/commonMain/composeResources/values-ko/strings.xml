@@ -1067,4 +1067,5 @@
     <string name="dock_tab_home">홈</string>
     <string name="dock_tabs_hint">손잡이를 끌어서 탭 순서를 바꿀 수 있어요. 일부 탭은 연결 설정에 따라 표시돼요.</string>
     <string name="dock_reset">독바 기본값으로 복원</string>
+    <string name="rating_failed">좋아요 상태를 변경하지 못했어요. %1$s</string>
 </resources>

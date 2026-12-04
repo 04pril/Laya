@@ -91,7 +91,11 @@ internal object IosRegularYouTube {
     private const val PLAYLIST_PREFIX = "youtube:playlist:"
     private val playlistIdPattern = Regex("[A-Za-z0-9_-]{2,128}")
     private val libraryHttp = observedIosHttpClient(catalog = false, onRoute = { path, route ->
-        val operation = if (path == "/youtubei/v1/browse") "library list" else "liked video metadata"
+        val operation = when {
+            path == "/youtubei/v1/browse" -> "library list"
+            path.startsWith("/youtubei/v1/like/") -> "rating"
+            else -> "liked video metadata"
+        }
         TrackLog.d("Laya", "Regular YouTube route: $operation network=$route")
     }) {
         followRedirects = false
@@ -225,8 +229,11 @@ internal object IosRegularYouTube {
             }.toList()
     }
 
+    private fun playableVideoId(id: String): String =
+        prepared.value[id]?.resolved?.videoId ?: savedAlias(id) ?: id
+
     suspend fun autoplay(seed: Song): List<Song> {
-        val currentId = prepared.value[seed.videoId]?.resolved?.videoId ?: savedAlias(seed.videoId) ?: seed.videoId
+        val currentId = playableVideoId(seed.videoId)
         if (!videoIdPattern.matches(currentId)) return emptyList()
         val response = parseResponse(playback.next(YouTubeClient.WEB, videoId = currentId, playlistId = "RD$currentId"))
         val playlist = response.obj("contents")?.obj("twoColumnWatchNextResults")?.obj("playlist") ?: return emptyList()
@@ -413,6 +420,10 @@ internal object IosRegularYouTube {
                 "프록시를 끄거나 목록 전용으로 바꾼 뒤 Laya를 다시 열어 주세요."
             else "Turn off the app proxy or use lists-only mode, then reopen Laya."
         }
+        return signedInAccount()
+    }
+
+    private suspend fun signedInAccount(): IosAccount {
         val activeId = IosAuth.activeAccountId.value
         val account = IosAuth.accounts.value.firstOrNull { it.id == activeId }
             ?: error("Sign in to YouTube first")
@@ -528,9 +539,13 @@ internal object IosRegularYouTube {
             com.music.laya.data.model.LikeStatus.DISLIKE -> "like/dislike"
             else -> "like/removelike"
         }
-        accountRequest(libraryAccount(), endpoint, null, null, extra = {
-            putJsonObject("target") { put("videoId", videoId) }
+        val targetId = playableVideoId(videoId)
+        val result = accountRequest(signedInAccount(), endpoint, null, null, extra = {
+            putJsonObject("target") { put("videoId", targetId) }
         })
+        result.obj("error")?.let { failure ->
+            error(failure.text("message") ?: "YouTube refused the rating")
+        }
     }
 
     /** The youtube.com playlist ID behind a regular YouTube page: one of the account's playlists, or an album's. */
