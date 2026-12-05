@@ -1057,6 +1057,7 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
+            if (replacingRendition) return
             // A quality swap replaces the playing item, which Media3
             // reports here as a playlist change — indistinguishable, from
             // this callback's point of view, from the queue moving on. It
@@ -1205,6 +1206,7 @@ class PlaybackService : MediaLibraryService() {
          * timeline has changed.
          */
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            if (replacingRendition) return
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
@@ -4340,10 +4342,7 @@ class PlaybackService : MediaLibraryService() {
             withContext(Dispatchers.Main) {
                 val live = this@PlaybackService.player ?: return@withContext
                 if (live.currentMediaItem?.mediaId != mediaId) return@withContext
-                swappingMediaId = mediaId
-                live.replaceMediaItem(live.currentMediaItemIndex, fallback)
-                live.seekTo(live.currentMediaItemIndex, position)
-                live.prepare()
+                applyRendition(live, fallback, position)
             }
         }
         return true
@@ -4610,6 +4609,23 @@ class PlaybackService : MediaLibraryService() {
      * queue actually moving on. Cleared by the transition it describes.
      */
     private var swappingMediaId: String? = null
+
+    /** The intermediate playlist edits of a quality change must not be saved or sent to other players. */
+    private var replacingRendition = false
+
+    private fun applyRendition(player: ExoPlayer, replacement: MediaItem, positionMs: Long): Boolean {
+        replacingRendition = true
+        val changed = try {
+            player.replaceCurrentRendition(replacement, positionMs)
+        } finally {
+            replacingRendition = false
+        }
+        if (changed) {
+            playbackListener.onTimelineChanged(player.currentTimeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
+            player.prepare()
+        }
+        return changed
+    }
 
     /**
      * When the audio was last cut for a quality swap, so the analytics listener
@@ -5092,27 +5108,26 @@ class PlaybackService : MediaLibraryService() {
             // NerdStats cleanup for why the pre-upgrade claim has to be
             // captured here rather than looked up again on revert.
             val previousFormat = NerdStats.declaredFormat(mediaId)
-            swappingMediaId = mediaId
             swapCutAt = SystemClock.elapsedRealtime()
             val upgradedMetadata = now.item.mediaMetadata.buildUpon()
                 .setExtras(Bundle(now.item.mediaMetadata.extras ?: Bundle()).apply {
                     putBoolean(EXTRA_QUALITY_UPGRADED, true)
                 })
                 .build()
-            player.replaceMediaItem(
-                player.currentMediaItemIndex,
-                now.item.buildUpon()
-                    .setUri(upgradedUri)
-                    .setMediaMetadata(upgradedMetadata)
-                    .withResolvedStreamType(stream.url)
-                    .build(),
-            )
+            val upgradedItem = now.item.buildUpon()
+                .setUri(upgradedUri)
+                .setMediaMetadata(upgradedMetadata)
+                .withResolvedStreamType(stream.url)
+                .build()
+            if (!applyRendition(player, upgradedItem, now.position)) {
+                swapCutAt = null
+                QualityUpgrade.shelve(mediaId, stream)
+                return@withContext
+            }
             val upgradedSourceName = stream.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
                 ?: "Upgrade"
             NerdStats.onSourceStream(mediaId, stream.format, upgradedSourceName)
             NerdStats.recordSource(mediaId, upgradedSourceName)
-            player.seekTo(player.currentMediaItemIndex, now.position)
-            player.prepare()
             QualityUpgrade.unshelve(mediaId)
             TrackLog.d("Laya", "upgraded to ${stream.format.summary} at ${now.position}ms ($upgradedSourceName)")
             watchUpgrade(mediaId, now.uri, now.position, now.duration, previousFormat)
@@ -5525,19 +5540,13 @@ class PlaybackService : MediaLibraryService() {
             } else {
                 NerdStats.clearDeclared(mediaId)
             }
-            swappingMediaId = mediaId
             val abandoned = item.localConfiguration?.uri
-            player.replaceMediaItem(
-                player.currentMediaItemIndex,
-                item.buildUpon()
-                    .setUri(previousUri)
-                    // The item being reverted may have declared DASH/HLS for
-                    // its upgrade. The previous stream must be sniffed afresh.
-                    .setMimeType(null)
-                    .build(),
-            )
-            player.seekTo(player.currentMediaItemIndex, position)
-            player.prepare()
+            val restored = item.buildUpon()
+                .setUri(previousUri)
+                // The item being reverted may have declared DASH/HLS for its upgrade.
+                .setMimeType(null)
+                .build()
+            if (!applyRendition(player, restored, position)) return@launch
             // Whatever the replacement wrote is a prefix of a file nothing will
             // ever finish, under a key the *next* upgrade of this track would
             // key to as well — see [AudioCache.discardRendition]. Off the main
