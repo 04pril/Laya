@@ -1080,7 +1080,11 @@ object Innertube {
 
     suspend fun deletePlaylist(playlistId: String) {
         requireSession()
-        postMusic("playlist/delete") { put("playlistId", playlistId.removePrefix("VL")) }
+        val response = postMusic("playlist/delete") { put("playlistId", playlistId.removePrefix("VL")) }
+        val status = response["status"]?.jsonPrimitive?.contentOrNull
+        check(response["error"] == null && (status == null || status == "STATUS_SUCCEEDED")) {
+            "YouTube Music refused the playlist deletion"
+        }
     }
 
     /**

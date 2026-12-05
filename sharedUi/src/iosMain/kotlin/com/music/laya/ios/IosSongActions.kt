@@ -152,6 +152,46 @@ internal fun IosCreatePlaylistDialog(
     )
 }
 
+@Composable
+internal fun IosDeletePlaylistDialog(title: String, onDismiss: () -> Unit, onDelete: suspend () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var deleting by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { if (!deleting) onDismiss() },
+        title = { Text(iosText("재생목록 삭제", "Delete playlist")) },
+        text = { Text(if (failed) iosText("재생목록을 삭제하지 못했어요. 다시 시도해 주세요.", "Couldn’t delete the playlist. Try again.")
+            else iosText("‘$title’을 YouTube 계정에서 삭제할까요?", "Delete ‘$title’ from your YouTube account?")) },
+        confirmButton = {
+            TextButton(
+                enabled = !deleting,
+                onClick = {
+                    if (deleting) return@TextButton
+                    deleting = true
+                    failed = false
+                    scope.launch {
+                        try {
+                            onDelete()
+                            onDismiss()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            TrackLog.w("Laya", "Playlist deletion failed (${failure::class.simpleName})")
+                            failed = true
+                        } finally {
+                            deleting = false
+                        }
+                    }
+                },
+            ) {
+                Text(if (deleting) stringResource(Res.string.loading) else iosText("삭제", "Delete"),
+                    color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !deleting) { Text(stringResource(Res.string.cancel)) } },
+    )
+}
+
 /** Android's "Copy log": the same TrackLog export (header, NerdStats, the track's resolver/source/player lines) on the pasteboard. Returns the line count. */
 internal suspend fun copyTrackLog(song: Song): Int {
     // The Dynamic Island / lock screen association goes along: why tapping it may not open Laya (#27).

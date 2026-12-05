@@ -47,6 +47,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material3.CircularProgressIndicator
 import com.music.laya.ui.components.MessageState
@@ -534,14 +535,21 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var library by remember(sessionVersion) { mutableStateOf<UiState<LibraryPage>>(UiState.Loading) }
     var creatingPlaylist by remember(sessionVersion) { mutableStateOf(false) }
     var pendingPlaylists by remember(sessionVersion) { mutableStateOf<List<ShelfItem>>(emptyList()) }
+    var deletedPlaylists by remember(sessionVersion) { mutableStateOf(emptySet<String>()) }
+    var deletingPlaylist by remember(sessionVersion) { mutableStateOf<ShelfItem?>(null) }
     var libraryRefreshing by remember { mutableStateOf(false) }
     var homeRefreshing by remember { mutableStateOf(false) }
     val playlistsShelf = YtMusicRepository.PLAYLISTS_SHELF
+    fun playlistId(browseId: String?) = browseId?.let(IosRegularYouTube::editablePlaylistId)
+    fun visiblePlaylists(items: List<ShelfItem>) = items.filterNot { playlistId(it.browseId) in deletedPlaylists }
     fun LibraryPage.withPendingPlaylists(): LibraryPage {
-        if (pendingPlaylists.isEmpty()) return this
-        val existing = shelves.firstOrNull { it.title == playlistsShelf } ?: HomeShelf(playlistsShelf, emptyList())
-        val updated = existing.copy(items = (pendingPlaylists + existing.items).distinctBy { it.browseId ?: it.title })
-        return copy(shelves = if (existing in shelves) shelves.map { if (it === existing) updated else it } else listOf(updated) + shelves)
+        val existing = shelves.firstOrNull { it.title == playlistsShelf }
+        val items = visiblePlaylists(pendingPlaylists + existing?.items.orEmpty()).distinctBy { it.browseId ?: it.title }
+        return when {
+            existing != null -> copy(shelves = shelves.map { if (it === existing) existing.copy(items = items) else it })
+            items.isNotEmpty() -> copy(shelves = listOf(HomeShelf(playlistsShelf, items)) + shelves)
+            else -> this
+        }
     }
     suspend fun loadLibrary() {
         val session = IosAuth.sessionVersion.value
@@ -570,9 +578,62 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         if (signedIn) creatingPlaylist = true else loginGate = true
     }
     val playlistCreatedMessage = iosText("재생목록을 만들었어요", "Playlist created")
+    val playlistDeletedMessage = iosText("재생목록을 삭제했어요", "Playlist deleted")
+    val playlistOwnershipError = iosText("재생목록 소유자를 확인하지 못했어요.", "Couldn’t check who owns this playlist.")
+    fun usesDirectPlaylist(browseId: String?) =
+        IosNative.host?.regularYouTubeLibraryDirect() == true &&
+            (regularYouTube || homeMusicUnavailable || browseId?.let(IosRegularYouTube::isLibraryPlaylist) == true)
+    suspend fun checkPlaylistOwnership(browseId: String, id: String): Boolean? {
+        val canonical = "VL$id"
+        playlistOwnership[canonical]?.let { return it }
+        val session = IosAuth.sessionVersion.value
+        val owned = try {
+            if (usesDirectPlaylist(browseId)) IosRegularYouTube.ownsPlaylist(id)
+            else YtMusicRepository.playlistOwned(canonical).getOrThrow()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            TrackLog.w("Laya", "Playlist ownership lookup failed (${failure::class.simpleName})")
+            null
+        }
+        if (session != IosAuth.sessionVersion.value || id in deletedPlaylists) return null
+        if (owned != null) playlistOwnership[canonical] = owned
+        return owned
+    }
+    fun requestPlaylistDeletion(item: ShelfItem) {
+        if (!signedIn) return
+        val browseId = item.browseId ?: return
+        val id = playlistId(browseId) ?: return
+        val session = IosAuth.sessionVersion.value
+        scope.launch {
+            val owned = checkPlaylistOwnership(browseId, id)
+            if (session != IosAuth.sessionVersion.value || id in deletedPlaylists) return@launch
+            if (owned == true) deletingPlaylist = item
+            else if (owned == null) IosPlayerHost.showMessage(playlistOwnershipError)
+        }
+    }
+    suspend fun deleteLibraryPlaylist(item: ShelfItem) {
+        val browseId = requireNotNull(item.browseId)
+        val id = requireNotNull(playlistId(browseId))
+        val session = IosAuth.sessionVersion.value
+        check(IosAuth.signedIn.value && playlistOwnership["VL$id"] == true && id !in deletedPlaylists)
+        if (usesDirectPlaylist(browseId)) IosRegularYouTube.deletePlaylist(id)
+        else YtMusicRepository.deletePlaylist(id).getOrThrow()
+        if (session != IosAuth.sessionVersion.value) return
+        deletedPlaylists = deletedPlaylists + id
+        pendingPlaylists = visiblePlaylists(pendingPlaylists)
+        playlistOwnership.remove("VL$id")
+        AppSettings.pinnedPlaylists.value.filter { playlistId(it) == id }.forEach(AppSettings::togglePinnedPlaylist)
+        val pinnedAtHome = HomeLayoutPreferences.layout.value.playlists(homePlaylistProfile)
+        val remainingPins = pinnedAtHome.filterNot { playlistId(it.id) == id }
+        if (remainingPins.size != pinnedAtHome.size) HomeLayoutPreferences.setPlaylists(homePlaylistProfile, remainingPins)
+        (library as? UiState.Success)?.data?.let { library = UiState.Success(it.withPendingPlaylists()) }
+        stack = stack.filterNot { it is IosPage.Detail && playlistId(it.page.browseId) == id }
+        IosPlayerHost.showMessage(playlistDeletedMessage)
+    }
     suspend fun createLibraryPlaylist(title: String, privacy: PlaylistPrivacy) {
         val session = IosAuth.sessionVersion.value
-        val direct = (regularYouTube || homeMusicUnavailable) && IosNative.host?.regularYouTubeLibraryDirect() == true
+        val direct = usesDirectPlaylist(null)
         val id = if (direct) IosRegularYouTube.createPlaylist(title, privacy)
             else YtMusicRepository.createPlaylist(title, privacy).getOrThrow()
         if (session != IosAuth.sessionVersion.value) return
@@ -1570,6 +1631,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         // The Downloads page is rebuilt as songs are saved or deleted.
                                         val downloaded by IosDownloads.savedIds.collectAsState()
                                         val loaded = if (top.page.browseId == DOWNLOADS_BROWSE_ID) remember(downloaded) { IosDownloads.page() } else top.page
+                                        LaunchedEffect(loaded.browseId, sessionVersion, signedIn) {
+                                            if (signedIn && IosRegularYouTube.isLibraryPlaylist(loaded.browseId)) {
+                                                playlistId(loaded.browseId)?.let { checkPlaylistOwnership(loaded.browseId, it) }
+                                            }
+                                        }
                                         // The release's save and the artist's subscribe star, as Android's toggleLibrary /
                                         // toggleSubscription: flipped at once, put back if YouTube refuses, and the Library
                                         // reloaded once it takes, since its Albums / Subscriptions shelves are now out of date.
@@ -1817,8 +1883,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                     id?.let { item.copy(browseId = it) }
                                                 }
                                         } else emptyList()
-                                        val cards = ((playlists as? UiState.Success)?.data.orEmpty() + savedCards).distinctBy { it.browseId }
-                                        val state = if (cards.isNotEmpty()) UiState.Success(cards) else playlists
+                                        val cards = visiblePlaylists((playlists as? UiState.Success)?.data.orEmpty() + savedCards).distinctBy { it.browseId }
+                                        val state = if (cards.isNotEmpty() || playlists is UiState.Success) UiState.Success(cards) else playlists
                                         when (state) {
                                             is UiState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                                 CircularProgressIndicator()
@@ -1834,7 +1900,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                 shelf = HomeShelf(title, state.data),
                                                 gridState = rememberLazyGridState(),
                                                 onItemClick = ::openShelfItem,
-                                                onItemLongPress = {},
+                                                onItemLongPress = ::requestPlaylistDeletion,
                                                 contentPadding = PaddingValues(top = 56.dp, bottom = barHeight),
                                             )
                                         }
@@ -1848,7 +1914,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             it.toSong()?.let { s -> playSelection(listOf(s), 0) }
                                                 ?: if (top.shelf.title == YtMusicRepository.PLAYLISTS_SHELF) openLibraryPlaylist(it) else openShelfItem(it)
                                         },
-                                        onItemLongPress = { it.toSong()?.let { s -> menuSong = s } },
+                                        onItemLongPress = { item ->
+                                            item.toSong()?.let { menuSong = it } ?: requestPlaylistDeletion(item)
+                                        },
                                         contentPadding = PaddingValues(top = 56.dp, bottom = barHeight),
                                         onNewPlaylist = if (top.shelf.title == playlistsShelf) ::openPlaylistCreator else null,
                                     )
@@ -1948,7 +2016,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     else if (it.browseId == IosRegularYouTube.LIBRARY_PLAYLISTS) stack = stack + IosPage.YouTubePlaylists
                                     else it.toSong()?.let { s -> playSelection(listOf(s), 0) } ?: openLibraryPlaylist(it)
                                 },
-                                onShelfItemLongPress = { it.toSong()?.let { s -> menuSong = s } },
+                                onShelfItemLongPress = { item ->
+                                    item.toSong()?.let { menuSong = it } ?: requestPlaylistDeletion(item)
+                                },
                                 onNewPlaylist = ::openPlaylistCreator,
                                 onShowAll = { stack = stack + IosPage.ShowAll(it) },
                                 replay = {
@@ -2193,6 +2263,18 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     modifier = Modifier.align(Alignment.TopStart).then(if (onDetail) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier).padding(8.dp)
                                         .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f), CircleShape),
                                 ) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+                                (top as? IosPage.Detail)?.page?.let { page ->
+                                    val id = playlistId(page.browseId)
+                                    if (signedIn && id != null && playlistOwnership["VL$id"] == true) {
+                                        IconButton(
+                                            onClick = {
+                                                requestPlaylistDeletion(ShelfItem(page.title, page.subtitle, page.thumbnailUrl, null, page.browseId))
+                                            },
+                                            modifier = Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars)
+                                                .padding(8.dp).background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f), CircleShape),
+                                        ) { Icon(Icons.Rounded.Delete, iosText("재생목록 삭제", "Delete playlist")) }
+                                    }
+                                }
                                 if (top === IosPage.ListenTogether) {
                                     PartyPing(Modifier.align(Alignment.TopEnd).padding(top = 24.dp, end = 20.dp))
                                 }
@@ -2609,6 +2691,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         onDismiss = { creatingPlaylist = false },
                         onCreate = ::createLibraryPlaylist,
                     )
+                    deletingPlaylist?.let { item ->
+                        IosDeletePlaylistDialog(item.title, onDismiss = { deletingPlaylist = null },
+                            onDelete = { deleteLibraryPlaylist(item) })
+                    }
                     playlistTarget?.let { IosPlaylistPicker(it, onDismiss = { playlistTarget = null }, notify = IosPlayerHost::showMessage) }
                     queuePlaylistSongs?.let { IosPlaylistPicker(it, onDismiss = { queuePlaylistSongs = null }, notify = IosPlayerHost::showMessage) }
                     infoTarget?.let { IosSongInfoDialog(it, onDismiss = { infoTarget = null }) }

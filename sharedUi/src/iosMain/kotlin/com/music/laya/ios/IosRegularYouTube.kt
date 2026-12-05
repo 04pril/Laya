@@ -95,6 +95,7 @@ internal object IosRegularYouTube {
         val operation = when {
             path == "/youtubei/v1/browse" -> "library list"
             path == "/youtubei/v1/playlist/create" -> "playlist creation"
+            path == "/youtubei/v1/playlist/delete" -> "playlist deletion"
             path.startsWith("/youtubei/v1/like/") -> "rating"
             else -> "liked video metadata"
         }
@@ -556,6 +557,32 @@ internal object IosRegularYouTube {
         id.startsWith(ALBUM_PREFIX) -> id.removePrefix(ALBUM_PREFIX)
         else -> null
     }?.takeIf(playlistIdPattern::matches)
+
+    /** The editable collection's raw ID, whether it is opened from Music or YouTube. */
+    internal fun editablePlaylistId(browseId: String): String? {
+        val id = if (browseId.startsWith("VL")) directPlaylistId(browseId) else browseId
+        return id?.takeIf { it.startsWith(PLAYLIST_PREFIX) }?.let(::pagePlaylistId)
+            ?.takeUnless { it.startsWith("SE") || it.startsWith("MPRE") }
+    }
+
+    suspend fun ownsPlaylist(playlistId: String): Boolean {
+        val response = accountRequest(libraryAccount(), "browse", "browseId", "VL$playlistId")
+        val header = response["header"] ?: return false
+        return objects(header).any { node ->
+            val action = node.obj("deletePlaylistEndpoint") ?: node.obj("deletePlaylistCommand")
+            action?.text("playlistId") == playlistId
+        }
+    }
+
+    suspend fun deletePlaylist(playlistId: String) {
+        val response = accountRequest(libraryAccount(), "playlist/delete", null, null, extra = {
+            put("playlistId", playlistId)
+        })
+        val status = response.text("status")
+        check(response.obj("error") == null && (status == null || status == "STATUS_SUCCEEDED")) {
+            "YouTube refused the playlist deletion"
+        }
+    }
 
     /**
      * Whether the account has saved the playlist behind a regular YouTube page, read from the page's own Save button
