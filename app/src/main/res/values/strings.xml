@@ -489,6 +489,9 @@
     <string name="cast_dialog_title">Cast</string>
     <string name="cast_dialog_subtitle">Play on a Chromecast or Google Cast speaker</string>
     <string name="cast_searching">Looking for devices…</string>
+    <string name="cast_no_devices">No Cast devices found</string>
+    <string name="cast_retry">Search again</string>
+    <string name="cast_system_picker">Cast device picker</string>
     <string name="cast_searching_hint">Your phone and the receiver need to be on the same Wi-Fi network.</string>
     <string name="cast_device_connecting">Connecting…</string>
     <string name="cast_device_connected">Casting</string>

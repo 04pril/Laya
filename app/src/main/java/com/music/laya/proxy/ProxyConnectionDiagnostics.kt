@@ -28,6 +28,10 @@ internal fun ProxyConnectionDiagnostics(selectedScope: AppProxyScope, onDismiss:
         !AppWireGuard.isBlocked
     val ready = active && selectedScope == Http.proxyScope
     val unavailable = when {
+        AppWireGuard.endpointDnsFailed -> androidText(
+            "WireGuard 서버 도메인을 찾지 못했어요. DNS와 주소를 확인한 뒤 앱을 다시 열어 주세요.",
+            "Couldn’t resolve the WireGuard server. Check DNS and the address, then reopen Laya.",
+        )
         AppWireGuard.isBlocked -> androidText("WireGuard 연결을 시작하지 못했어요.", "The WireGuard connection could not start.")
         !ready -> androidText(
             "프록시를 설정하고 앱을 다시 연 뒤 진단해 주세요.",

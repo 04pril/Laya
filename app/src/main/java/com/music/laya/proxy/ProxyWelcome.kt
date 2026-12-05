@@ -25,9 +25,6 @@ import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.ui.androidText
 import com.music.laya.ui.onboarding.OnboardingPillButton
 import com.music.laya.ui.onboarding.OnboardingTitle
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.painterResource
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.ic_logo
@@ -37,7 +34,6 @@ import com.music.laya.sharedui.resources.ic_logo
 fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Unit) {
     val context = LocalContext.current
     val importer = rememberWireGuardImportUiState(activateOnImport = false)
-    val coroutineScope = rememberCoroutineScope()
     var savedRoute by remember { mutableStateOf(AppProxyStore.read(context)) }
     androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
         savedRoute = AppProxyStore.read(context)
@@ -48,8 +44,6 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
     var scope by remember { mutableStateOf(if (autoContinue && savedScope == AppProxyScope.OFF) AppProxyScope.ALL else savedScope) }
     var hasProfile by remember { mutableStateOf(WireGuardProfileStore.hasProfile(context)) }
     var error by remember { mutableStateOf<String?>(null) }
-    var clipboardProfileUpdated by remember { mutableStateOf(false) }
-    var importingClipboard by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     val latestContinue by rememberUpdatedState(onContinue)
     LaunchedEffect(autoContinue) {
@@ -58,7 +52,6 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
                 (Http.configuredRoute.kind != AppProxyKind.WIREGUARD_LOCAL || AppWireGuard.isReady))) latestContinue()
     }
     LaunchedEffect(importer.restartRequired) { if (importer.restartRequired) hasProfile = true }
-    val importError = androidText("설정 파일을 가져올 수 없어요. 표준 WireGuard .conf 파일인지 확인해 주세요.", "Could not import the profile. Check that it is a standard WireGuard .conf file.")
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
         Spacer(Modifier.height(56.dp))
         Image(painterResource(Res.drawable.ic_logo), null, Modifier.size(23.dp, 30.dp))
@@ -102,23 +95,9 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
                         shape = RoundedCornerShape(percent = 50), colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = .16f), contentColor = Color.White)) {
                         Text(androidText("파일에서 가져오기", "From a file"), color = Color.White)
                     }
-                    Button(onClick = {
-                        if (!importingClipboard) coroutineScope.launch {
-                            importingClipboard = true
-                            error = null
-                            try {
-                                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                                val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
-                                    ?: throw IllegalArgumentException()
-                                withContext(Dispatchers.IO) {
-                                    WireGuardProfileStore.saveValidated(context, text)
-                                }
-                                hasProfile = true
-                                clipboardProfileUpdated = true
-                            } catch (_: Exception) { error = importError }
-                            finally { importingClipboard = false }
-                        }
-                    }, enabled = !importingClipboard, modifier = Modifier.weight(1f), shape = RoundedCornerShape(percent = 50),
+                    Button(onClick = { error = null; importer.importClipboard() },
+                        enabled = !importer.importing && !importer.restartRequired,
+                        modifier = Modifier.weight(1f), shape = RoundedCornerShape(percent = 50),
                         colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = .16f), contentColor = Color.White)) { Text(androidText("클립보드에서", "From clipboard"), color = Color.White) }
                 }
             }
@@ -164,12 +143,12 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
             AppProxyStore.save(context, route)
         }
         val routeChanged = if (route.kind == AppProxyKind.WIREGUARD_LOCAL) {
-            !AppWireGuard.isReady || importer.restartRequired || clipboardProfileUpdated
+            !AppWireGuard.isReady || importer.restartRequired
         } else {
             route != Http.configuredRoute
         }
         if (scope != Http.proxyScope || routeChanged) importer.confirmRestart() else onContinue()
-    }, primary = true, enabled = !importer.importing && !importingClipboard)
+    }, primary = true, enabled = !importer.importing)
     Spacer(Modifier.height(4.dp))
     Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = { showDiagnostics = true }) {
