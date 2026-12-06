@@ -6577,6 +6577,7 @@ class PlaybackService : MediaLibraryService() {
         if (next == null || !MusicVideoChoice.swapAheadWanted(
                 next, ListenTogether.state.value.inParty,
                 regularYouTube = next.isRegularYouTube || com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube,
+                preserveEdition = true,
             )
         ) {
             preferredPrefetchJob = null

@@ -73,9 +73,14 @@ object MusicVideoChoice {
     )
 
     /** Whether the queued [next] track should be swapped for its audio release ahead of time. */
-    fun swapAheadWanted(next: Song?, inParty: Boolean, regularYouTube: Boolean = false): Boolean =
-        next != null && next.localUri == null && !inParty && !regularYouTube &&
-            AppSettings.preferMusicOnly.value && canResolveAudioVersion(next)
+    fun swapAheadWanted(
+        next: Song?,
+        inParty: Boolean,
+        regularYouTube: Boolean = false,
+        preserveEdition: Boolean = false,
+    ): Boolean =
+        next != null && next.localUri == null && next.isVideo && !inParty && !regularYouTube &&
+            AppSettings.preferMusicOnly.value && (!preserveEdition || canResolveAudioVersion(next))
 
     /** The track moved on to [videoId]: an ask for another video no longer stands. */
     fun onTrackChanged(videoId: String?) {

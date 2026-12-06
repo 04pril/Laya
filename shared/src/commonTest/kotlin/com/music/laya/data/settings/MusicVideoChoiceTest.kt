@@ -65,6 +65,7 @@ class MusicVideoChoiceTest {
         assertTrue(MusicVideoChoice.swapAheadWanted(video, inParty = false))
         assertFalse(MusicVideoChoice.swapAheadWanted(video, inParty = true))
         assertFalse(MusicVideoChoice.swapAheadWanted(video, inParty = false, regularYouTube = true))
+        assertFalse(MusicVideoChoice.swapAheadWanted(video.copy(title = "Track (Live)"), inParty = false, preserveEdition = true))
         assertFalse(MusicVideoChoice.swapAheadWanted(video.copy(isVideo = false), inParty = false))
         assertFalse(MusicVideoChoice.swapAheadWanted(video.copy(localUri = "file:///v.mp4"), inParty = false))
         assertFalse(MusicVideoChoice.swapAheadWanted(null, inParty = false))
