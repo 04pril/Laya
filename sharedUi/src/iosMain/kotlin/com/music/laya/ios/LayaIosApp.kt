@@ -2186,6 +2186,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 // The field lives in the top row beside the avatar (below), as in Android's top bar.
                                 showField = false,
                                 topPadding = 60.dp,
+                                dismissKeyboardOnResultsTap = true,
                                 showSourceSwitcherWhileSearching = true,
                                 showFilters = searchSource != 3,
                                 emptyPrompt = if (searchSource == 3) stringResource(Res.string.search_regular_youtube_empty) else null,
