@@ -45,6 +45,8 @@ object DetailExtras {
 interface DetailFolder {
     val sort: LocalMusicSort
     val selecting: Boolean
+    val showSongFastScroll: Boolean get() = false
+    val songsInGrid: Boolean get() = false
     val onDownload: ((List<Song>) -> Unit)?
     fun clearSelection()
 

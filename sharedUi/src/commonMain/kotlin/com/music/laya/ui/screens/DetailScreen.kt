@@ -147,6 +147,8 @@ import com.music.laya.data.model.artworkAt
 import com.music.laya.data.model.durationMillis
 import com.music.laya.data.model.playingRowMatcher
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.LocalMusicSort
+import com.music.laya.ui.components.DeviceSongFastScroll
 import com.music.laya.ui.components.DownloadedBadge
 import com.music.laya.ui.components.ExplicitSongTitle
 import com.music.laya.ui.components.LIBRARY_GRID_SPACING
@@ -850,6 +852,18 @@ fun DetailScreen(
             if (isArtist) aboutItem()
         }
 
+                if (reorder == null && folder?.showSongFastScroll == true) {
+                    DeviceSongFastScroll(
+                        songs = queue,
+                        state = listState,
+                        firstSongIndex = if (searching) 3 else 2, // header, optional search, folder tabs
+                        scrollOffset = -searchStop,
+                        songsPerRow = if (folder.songsInGrid) gridColumns else 1,
+                        showSections = folder.sort == LocalMusicSort.TITLE_ASC || folder.sort == LocalMusicSort.TITLE_DESC,
+                        modifier = Modifier.align(Alignment.CenterEnd)
+                            .padding(top = topBarContentPadding(), bottom = contentPadding.calculateBottomPadding()),
+                    )
+                }
                 if (folder != null && folder.selecting) {
                     folder.SelectionBar(
                         songs = songs,
