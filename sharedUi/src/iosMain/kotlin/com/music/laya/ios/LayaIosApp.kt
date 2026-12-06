@@ -46,6 +46,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.SmartDisplay
@@ -201,6 +202,7 @@ import com.music.laya.data.model.isUnresolvedSpotify
 import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
 import com.music.laya.sharedui.resources.spotify
 import com.music.laya.sharedui.resources.downloads
+import com.music.laya.sharedui.resources.device_audio_files
 import com.music.laya.sharedui.resources.spotify_library_subtitle
 import com.music.laya.sharedui.resources.spotify_logo
 import androidx.compose.material.icons.rounded.Cloud
@@ -1856,6 +1858,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             (platform.UIKit.UIDevice.currentDevice.systemVersion.substringBefore('.').toIntOrNull() ?: 0) >= 18
                                         },
                                     )
+                                    IosPage.DeviceAudio -> IosDeviceAudioPage(
+                                        currentSong = song,
+                                        isPlaying = player.isPlaying,
+                                        padding = PaddingValues(top = 56.dp, bottom = barHeight),
+                                        onPlay = { songs, at -> playSelection(songs, at) },
+                                    )
                                     IosPage.YouTubePlaylists -> {
                                         val title = iosText("YouTube 재생목록", "YouTube playlists")
                                         var playlists by remember(sessionVersion) { mutableStateOf<UiState<List<ShelfItem>>>(UiState.Loading) }
@@ -2013,6 +2021,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 onShelfItemClick = {
                                     if (it.browseId == SPOTIFY_BROWSE_ID) stack = stack + IosPage.Spotify
                                     else if (it.browseId == DOWNLOADS_BROWSE_ID) stack = stack + IosPage.Detail(IosDownloads.page())
+                                    else if (it.browseId == DEVICE_AUDIO_BROWSE_ID) stack = stack + IosPage.DeviceAudio
                                     else if (it.browseId == IosRegularYouTube.LIBRARY_PLAYLISTS) stack = stack + IosPage.YouTubePlaylists
                                     else it.toSong()?.let { s -> playSelection(listOf(s), 0) } ?: openLibraryPlaylist(it)
                                 },
@@ -2067,6 +2076,16 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             browseId = DOWNLOADS_BROWSE_ID,
                                         ),
                                         icon = Icons.Rounded.Download,
+                                    ),
+                                    LibraryLink(
+                                        item = ShelfItem(
+                                            title = stringResource(Res.string.device_audio_files),
+                                            subtitle = "",
+                                            thumbnailUrl = null,
+                                            videoId = null,
+                                            browseId = DEVICE_AUDIO_BROWSE_ID,
+                                        ),
+                                        icon = Icons.Rounded.Folder,
                                     ),
                                     // Only while signed in to Spotify; it opens that account's playlists rather than a browse page.
                                     LibraryLink(

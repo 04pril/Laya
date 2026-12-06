@@ -1073,4 +1073,9 @@
     <string name="dock_tabs_hint">Drag a handle to reorder tabs. Some tabs depend on your connection settings.</string>
     <string name="dock_reset">Restore default dock</string>
     <string name="rating_failed">Could not update rating. %1$s</string>
+    <string name="device_audio_files">Audio files on this device</string>
+    <string name="import_device_audio">Import audio files</string>
+    <string name="device_audio_empty">Import songs from Files to play them here.</string>
+    <string name="device_audio_import_failed">Some audio files could not be imported.</string>
+    <string name="fast_scroll">Fast scroll</string>
 </resources>

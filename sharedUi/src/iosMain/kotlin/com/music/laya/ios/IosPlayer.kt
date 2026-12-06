@@ -26,6 +26,7 @@ import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.QueueEntryIdentity
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.durationMillis
 import com.music.laya.data.model.entryIdentityAt
 import com.music.laya.playback.AutoMixVisualFeed
 import com.music.laya.data.model.artworkAt
@@ -717,7 +718,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         .filter { it.kind.canServeLossless }
 
     internal fun canSubstitute(song: Song): Boolean =
-        allowsAddons(song) && !song.isVideo &&
+        allowsAddons(song) && !song.isVideo && !IosDeviceAudio.isImported(song.videoId) &&
             if (usesRegularYouTube(song)) addonSources().isNotEmpty() else SourceResolver.canSubstituteForYouTube()
 
     fun setPlaybackMode(mode: IosPlaybackMode) {
@@ -1077,6 +1078,11 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * time and the lossless answer is preferred over the quick one.
      */
     private suspend fun open(song: Song, patient: Boolean): Opened {
+        if (IosDeviceAudio.isImported(song.videoId)) {
+            val url = IosNative.host?.deviceAudioFileUrl(song.videoId.removePrefix(DEVICE_AUDIO_TRACK_PREFIX))
+                ?: error("Imported audio file is unavailable")
+            return Opened(url, emptyMap(), "audio/*", -1L, "On device", fileDurationMs = song.durationMillis())
+        }
         val direct = usesRegularYouTube(song)
         // A downloaded copy always wins, in every playback mode: no lookup, no network (a bad file falls back to
         // the stream like any failed source).
@@ -1269,8 +1275,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         // A loopback HLS playlist has no file behind it to decode: karaoke and analysis stay off for it.
         if (IosLongStream.isLoopback(o.url)) streams.remove(song.videoId)
         else streams[song.videoId] = KaraokeSource(o.url, o.headers, o.mime, o.length)
-        if (o.sourceName != "YouTube") offSite += song.videoId else offSite -= song.videoId
-        if (!next) playingFromSource = o.sourceName != "YouTube" && o.sourceName != "Downloaded"
+        val fromAddon = o.sourceName != "YouTube" && !IosDeviceAudio.isImported(song.videoId)
+        if (fromAddon) offSite += song.videoId else offSite -= song.videoId
+        if (!next) playingFromSource = fromAddon && o.sourceName != "Downloaded"
         // Host only: addon URLs carry the owner's token in the path or query.
         TrackLog.d(
             "Laya",
@@ -1626,7 +1633,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         nextJob = scope.launch {
             runCatching {
                 // Direct Source Stream: nothing is fetched for the next track until it is within the window of playing.
-                if (directActive() && SourceRegistry.parseTrackKey(upcoming.videoId) == null) {
+                if (directActive() && !usesRegularYouTube(upcoming) && !IosDeviceAudio.isImported(upcoming.videoId) &&
+                    SourceRegistry.parseTrackKey(upcoming.videoId) == null
+                ) {
                     // Android's automix_opus reads: Automix measures YouTube's copy now, while the play waits for the
                     // window, or the next track is analysed too late to blend. The play's copy replaces it in hand().
                     if (AppSettings.smartFadeEnabled.value && !upcoming.isVideo && streams[upcoming.videoId] == null) {
@@ -1674,7 +1683,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     /** What the receiver can open by itself, or null (with a notice) for a local file or a source that needs headers. */
     private suspend fun castItem(s: Song, patient: Boolean): CastItem? {
         val o = withContext(ioDispatcher) { runCatching { open(s, patient) }.getOrNull() }
-        if (o == null || o.sourceName == "Downloaded" || (o.sourceName != "YouTube" && o.headers.isNotEmpty())) return null
+        if (o == null || o.url.startsWith("file:") || (o.sourceName != "YouTube" && o.headers.isNotEmpty())) return null
         return CastItem(o.url, o.mime, s.videoId, s.title, s.artist, s.albumName, s.thumbnailUrl?.takeIf { it.startsWith("http") })
     }
 
@@ -1900,7 +1909,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val queued = queuedOpened?.takeIf { it.first == song?.videoId }?.second
         playingOpened = queuedOpened?.takeIf { it.first == song?.videoId }
         queuedOpened = null
-        playingFromSource = queued != null && queued.sourceName != "YouTube" && queued.sourceName != "Downloaded"
+        playingFromSource = queued != null && queued.sourceName != "YouTube" && !queued.url.startsWith("file:")
         val now = song
         now?.let { playbackLog.start(it.videoId, 0, "queue advanced") }
         if (now != null && queued != null) watchUpgrade(now, queued) // a gapless start gets the second look a tapped one does
@@ -1917,6 +1926,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     override fun onError(message: String, httpStatus: Int) {
         println("IosPlayer: $message ($httpStatus)")
         val failed = song ?: run { isLoading = false; return }
+        if (IosDeviceAudio.isImported(failed.videoId)) {
+            isLoading = false
+            isPlaying = false
+            IosPlayerHost.showMessage(Res.string.couldnt_play_song, failed.title)
+            return
+        }
         // A source that failed after being picked is not asked again (Android's PlaybackFallback). The next enabled
         // source that has the track is, in the user's order, before YouTube: a picked Qobuz row whose file would not
         // download went straight to YouTube even with the track on Tidal, and to silence when YouTube had none.

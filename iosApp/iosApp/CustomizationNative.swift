@@ -1,12 +1,14 @@
 import AVFoundation
 import LayaKit
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 /// Proxy UI stays native; the same transport core configures Ktor's NSURLSessions and downloads.
 final class CustomizationNative: NSObject, IosCustomizationNative {
     private let launchProxySettings = UserDefaults.standard.dictionary(forKey: "LayaWireGuard") ?? [:]
     private var symbolPNGs: [String: String] = [:]
+    private var deviceAudioPicker: DeviceAudioPicker?
 
     func outputSymbol() -> String {
         let name = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName.lowercased() ?? ""
@@ -128,6 +130,47 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         }
     }
 
+    func pickDeviceAudioFiles(done: @escaping (String?) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { done("pickerUnavailable"); return }
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.audio], asCopy: true)
+            picker.allowsMultipleSelection = true
+            let delegate = DeviceAudioPicker { [weak self] failures in
+                self?.deviceAudioPicker = nil
+                done(failures > 0 ? "importFailed" : nil)
+            }
+            self.deviceAudioPicker = delegate
+            picker.delegate = delegate
+            var presenter = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController
+            while let next = presenter?.presentedViewController { presenter = next }
+            guard let presenter else { self.deviceAudioPicker = nil; done("pickerUnavailable"); return }
+            presenter.present(picker, animated: true)
+        }
+    }
+
+    func deviceAudioFilesJson() -> String {
+        let files = (try? FileManager.default.contentsOfDirectory(at: DeviceAudioPicker.directory, includingPropertiesForKeys: nil)) ?? []
+        let records = files.compactMap { DeviceAudioPicker.read($0) }
+        guard let data = try? JSONEncoder().encode(records) else { return "[]" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    func deviceAudioFileUrl(id: String) -> String? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        return DeviceAudioPicker.read(DeviceAudioPicker.directory.appendingPathComponent(id))?.url
+    }
+
+    func removeDeviceAudioFile(id: String) -> Bool {
+        guard UUID(uuidString: id) != nil else { return false }
+        do {
+            try FileManager.default.removeItem(at: DeviceAudioPicker.directory.appendingPathComponent(id))
+            return true
+        } catch {
+            return false
+        }
+    }
+
     private static let importHint = "Choose a standard WireGuard .conf (64 KB or smaller). OpenVPN profiles are not supported."
 
     private func importWireGuard(_ text: String, fromPasteboard: Bool) -> String? {
@@ -242,5 +285,85 @@ final class WireGuardFilePicker: NSObject, UIDocumentPickerDelegate {
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         Self.current = nil
+    }
+}
+
+private struct DeviceAudioRecord: Codable {
+    let id: String
+    let title: String
+    let artist: String
+    let durationMs: Int64
+    var url: String?
+}
+
+private final class DeviceAudioPicker: NSObject, UIDocumentPickerDelegate {
+    static let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("DeviceAudio", isDirectory: true)
+    private let done: (Int32) -> Void
+
+    init(done: @escaping (Int32) -> Void) { self.done = done }
+
+    static func read(_ folder: URL) -> DeviceAudioRecord? {
+        let manifest = folder.appendingPathComponent("info.json")
+        guard let data = try? Data(contentsOf: manifest),
+              var record = try? JSONDecoder().decode(DeviceAudioRecord.self, from: data),
+              let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil),
+              let audio = files.first(where: { $0.deletingPathExtension().lastPathComponent == "audio" })
+        else { return nil }
+        record.url = audio.absoluteString
+        return record
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        Task.detached {
+            var failures: Int32 = 0
+            for url in urls {
+                do {
+                    try await Self.importFile(url)
+                } catch {
+                    failures += 1
+                }
+            }
+            let failureCount = failures
+            await MainActor.run { self.done(failureCount) }
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        done(0)
+    }
+
+    private static func importFile(_ url: URL) async throws {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let id = UUID().uuidString
+        let folder = directory.appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = folder.appendingPathComponent("audio").appendingPathExtension(url.pathExtension)
+        do {
+            try FileManager.default.copyItem(at: url, to: target)
+            let asset = AVURLAsset(url: target)
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            guard !tracks.isEmpty else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            let seconds = try await asset.load(.duration).seconds
+            let metadata = (try? await asset.load(.commonMetadata)) ?? []
+            let titleItem = metadata.first { $0.commonKey == .commonKeyTitle }
+            let artistItem = metadata.first { $0.commonKey == .commonKeyArtist }
+            let title = try? await titleItem?.load(.stringValue)
+            let artist = try? await artistItem?.load(.stringValue)
+            let record = DeviceAudioRecord(
+                id: id,
+                title: title.flatMap { $0.isEmpty ? nil : $0 } ?? url.deletingPathExtension().lastPathComponent,
+                artist: artist ?? "",
+                durationMs: seconds.isFinite && seconds > 0 ? Int64(seconds * 1000) : 0,
+                url: nil
+            )
+            try JSONEncoder().encode(record).write(to: folder.appendingPathComponent("info.json"), options: .atomic)
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
     }
 }
