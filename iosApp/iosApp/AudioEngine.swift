@@ -1089,6 +1089,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 guard let self, item === self.currentItem else { return }
                 switch item.status {
                 case .readyToPlay:
+                    // This deck supplies audio only. A muxed fallback can have a picture;
+                    // the independent picture player is created only for a visible surface.
+                    for track in item.tracks where track.assetTrack?.mediaType == .video && track.isEnabled {
+                        track.isEnabled = false
+                    }
                     self.configurePlaybackEnd(for: item)
                     if let ms = self.pendingSeekMs {
                         self.pendingSeekMs = nil

@@ -893,13 +893,17 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, inParty, regularYouTube) {
         val song = player.song
         alternateVersion = null
-        MusicVideoChoice.onTrackChanged(song?.videoId.takeUnless { regularYouTube })
+        MusicVideoChoice.onTrackChanged(song?.videoId)
         // A saved song still offers its music video, streamed; a saved video is never swapped away
         // from the file for a stream of its audio.
-        if (song == null || song.isRegularYouTube || regularYouTube || inParty || (song.localUri != null && song.isVideo)) return@LaunchedEffect
+        if (song == null || IosDeviceAudio.isImported(song.videoId) || song.isRegularYouTube || regularYouTube || inParty || (song.localUri != null && song.isVideo)) return@LaunchedEffect
         val other = versionPairs[song.videoId] ?: withContext(ioDispatcher) {
             runCatching {
-                if (song.isVideo) YtMusicRepository.resolveAudio(song).takeIf { it.videoId != song.videoId }
+                if (song.isVideo) {
+                    if (MusicVideoChoice.canResolveAudioVersion(song)) {
+                        YtMusicRepository.resolveAudio(song).takeIf { it.videoId != song.videoId }
+                    } else null
+                }
                 else YtMusicRepository.resolveVideo(song)?.takeIf { it.videoId != song.videoId && IosMusicVideo.manifest(it.videoId) != null }
             }.getOrNull()
         }
@@ -1302,9 +1306,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         if (nowPlayingOpen && !regularYouTube && current.needsLinks()) links = YtMusicRepository.trackLinks(current.videoId).getOrNull()
     }
     // Lyrics for the playing song, once its duration is known.
-    val song = remember(player.song, links, regularYouTube) {
-        player.song?.withLinks(links)?.let { if (regularYouTube && it.isVideo) it.copy(isVideo = false) else it }
-    }
+    val song = remember(player.song, links) { player.song?.withLinks(links) }
     val artistChannelMissing = iosText("이 아티스트의 YouTube 채널을 찾지 못했어요.", "Couldn't find this artist's YouTube channel.")
     val artistUploadsEmpty = iosText("표시할 공개 영상이 없어요.", "There are no public videos to show.")
     fun openSongArtist(track: Song, id: String?, name: String) {

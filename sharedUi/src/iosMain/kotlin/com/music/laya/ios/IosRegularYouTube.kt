@@ -856,6 +856,32 @@ internal object IosRegularYouTube {
         return resolved.audio
     }
 
+    data class Picture(val url: String, val userAgent: String, val hls: Boolean)
+
+    /** Resolves the picture only when the public upload has a visible video surface. */
+    suspend fun picture(videoId: String): Picture? {
+        val cached = prepared.value[videoId]
+        val id = cached?.resolved?.videoId ?: savedAlias(videoId) ?: videoId
+        if (!videoIdPattern.matches(id)) return null
+        val visitor = visitorLock.withLock {
+            playback.visitorData ?: playback.fetchFreshVisitorData()
+        } ?: return null
+        for (profile in listOf(playerProfile, YouTubeClient.IOS_PRODUCER).distinct()) {
+            val response = playerResponse(id, visitor, profile)
+            if (response.playability() != "OK" || response.obj("videoDetails")?.text("videoId") != id) continue
+            val data = response.obj("streamingData") ?: continue
+            val hls = data.text("hlsManifestUrl")?.takeIf { raw ->
+                val url = runCatching { Url(raw) }.getOrNull()
+                url?.protocol == URLProtocol.HTTPS && url.host.endsWith(".googlevideo.com")
+            }
+            if (hls != null) return Picture(hls, profile.userAgent, hls = true)
+            val mp4 = data.array("formats").orEmpty().filterIsInstance<JsonObject>()
+                .firstOrNull { it.text("itag") == "18" }?.let { readAudio(it, "video/mp4", profile) }
+            if (mp4 != null) return Picture(mp4.url, profile.userAgent, hls = false)
+        }
+        return null
+    }
+
     private suspend fun resolveFresh(song: Song, lowQuality: Boolean, visitor: String, previous: Prepared?): Resolved {
         // An ordinary ID already goes straight to its player. Only the previously matched ID or
         // progressive format needs a shortcut here to avoid running the discovery path again.

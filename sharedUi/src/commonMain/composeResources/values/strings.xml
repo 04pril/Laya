@@ -436,8 +436,8 @@
     <string name="ios_catalog_proxy">Use proxy for lists</string>
     <string name="ios_catalog_proxy_subtitle">Uses the proxy for lists and search. Audio connects directly. Reopen the app to apply changes.</string>
     <string name="ios_catalog_proxy_full_scope">The proxy settings apply to all app traffic. Reopen the app to apply changes.</string>
-    <string name="prefer_music_only">Prefer music-only version</string>
-    <string name="prefer_music_only_subtitle">Music videos play as songs, with their cover art, until you switch to the video</string>
+    <string name="prefer_music_only">Start videos with cover art</string>
+    <string name="prefer_music_only_subtitle">Listen with cover art first. Show the video from the player.</string>
     <string name="mini_player_video">Video in mini player</string>
     <string name="mini_player_video_subtitle">Play a music video in the mini player at its lowest quality, to save data and battery</string>
     <string name="prefer_usb_dac">Prefer USB DAC</string>

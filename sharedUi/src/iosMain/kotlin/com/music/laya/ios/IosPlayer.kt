@@ -1574,6 +1574,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val song = queue.getOrNull(i) ?: return
         cancelAutoplayWait()
         swapFrom = null
+        if (usesRegularYouTube(song) && (fromMs == 0L || song.queueEntryId != this.song?.queueEntryId)) {
+            MusicVideoChoice.onTrackChanged(song.videoId)
+        }
         if (song.queueEntryId != this.song?.queueEntryId) {
             autoplayJob?.cancel()
             failedSources.clear()
@@ -1679,7 +1682,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 }
                 // "Prefer music-only": the next video becomes its audio release now, before the
                 // transition, so AutoMix (which never mixes into a video) can blend into it.
-                val audio = if (MusicVideoChoice.swapAheadWanted(upcoming, ListenTogether.state.value.inParty)) {
+                val audio = if (MusicVideoChoice.swapAheadWanted(
+                        upcoming, ListenTogether.state.value.inParty, regularYouTube = usesRegularYouTube(upcoming),
+                    )
+                ) {
                     YtMusicRepository.resolveAudio(upcoming).takeIf { it.videoId != upcoming.videoId }
                 } else null
                 val next = if (audio != null && queue.getOrNull(at) === upcoming) {

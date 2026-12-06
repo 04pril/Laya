@@ -1,6 +1,7 @@
 package com.music.laya.data.settings
 
 import com.music.laya.data.model.Song
+import com.music.laya.data.sources.TrackMatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
@@ -62,9 +63,19 @@ object MusicVideoChoice {
         playbackSourceId = video.playbackSourceId,
     )
 
+    /** A live performance, cover or other named take should keep the audio from that video. */
+    fun canResolveAudioVersion(song: Song): Boolean =
+        song.isVideo && TrackMatcher.parseTitle(song.title, song.artist).versions.isEmpty() &&
+            !PERFORMANCE_LABEL.containsMatchIn(song.title)
+
+    private val PERFORMANCE_LABEL = Regex(
+        """(?i)\b(?:live (?:at|from|on|performance|stage|version|session)|concert|stage mix|fancam|acoustic version)\b|직캠|라이브|무대|공연|콘서트""",
+    )
+
     /** Whether the queued [next] track should be swapped for its audio release ahead of time. */
-    fun swapAheadWanted(next: Song?, inParty: Boolean): Boolean =
-        next != null && next.isVideo && next.localUri == null && !inParty && AppSettings.preferMusicOnly.value
+    fun swapAheadWanted(next: Song?, inParty: Boolean, regularYouTube: Boolean = false): Boolean =
+        next != null && next.localUri == null && !inParty && !regularYouTube &&
+            AppSettings.preferMusicOnly.value && canResolveAudioVersion(next)
 
     /** The track moved on to [videoId]: an ask for another video no longer stands. */
     fun onTrackChanged(videoId: String?) {
