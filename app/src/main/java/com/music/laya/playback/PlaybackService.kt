@@ -3500,6 +3500,8 @@ class PlaybackService : MediaLibraryService() {
         .setMaxSeekToPreviousPositionMs(BACK_RESTARTS_AFTER_MS)
         .build()
         .also { built ->
+            built.trackSelectionParameters = built.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
             karaokeOf[built] = karaoke
             built.addListener(object : Player.Listener {
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -6572,7 +6574,11 @@ class PlaybackService : MediaLibraryService() {
         }
 
         val next = upcomingSongs.firstOrNull()
-        if (!preferAudio || next?.isVideo != true) {
+        if (next == null || !MusicVideoChoice.swapAheadWanted(
+                next, ListenTogether.state.value.inParty,
+                regularYouTube = next.isRegularYouTube || com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube,
+            )
+        ) {
             preferredPrefetchJob = null
             warm(upcomingSongs)
             return

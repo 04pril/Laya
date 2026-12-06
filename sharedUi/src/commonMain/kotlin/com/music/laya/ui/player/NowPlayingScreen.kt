@@ -857,7 +857,17 @@ fun NowPlayingScreen(
     // A video with no audio version to swap to plays its own sound as music; the toggle then only
     // puts its picture up or away.
     val toggle = onToggleVideo
-        ?: song.takeIf { it.isVideo }?.let { video -> { MusicVideoChoice.toggle(video) } }
+        ?: song.takeIf { it.isVideo || it.isRegularYouTube }?.let { video ->
+            {
+                if (videoMode) {
+                    MusicVideoChoice.watching.value = null
+                    MusicVideoChoice.hiding.value = video.videoId
+                } else {
+                    MusicVideoChoice.hiding.value = null
+                    MusicVideoChoice.watching.value = video.videoId
+                }
+            }
+        }
     val videoToggle = toggle
         ?.takeIf { PlayerPlatform.host.musicVideoSupported }
         ?.let { VideoToggle(video = videoMode, switching = versionSwitching, onToggle = it) }

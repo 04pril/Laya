@@ -1749,7 +1749,7 @@ private fun LayaApp(
         val song = player.song ?: return@LaunchedEffect
         if (song.isRegularYouTube || playbackMode.usesRegularYouTube) return@LaunchedEffect
         // Not a video the listener just switched to on purpose.
-        if (preferMusicOnly && song.isVideo && song.videoId != keepVideoId && song.videoId != convertedVideoId) {
+        if (preferMusicOnly && MusicVideoChoice.canResolveAudioVersion(song) && song.videoId != keepVideoId && song.videoId != convertedVideoId) {
             switchToMusicOnly(song, pauseWhileResolving = true)
         }
     }
@@ -1774,6 +1774,7 @@ private fun LayaApp(
         hasAlternateVersion = false
         val exists = withContext(Dispatchers.IO) {
             if (song.isVideo) {
+                if (!MusicVideoChoice.canResolveAudioVersion(song)) return@withContext false
                 runCatching {
                     val resolved = YtMusicRepository.resolveAudio(song)
                     resolved.videoId != song.videoId

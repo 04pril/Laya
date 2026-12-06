@@ -841,6 +841,43 @@ internal object RegularYouTube {
         return resolved.audio
     }
 
+    /** Requests the public upload's picture only after a video surface is shown. */
+    suspend fun picture(videoId: String, maxHeight: Int): InnerTubeXResolver.VideoStream? {
+        val id = prepared.value[videoId]?.resolved?.videoId ?: savedAlias(videoId) ?: videoId
+        if (!videoIdPattern.matches(id)) return null
+        val visitor = visitorLock.withLock {
+            playback.visitorData ?: playback.fetchFreshVisitorData()
+        } ?: return null
+        for (profile in listOf(playerProfile, YouTubeClient.IOS_PRODUCER).distinct()) {
+            val response = playerResponse(id, visitor, profile)
+            if (response.playability() != "OK" || response.obj("videoDetails")?.text("videoId") != id) continue
+            val data = response.obj("streamingData") ?: continue
+            val formats = data.array("adaptiveFormats").orEmpty().filterIsInstance<JsonObject>() +
+                data.array("formats").orEmpty().filterIsInstance<JsonObject>()
+            val candidates = formats.mapNotNull { format ->
+                val mime = format.text("mimeType")?.takeIf { it.startsWith("video/mp4;") && "avc1" in it }
+                    ?: return@mapNotNull null
+                val width = format.text("width")?.toIntOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+                val height = format.text("height")?.toIntOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+                val raw = format.text("url") ?: return@mapNotNull null
+                val url = runCatching { Url(raw) }.getOrNull() ?: return@mapNotNull null
+                if (url.protocol != URLProtocol.HTTPS || !url.host.endsWith(".googlevideo.com")) return@mapNotNull null
+                InnerTubeXResolver.VideoStream(
+                    videoId = videoId, url = raw, width = width, height = height, mimeType = mime,
+                    headers = mapOf(HttpHeaders.UserAgent to profile.userAgent), heights = emptyList(),
+                )
+            }
+            val chosen = candidates.filter { it.height <= maxHeight }.maxByOrNull { it.height }
+                ?: candidates.minByOrNull { it.height } ?: continue
+            return InnerTubeXResolver.VideoStream(
+                videoId = chosen.videoId, url = chosen.url, width = chosen.width, height = chosen.height,
+                mimeType = chosen.mimeType, headers = chosen.headers,
+                heights = candidates.map { it.height }.distinct().sortedDescending(),
+            )
+        }
+        return null
+    }
+
     private suspend fun resolveFresh(song: Song, lowQuality: Boolean, visitor: String, previous: Prepared?): Resolved {
         // An ordinary ID already goes straight to its player. Only the previously matched ID or
         // progressive format needs a shortcut here to avoid running the discovery path again.

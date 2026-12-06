@@ -64,10 +64,19 @@ class MusicVideoChoiceTest {
         AppSettings.preferMusicOnly.value = true
         assertTrue(MusicVideoChoice.swapAheadWanted(video, inParty = false))
         assertFalse(MusicVideoChoice.swapAheadWanted(video, inParty = true))
+        assertFalse(MusicVideoChoice.swapAheadWanted(video, inParty = false, regularYouTube = true))
         assertFalse(MusicVideoChoice.swapAheadWanted(video.copy(isVideo = false), inParty = false))
         assertFalse(MusicVideoChoice.swapAheadWanted(video.copy(localUri = "file:///v.mp4"), inParty = false))
         assertFalse(MusicVideoChoice.swapAheadWanted(null, inParty = false))
         AppSettings.preferMusicOnly.value = false
         assertFalse(MusicVideoChoice.swapAheadWanted(video, inParty = false))
+    }
+
+    @Test
+    fun liveAndStageVideosKeepTheirOwnRecording() {
+        assertTrue(MusicVideoChoice.canResolveAudioVersion(video.copy(title = "Track (Official Video)")))
+        for (title in listOf("Track (Live)", "Track live at the Dome", "Track [직캠]", "Track (Acoustic)", "Track (Remix)")) {
+            assertFalse(MusicVideoChoice.canResolveAudioVersion(video.copy(title = title)), title)
+        }
     }
 }
