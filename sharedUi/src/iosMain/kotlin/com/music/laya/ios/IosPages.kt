@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Alignment
@@ -341,6 +342,8 @@ internal fun IosSongMenu(
     sleepStatus: String? = null,
     onSleepTimer: (() -> Unit)? = null,
     onLyricsOffset: (() -> Unit)? = null,
+    pictureVisible: Boolean = false,
+    onTogglePicture: (() -> Unit)? = null,
     onCopyLog: (() -> Unit)? = null,
     onSharePlaybackLog: (() -> Unit)? = null,
     /** Player-only, one at a time like Android: back to YouTube's audio, or the way out of that. Null hides the row. */
@@ -417,6 +420,11 @@ internal fun IosSongMenu(
             Action(Icons.Rounded.Share, iosText("공유", "Share")) {
                 val host = if (song.isRegularYouTube) "www.youtube.com" else "music.youtube.com"
                 shareText("https://$host/watch?v=${song.videoId}")
+            }
+            onTogglePicture?.let {
+                val label = if (pictureVisible) iosText("오디오로 전환", "Switch to audio")
+                else iosText("동영상으로 전환", "Switch to video")
+                Action(Icons.Rounded.Videocam, label, it)
             }
             onLyricsOffset?.let { Action(Icons.Rounded.Tune, iosText("가사 싱크", "Lyrics offset"), it) }
             onCopyLog?.let { Action(Icons.Rounded.BugReport, iosText("로그 복사", "Copy log"), it) }

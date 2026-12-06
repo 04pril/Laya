@@ -2694,6 +2694,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             // Android: sleep timer and Copy log are the player menu's own rows.
                             sleepStatus = player.sleepMinutes?.let { "$it min" } ?: if (player.sleepAfterTrack) "End of track" else null,
                             onSleepTimer = if (nowPlayingOpen) ({ sleepPicker = true }) else null,
+                            pictureVisible = MusicVideoChoice.pictureWanted(m),
+                            onTogglePicture = if (nowPlayingOpen && m.videoId == song?.videoId &&
+                                (toggleVersion != null || m.isVideo || m.isRegularYouTube)
+                            ) ({
+                                if (toggleVersion != null) toggleVersion()
+                                else MusicVideoChoice.toggle(m)
+                            }) else null,
                             onLyricsOffset = if (nowPlayingOpen && m.videoId == song?.videoId) {
                                 { lyricsOffsetPicker = true }
                             } else null,
