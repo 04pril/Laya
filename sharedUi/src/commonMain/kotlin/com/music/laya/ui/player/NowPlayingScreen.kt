@@ -823,12 +823,13 @@ fun NowPlayingScreen(
 
     val showLyricsProvider by com.music.laya.data.settings.IosCustomization.showLyricsProvider.collectAsStateWithLifecycle()
     val syncedLyricsEnabled by PlayerSettings.syncedLyrics.collectAsStateWithLifecycle()
-    val lyricsOffsetMs by PlayerSettings.lyricsOffsetMs.collectAsStateWithLifecycle()
+    val trackOffsetKey = rememberTrackLyricsOffsetKey(song, lyricsSource, lyrics)
+    val lyricsOffset = effectiveLyricsOffset(trackOffsetKey)
     // A lambda, not a value: read by the lyric strip and panel in scopes of
     // their own, so a tick recomposes them and not the player around them.
-    val lyricsPlayhead = rememberLyricPlayhead(position)
+    val lyricsPlayhead = rememberLyricPlayhead(position, lyricsOffset)
     val seekToLyric: (Long) -> Unit = { lineTimeMs ->
-        onSeek(adjustedLyricsSeekTarget(lineTimeMs, lyricsOffsetMs))
+        onSeek(adjustedLyricsSeekTarget(lineTimeMs, lyricsOffset.value))
     }
     val hideVolumeBar by PlayerSettings.hideVolumeBar.collectAsStateWithLifecycle()
     val hideSongStatus by PlayerSettings.hideSongStatus.collectAsStateWithLifecycle()
@@ -1736,6 +1737,7 @@ fun NowPlayingScreen(
             LyricsOffsetSheet(
                 hazeState = playerHaze,
                 onDismiss = onDismissLyricsOffset,
+                trackOffsetKey = trackOffsetKey,
             )
         }
         lyricsShare?.let { request ->

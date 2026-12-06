@@ -685,8 +685,10 @@ internal class LyricPlayhead(
 }
 
 @Composable
-internal fun rememberLyricPlayhead(position: PlaybackPosition): LyricPlayhead {
-    val offset = PlayerSettings.lyricsOffsetMs.collectAsStateWithLifecycle()
+internal fun rememberLyricPlayhead(
+    position: PlaybackPosition,
+    offset: State<Int> = PlayerSettings.lyricsOffsetMs.collectAsStateWithLifecycle(),
+): LyricPlayhead {
     return remember(position, offset) { LyricPlayhead(position, offset) }
 }
 

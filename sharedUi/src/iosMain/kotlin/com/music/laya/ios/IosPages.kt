@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Alignment
@@ -339,6 +340,7 @@ internal fun IosSongMenu(
     /** Player-only rows, like Android's showSleepTimer / onCopyLog; null hides them. */
     sleepStatus: String? = null,
     onSleepTimer: (() -> Unit)? = null,
+    onLyricsOffset: (() -> Unit)? = null,
     onCopyLog: (() -> Unit)? = null,
     onSharePlaybackLog: (() -> Unit)? = null,
     /** Player-only, one at a time like Android: back to YouTube's audio, or the way out of that. Null hides the row. */
@@ -416,6 +418,7 @@ internal fun IosSongMenu(
                 val host = if (song.isRegularYouTube) "www.youtube.com" else "music.youtube.com"
                 shareText("https://$host/watch?v=${song.videoId}")
             }
+            onLyricsOffset?.let { Action(Icons.Rounded.Tune, iosText("가사 싱크", "Lyrics offset"), it) }
             onCopyLog?.let { Action(Icons.Rounded.BugReport, iosText("로그 복사", "Copy log"), it) }
             onSharePlaybackLog?.let { Action(Icons.Rounded.BugReport, iosText("곡 재생 로그 공유", "Share playback log"), it) }
         }

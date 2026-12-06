@@ -1080,4 +1080,8 @@
     <string name="device_audio_empty">Import songs from Files to play them here.</string>
     <string name="device_audio_import_failed">Some audio files could not be imported.</string>
     <string name="fast_scroll">Fast scroll</string>
+    <string name="lyrics_offset_current_track">This song</string>
+    <string name="lyrics_offset_all_tracks">All songs</string>
+    <string name="lyrics_offset_reset_track">Reset this song</string>
+    <string name="lyrics_offset_track_override">This song still uses its own adjustment.</string>
 </resources>

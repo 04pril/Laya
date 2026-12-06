@@ -1075,4 +1075,8 @@
     <string name="device_audio_empty">파일 앱에서 곡을 가져오면 여기에서 재생할 수 있어요.</string>
     <string name="device_audio_import_failed">일부 오디오 파일을 가져오지 못했습니다.</string>
     <string name="fast_scroll">빠른 스크롤</string>
+    <string name="lyrics_offset_current_track">현재 곡</string>
+    <string name="lyrics_offset_all_tracks">모든 곡</string>
+    <string name="lyrics_offset_reset_track">현재 곡 초기화</string>
+    <string name="lyrics_offset_track_override">현재 곡에는 곡별 보정값이 우선 적용됩니다.</string>
 </resources>

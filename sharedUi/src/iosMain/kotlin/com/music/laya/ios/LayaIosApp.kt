@@ -1307,6 +1307,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     }
     // Lyrics for the playing song, once its duration is known.
     val song = remember(player.song, links) { player.song?.withLinks(links) }
+    var lyricsOffsetPicker by remember(song?.videoId) { mutableStateOf(false) }
     val artistChannelMissing = iosText("이 아티스트의 YouTube 채널을 찾지 못했어요.", "Couldn't find this artist's YouTube channel.")
     val artistUploadsEmpty = iosText("표시할 공개 영상이 없어요.", "There are no public videos to show.")
     fun openSongArtist(track: Song, id: String?, name: String) {
@@ -2692,6 +2693,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             // Android: sleep timer and Copy log are the player menu's own rows.
                             sleepStatus = player.sleepMinutes?.let { "$it min" } ?: if (player.sleepAfterTrack) "End of track" else null,
                             onSleepTimer = if (nowPlayingOpen) ({ sleepPicker = true }) else null,
+                            onLyricsOffset = if (nowPlayingOpen && m.videoId == song?.videoId) {
+                                { lyricsOffsetPicker = true }
+                            } else null,
                             onRevertToOriginal = if (player.allowsAddons(m) && nowPlayingOpen && m.videoId == song?.videoId && player.playingFromSource &&
                                 m.videoId !in pinnedOriginals && IosDownloads.fileUrl(m.videoId) == null
                             ) ({ player.revertToOriginal() }) else null,
@@ -2847,8 +2851,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         lyricsProviderStates = providerStates,
                                         onSelectLyricsProvider = ::selectProvider,
                                         lyricsUnavailable = lyricsChecked && lyrics == null,
-                                        lyricsOffsetOpen = false,
-                                        onDismissLyricsOffset = {},
+                                        lyricsOffsetOpen = lyricsOffsetPicker,
+                                        onDismissLyricsOffset = { lyricsOffsetPicker = false },
                                         windowWidth = maxWidth,
                                         windowHeight = maxHeight,
                         )
