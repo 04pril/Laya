@@ -1979,6 +1979,17 @@ class PlaybackService : MediaLibraryService() {
                     wasInParty = inParty
                 }
         }
+        scope.launch {
+            AppSettings.autoplayQueueSize.collect { size ->
+                if (!ListenTogether.state.value.inParty) {
+                    autoplayLoadJob?.cancel()
+                    autoplayLoadJob = null
+                    autoplaySeed = null
+                    dropAutoplayTracksFromQueue(keep = size)
+                    loadAutoplayForCurrentTrack()
+                }
+            }
+        }
         loadAutoplayForCurrentTrack()
 
         // Only the analytics listener reports the format the audio renderer was
@@ -3161,7 +3172,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
-     * Tops the queue back up to [MAX_QUEUED_AUTOPLAY] AutoPlay-suggested tracks
+     * Tops the queue back up to the configured number of AutoPlay suggestions
      * ahead of whatever is currently playing. Run on every track change rather
      * than only once the queue runs dry, so a freshly played suggestion is
      * replaced by a new one appended after the ones still waiting instead of
@@ -3188,7 +3199,8 @@ class PlaybackService : MediaLibraryService() {
         val queuedAutoplay = partyAutoplayWaiting(party, current.videoId)
             ?: (exoPlayer.currentMediaItemIndex + 1 until exoPlayer.mediaItemCount)
                 .count { exoPlayer.getMediaItemAt(it).fromAutoplay }
-        val needed = MAX_QUEUED_AUTOPLAY - queuedAutoplay
+        val targetSize = if (party.inParty) PARTY_AUTOPLAY_QUEUE_SIZE else AppSettings.autoplayQueueSize.value
+        val needed = targetSize - queuedAutoplay
         if (needed <= 0) return
         if (autoplaySeed == current.videoId) return
         autoplaySeed = current.videoId
@@ -3258,11 +3270,11 @@ class PlaybackService : MediaLibraryService() {
                         // snapshot the batch was picked against.
                         val queuedNow = (0 until latestPlayer.mediaItemCount)
                             .map { latestPlayer.getMediaItemAt(it).toSong() }
-                        val room = MAX_QUEUED_AUTOPLAY -
+                        val room = AppSettings.autoplayQueueSize.value -
                             (latestPlayer.currentMediaItemIndex + 1 until latestPlayer.mediaItemCount)
                                 .count { latestPlayer.getMediaItemAt(it).fromAutoplay }
                         val fresh = resolved
-                            .filterNot { song -> queuedNow.any { QueueBuilder.isSameRecording(it, song) } }
+                            .filterNot { song -> queuedNow.any { QueueBuilder.isSameRecording(it, song, matchAlternateCredits = true) } }
                             .take(room.coerceAtLeast(0))
                         if (fresh.isNotEmpty()) latestPlayer.addMediaItems(fresh.map { it.toMediaItem() })
                     }
@@ -3280,7 +3292,7 @@ class PlaybackService : MediaLibraryService() {
                 if (at < 0 || at != latestPlayer.mediaItemCount - 1) return@launch
                 if (emptyRefreshesRemaining-- <= 0) return@launch
                 delay(AUTOPLAY_EMPTY_REFRESH_DELAY_MS)
-                remaining = MAX_QUEUED_AUTOPLAY
+                remaining = targetSize
             }
         }
     }
@@ -3319,9 +3331,11 @@ class PlaybackService : MediaLibraryService() {
             withContext(NonCancellable) {
                 val party = ListenTogether.state.value
                 val waiting = partyUpcomingAfter(party.queue, party.playback, currentId)
-                val waitingIds = waiting.mapTo(HashSet()) { it.videoId }
-                val room = MAX_QUEUED_AUTOPLAY - waiting.count { it.fromAutoplay }
-                val fresh = suggestions.filterNot { it.videoId in waitingIds }.take(room.coerceAtLeast(0))
+                val room = PARTY_AUTOPLAY_QUEUE_SIZE - waiting.count { it.fromAutoplay }
+                val queued = waiting.map { it.toSong() }
+                val fresh = suggestions.filterNot { candidate ->
+                    queued.any { QueueBuilder.isSameRecording(it, candidate, matchAlternateCredits = true) }
+                }.take(room.coerceAtLeast(0))
                 if (fresh.isEmpty()) return@withContext true
                 ListenTogether.queueAdd(fresh.map { it.toPartyTrack(0L) })
                 val added = fresh.first().videoId
@@ -3374,16 +3388,14 @@ class PlaybackService : MediaLibraryService() {
      * handed back in queue order for the one caller that intends to put them
      * in again.
      */
-    private fun dropAutoplayTracksFromQueue(): List<MediaItem> {
+    private fun dropAutoplayTracksFromQueue(keep: Int = 0): List<MediaItem> {
         val exoPlayer = player ?: return emptyList()
-        val dropped = mutableListOf<MediaItem>()
-        for (index in exoPlayer.mediaItemCount - 1 downTo exoPlayer.currentMediaItemIndex + 1) {
-            val item = exoPlayer.getMediaItemAt(index)
-            if (!item.fromAutoplay) continue
-            dropped += item
-            exoPlayer.removeMediaItem(index)
-        }
-        return dropped.reversed()
+        val excess = (exoPlayer.currentMediaItemIndex + 1 until exoPlayer.mediaItemCount)
+            .filter { exoPlayer.getMediaItemAt(it).fromAutoplay }
+            .drop(keep)
+        val dropped = excess.map(exoPlayer::getMediaItemAt)
+        excess.asReversed().forEach(exoPlayer::removeMediaItem)
+        return dropped
     }
 
     /** Clears the queue's AutoPlay tail for the duration of repeat-all, keeping it to put back. */
@@ -3427,7 +3439,8 @@ class PlaybackService : MediaLibraryService() {
         // twice for having been in the mix before it.
         val present = (0 until exoPlayer.mediaItemCount)
             .mapTo(mutableSetOf()) { exoPlayer.getMediaItemAt(it).mediaId }
-        val restored = stashed.filter { it.mediaId !in present }
+        val limit = if (ListenTogether.state.value.inParty) PARTY_AUTOPLAY_QUEUE_SIZE else AppSettings.autoplayQueueSize.value
+        val restored = stashed.filter { it.mediaId !in present }.take(limit)
         if (restored.isEmpty()) return
         exoPlayer.addMediaItems(restored)
     }

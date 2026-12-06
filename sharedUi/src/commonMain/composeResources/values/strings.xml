@@ -1068,5 +1068,7 @@
     <string name="dock_tab_home">Home</string>
     <string name="dock_tabs_hint">Drag a handle to reorder tabs. Some tabs depend on your connection settings.</string>
     <string name="dock_reset">Restore default dock</string>
+    <string name="autoplay_queue_size">Autoplay queue length</string>
+    <string name="autoplay_queue_size_subtitle">Maximum number of suggested songs kept in your personal queue.</string>
     <string name="fast_scroll">Fast scroll</string>
 </resources>

@@ -1064,5 +1064,7 @@
     <string name="dock_tab_home">홈</string>
     <string name="dock_tabs_hint">손잡이를 끌어서 탭 순서를 바꿀 수 있어요. 일부 탭은 연결 설정에 따라 표시돼요.</string>
     <string name="dock_reset">독바 기본값으로 복원</string>
+    <string name="autoplay_queue_size">자동재생 추천곡 수</string>
+    <string name="autoplay_queue_size_subtitle">내 재생 대기열에 미리 담아 둘 추천곡의 최대 개수입니다.</string>
     <string name="fast_scroll">빠른 스크롤</string>
 </resources>

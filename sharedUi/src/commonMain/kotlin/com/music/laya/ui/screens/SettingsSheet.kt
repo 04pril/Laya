@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -115,6 +117,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import org.jetbrains.compose.resources.painterResource
+import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -669,6 +672,31 @@ fun SettingsScreen(
         }
 
         SearchableSettingsGroup(search, SettingsCategory.PLAYBACK, header = stringResource(Res.string.playback)) {
+            val autoplaySizeTitle = stringResource(Res.string.autoplay_queue_size)
+            row(autoplaySizeTitle, "autoplay", "queue", "radio", "추천곡", "대기열", available = mobilePreferences) {
+                val size by AppSettings.autoplayQueueSize.collectAsStateWithLifecycle()
+                var expanded by remember { mutableStateOf(false) }
+                Box {
+                    SettingsRow(
+                        icon = Icons.Rounded.History,
+                        title = autoplaySizeTitle,
+                        subtitle = stringResource(Res.string.autoplay_queue_size_subtitle),
+                        value = pluralStringResource(Res.plurals.song_count_plural, size, size),
+                        onClick = { expanded = true },
+                    )
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        AppSettings.autoplayQueueSizes.forEach { count ->
+                            DropdownMenuItem(
+                                text = { Text(pluralStringResource(Res.plurals.song_count_plural, count, count)) },
+                                onClick = {
+                                    AppSettings.setAutoplayQueueSize(count)
+                                    expanded = false
+                                },
+                            )
+                        }
+                    }
+                }
+            }
             val preferMusicOnlyTitle = stringResource(Res.string.prefer_music_only)
             // Not an engine option: both phones' players decide a music video's picture by it.
             row(preferMusicOnlyTitle, "video", "audio", "music video") {

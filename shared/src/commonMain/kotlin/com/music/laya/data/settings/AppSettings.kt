@@ -451,6 +451,10 @@ object AppSettings {
     /** Once a song has been suggested or played this session, AutoPlay won't offer it again. */
     val dontRepeatSuggestions = MutableStateFlow(false)
 
+    const val DEFAULT_AUTOPLAY_QUEUE_SIZE = 10
+    val autoplayQueueSizes = listOf(DEFAULT_AUTOPLAY_QUEUE_SIZE, 15, 20, 25, 30)
+    val autoplayQueueSize = MutableStateFlow(DEFAULT_AUTOPLAY_QUEUE_SIZE)
+
     /**
      * A music video plays as a song: its catalogue audio release when there is
      * one, and otherwise the video's own sound under a square cover, with no
@@ -1019,6 +1023,8 @@ object AppSettings {
         swipeToPlayNext.value = prefs.getBoolean(KEY_SWIPE_TO_PLAY_NEXT, false)
         hideAiSongs.value = prefs.getBoolean(KEY_HIDE_AI_SONGS, true)
         dontRepeatSuggestions.value = prefs.getBoolean(KEY_DONT_REPEAT_SUGGESTIONS, false)
+        autoplayQueueSize.value = prefs.getInt(KEY_AUTOPLAY_QUEUE_SIZE, DEFAULT_AUTOPLAY_QUEUE_SIZE)
+            .takeIf { it in autoplayQueueSizes } ?: DEFAULT_AUTOPLAY_QUEUE_SIZE
         preferMusicOnly.value = prefs.getBoolean(KEY_PREFER_MUSIC_ONLY, true)
         miniPlayerVideo.value = prefs.getBoolean(KEY_MINI_PLAYER_VIDEO, false)
         videoScale.value = VideoScale.named(prefs.getString(KEY_VIDEO_SCALE, null))
@@ -1467,6 +1473,12 @@ object AppSettings {
     fun setSwipeToPlayNext(value: Boolean) {
         swipeToPlayNext.value = value
         prefs.edit().putBoolean(KEY_SWIPE_TO_PLAY_NEXT, value).apply()
+    }
+
+    fun setAutoplayQueueSize(value: Int) {
+        if (value !in autoplayQueueSizes) return
+        autoplayQueueSize.value = value
+        prefs.edit().putInt(KEY_AUTOPLAY_QUEUE_SIZE, value).apply()
     }
 
     fun setDontRepeatSuggestions(value: Boolean) {
@@ -2317,6 +2329,7 @@ object AppSettings {
     private const val KEY_HIDE_AI_SONGS = "hide_ai_songs"
     private const val KEY_LYRICS_CARD_LOGO = "lyrics_card_logo"
     private const val KEY_DONT_REPEAT_SUGGESTIONS = "dont_repeat_suggestions"
+    private const val KEY_AUTOPLAY_QUEUE_SIZE = "autoplay_queue_size"
     private const val KEY_PREFER_MUSIC_ONLY = "prefer_music_only"
     private const val KEY_MINI_PLAYER_VIDEO = "mini_player_video"
     private const val KEY_VIDEO_SCALE = "video_scale"
