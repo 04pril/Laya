@@ -1068,6 +1068,8 @@
     <string name="dock_tabs_hint">손잡이를 끌어서 탭 순서를 바꿀 수 있어요. 일부 탭은 연결 설정에 따라 표시돼요.</string>
     <string name="dock_reset">독바 기본값으로 복원</string>
     <string name="rating_failed">좋아요 상태를 변경하지 못했어요. %1$s</string>
+    <string name="autoplay_queue_size">자동재생 추천곡 수</string>
+    <string name="autoplay_queue_size_subtitle">내 재생 대기열에 미리 담아 둘 추천곡의 최대 개수입니다.</string>
     <string name="device_audio_files">기기의 오디오 파일</string>
     <string name="import_device_audio">오디오 파일 가져오기</string>
     <string name="device_audio_empty">파일 앱에서 곡을 가져오면 여기에서 재생할 수 있어요.</string>

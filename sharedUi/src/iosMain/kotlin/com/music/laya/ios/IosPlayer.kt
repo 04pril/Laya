@@ -112,8 +112,6 @@ private fun chunkBytesFor(url: String) = PlayerClient.rangeBytesFor(url)
 /** Retries of one broken track before it is left paused for the listener; reset by a different track or a quiet minute. */
 private const val MAX_RECOVERIES = 3
 
-/** Most AutoPlay tracks queued ahead at once, same as Android's MAX_QUEUED_AUTOPLAY. */
-private const val MAX_AUTOPLAY = 10
 private const val AUTOPLAY_LOOKUP_TIMEOUT_MS = 6_000L
 // Music radio can spend 12 seconds checking the recommendations for AI-generated songs.
 private const val MUSIC_AUTOPLAY_LOOKUP_TIMEOUT_MS = 20_000L
@@ -257,6 +255,25 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     init {
+        scope.launch {
+            AppSettings.autoplayQueueSize.collect { size ->
+                if (!ListenTogether.state.value.inParty) {
+                    autoplayJob?.cancel()
+                    autoplayJob = null
+                    var remaining = size
+                    val kept = queue.filterIndexed { i, track ->
+                        i <= index || !track.fromAutoplay || remaining-- > 0
+                    }
+                    if (kept.size != queue.size) {
+                        queue = kept
+                        IosPlayerStore.saveQueue(queue, index)
+                        announce()
+                        preResolveNext()
+                    }
+                    topUpAutoplay(allowQueued = true)
+                }
+            }
+        }
         if (engine.supportsNowPlayingCanvas()) scope.launch {
             val settings = combine(
                 AppSettings.animatedCanvas, AppSettings.canvasOverCellular,
@@ -851,9 +868,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         return true
     }
 
-    private fun canTopUpAutoplay(seed: Song): Boolean {
-        if (seed.queueEntryId != song?.queueEntryId || index != queue.lastIndex ||
+    private fun canTopUpAutoplay(seed: Song, allowQueued: Boolean = false): Boolean {
+        if (seed.queueEntryId != song?.queueEntryId || IosDeviceAudio.isImported(seed.videoId) ||
             AppSettings.repeatMode.value == RepeatModes.ALL
+        ) return false
+        val upcoming = queue.drop(index + 1)
+        if (upcoming.isNotEmpty() && (!allowQueued || upcoming.any { !it.fromAutoplay } ||
+                upcoming.size >= AppSettings.autoplayQueueSize.value)
         ) return false
         val inParty = ListenTogether.state.value
         // Only the elected member supplies recommendations to a party.
@@ -863,20 +884,21 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     /** Append recommendations while the last queued track plays, or when it ends with the list still empty. */
-    private fun topUpAutoplay(): Job? {
+    private fun topUpAutoplay(allowQueued: Boolean = false): Job? {
         val seed = song ?: return null
         val inParty = ListenTogether.state.value
         if (mixContinuation != null && !inParty.inParty) {
             if (queue.lastIndex - index <= 1) loadMixPage()
             return null
         }
-        if (!canTopUpAutoplay(seed)) return null
+        if (!canTopUpAutoplay(seed, allowQueued)) return null
+        val limit = if (inParty.inParty) AppSettings.DEFAULT_AUTOPLAY_QUEUE_SIZE else AppSettings.autoplayQueueSize.value
         autoplayJob?.takeIf { it.isActive }?.let { return it }
         val regular = usesRegularYouTube(seed) && !inParty.inParty
         val directFirst = regular && IosNative.host?.savedProxyMode() != IosAppProxyMode.ListsOnly
-        suspend fun recommendations(source: String, timeoutMs: Long, load: suspend () -> List<Song>): List<Song> {
+        suspend fun recommendations(source: String, timeoutMs: Long, load: suspend (Song) -> List<Song>): List<Song> {
             val candidates = try {
-                withTimeoutOrNull(timeoutMs) { load() } ?: run {
+                withTimeoutOrNull(timeoutMs) { load(seed) } ?: run {
                     TrackLog.w("Laya", "AutoPlay: $source recommendations timed out", about = seed.videoId)
                     emptyList()
                 }
@@ -886,22 +908,27 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 TrackLog.w("Laya", "AutoPlay: $source recommendations failed (${failure::class.simpleName})", about = seed.videoId)
                 emptyList()
             }
-            return QueueBuilder.extend(queue, candidates, MAX_AUTOPLAY)
+            val room = limit - queue.drop(index + 1).count { it.fromAutoplay }
+            return QueueBuilder.extendAutoplay(queue, candidates, room, more = load)
         }
         suspend fun musicMix() = recommendations("YouTube Music", MUSIC_AUTOPLAY_LOOKUP_TIMEOUT_MS) {
-            youtubeSeedFor(seed)?.let { YtMusicRepository.radio(it).getOrThrow() }.orEmpty()
+            youtubeSeedFor(it)?.let { id -> YtMusicRepository.radio(id).getOrThrow() }.orEmpty()
         }
-        suspend fun youtubeMix() = recommendations("YouTube", AUTOPLAY_LOOKUP_TIMEOUT_MS) { IosRegularYouTube.autoplay(seed) }
+        suspend fun youtubeMix() = recommendations("YouTube", AUTOPLAY_LOOKUP_TIMEOUT_MS, IosRegularYouTube::autoplay)
 
         return scope.launch {
             repeat(2) { attempt ->
-                if (!canTopUpAutoplay(seed)) return@launch
-                val extra = when {
+                if (!canTopUpAutoplay(seed, allowQueued)) return@launch
+                val suggestions = when {
                     directFirst -> youtubeMix()
-                    regular -> musicMix().ifEmpty { if (canTopUpAutoplay(seed)) youtubeMix() else emptyList() }
+                    regular -> musicMix().ifEmpty { if (canTopUpAutoplay(seed, allowQueued)) youtubeMix() else emptyList() }
                     else -> musicMix()
                 }
-                if (!canTopUpAutoplay(seed)) return@launch
+                if (!canTopUpAutoplay(seed, allowQueued)) return@launch
+                val remaining = limit - queue.drop(index + 1).count { it.fromAutoplay }
+                val extra = suggestions.filterNot { candidate ->
+                    queue.any { QueueBuilder.isSameRecording(it, candidate, matchAlternateCredits = true) }
+                }.take(remaining.coerceAtLeast(0))
                 if (extra.isNotEmpty()) {
                     TrackLog.d("Laya", "AutoPlay: queued ${extra.size} recommendations", about = seed.videoId)
                     queue = queue + extra.map { it.asQueueEntry(QueueTier.AUTOPLAY) }
