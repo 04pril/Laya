@@ -284,7 +284,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             combine(nowPlayingArtworkSong, settings, ::Pair).collectLatest { (song, policy) ->
                 if (song == null) return@collectLatest
                 val (allowed, _, spotifyToken) = policy
-                if (!allowed) {
+                // Imported files have no catalogue identity or a verified clip to show on the lock screen.
+                if (!allowed || IosDeviceAudio.isImported(song.videoId)) {
                     engine.setNowPlayingCanvas(song.videoId, null)
                     return@collectLatest
                 }
