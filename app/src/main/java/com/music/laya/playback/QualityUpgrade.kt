@@ -523,6 +523,7 @@ object QualityUpgrade {
                 // catalogue copy — so the strict match found nothing, ever,
                 // and a song only JioSaavn holds could never come back to it.
                 byHand = mediaId in handAsked,
+                respectSourceOrder = true,
             ).also {
                 found = it
                 if (it != null && needsLosslessFollowUp(it.format)) {

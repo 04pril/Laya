@@ -1381,7 +1381,7 @@ object AudioCache {
                         if (DirectSourceGate.isActive()) {
                             DirectSourceGate.lookup(next, target)
                         } else {
-                            SourceResolver.prefetchSubstitute(target, patient = true)
+                            SourceResolver.prefetchSubstitute(target, patient = true, respectSourceOrder = true)
                         }
                     }
                         .onFailure { TrackLog.d(TAG, "warm-up substitute failed for $next: ${it.message}", about = next) }

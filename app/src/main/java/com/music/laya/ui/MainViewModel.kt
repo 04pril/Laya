@@ -2601,6 +2601,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // that loses. Pinned through [StreamChoice] so playback opens
                 // this very stream rather than racing for it again — see
                 // [SourceResolver.prefetchSubstitute], which requires it.
+                val sourceOrder = SourceRegistry.configs.value
                 val warmed = SourceResolver.prefetchSubstitute(
                     TrackMatcher.Target(
                         title = audio.title,
@@ -2610,9 +2611,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         isExplicit = audio.isExplicit,
                         isVideo = audio.isVideo,
                     ),
+                    respectSourceOrder = true,
                 )
-                if (warmed != null) {
-                    StreamChoice.remember(audio.videoId, warmed, substituted = true)
+                if (warmed != null && sourceOrder == SourceRegistry.configs.value) {
+                    StreamChoice.rememberIfAbsent(audio.videoId, warmed, substituted = true)
                     return@runCatching
                 }
                 // Disabled, or hasn't got it: the tap path falls back to
