@@ -618,8 +618,8 @@
     <string name="save">Save</string>
     <string name="artist_signatures_test_failed">Could not reach the API at that URL</string>
     <string name="artist_signatures_url_hint">https://signatures.example.com</string>
-    <string name="sources_order_header">Sources, tried in this order</string>
-    <string name="sources_order_footer">If a source does not have a track or cannot be reached, Laya tries the next one. Sources above YouTube can replace its recording when they return a better version.</string>
+    <string name="sources_order_header">Source priority</string>
+    <string name="sources_order_footer">Drag to set playback priority. For the same recording and comparable quality, the higher-ranked source wins if it responds in time.</string>
     <string name="sources_quality_capped">This connection is set below High quality, so streams are transcoded to fit that limit. Downloads are unaffected.</string>
     <string name="sources_no_lossless">No enabled source can provide lossless audio. Add an addon to play lossless files without transcoding.</string>
     <string name="source_skipped_by_quality">Not used on %1$s · quality is set to %2$s</string>

@@ -738,6 +738,24 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         allowsAddons(song) && !song.isVideo && !IosDeviceAudio.isImported(song.videoId) &&
             if (usesRegularYouTube(song)) addonSources().isNotEmpty() else SourceResolver.canSubstituteForYouTube()
 
+    fun reorderSources(orderedIds: List<String>) {
+        val previous = SourceRegistry.configs.value
+        SourceRegistry.reorderAddons(orderedIds)
+        if (previous == SourceRegistry.configs.value) return
+        directLookups.clear()
+        directMissed.clear()
+        if (song == null) return
+        nextJob?.cancel()
+        if (IosCast.active) {
+            IosCast.native?.trimAhead(0)
+            return castReconcile()
+        }
+        preloaded = -1
+        queuedOpened = null
+        engine.clearNext(cancelTransition = true)
+        if (pendingMs == null && !handing) preResolveNext()
+    }
+
     fun setPlaybackMode(mode: IosPlaybackMode) {
         if (IosCustomization.playbackMode.value == mode) return
         IosCustomization.setPlaybackMode(mode)
@@ -1050,9 +1068,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val request = SourceResolver.requestForNow()
         return SourceResolver.bestAcross(
             sources, target, request, waitForAll = patient,
-            strictLength = target.durationSec != null, requireSharedArtist = true,
+            strictLength = target.durationSec != null, requireSharedArtist = true, respectSourceOrder = true,
         ) { _, stream ->
-            request !is StreamRequest.Lossless || stream.format.isLossless == true || stream.format.isDolbyAtmos
+            (request !is StreamRequest.Lossless || stream.format.isLossless == true || stream.format.isDolbyAtmos) &&
+                (!IosCast.active || (stream.headers.isEmpty() && !IosLongStream.isLoopback(stream.url)))
         }?.second
     }
 
@@ -1096,14 +1115,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
     }
 
-    /**
-     * Where Android decides which source plays a track (PlaybackService's resolver): a row that came from
-     * a source is resolved by it, falling back through the rest; a YouTube row is offered to every source
-     * ranked above YouTube first, racing YouTube itself so a slow addon costs nothing.
-     *
-     * [patient] is for the track after the one playing, where nobody is waiting: the lookup may take its
-     * time and the lossless answer is preferred over the quick one.
-     */
+    /** An explicit source row plays from its own source. Catalogue rows use the saved source priority. */
     private suspend fun open(song: Song, patient: Boolean): Opened {
         if (IosDeviceAudio.isImported(song.videoId)) {
             val url = IosNative.host?.deviceAudioFileUrl(song.videoId.removePrefix(DEVICE_AUDIO_TRACK_PREFIX))
@@ -1133,7 +1145,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             // once, rather than another ten seconds on a file that does not download.
             if (configId in PlaybackFailures.ruledOut(target)) {
                 val other = withTimeoutOrNull(OTHER_SOURCE_TIMEOUT_MS) {
-                    runCatching { SourceResolver.otherSourceFor(target, setOf(configId), losslessSourcesOnly = direct) }.getOrNull()
+                    SourceResolver.otherSourceFor(target, setOf(configId), losslessSourcesOnly = direct, respectSourceOrder = true)
                 }
                 TrackLog.d("Laya", "${SourceRegistry.config(configId)?.displayName ?: "source"} failed this track lately; " +
                     (other?.let { "playing it from ${it.first.displayName}" } ?: "playing YouTube's copy"), about = song.videoId)
@@ -1152,7 +1164,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             val late = CompletableDeferred<SourceStream?>()
             val askedAt = com.music.laya.platform.currentTimeMillis()
             val stream = withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS * 6) {
-                SourceResolver.resolve(configId, trackId, target, mix, late, allowYouTubeFallback = !direct)
+                SourceResolver.resolve(
+                    configId, trackId, target, mix, late, allowYouTubeFallback = !direct, respectSourceOrder = true,
+                )
             }
             TrackLog.d(
                 "Laya",
@@ -1167,9 +1181,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             }
             return fromSource(stream, late.takeIf { !it.isCompleted })
         }
-        if (direct) return openWithDirectAddons(song, patient)
-        if (!SourceResolver.canSubstituteForYouTube()) return youtube(song.videoId)
-        if (directActive()) {
+        if (!canSubstitute(song)) return if (direct) regularYouTube(song) else youtube(song.videoId)
+        if (!direct && directActive()) {
             // Direct Source Stream (Android's DirectSourceGate): the sources are waited for and their answer plays
             // from the first note. YouTube only when nothing answered in time; a lookup still going swaps in later.
             val lookup = directLookup(song, target)
@@ -1182,12 +1195,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             return if (lookup.isActive) Opened(onYouTube.url, onYouTube.headers, onYouTube.mime, onYouTube.length, onYouTube.sourceName, pending = lookup)
             else onYouTube
         }
+        if (direct) return openWithDirectAddons(song, patient)
         if (patient) {
-            val warmed = runCatching { SourceResolver.prefetchSubstitute(target, patient = true) }.getOrNull()
+            val warmed = runCatching { SourceResolver.prefetchSubstitute(target, patient = true, respectSourceOrder = true) }.getOrNull()
             return warmed?.let { fromSource(it) } ?: youtube(song.videoId)
         }
         val late = CompletableDeferred<SourceStream?>()
-        val lookup = scope.async(ioDispatcher) { withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) { SourceResolver.substituteForYouTube(target, late) } }
+        val lookup = scope.async(ioDispatcher) { withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) { SourceResolver.substituteForYouTube(target, late, respectSourceOrder = true) } }
         val fallback = scope.async(ioDispatcher) { runCatching { youtube(song.videoId) } }
         // First past the post. A YouTube answer that failed has not won anything.
         val quick: SourceStream? = select {
@@ -1366,10 +1380,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * Swaps to the better copy a source lands on while [song] is playing, at the same position and without a break
      * in the audio ([AudioEngine.swapCurrent]). Only when it is the same recording (runtime within the resolver's drift).
      *
-     * Two steps, as Android's QualityUpgrade.lookAgain: the quick lookup still running when playback started gets
-     * first refusal; then, if what plays is still short of a lossless request, every source is asked again with every
-     * module waited for ([SourceResolver.upgradeFor]). The quick race gives up on a slow Tidal or Qobuz backend to
-     * start the audio; without this second look the track stayed on JioSaavn's 320 or YouTube for its whole length.
+     * Rechecks in rank order if the first lookup fell back to a copy below the requested quality.
      */
     private fun watchUpgrade(song: Song, o: Opened) {
         upgradeJob?.cancel()
@@ -1388,8 +1399,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     /** Whether [playing] is still short of what the connection asks for, and the sources may be asked again. */
     private fun wantsSecondLook(song: Song, playing: Opened): Boolean {
+        if (!canSubstitute(song)) return false
         if (playing.direct || playing.sourceName == "Downloaded" || IosOriginalVersion.isPinned(song.videoId)) return false
-        if (SourceRegistry.parseTrackKey(song.videoId) != null || !SourceResolver.canSubstituteForYouTube()) return false
+        if (SourceRegistry.parseTrackKey(song.videoId) != null) return false
         if (SourceResolver.requestForNow() !is StreamRequest.Lossless) return false
         val f = playing.format
         return f?.isLossless != true && f?.isDolbyAtmos != true
@@ -1401,7 +1413,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             while (durationMs <= 0) delay(250)
             (durationMs / 1000).toInt()
         } ?: return null
-        val target = TrackMatcher.targetOf(song)
+        val target = playbackMatchTarget(song)
         val expected = target.durationSec
         val sec = if (expected != null && TrackMatcher.isSevereMismatch(expected, playingSec)) expected else playingSec
         NerdStats.onLosslessRaceStart(song.videoId)
@@ -1409,7 +1421,11 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             withContext(ioDispatcher) {
                 withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS * 2) {
                     runCatching {
-                        SourceResolver.upgradeFor(target.copy(durationSec = sec), playing = playing.format, servedBy = playing.sourceConfigId, byHand = byHand)
+                        SourceResolver.upgradeFor(
+                            target.copy(durationSec = sec), playing = playing.format, servedBy = playing.sourceConfigId,
+                            byHand = byHand, respectSourceOrder = true,
+                            losslessSourcesOnly = usesRegularYouTube(song),
+                        )
                     }.getOrNull()
                 }
             }
@@ -1537,10 +1553,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 val quick = withContext(ioDispatcher) {
                     withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) {
                         if (usesRegularYouTube(s)) tryDirectAddonMatch(s, patient = true)
-                        else SourceResolver.substituteForYouTube(TrackMatcher.targetOf(s), late) ?: late.await()
+                        else SourceResolver.substituteForYouTube(TrackMatcher.targetOf(s), late, respectSourceOrder = true) ?: late.await()
                     }
                 }
-                // Short of lossless (or nothing): the patient search, every module waited for, as Android's by-hand upgrade.
+                // Short of lossless: look again using the playing copy's measured runtime.
                 val current = playingOpened?.takeIf { it.first == s.videoId }?.second
                 val patient = if (quick == null || (SourceResolver.requestForNow() is StreamRequest.Lossless &&
                         quick.format.isLossless != true && !quick.format.isDolbyAtmos)) {
@@ -1990,11 +2006,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         upgradeJob?.cancel()
         startJob = scope.launch {
             runCatching {
-                val direct = usesRegularYouTube(failed)
                 val other = withContext(ioDispatcher) {
                     withTimeoutOrNull(OTHER_SOURCE_TIMEOUT_MS) {
-                        if (direct && SourceRegistry.parseTrackKey(failed.videoId) == null) null
-                        else SourceResolver.otherSourceFor(playbackMatchTarget(failed), excluded, losslessSourcesOnly = direct)
+                        SourceResolver.otherSourceFor(
+                            playbackMatchTarget(failed), excluded,
+                            losslessSourcesOnly = usesRegularYouTube(failed), respectSourceOrder = true,
+                        )
                     }
                 }
                 val o = if (other != null) {

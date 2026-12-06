@@ -618,7 +618,7 @@
     <string name="artist_signatures_test_failed">해당 URL의 API에 연결할 수 없습니다</string>
     <string name="artist_signatures_url_hint">https://signatures.example.com</string>
     <string name="sources_order_header">음원 소스 우선순위</string>
-    <string name="sources_order_footer">음원 소스에 곡이 없거나 연결할 수 없으면 다음 소스를 시도합니다. YouTube보다 위에 있는 소스에서 더 좋은 버전을 찾으면 해당 음원으로 대체할 수 있습니다.</string>
+    <string name="sources_order_footer">드래그해서 재생 우선순위를 정하세요. 같은 음원과 동등한 음질을 제공하는 소스가 제시간에 응답하면 순위가 높은 소스를 사용합니다.</string>
     <string name="sources_quality_capped">현재 연결의 음질 설정이 높음 미만이므로 스트리밍 음원을 설정에 맞춰 변환합니다. 다운로드에는 영향을 주지 않습니다.</string>
     <string name="sources_no_lossless">활성화된 소스 중 무손실 음원을 제공하는 소스가 없습니다. 변환 없이 무손실 음원을 재생하려면 애드온을 추가하세요.</string>
     <string name="source_skipped_by_quality">%1$s에서 사용하지 않음 · 음질: %2$s</string>
