@@ -1702,6 +1702,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 // transition, so AutoMix (which never mixes into a video) can blend into it.
                 val audio = if (MusicVideoChoice.swapAheadWanted(
                         upcoming, ListenTogether.state.value.inParty, regularYouTube = usesRegularYouTube(upcoming),
+                        preserveEdition = true,
                     )
                 ) {
                     YtMusicRepository.resolveAudio(upcoming).takeIf { it.videoId != upcoming.videoId }
