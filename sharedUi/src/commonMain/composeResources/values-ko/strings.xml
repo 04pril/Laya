@@ -1067,4 +1067,8 @@
     <string name="autoplay_queue_size">자동재생 추천곡 수</string>
     <string name="autoplay_queue_size_subtitle">내 재생 대기열에 미리 담아 둘 추천곡의 최대 개수입니다.</string>
     <string name="fast_scroll">빠른 스크롤</string>
+    <string name="lyrics_offset_current_track">현재 곡</string>
+    <string name="lyrics_offset_all_tracks">모든 곡</string>
+    <string name="lyrics_offset_reset_track">현재 곡 초기화</string>
+    <string name="lyrics_offset_track_override">현재 곡에는 곡별 보정값이 우선 적용됩니다.</string>
 </resources>

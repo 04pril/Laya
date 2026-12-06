@@ -496,6 +496,7 @@ object AppSettings {
 
     /** Positive values delay synced lyrics; negative values bring them forward. */
     val lyricsOffsetMs = MutableStateFlow(0)
+    val trackLyricsOffsetRevision = MutableStateFlow(0)
 
     /**
      * Which language the lyrics translate button translates *into*.
@@ -1035,6 +1036,7 @@ object AppSettings {
         liquidGlass.value = prefs.getBoolean(KEY_LIQUID_GLASS, true)
         lyricsBlur.value = prefs.getBoolean(KEY_LYRICS_BLUR, true)
         lyricsOffsetMs.value = prefs.getInt(KEY_LYRICS_OFFSET_MS, 0)
+        trackLyricsOffsetRevision.value++
             .coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
         _retainedLyricsMode.value = if (prefs.getBoolean(KEY_RETAIN_LYRICS_MODE, false)) {
@@ -1559,6 +1561,19 @@ object AppSettings {
         if (lyricsOffsetMs.value == normalized) return
         lyricsOffsetMs.value = normalized
         prefs.edit().putInt(KEY_LYRICS_OFFSET_MS, normalized).apply()
+    }
+
+    fun trackLyricsOffsetMs(key: String): Int? =
+        prefs.getInt(KEY_TRACK_LYRICS_OFFSET_PREFIX + key, Int.MIN_VALUE)
+            .takeIf { it in MIN_LYRICS_OFFSET_MS..MAX_LYRICS_OFFSET_MS }
+
+    fun setTrackLyricsOffsetMs(key: String, value: Int?) {
+        val normalized = value?.coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+        if (trackLyricsOffsetMs(key) == normalized) return
+        val preference = KEY_TRACK_LYRICS_OFFSET_PREFIX + key
+        if (normalized == null) prefs.edit().remove(preference).apply()
+        else prefs.edit().putInt(preference, normalized).apply()
+        trackLyricsOffsetRevision.value++
     }
 
     /** A string a feature keeps under its own key (e.g. recognition history JSON); still part of backups. */
@@ -2340,6 +2355,7 @@ object AppSettings {
     private const val KEY_LIQUID_GLASS = "liquid_glass"
     private const val KEY_LYRICS_BLUR = "lyrics_blur"
     private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
+    private const val KEY_TRACK_LYRICS_OFFSET_PREFIX = "track_lyrics_offset_"
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
     private const val KEY_RETAIN_LYRICS_MODE = "retain_lyrics_mode"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"

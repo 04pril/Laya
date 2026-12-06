@@ -1071,4 +1071,8 @@
     <string name="autoplay_queue_size">Autoplay queue length</string>
     <string name="autoplay_queue_size_subtitle">Maximum number of suggested songs kept in your personal queue.</string>
     <string name="fast_scroll">Fast scroll</string>
+    <string name="lyrics_offset_current_track">This song</string>
+    <string name="lyrics_offset_all_tracks">All songs</string>
+    <string name="lyrics_offset_reset_track">Reset this song</string>
+    <string name="lyrics_offset_track_override">This song still uses its own adjustment.</string>
 </resources>
