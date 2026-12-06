@@ -746,14 +746,15 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         directLookups.clear()
         directMissed.clear()
         if (song == null) return
-        nextJob?.cancel()
         if (IosCast.active) {
+            nextJob?.cancel()
             IosCast.native?.trimAhead(0)
             return castReconcile()
         }
-        preloaded = -1
-        queuedOpened = null
-        engine.clearNext(cancelTransition = true)
+        // Keep the prepared successor until its replacement is ready. Once the transition is
+        // close, let that successor play and apply the new order to the following lookup.
+        val boundary = transitionAtMs.takeIf { it >= 0 } ?: durationMs
+        if (queuedOpened != null && boundary > 0 && boundary - position.positionMs < UPGRADE_MIN_REMAINING_MS) return
         if (pendingMs == null && !handing) preResolveNext()
     }
 
