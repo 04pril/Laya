@@ -4615,12 +4615,19 @@ private fun LayaApp(
                 val art = song.thumbnailUrl.takeUnless { type == BrowseType.ARTIST }
                 viewModel.openDetail(id, title, sub, art, type)
             }
-            val menuIsAudioVersion = if (optimisticVersionSong != null) {
-                !optimisticVersionSong!!.isVideo
-            } else {
-                !song.isVideo && convertedVideoId != song.videoId
+            val alternateVersion = if (fromPlayer) versionToggleFor(song) else null
+            val pictureOnly = fromPlayer && alternateVersion == null && (song.isVideo || song.isRegularYouTube)
+            val watchingPicture by MusicVideoChoice.watching.collectAsStateWithLifecycle()
+            val hidingPicture by MusicVideoChoice.hiding.collectAsStateWithLifecycle()
+            val menuIsAudioVersion = when {
+                pictureOnly -> !MusicVideoChoice.pictureWanted(song, preferMusicOnly, watchingPicture, hidingPicture)
+                optimisticVersionSong != null -> !optimisticVersionSong!!.isVideo
+                else -> !song.isVideo && convertedVideoId != song.videoId
             }
-            val onToggleVersion: (() -> Unit)? = if (fromPlayer) versionToggleFor(song) else null
+            val onToggleVersion: (() -> Unit)? = alternateVersion ?: if (pictureOnly) ({
+                songActions = null
+                MusicVideoChoice.toggle(song)
+            }) else null
             // The library toggle needs tokens only YouTube can mint, and the
             // rating it comes back with is more authoritative than anything
             // the library feed knew — so the menu asks as it opens.
