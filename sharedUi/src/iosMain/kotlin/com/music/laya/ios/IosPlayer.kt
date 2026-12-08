@@ -737,6 +737,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     internal fun canSubstitute(song: Song): Boolean =
         allowsAddons(song) && !song.isVideo && !IosDeviceAudio.isImported(song.videoId) &&
+            !UploadedTracks.contains(song.videoId) &&
             if (usesRegularYouTube(song)) addonSources().isNotEmpty() else SourceResolver.canSubstituteForYouTube()
 
     fun reorderSources(orderedIds: List<String>) {
@@ -2053,13 +2054,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * URL when the old one was refused. It is never skipped: after [MAX_RECOVERIES] it waits, paused, for Play.
      */
     private fun recover(failed: Song, reason: String, httpStatus: Int) {
-        if (usesRegularYouTube(failed)) {
-            playingOpened?.takeIf { it.first == failed.videoId }?.second?.url?.let {
-                IosRegularYouTube.discardAudio(failed.videoId, it)
-            }
-        }
-        streams[failed.videoId]?.url?.let {
-            if (httpStatus > 0) StreamResolver.onPlaybackRefused(it, httpStatus) else StreamResolver.onPlaybackStalled(it)
+        playingOpened?.takeIf { it.first == failed.videoId }?.second?.url?.let { url ->
+            if (usesRegularYouTube(failed)) IosRegularYouTube.discardAudio(failed.videoId, url)
+            if (httpStatus > 0) StreamResolver.onPlaybackRefused(url, httpStatus) else StreamResolver.onPlaybackStalled(url)
         }
         val now = NSDate().timeIntervalSinceReferenceDate
         if (recoverFor != failed.videoId || now - recoverAt > 60) { recoverFor = failed.videoId; recoverCount = 0 }

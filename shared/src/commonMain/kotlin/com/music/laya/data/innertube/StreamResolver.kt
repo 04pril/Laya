@@ -81,7 +81,6 @@ object StreamResolver {
         // real figure is ever known.
         NerdStats.onStreamPicked(videoId, stream.kbps)
         stream.loudnessDb?.let { loudness[videoId] = it }
-        remember(videoId, stream.url)
         return stream.url
     }
 
@@ -203,7 +202,7 @@ object StreamResolver {
         // that gets discarded has not run a line, so cancelling it fires no
         // requests and leaves no half-finished deferred behind.
         val walk = resolverScope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
-            resolveUncached(videoId)
+            resolveUncached(videoId).also { remember(videoId, it.url) }
         }
         val running = synchronized(inFlightLock) { inFlight[videoId] ?: run { inFlight[videoId] = walk; null } }
         if (running != null) {
@@ -312,7 +311,6 @@ object StreamResolver {
         requireM4a: Boolean = false,
         uploaded: Boolean = false,
         escalateToUpload: Boolean = true,
-        playRefusedUpload: Boolean = false,
     ): Stream? {
         val skip = mutableSetOf<String>()
         repeat(INNERTUBEX_ATTEMPTS) { attempt ->
@@ -331,7 +329,9 @@ object StreamResolver {
             }
             TrackLog.w(TAG, "InnerTubeX ${found.profileId} minted an unusable URL for $videoId: $verdict")
 
-            if (playRefusedUpload && uploaded && verdict == Probe.REFUSED) {
+            // Keep the existing Android fallback. On iOS the upload loader receives the same CDN refusal,
+            // so hand it only an address that passed the probe.
+            if (uploaded && StreamPlatform.newPipeAvailable && verdict == Probe.REFUSED) {
                 TrackLog.w(TAG, "playing $videoId's upload stream despite the probe: it is the only copy")
                 return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
             }
@@ -385,7 +385,7 @@ object StreamResolver {
     ): Stream? {
         val known = UploadedTracks.contains(videoId)
         if (known) {
-            innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = true, playRefusedUpload = true)
+            innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = true)
                 ?.let { return it }
             if (!StreamPlatform.newPipeAvailable) return null
             TrackLog.w(TAG, "$videoId is marked as an upload but did not resolve as one; trying an ordinary ask")
@@ -724,16 +724,27 @@ object StreamResolver {
      */
     fun onPlaybackRefused(url: String, responseCode: Int) {
         if (responseCode !in REFUSAL_CODES) return
-        // Only googlevideo's URLs say anything about the client that minted
-        // them. A module's stream URL answering 404 is that server's business,
-        // and must not bench a YouTube client.
-        if (parseUrl(url)?.host?.endsWith("googlevideo.com") != true) return
+        val parsed = parseUrl(url) ?: return
+        val host = parsed.host
+        // The signed-in upload CDN can refuse an address while the same client can still
+        // resolve a fresh one. Reopen the upload without excluding that client for ten minutes.
+        if (host.endsWith(".c.youtube.com") && parsed.encodedPath == "/videoplayback") {
+            val videoId = recent.entries.firstOrNull { it.value.url == url }?.key ?: return
+            if (discardCachedUrl(videoId, url)) {
+                TrackLog.w(TAG, "Upload media HTTP $responseCode; discarded cached URL for $videoId", about = videoId)
+            }
+            return
+        }
+        // A module's stream URL answering 404 must not bench a YouTube client.
+        if (host != "googlevideo.com" && !host.endsWith(".googlevideo.com")) return
         val videoId = InnerTubeXResolver.onRefused(url)
-            // The map is a latency cache of a few dozen entries, so finding the
-            // way back from a URL costs nothing worth measuring.
             ?: recent.entries.firstOrNull { it.value.url == url }?.key
             ?: return
-        recent.remove(videoId)
+        discardCachedUrl(videoId, url)
+    }
+
+    private fun discardCachedUrl(videoId: String, url: String): Boolean = synchronized(recentLock) {
+        recent[videoId]?.url == url && recent.remove(videoId) != null
     }
 
     /**
@@ -743,7 +754,7 @@ object StreamResolver {
      * not in [recent] (any non-YouTube source) is left alone.
      */
     fun onPlaybackStalled(url: String) {
-        recent.entries.firstOrNull { it.value.url == url }?.key?.let { recent.remove(it) }
+        recent.entries.firstOrNull { it.value.url == url }?.key?.let { discardCachedUrl(it, url) }
     }
 
     // ---- Failsafe -----------------------------------------------------------
@@ -898,16 +909,19 @@ object StreamResolver {
      * around it while staying well inside the window where the URL is good.
      */
     private val recent = ConcurrentMap<String, Resolved>()
+    private val recentLock = SynchronizedObject()
 
     private const val URL_TTL_MS = 20 * 60 * 1000L
 
     /** Enough for the queue in hand; this is a latency cache, not a store. */
     private const val MAX_REMEMBERED = 32
 
-    private fun remember(videoId: String, url: String) {
+    private fun remember(videoId: String, url: String): Unit = synchronized(recentLock) {
         if (recent.size >= MAX_REMEMBERED) {
             val cutoff = MonotonicClock.nowMs() - URL_TTL_MS
-            recent.entries.removeAll { it.value.at < cutoff }
+            recent.entries.forEach { (id, stream) ->
+                if (stream.at < cutoff) recent.remove(id)
+            }
             if (recent.size >= MAX_REMEMBERED) recent.clear()
         }
         recent[videoId] = Resolved(url, MonotonicClock.nowMs())
