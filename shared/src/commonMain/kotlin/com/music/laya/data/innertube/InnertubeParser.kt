@@ -349,10 +349,7 @@ object InnertubeParser {
      * Singles & EPs and friends.
      */
     fun parseArtistPage(response: JsonObject): ArtistPage {
-        val sections = response.o("contents")
-            .o("singleColumnBrowseResultsRenderer").a("tabs")?.firstOrNull()
-            .o("tabRenderer").o("content").o("sectionListRenderer").a("contents")
-            .orEmpty()
+        val sections = browseSections(response)
 
         val songs = mutableListOf<Song>()
         var moreSongs: JsonObject? = null
@@ -381,12 +378,11 @@ object InnertubeParser {
                 val header = carousel.o("header").o("musicCarouselShelfBasicHeaderRenderer")
                 val title = header.o("title").runs()
                 if (VIDEO_WORD.containsMatchIn(title)) return@let
-                val items = carousel.a("contents").orEmpty().mapNotNull {
-                    parseTwoRowItem(it.o("musicTwoRowItemRenderer"))
-                }.filter { it.browseId != null }
+                val items = browseShelfItems(carousel.a("contents"))
                 val moreEndpoint = header.o("title").a("runs")?.firstNotNullOfOrNull {
                     it.o("navigationEndpoint").o("browseEndpoint")
                 }
+                    ?: carousel.o("bottomEndpoint").o("browseEndpoint")
                     ?: header.o("moreContentButton").o("buttonRenderer")
                         .o("navigationEndpoint").o("browseEndpoint")
                     ?: header.o("moreContentButton").o("musicMoreContentButtonRenderer")
@@ -404,6 +400,7 @@ object InnertubeParser {
                         items = items,
                         moreBrowseId = moreBrowseId,
                         moreParams = moreParams,
+                        continuation = continuationToken(carousel),
                     )
                 }
             }
@@ -418,6 +415,92 @@ object InnertubeParser {
             monthlyListenerCount = monthlyListeners(header),
             subscription = subscription(header),
         )
+    }
+
+    private fun browseSections(response: JsonObject): List<JsonElement> {
+        val contents = response.o("contents")
+        val twoColumns = contents.o("twoColumnBrowseResultsRenderer")
+        val tabs = contents.o("singleColumnBrowseResultsRenderer").a("tabs") ?: twoColumns.a("tabs")
+        val primary = tabs?.firstOrNull().o("tabRenderer").o("content").o("sectionListRenderer").a("contents").orEmpty()
+        return primary + secondaryBrowseSections(response)
+    }
+
+    private fun secondaryBrowseSections(response: JsonObject): List<JsonElement> =
+        response.o("contents").o("twoColumnBrowseResultsRenderer").o("secondaryContents")
+            .o("sectionListRenderer").a("contents").orEmpty()
+
+    private fun browseShelfItems(rows: JsonArray?): List<ShelfItem> = rows.orEmpty().mapNotNull { row ->
+        parseTwoRowItem(row.o("musicTwoRowItemRenderer"))
+            ?: row.o("musicResponsiveListItemRenderer")?.let(::parseBrowseItem)?.let { item ->
+                ShelfItem(item.title, item.subtitle, item.thumbnailUrl, null, item.browseId)
+            }
+    }.filter { it.browseId != null }.distinctBy { it.browseId }
+
+    /** Other versions is a medium album carousel; related release recommendations use small cards. */
+    fun parseAlbumVersions(response: JsonObject, albumId: String): List<ShelfItem> {
+        val secondary = secondaryBrowseSections(response)
+        return browseSections(response).flatMap { section ->
+            val carousel = section.o("musicCarouselShelfRenderer") ?: return@flatMap emptyList()
+            val size = carousel.s("itemSize")
+            val title = carousel.o("header").o("musicCarouselShelfBasicHeaderRenderer").o("title").runs()
+            val versionStyle = size == "COLLECTION_STYLE_ITEM_SIZE_MEDIUM" && secondary.any { it === section }
+            if (!versionStyle && title.lowercase() !in ALBUM_VERSION_TITLES) {
+                return@flatMap emptyList()
+            }
+            browseShelfItems(carousel.a("contents"))
+                .filter { it.browseId?.startsWith("MPRE") == true && it.browseId != albumId }
+        }.distinctBy { it.browseId }
+    }
+
+    private val ALBUM_VERSION_TITLES = setOf("other versions", "다른 버전", "다른 앨범 버전")
+
+    /**
+     * Scope the first page to the linked grid or carousel. A browse can also return the whole artist
+     * landing page, whose other album grids and recommendations must not be joined into this shelf.
+     */
+    fun parseArtistShelfPage(response: JsonObject, shelf: HomeShelf): LibraryItemPage {
+        val previewIds = shelf.items.mapNotNull { it.browseId }.toSet()
+        val onlyReleases = previewIds.isNotEmpty() && previewIds.all { it.startsWith("MPRE") }
+        val candidates = browseSections(response).mapNotNull { section ->
+            val grid = section.o("gridRenderer")
+            val carousel = section.o("musicCarouselShelfRenderer")
+            val list = section.o("musicShelfRenderer")
+            val renderer = grid ?: carousel ?: list ?: return@mapNotNull null
+            val rows = browseShelfItems(renderer.a("items") ?: renderer.a("contents"))
+                .filter { !onlyReleases || it.browseId?.startsWith("MPRE") == true }
+            if (rows.isEmpty()) return@mapNotNull null
+            val title = when {
+                grid != null -> grid.o("header").o("gridHeaderRenderer").o("title").runs()
+                carousel != null -> carousel.o("header").o("musicCarouselShelfBasicHeaderRenderer").o("title").runs()
+                else -> renderer.o("title").runs()
+            }
+            val matchingIds = rows.count { it.browseId in previewIds }
+            val titleMatches = title.isNotBlank() && title.equals(shelf.title, ignoreCase = true)
+            // Match the requested shelf by title or one of its preview cards. An opaque browse result
+            // with neither may be an unrelated full artist page, even if its cards are all releases.
+            if (matchingIds == 0 && (onlyReleases || !titleMatches)) return@mapNotNull null
+            val score = matchingIds + if (titleMatches) previewIds.size + 1 else 0
+            score to LibraryItemPage(rows, continuationToken(renderer))
+        }
+        return candidates.maxByOrNull { it.first }?.second ?: LibraryItemPage(emptyList(), null)
+    }
+
+    fun parseArtistShelfContinuation(response: JsonObject): LibraryItemPage {
+        val contents = response.o("continuationContents")
+        val container = contents.o("gridContinuation")
+            ?: contents.o("musicShelfContinuation")
+            ?: contents.o("musicCarouselShelfContinuation")
+        if (container != null) {
+            return LibraryItemPage(
+                browseShelfItems(container.a("items") ?: container.a("contents")),
+                continuationToken(container),
+            )
+        }
+        val append = collectRenderers(response, "appendContinuationItemsAction")
+            .ifEmpty { collectRenderers(response, "reloadContinuationItemsCommand") }
+        val rows = append.flatMap { browseShelfItems(it.a("continuationItems")) }.distinctBy { it.browseId }
+        val token = append.firstNotNullOfOrNull(::continuationToken)
+        return LibraryItemPage(rows, token)
     }
 
     /**
@@ -1618,6 +1701,9 @@ object InnertubeParser {
         if (title.isBlank()) return null
         val endpoint = renderer.o("navigationEndpoint")
         val browseId = endpoint.o("browseEndpoint").s("browseId")
+            ?: renderer.o("title").a("runs")?.firstNotNullOfOrNull {
+                it.o("navigationEndpoint").o("browseEndpoint").s("browseId")
+            }
         // History/"Listen again" cards for tracks YouTube never catalogued
         // as a proper Song carry no watchEndpoint at all — just a browseId
         // to a "non-music audio track page" prefixed MPED<videoId>. That's
@@ -1653,6 +1739,7 @@ object InnertubeParser {
             thumbnailUrl = thumbnails.best(),
             videoId = videoId,
             browseId = resolvedBrowseId,
+            isExplicit = renderer["subtitleBadges"].hasExplicitBadge() == true,
         )
     }
 

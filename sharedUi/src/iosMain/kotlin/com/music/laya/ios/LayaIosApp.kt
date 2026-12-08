@@ -1708,7 +1708,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                 }
                                             },
                                             onSectionItemClick = { item ->
-                                                item.browseId?.let { openDetail(it, item.title, item.subtitle, item.thumbnailUrl, BrowseType.ALBUM) }
+                                                val id = item.browseId
+                                                if (id != null && id.startsWith("MPREb")) {
+                                                    openDetail(id, item.title, item.subtitle, item.thumbnailUrl, BrowseType.ALBUM)
+                                                } else {
+                                                    openShelfItem(item)
+                                                }
                                             },
                                             onArtistClick = { id, name -> openDetail(id, name, artistLabel, null, BrowseType.ARTIST) },
                                             onAddSuggested = {}, // needs sign-in
