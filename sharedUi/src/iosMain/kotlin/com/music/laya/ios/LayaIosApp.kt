@@ -1,6 +1,10 @@
 package com.music.laya.ios
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.rememberScrollState
@@ -79,7 +83,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -1602,6 +1605,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var barHeight by remember { mutableStateOf(0.dp) }
     val density = LocalDensity.current
     val duo by IosExpandedPhone.insets
+    val duoDockCollapsed = duo.active && navBarScroll.isInline && !nowPlayingOpen
+    LaunchedEffect(duo.active, nowPlayingOpen) {
+        // The full player closes back into the mini player's artwork.
+        if (duo.active && nowPlayingOpen) navBarScroll.expand()
+    }
 
     LayaTheme(darkTheme = darkTheme, systemFont = systemFont) {
         // The glass samples this layer; opaque like Android's, so it has something to blur.
@@ -2492,32 +2500,40 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     // AutoMix's artwork transition in the docked mini player, owned here where the queue is known.
                     val miniAutoMixArtwork = rememberMiniAutoMixArtwork(song, player.queue, player.index)
                     CompositionLocalProvider(LocalMiniAutoMixArtwork provides miniAutoMixArtwork) {
-                    if (duo.active) song?.let { current ->
-                        GlassMiniPlayer(
-                            song = current,
-                            isPlaying = player.isPlaying,
-                            isLoading = player.isLoading,
-                            onPlayPause = player::togglePlayPause,
-                            onNext = player::next,
-                            onPrevious = player::previous,
-                            onExpand = sheetMotion::open,
-                            dock = playerDock,
-                            pull = sheetMotion,
-                            controlsLocked = com.music.laya.data.listentogether.ListenTogether.state.collectAsState().value.controlsLocked,
-                            onDismissPlayer = {
-                                if (player.song?.queueEntryId == song?.queueEntryId) { player.stopAndDismiss(); nowPlayingOpen = false }
-                            },
-                            // Stops short of the tab rail at the foot of the status strip, as BitChord's does, and on a
-                            // wide (unfolded, sideways) window sits centred in the room left of it at the usual 640 pt
-                            // rather than against the left edge.
-                            modifier = Modifier.align(Alignment.BottomCenter)
-                                .padding(start = if (duo.railOnRight) 0.dp else duo.strip.dp, end = if (duo.railOnRight) duo.strip.dp else 0.dp)
-                                .widthIn(max = 640.dp).fillMaxWidth().onSizeChanged {
+                    if (duo.active) Box(
+                        Modifier.align(Alignment.BottomCenter)
+                            .padding(start = if (duo.railOnRight) 0.dp else duo.strip.dp, end = if (duo.railOnRight) duo.strip.dp else 0.dp)
+                            .widthIn(max = 640.dp).fillMaxWidth().onSizeChanged {
                                 barHeight = with(density) { it.height.toDp() }
                             },
-                        )
+                    ) {
+                        song?.let { current ->
+                            AnimatedVisibility(
+                                visible = !duoDockCollapsed,
+                                enter = expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
+                                exit = shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut(),
+                            ) {
+                                GlassMiniPlayer(
+                                    song = current,
+                                    isPlaying = player.isPlaying,
+                                    isLoading = player.isLoading,
+                                    onPlayPause = player::togglePlayPause,
+                                    onNext = player::next,
+                                    onPrevious = player::previous,
+                                    onExpand = sheetMotion::open,
+                                    dock = playerDock,
+                                    pull = sheetMotion,
+                                    controlsLocked = com.music.laya.data.listentogether.ListenTogether.state.collectAsState().value.controlsLocked,
+                                    onDismissPlayer = {
+                                        if (player.song?.queueEntryId == current.queueEntryId) {
+                                            player.stopAndDismiss()
+                                            nowPlayingOpen = false
+                                        }
+                                    },
+                                )
+                            }
+                        }
                     }
-                    if (duo.active && song == null) SideEffect { barHeight = 0.dp }
                     if (!duo.active) GlassNavBar(
                         tabs = tabs,
                         tabKeys = visibleTabs,
@@ -2929,7 +2945,13 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     GlassTabRail(
                         tabs = tabs,
                         selectedIndex = selectedTabIndex,
-                        onTabSelected = ::selectTab,
+                        collapsedIndex = if (duoDockCollapsed) {
+                            visibleTabs.indexOf(IosTab.Home).takeIf { it >= 0 } ?: selectedTabIndex.coerceAtLeast(0)
+                        } else null,
+                        onTabSelected = { index ->
+                            navBarScroll.expand()
+                            selectTab(index)
+                        },
                         modifier = Modifier.align(if (duo.railOnRight) Alignment.BottomEnd else Alignment.BottomStart)
                             .windowInsetsPadding(com.music.laya.ui.components.floatingBarInsets)
                             .padding(
