@@ -3373,7 +3373,6 @@ private fun LayaApp(
                                             title = item.title,
                                             subtitle = item.subtitle,
                                             thumbnailUrl = item.thumbnailUrl,
-                                            type = BrowseType.ALBUM,
                                         )
                                     }
                                 },

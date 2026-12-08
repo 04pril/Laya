@@ -1075,4 +1075,5 @@
     <string name="lyrics_offset_all_tracks">All songs</string>
     <string name="lyrics_offset_reset_track">Reset this song</string>
     <string name="lyrics_offset_track_override">This song still uses its own adjustment.</string>
+    <string name="album_other_versions">Other versions</string>
 </resources>

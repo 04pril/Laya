@@ -810,6 +810,7 @@ object YtMusicRepository {
          * continuation, same as [header].
          */
         val description: String? = null,
+        val albumVersions: List<ShelfItem> = emptyList(),
     )
 
     /**
@@ -824,7 +825,7 @@ object YtMusicRepository {
     suspend fun browseSongs(browseId: String): Result<SongPage> = call("browse:$browseId") {
         val response = Innertube.browse(browseId)
         val page = if (browseId.startsWith("MPREb")) {
-            albumPageOf(response)
+            albumPageOf(browseId, response)
         } else {
             pageOf(response)
         }
@@ -848,13 +849,14 @@ object YtMusicRepository {
      * Only when that playlist is actually the better listing — see
      * [albumPlaylistOf]. Otherwise the album's own rows stand.
      */
-    private suspend fun albumPageOf(albumResponse: JsonObject): SongPage {
-        val metadata = pageOf(albumResponse)
+    private suspend fun albumPageOf(browseId: String, albumResponse: JsonObject): SongPage {
+        val metadata = pageOf(albumResponse).copy(albumVersions = InnertubeParser.parseAlbumVersions(albumResponse, browseId))
         val playlist = albumPlaylistOf(albumResponse, metadata.songs.size) ?: return metadata
         return pageOf(playlist).copy(
             library = metadata.library,
             header = metadata.header,
             description = metadata.description,
+            albumVersions = metadata.albumVersions,
         )
     }
 
@@ -1198,7 +1200,7 @@ object YtMusicRepository {
      * "Top songs" playlist is fetched to fill the list out. Linked lists
      * expand the other shelves when they preserve the landing page's scope.
      */
-    suspend fun artistPage(browseId: String): Result<ArtistPage> = call("artist:$browseId") {
+    suspend fun artistPage(browseId: String, expandShelves: Boolean = true): Result<ArtistPage> = call("artist:$browseId") {
         val page = InnertubeParser.parseArtistPage(Innertube.browse(browseId))
         coroutineScope {
             val fullSongsDeferred = async {
@@ -1207,7 +1209,7 @@ object YtMusicRepository {
                         .onFailure { if (it is CancellationException) throw it }.getOrNull()
                 }
             }
-            val shelvesDeferred = page.sections.map { shelf ->
+            val shelvesDeferred = page.sections.takeIf { expandShelves }.orEmpty().map { shelf ->
                 async {
                     val moreBrowseId = shelf.moreBrowseId
                     // A release grid can include records by unrelated artists. Keep the
@@ -1221,11 +1223,22 @@ object YtMusicRepository {
                 }
             }
             val fullSongs = fullSongsDeferred.await()
-            val fullShelves = shelvesDeferred.awaitAll()
+            val fullShelves = if (expandShelves) shelvesDeferred.awaitAll() else page.sections
             val resolvedSongs = if (!fullSongs.isNullOrEmpty()) fullSongs else page.songs
             page.copy(songs = resolvedSongs, sections = fullShelves)
         }
     }
+
+    /** The mobile artist page loads the extra cards only after the user opens that shelf. */
+    suspend fun artistShelfPage(shelf: HomeShelf, continuation: String?): Result<InnertubeParser.LibraryItemPage> =
+        call("artist shelf") {
+            if (continuation != null) {
+                InnertubeParser.parseArtistShelfContinuation(Innertube.browseContinuation(continuation))
+            } else {
+                val browseId = requireNotNull(shelf.moreBrowseId)
+                InnertubeParser.parseArtistShelfPage(Innertube.browse(browseId, shelf.moreParams), shelf)
+            }
+        }
 
     private suspend fun <T> call(label: String, block: suspend () -> T): Result<T> =
         withContext(ioDispatcher) {

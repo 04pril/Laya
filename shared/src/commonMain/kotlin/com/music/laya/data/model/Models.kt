@@ -434,6 +434,7 @@ data class ShelfItem(
     val thumbnailUrl: String?,
     val videoId: String?,
     val browseId: String?,
+    val isExplicit: Boolean = false,
 )
 
 /**
@@ -487,6 +488,8 @@ data class HomeShelf(
     val subtitle: String = "",
     val moreBrowseId: String? = null,
     val moreParams: String? = null,
+    /** A continuation belonging to this shelf, rather than to the landing page. */
+    val continuation: String? = null,
 )
 
 /**
@@ -605,6 +608,7 @@ data class DetailPage(
      * fetched with a session; see [SubscriptionState].
      */
     val subscription: SubscriptionState? = null,
+    val albumVersions: List<ShelfItem> = emptyList(),
 )
 
 /**

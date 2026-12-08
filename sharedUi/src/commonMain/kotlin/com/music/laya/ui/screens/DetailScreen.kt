@@ -63,7 +63,9 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -121,6 +123,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Album
+import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.matchesSearch
 import com.music.laya.data.sortedForLibrary
 import com.music.laya.data.useTrackTags
@@ -150,6 +153,7 @@ import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.LocalMusicSort
 import com.music.laya.ui.components.DeviceSongFastScroll
 import com.music.laya.ui.components.DownloadedBadge
+import com.music.laya.ui.components.ExplicitBadge
 import com.music.laya.ui.components.ExplicitSongTitle
 import com.music.laya.ui.components.LIBRARY_GRID_SPACING
 import com.music.laya.ui.components.MessageState
@@ -505,6 +509,11 @@ fun DetailScreen(
         }
     }
 
+    val albumVersionsTitle = stringResource(Res.string.album_other_versions)
+    val sections = remember(page.sections, page.albumVersions, albumVersionsTitle) {
+        if (page.albumVersions.isEmpty()) page.sections
+        else page.sections + HomeShelf(albumVersionsTitle, page.albumVersions)
+    }
     AnimatedContent(
         targetState = activeShelf,
         transitionSpec = {
@@ -818,12 +827,10 @@ fun DetailScreen(
                 }
             }
 
-            // Albums / Singles & EPs carousels (artist pages).
-            items(page.sections) { shelf ->
-                val canShowAll = shelf.items.size > ARTIST_ROW_MAX_ITEMS
-                val displayItems = remember(shelf.items) {
-                    if (canShowAll) shelf.items.take(ARTIST_ROW_MAX_ITEMS) else shelf.items
-                }
+            items(sections) { shelf ->
+                val canShowAll = shelf.moreBrowseId != null || shelf.continuation != null ||
+                    shelf.items.size > ARTIST_ROW_MAX_ITEMS
+                val displayItems = remember(shelf.items) { shelf.items.take(ARTIST_ROW_MAX_ITEMS) }
                 Column(Modifier.padding(top = 22.dp)) {
                     SectionHeading(
                         title = shelf.title,
@@ -877,6 +884,7 @@ fun DetailScreen(
 } else {
     ArtistShelfGridPage(
         shelf = targetShelf,
+        active = targetShelf == activeShelf,
         palette = palette,
         onItemClick = onSectionItemClick,
         onItemLongPress = onSectionItemLongPress,
@@ -2255,13 +2263,16 @@ private fun SectionCard(
                 .background(palette.elevated),
         )
         Spacer(Modifier.height(8.dp))
-        Text(
-            text = item.title,
-            style = MaterialTheme.typography.titleMedium,
-            color = palette.onBackground,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (item.isExplicit) ExplicitBadge(palette.onBackground)
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Text(
             text = item.subtitle,
             style = MaterialTheme.typography.bodyMedium,
@@ -2275,6 +2286,7 @@ private fun SectionCard(
 @Composable
 private fun ArtistShelfGridPage(
     shelf: HomeShelf,
+    active: Boolean,
     palette: ArtworkPalette,
     onItemClick: (ShelfItem) -> Unit,
     onItemLongPress: ((ShelfItem) -> Unit)?,
@@ -2282,6 +2294,11 @@ private fun ArtistShelfGridPage(
     modifier: Modifier = Modifier,
 ) {
     val gridState = rememberLazyGridState()
+    var cards by remember(shelf) { mutableStateOf(shelf.items) }
+    var needsFirstPage by remember(shelf) { mutableStateOf(shelf.moreBrowseId != null) }
+    var next by remember(shelf) { mutableStateOf(shelf.continuation.takeIf { shelf.moreBrowseId == null }) }
+    var failed by remember(shelf) { mutableStateOf(false) }
+    val seenTokens = remember(shelf) { mutableSetOf<String>() }
     BoxWithConstraints(modifier.fillMaxSize().background(palette.background)) {
         val grid = libraryGrid(maxWidth - PAGE_GUTTER * 2)
         LazyVerticalGrid(
@@ -2297,7 +2314,7 @@ private fun ArtistShelfGridPage(
                 .fillMaxSize()
                 .padding(horizontal = PAGE_GUTTER),
         ) {
-            items(shelf.items, key = { it.browseId ?: it.title }) { item ->
+            items(cards, key = { it.browseId ?: it.title }) { item ->
                 SectionCard(
                     item = item,
                     palette = palette,
@@ -2305,6 +2322,35 @@ private fun ArtistShelfGridPage(
                     onLongPress = onItemLongPress?.let { { it(item) } },
                     modifier = Modifier.fillMaxWidth(),
                 )
+            }
+            if (needsFirstPage || next != null) {
+                item(key = "shelf-loading", span = { GridItemSpan(maxLineSpan) }) {
+                    if (active && !failed) {
+                        LaunchedEffect(shelf, needsFirstPage, next) {
+                            val token = next
+                            YtMusicRepository.artistShelfPage(shelf, token).fold(
+                                onSuccess = { result ->
+                                    val firstPage = needsFirstPage
+                                    // Keep the landing cards if the linked page carries only part of the shelf.
+                                    val combined = if (firstPage) result.items + cards else cards + result.items
+                                    cards = combined.distinctBy { it.browseId }
+                                    token?.let(seenTokens::add)
+                                    needsFirstPage = false
+                                    next = result.continuation?.takeUnless { it in seenTokens }
+                                        ?: shelf.continuation?.takeIf { firstPage && result.items.isEmpty() }
+                                },
+                                onFailure = { failed = true },
+                            )
+                        }
+                    }
+                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                        if (failed) {
+                            TextButton(onClick = { failed = false }) { Text(stringResource(Res.string.retry)) }
+                        } else {
+                            CircularProgressIndicator(Modifier.size(24.dp), color = palette.accent)
+                        }
+                    }
+                }
             }
         }
     }

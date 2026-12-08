@@ -1071,4 +1071,5 @@
     <string name="lyrics_offset_all_tracks">모든 곡</string>
     <string name="lyrics_offset_reset_track">현재 곡 초기화</string>
     <string name="lyrics_offset_track_override">현재 곡에는 곡별 보정값이 우선 적용됩니다.</string>
+    <string name="album_other_versions">다른 버전</string>
 </resources>
