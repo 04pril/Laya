@@ -90,6 +90,7 @@ jobs:
 
       - name: Build app (unsigned)
         run: |
+          set -o pipefail
           xcodebuild \
             -project iosApp/iosApp.xcodeproj \
             -scheme iosApp \
@@ -101,7 +102,31 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build.log
+
+      # Logs need a GitHub sign-in to read, annotations do not: on failure the
+      # error lines and the log's tail are posted as annotations on the run.
+      - name: Report build errors
+        if: failure()
+        shell: python3 {0}
+        run: |
+          import os, re
+          if not os.path.exists("build.log"):
+              raise SystemExit
+          lines = open("build.log", errors="replace").read().splitlines()
+          pattern = re.compile(r"(error:|^e: |OutOfMemory|Exception|FAILED|Killed|fatal|cannot find|Undefined symbol)", re.I)
+          hits, seen = [], set()
+          for line in lines:
+              text = line.strip()
+              if pattern.search(text) and "warning:" not in text and text not in seen:
+                  seen.add(text)
+                  hits.append(text[:400])
+          def emit(title, chunk):
+              body = "%0A".join(l.replace("%", "%25").replace("\r", "") for l in chunk)
+              print(f"::error title={title}::{body}")
+          for i in range(0, min(len(hits), 64), 8):
+              emit(f"errors {i + 1}-{i + 8}", hits[i:i + 8])
+          emit("log tail", [l[:300] for l in lines[-40:]])
 
       # installd rejects a bundle with no signature; Sideloadly/AltStore re-sign it.
       - name: Ad-hoc sign
