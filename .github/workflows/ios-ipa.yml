@@ -24,9 +24,10 @@ concurrency:
 jobs:
   ios:
     name: iOS · unsigned IPA
-    # Xcode 26+: the alternate app icons are Icon Composer (.icon) documents, which Xcode 16 silently leaves out.
-    # (macos-15 was tried for a shorter queue; its arm64 runners were no easier to get.)
-    runs-on: macos-26
+    # Intel: the arm64 macOS runners kept timing out in the queue (GitHub capacity), and this image
+    # has 14 GB of RAM for the Kotlin/Native link. "Select Xcode" below picks the newest Xcode on it;
+    # Xcode 26+ is what keeps the alternate app icons (Icon Composer .icon documents).
+    runs-on: macos-15-intel
     timeout-minutes: 150
     env:
       # Runner has an Android SDK; point at nothing so settings.gradle.kts only configures KMP modules.
@@ -68,11 +69,11 @@ jobs:
           cache-dependency-path: WireGuard/go.sum
 
       # The release framework's link (Kotlin/Native LTO) runs inside the Gradle daemon and ran out of
-      # the project's 4 GB heap. The user-level gradle.properties wins over the project's, and only here.
+      # the project's 4 GB heap; the Intel runner has 14 GB. The user-level gradle.properties wins over the project's, and only here.
       - name: Give the Kotlin/Native link more memory
         run: |
           mkdir -p ~/.gradle
-          echo "org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8 -Djava.net.preferIPv4Stack=true" >> ~/.gradle/gradle.properties
+          echo "org.gradle.jvmargs=-Xmx10g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8 -Djava.net.preferIPv4Stack=true" >> ~/.gradle/gradle.properties
           cat ~/.gradle/gradle.properties
 
       - name: Select Xcode
