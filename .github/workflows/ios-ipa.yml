@@ -5,6 +5,10 @@ name: iOS IPA (unsigned)
 # workflow, then download the "ios-ipa" artifact and sideload it
 # (SideStore / AltStore / Sideloadly re-sign it with your own Apple ID).
 on:
+  # "Run workflow" only appears for workflows on the default branch, so a push
+  # to this branch builds too — no need to put this file on main first.
+  push:
+    branches: [feat/alsong-lyrics-translation-providers]
   workflow_dispatch:
     inputs:
       version:
@@ -32,7 +36,7 @@ jobs:
       - name: Work out the version
         id: version
         run: |
-          version="${{ inputs.version }}"
+          version="${{ inputs.version || '' }}"
           [ -n "$version" ] || version="0.0.0-dev"
           echo "value=$version" >> "$GITHUB_OUTPUT"
           echo "Building $version from $GITHUB_REF_NAME"
