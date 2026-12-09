@@ -71,18 +71,26 @@ internal object RegularYouTube {
         }.ifBlank { "US" }
         return java.util.Locale(selected.language.ifBlank { "en" }, region)
     }
-    private val explicitIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    private val songs = java.util.concurrent.ConcurrentHashMap<String, Song>()
+    private val songRegistryLock = Any()
+    private val explicitIds = HashSet<String>()
+    private val songs = LinkedHashMap<String, Song>(64, 0.75f, true)
     private val played = java.util.concurrent.ConcurrentHashMap<String, String>()
-    fun register(song: Song) {
+    fun register(song: Song) = synchronized(songRegistryLock) {
         songs[song.videoId] = song
         if (song.isRegularYouTube) explicitIds.add(song.videoId) else explicitIds.remove(song.videoId)
-        if (songs.size > 500) songs.keys.firstOrNull { it != song.videoId }?.let { songs.remove(it); explicitIds.remove(it) }
+        while (songs.size > 500) {
+            val oldest = songs.keys.firstOrNull { it != song.videoId } ?: break
+            songs.remove(oldest)
+            explicitIds.remove(oldest)
+        }
     }
-    fun shouldResolve(id: String) = com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube || id in explicitIds
+    fun shouldResolve(id: String) =
+        com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube ||
+            synchronized(songRegistryLock) { id in explicitIds }
     suspend fun stream(id: String, ceiling: Int): StreamResolver.ExternalStream? {
         if (!shouldResolve(id)) return null
-        val audio = resolve(songs[id] ?: Song(id, "", "", null), lowQuality = ceiling <= 64)
+        val registered = synchronized(songRegistryLock) { songs[id] }
+        val audio = resolve(registered ?: Song(id, "", "", null), lowQuality = ceiling <= 64)
         if (played.size >= 64) played.keys.firstOrNull()?.let(played::remove)
         played[audio.url] = id
         return StreamResolver.ExternalStream(StreamResolver.Stream(audio.url, audio.kbps, audio.mime), audio.headers)

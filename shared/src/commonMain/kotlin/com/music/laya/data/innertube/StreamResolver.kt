@@ -95,7 +95,6 @@ object StreamResolver {
         // real figure is ever known.
         NerdStats.onStreamPicked(videoId, stream.kbps)
         stream.loudnessDb?.let { loudness[videoId] = it }
-        remember(videoId, stream.url)
         return stream.url
     }
 
@@ -178,6 +177,11 @@ object StreamResolver {
      */
     fun onSessionChanged() {
         InnerTubeXResolver.onSessionChanged()
+        val pending = synchronized(inFlightLock) {
+            inFlight.values.toList().also { inFlight.clear() }
+        }
+        pending.forEach { it.cancel() }
+        recent.clear()
         unplayable.clear()
         UploadedTracks.clear()
     }
@@ -212,7 +216,7 @@ object StreamResolver {
         // that gets discarded has not run a line, so cancelling it fires no
         // requests and leaves no half-finished deferred behind.
         val walk = resolverScope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
-            resolveUncached(videoId)
+            resolveUncached(videoId).also { remember(videoId, it.url) }
         }
         val running = synchronized(inFlightLock) { inFlight[videoId] ?: run { inFlight[videoId] = walk; null } }
         if (running != null) {

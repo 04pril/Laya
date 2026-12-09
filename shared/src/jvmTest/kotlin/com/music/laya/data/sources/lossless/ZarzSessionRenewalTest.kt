@@ -2,10 +2,13 @@ package com.music.laya.data.sources.lossless
 
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.HttpResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
@@ -85,6 +88,60 @@ class ZarzSessionRenewalTest {
             assertEquals(expiry.toEpochMilliseconds(), session.expiresAtMs.value)
             assertTrue(session.verified.value)
             assertFalse(session.expired.value)
+        }
+    }
+
+    @Test fun forgetDuringInFlightRefreshDoesNotResurrectSession() = runBlocking {
+        val beforeRead = LosslessStore.read
+        val beforeWrite = LosslessStore.write
+        val expires = Clock.System.now() + 30.minutes
+        val renewed = Clock.System.now() + 24.hours
+        val store = mutableMapOf<String, String?>(
+            "zarz_session_forget-race" to
+                """{"install_id":"fixture","session_id":"session","session_secret":"secret","expires_at":"$expires"}""",
+        )
+        try {
+            LosslessStore.read = { store[it] }
+            LosslessStore.write = { key, value -> store[key] = value }
+            lateinit var session: ZarzSession
+            session = ZarzSession("forget-race@1", { "test" }) { request ->
+                session.forget()
+                HttpResponse(
+                    200,
+                    emptyMap(),
+                    """{"expires_at":"$renewed"}""".encodeToByteArray(),
+                    request.url,
+                )
+            }
+            assertNull(session.renewNow())
+            assertFalse(session.verified.value)
+            assertNull(session.expiresAtMs.value)
+            assertFalse(session.expired.value)
+        } finally {
+            LosslessStore.read = beforeRead
+            LosslessStore.write = beforeWrite
+        }
+    }
+
+    @Test fun cancellationDuringRefreshPropagates() = runBlocking {
+        val beforeRead = LosslessStore.read
+        val beforeWrite = LosslessStore.write
+        val expires = Clock.System.now() + 30.minutes
+        val store = mutableMapOf<String, String?>(
+            "zarz_session_cancel-test" to
+                """{"install_id":"fixture","session_id":"session","session_secret":"secret","expires_at":"$expires"}""",
+        )
+        try {
+            LosslessStore.read = { store[it] }
+            LosslessStore.write = { key, value -> store[key] = value }
+            val session = ZarzSession("cancel-test@1", { "test" }) {
+                throw CancellationException("caller cancelled")
+            }
+            assertFailsWith<CancellationException> { session.renewOrCheck() }
+            assertTrue(session.verified.value)
+        } finally {
+            LosslessStore.read = beforeRead
+            LosslessStore.write = beforeWrite
         }
     }
 }

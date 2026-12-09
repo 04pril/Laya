@@ -8,6 +8,9 @@ import com.music.laya.platform.ioDispatcher
 import io.ktor.http.URLBuilder
 import io.ktor.http.decodeURLQueryComponent
 import io.ktor.http.encodeURLParameter
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,6 +89,7 @@ class ZarzSession internal constructor(
 
     private val key = "zarz_session_" + appVersion.substringBefore('@')
     private val mutex = Mutex()
+    private val stateLock = SynchronizedObject()
     private var record: Record = LosslessStore.read(key)
         ?.let { runCatching { json.decodeFromString(Record.serializer(), it) }.getOrNull() }
         ?: Record()
@@ -117,12 +121,14 @@ class ZarzSession internal constructor(
      */
     val lost: SharedFlow<Unit> get() = _lost
 
+    private fun currentRecord(): Record = synchronized(stateLock) { record }
+
     /**
      * Reports a session that has passed its end as lost without waiting for the next request: a capped quality never
      * makes one, and the sources screen would go on saying "Verified" for a session that no longer works.
      */
-    fun check() {
-        if (!record.usable(Clock.System.now())) lose(record)
+    fun check() = synchronized(stateLock) {
+        if (!record.usable(Clock.System.now())) loseLocked(record)
     }
 
     /**
@@ -151,10 +157,10 @@ class ZarzSession internal constructor(
      * status of a refusal. Nothing happens without a usable session.
      */
     suspend fun renewEarly() {
-        val before = record
+        val before = currentRecord()
         if (!before.usable(Clock.System.now())) return
         val renewed = refresh(onlyIfDue = false)
-        val after = record.expiresAt
+        val after = currentRecord().expiresAt
         val moved = renewed && after != before.expiresAt
         TrackLog.d(
             TAG,
@@ -165,25 +171,33 @@ class ZarzSession internal constructor(
     }
 
     /** Drops [stale] (if still the one held) and reports it lost. */
-    private fun lose(stale: Record, reason: VerificationLoss = VerificationLoss.Expired) {
+    private fun lose(stale: Record, reason: VerificationLoss = VerificationLoss.Expired) = synchronized(stateLock) {
+        loseLocked(stale, reason)
+    }
+
+    private fun loseLocked(stale: Record, reason: VerificationLoss = VerificationLoss.Expired) {
         if (record != stale || stale.sessionId.isBlank()) return
-        save(stale.cleared())
+        saveLocked(stale.cleared())
         _verificationLoss.value = reason
         _expired.value = true
         _lost.tryEmit(Unit)
     }
 
     /** Re-reads the store; platforms call this once [LosslessStore] is wired, in case it was read before. */
-    fun reload() {
+    fun reload() = synchronized(stateLock) {
         record = LosslessStore.read(key)
             ?.let { runCatching { json.decodeFromString(Record.serializer(), it) }.getOrNull() }
             ?: record
         _verified.value = record.usable(Clock.System.now())
         _expiresAt.value = record.expiry()?.takeIf { _verified.value }?.toEpochMilliseconds()
-        if (!_verified.value) lose(record)
+        if (!_verified.value) loseLocked(record)
     }
 
-    private fun save(next: Record) {
+    private fun save(next: Record) = synchronized(stateLock) {
+        saveLocked(next)
+    }
+
+    private fun saveLocked(next: Record) {
         record = next
         LosslessStore.write(key, json.encodeToString(Record.serializer(), next))
         _verified.value = next.usable(Clock.System.now())
@@ -195,10 +209,10 @@ class ZarzSession internal constructor(
     }
 
     /** Drops the session by hand (the switch): no [lost] report, and no longer [expired]. */
-    fun forget() {
+    fun forget() = synchronized(stateLock) {
         _verificationLoss.value = null
         _expired.value = false
-        save(record.cleared())
+        saveLocked(record.cleared())
     }
 
     /**
@@ -212,9 +226,10 @@ class ZarzSession internal constructor(
      * accepts where an embedded old WebKit does not.
      */
     suspend fun verificationUrl(callback: String = CALLBACK): String = mutex.withLock {
+        val current = currentRecord()
         val response = send(
             "GET",
-            "$BASE/bootstrap?app_version=${appVersion.encodeURLParameter()}&install_id=${record.installId}",
+            "$BASE/bootstrap?app_version=${appVersion.encodeURLParameter()}&install_id=${current.installId}",
             null,
             emptyMap(),
             useAppProxyWhenEnabled = true,
@@ -223,7 +238,9 @@ class ZarzSession internal constructor(
         val body = parse(response)
         val session = body.str("session_id")
         if (session.isNotBlank() && body.str("session_secret").isNotBlank()) {
-            save(record.copy(sessionId = session, sessionSecret = body.str("session_secret"), expiresAt = body.str("expires_at")))
+            synchronized(stateLock) {
+                saveLocked(record.copy(sessionId = session, sessionSecret = body.str("session_secret"), expiresAt = body.str("expires_at")))
+            }
             return ""
         }
         val url = body.str("auth_url").ifBlank { body.str("challenge_url") }.ifBlank {
@@ -240,9 +257,10 @@ class ZarzSession internal constructor(
 
     /** Trades the grant from the captcha callback for a session. */
     suspend fun completeGrant(grant: String) = mutex.withLock {
+        val current = currentRecord()
         val body = buildJsonObject {
             put("grant", grant)
-            put("install_id", record.installId)
+            put("install_id", current.installId)
             put("app_version", appVersion)
             put("platform", PLATFORM)
         }.toString()
@@ -255,7 +273,9 @@ class ZarzSession internal constructor(
         if (fields.str("session_id").isBlank() || fields.str("session_secret").isBlank()) {
             throw ZarzException("Verification response held no session")
         }
-        save(record.copy(sessionId = fields.str("session_id"), sessionSecret = fields.str("session_secret"), expiresAt = fields.str("expires_at")))
+        synchronized(stateLock) {
+            saveLocked(record.copy(sessionId = fields.str("session_id"), sessionSecret = fields.str("session_secret"), expiresAt = fields.str("expires_at")))
+        }
         TrackLog.d(TAG, "$appVersion: verified")
     }
 
@@ -273,7 +293,7 @@ class ZarzSession internal constructor(
         refresh(onlyIfDue = true)
         var providerRetries = 0
         while (true) {
-            val current = record
+            val current = currentRecord()
             if (!current.usable(Clock.System.now())) {
                 mutex.withLock { lose(current) }
                 throw VerificationRequired()
@@ -309,28 +329,35 @@ class ZarzSession internal constructor(
     /** Mornye refreshes within the last hour of a session's life; a failure leaves the old one in use. */
     private suspend fun refresh(onlyIfDue: Boolean): Boolean = mutex.withLock {
         val now = Clock.System.now()
-        val expiry = record.expiry() ?: return@withLock false
-        if (!record.usable(now) || (onlyIfDue && expiry - now > 1.hours)) return@withLock false
-        val text = buildJsonObject { put("install_id", record.installId) }.toString()
-        runCatching {
-            val signed = signedHeaders(record, "POST", "/v2/session/refresh", text, now.toEpochMilliseconds(), randomHex(12))
+        val current = currentRecord()
+        val expiry = current.expiry() ?: return@withLock false
+        if (!current.usable(now) || (onlyIfDue && expiry - now > 1.hours)) return@withLock false
+        val text = buildJsonObject { put("install_id", current.installId) }.toString()
+        try {
+            val signed = signedHeaders(current, "POST", "/v2/session/refresh", text, now.toEpochMilliseconds(), randomHex(12))
             val response = send("POST", "$BASE/session/refresh", text, signed + ("Content-Type" to "application/json"))
             if (response.code in 200..299) {
                 val fields = parse(response)
-                save(
-                    record.copy(
-                        sessionId = fields.str("session_id").ifBlank { record.sessionId },
-                        sessionSecret = fields.str("session_secret").ifBlank { record.sessionSecret },
-                        expiresAt = fields.str("expires_at").ifBlank { record.expiresAt },
-                    ),
-                )
-                TrackLog.d(TAG, "$appVersion: session renewed until ${record.expiresAt}")
+                val updated = synchronized(stateLock) {
+                    if (record != current) return@synchronized null
+                    current.copy(
+                        sessionId = fields.str("session_id").ifBlank { current.sessionId },
+                        sessionSecret = fields.str("session_secret").ifBlank { current.sessionSecret },
+                        expiresAt = fields.str("expires_at").ifBlank { current.expiresAt },
+                    ).also(::saveLocked)
+                } ?: return@withLock false
+                TrackLog.d(TAG, "$appVersion: session renewed until ${updated.expiresAt}")
                 true
             } else {
                 TrackLog.w(TAG, "$appVersion: session refresh returned HTTP ${response.code}")
                 false
             }
-        }.onFailure { TrackLog.w(TAG, "$appVersion: session refresh failed: ${it.message}") }.getOrDefault(false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            TrackLog.w(TAG, "$appVersion: session refresh failed: ${e.message}")
+            false
+        }
     }
 
     private suspend fun send(
