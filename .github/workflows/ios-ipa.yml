@@ -24,10 +24,9 @@ concurrency:
 jobs:
   ios:
     name: iOS · unsigned IPA
-    # macos-15 rather than release.yml's macos-26: far more runners, so the queue is short. The
-    # "Select Xcode" step below picks Xcode 26 when the image has it, which the alternate app icons
-    # (Icon Composer .icon documents) need; an older Xcode still builds, just without those icons.
-    runs-on: macos-15
+    # Xcode 26+: the alternate app icons are Icon Composer (.icon) documents, which Xcode 16 silently leaves out.
+    # (macos-15 was tried for a shorter queue; its arm64 runners were no easier to get.)
+    runs-on: macos-26
     timeout-minutes: 150
     env:
       # Runner has an Android SDK; point at nothing so settings.gradle.kts only configures KMP modules.
@@ -67,6 +66,14 @@ jobs:
         with:
           go-version-file: WireGuard/go.mod
           cache-dependency-path: WireGuard/go.sum
+
+      # The release framework's link (Kotlin/Native LTO) runs inside the Gradle daemon and ran out of
+      # the project's 4 GB heap. The user-level gradle.properties wins over the project's, and only here.
+      - name: Give the Kotlin/Native link more memory
+        run: |
+          mkdir -p ~/.gradle
+          echo "org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8 -Djava.net.preferIPv4Stack=true" >> ~/.gradle/gradle.properties
+          cat ~/.gradle/gradle.properties
 
       - name: Select Xcode
         run: |
