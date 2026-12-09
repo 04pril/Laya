@@ -27,6 +27,10 @@
     <string name="watch_output_subtitle">Play on your watch’s speaker or headphones</string>
     <string name="channel_count">%1$d ch</string>
     <string name="choose_lyrics_provider">Choose lyrics provider</string>
+    <string name="lyrics_search_hint">Search with another title or artist</string>
+    <string name="lyrics_search_title">Title</string>
+    <string name="lyrics_search_artist">Artist</string>
+    <string name="lyrics_search_action">Search</string>
     <string name="clear">Clear</string>
     <string name="close_lyrics">Close lyrics</string>
     <string name="data_saver">Data-Saver</string>

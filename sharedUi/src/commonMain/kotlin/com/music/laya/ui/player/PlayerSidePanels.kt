@@ -46,6 +46,7 @@ fun LyricsSidePanel(
     lyricsUnavailable: Boolean,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    onSearchLyrics: ((title: String, artist: String) -> Unit)? = null,
 ) {
     val haptics = rememberHaptics()
     val lyricsOffsetMs by PlayerSettings.lyricsOffsetMs.collectAsStateWithLifecycle()
@@ -130,6 +131,9 @@ fun LyricsSidePanel(
                 states = lyricsProviderStates,
                 onSelect = onSelectLyricsProvider,
                 onDismiss = { showLyricsProviders = false },
+                searchTitle = song.title,
+                searchArtist = song.artist,
+                onSearch = onSearchLyrics,
             )
         }
     }

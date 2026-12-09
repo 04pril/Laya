@@ -471,6 +471,19 @@ object AppSettings {
     val translationLanguage = MutableStateFlow("")
 
     /**
+     * Which engine the translate button asks — see [TranslationEngines][com.music.laya.data.lyrics.TranslationEngines].
+     * Google needs nothing; the rest use the listener's own key below, and
+     * fall back to Google whenever they can't answer.
+     */
+    val translationProvider = MutableStateFlow(com.music.laya.data.lyrics.TranslationProvider.GOOGLE)
+    val microsoftTranslatorKey = MutableStateFlow("")
+    val microsoftTranslatorRegion = MutableStateFlow("")
+    val geminiApiKey = MutableStateFlow("")
+    val geminiModel = MutableStateFlow(com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL)
+    val claudeApiKey = MutableStateFlow("")
+    val claudeModel = MutableStateFlow(com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL)
+
+    /**
      * Plays a looping video behind the cover art on the player when one is
      * published for the track — Spotify's Canvas, Apple's motion artwork.
      *
@@ -943,6 +956,14 @@ object AppSettings {
         lyricsOffsetMs.value = prefs.getInt(KEY_LYRICS_OFFSET_MS, 0)
             .coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
+        translationProvider.value = com.music.laya.data.lyrics.TranslationProvider.named(prefs.getString(KEY_TRANSLATION_PROVIDER, null))
+        microsoftTranslatorKey.value = prefs.getString(KEY_MICROSOFT_TRANSLATOR_KEY, "").orEmpty()
+        microsoftTranslatorRegion.value = prefs.getString(KEY_MICROSOFT_TRANSLATOR_REGION, "").orEmpty()
+        geminiApiKey.value = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
+        geminiModel.value = prefs.getString(KEY_GEMINI_MODEL, "").orEmpty().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL }
+        claudeApiKey.value = prefs.getString(KEY_CLAUDE_API_KEY, "").orEmpty()
+        claudeModel.value = prefs.getString(KEY_CLAUDE_MODEL, "").orEmpty().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL }
+        applyTranslationEngines()
         if (highPerformanceMode.value) {
             reduceAnimation.value = false
             reduceDynamicBlur.value = false
@@ -1421,6 +1442,54 @@ object AppSettings {
     fun setTranslationLanguage(value: String) {
         translationLanguage.value = value
         prefs.edit().putString(KEY_TRANSLATION_LANGUAGE, value).apply()
+    }
+
+    fun setTranslationProvider(value: com.music.laya.data.lyrics.TranslationProvider) {
+        translationProvider.value = value
+        prefs.edit().putString(KEY_TRANSLATION_PROVIDER, value.name).apply()
+        applyTranslationEngines()
+    }
+
+    fun setMicrosoftTranslator(key: String, region: String) {
+        microsoftTranslatorKey.value = key.trim()
+        microsoftTranslatorRegion.value = region.trim()
+        prefs.edit()
+            .putString(KEY_MICROSOFT_TRANSLATOR_KEY, microsoftTranslatorKey.value)
+            .putString(KEY_MICROSOFT_TRANSLATOR_REGION, microsoftTranslatorRegion.value)
+            .apply()
+        applyTranslationEngines()
+    }
+
+    fun setGemini(key: String, model: String) {
+        geminiApiKey.value = key.trim()
+        geminiModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL }
+        prefs.edit()
+            .putString(KEY_GEMINI_API_KEY, geminiApiKey.value)
+            .putString(KEY_GEMINI_MODEL, geminiModel.value)
+            .apply()
+        applyTranslationEngines()
+    }
+
+    fun setClaude(key: String, model: String) {
+        claudeApiKey.value = key.trim()
+        claudeModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL }
+        prefs.edit()
+            .putString(KEY_CLAUDE_API_KEY, claudeApiKey.value)
+            .putString(KEY_CLAUDE_MODEL, claudeModel.value)
+            .apply()
+        applyTranslationEngines()
+    }
+
+    /** Hands the saved choice to the shared translation code, which keeps no settings of its own. */
+    private fun applyTranslationEngines() {
+        val engines = com.music.laya.data.lyrics.TranslationEngines
+        engines.provider = translationProvider.value
+        engines.microsoftKey = microsoftTranslatorKey.value
+        engines.microsoftRegion = microsoftTranslatorRegion.value
+        engines.geminiApiKey = geminiApiKey.value
+        engines.geminiModel = geminiModel.value
+        engines.claudeApiKey = claudeApiKey.value
+        engines.claudeModel = claudeModel.value
     }
 
     fun setSyncedLyrics(value: Boolean) {
@@ -2029,6 +2098,9 @@ object AppSettings {
         KEY_LISTENBRAINZ_TOKEN,
         KEY_SPOTIFY_SPDC_TOKEN,
         KEY_PAXSENIX_API_KEY,
+        KEY_MICROSOFT_TRANSLATOR_KEY,
+        KEY_GEMINI_API_KEY,
+        KEY_CLAUDE_API_KEY,
     )
 
     /**
@@ -2139,6 +2211,13 @@ object AppSettings {
     private const val KEY_LYRICS_BLUR = "lyrics_blur"
     private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
+    private const val KEY_TRANSLATION_PROVIDER = "translation_provider"
+    private const val KEY_MICROSOFT_TRANSLATOR_KEY = "microsoft_translator_key"
+    private const val KEY_MICROSOFT_TRANSLATOR_REGION = "microsoft_translator_region"
+    private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+    private const val KEY_GEMINI_MODEL = "gemini_model"
+    private const val KEY_CLAUDE_API_KEY = "claude_api_key"
+    private const val KEY_CLAUDE_MODEL = "claude_model"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
     private const val KEY_CANVAS_OVER_CELLULAR = "canvas_over_cellular"
     private const val KEY_SPOTIFY_CANVAS_AUTO_HIDE = "spotify_canvas_auto_hide"

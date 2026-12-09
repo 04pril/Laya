@@ -758,6 +758,8 @@ fun NowPlayingScreen(
      */
     windowHeight: Dp,
     modifier: Modifier = Modifier,
+    /** Manual lyrics search from the provider sheet; null hides the form. */
+    onSearchLyrics: ((title: String, artist: String) -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val haptics = rememberHaptics()
@@ -1632,6 +1634,9 @@ fun NowPlayingScreen(
                 states = lyricsProviderStates,
                 onSelect = onSelectLyricsProvider,
                 onDismiss = { showLyricsProviders = false },
+                searchTitle = song.title,
+                searchArtist = song.artist,
+                onSearch = onSearchLyrics,
             )
         }
         if (showAudioPipeline) {

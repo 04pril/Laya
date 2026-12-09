@@ -786,29 +786,40 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var providerStates by remember(song?.videoId) { mutableStateOf(LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }) }
     val providerHits = remember(song?.videoId) { mutableMapOf<LyricsSource, LyricsRepository.Result>() }
     var selectedProvider by remember(song?.videoId) { mutableStateOf<LyricsSource?>(null) }
+    // A title and artist typed into the provider sheet's search, overriding the track's own credits
+    // (a cover, a mislabelled upload, a catalogue such as ALSong that spells the artist differently).
+    var lyricsQuery by remember(song?.videoId) { mutableStateOf<Pair<String, String>?>(null) }
+    // Bumped by every manual search, so answers from the lookup it replaced are dropped.
+    val lyricsGeneration = remember(song?.videoId) { intArrayOf(0) }
     fun showLyrics(r: LyricsRepository.Result) { lyrics = r.lines; lyricsSource = r.source; lyricsChecked = true }
     fun fetchProvider(s: LyricsSource?) { // null = the automatic lookup across all enabled providers
         val sg = song ?: return
         val all = s == null
+        val generation = lyricsGeneration[0]
+        val (queryTitle, queryArtist) = lyricsQuery ?: (sg.title to sg.artist)
         scope.launch {
             val sources = if (all) lyricsSourceSet.takeIf { syncedLyrics }.orEmpty() else setOf(s!!)
             // Switched off (or every source unticked): nothing to look up, as MainViewModel.loadLyrics.
             if (sources.isEmpty()) { lyrics = null; lyricsSource = null; lyricsChecked = true; return@launch }
             val found = LyricsRepository.lyrics(
-                sg.videoId, sg.title, sg.artist, player.durationMs, sg.albumName, sources,
+                sg.videoId, queryTitle, queryArtist, player.durationMs, sg.albumName, sources,
                 if (all) AppSettings.lyricsSourceOrder.value else listOf(s!!), all && AppSettings.prioritizeSyllableSync.value,
-                onSourceStarted = { providerStates = providerStates + (it to LyricsProviderState.FETCHING) },
+                onSourceStarted = {
+                    if (generation == lyricsGeneration[0]) providerStates = providerStates + (it to LyricsProviderState.FETCHING)
+                },
                 onSourceResult = { p, r ->
+                    if (generation != lyricsGeneration[0]) return@lyrics
                     providerStates = providerStates + (p to if (r == null) LyricsProviderState.NOT_FOUND else LyricsProviderState.FOUND)
                     if (r != null) { providerHits[p] = r; if (selectedProvider == p) showLyrics(r) }
                 },
                 onSourceCancelled = { p ->
+                    if (generation != lyricsGeneration[0]) return@lyrics
                     if (providerStates[p] == LyricsProviderState.FETCHING) providerStates = providerStates + (p to LyricsProviderState.NOT_FETCHED)
                     // A tap during the priority race: honour it with a dedicated request.
                     if (selectedProvider == p) fetchProvider(p)
                 },
             )
-            if (all) {
+            if (all && generation == lyricsGeneration[0]) {
                 val chosen = selectedProvider?.let(providerHits::get) ?: found
                 lyrics = chosen?.lines
                 lyricsSource = chosen?.source
@@ -818,6 +829,18 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     }
     LaunchedEffect(song?.videoId, durationKnown, syncedLyrics, lyricsSourceSet) {
         if (song == null || !durationKnown) return@LaunchedEffect
+        fetchProvider(null)
+    }
+    fun searchLyrics(title: String, artist: String) {
+        if (song == null || title.isBlank()) return
+        lyricsGeneration[0]++
+        lyricsQuery = title.trim() to artist.trim()
+        providerStates = LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+        providerHits.clear()
+        selectedProvider = null
+        lyrics = null
+        lyricsSource = null
+        lyricsChecked = false
         fetchProvider(null)
     }
     fun selectProvider(s: LyricsSource) {
@@ -1101,7 +1124,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         contentPadding = PaddingValues(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 64.dp, bottom = barHeight),
                                         landingPage = replayLandingPage,
                                     )
-                                    IosPage.Customization -> IosCustomizationScreen(barHeight)
+                                    IosPage.Customization -> IosCustomizationScreen(
+                                        barHeight,
+                                        onLyricsSources = { stack = stack + IosPage.LyricsSources },
+                                    )
+                                    IosPage.LyricsSources -> IosLyricsSourcesScreen(barHeight)
                                     IosPage.HomeLayout -> com.music.laya.ui.screens.HomeLayoutScreen(
                                         feed = (home as? UiState.Success)?.data.orEmpty(),
                                         profile = homePlaylistProfile,
@@ -1888,6 +1915,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         lyricsSource = lyricsSource,
                                         lyricsProviderStates = providerStates,
                                         onSelectLyricsProvider = ::selectProvider,
+                                        onSearchLyrics = ::searchLyrics,
                                         lyricsUnavailable = lyricsChecked && lyrics == null,
                                         lyricsOffsetOpen = false,
                                         onDismissLyricsOffset = {},

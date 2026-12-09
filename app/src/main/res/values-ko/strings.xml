@@ -1181,4 +1181,13 @@
   <string name="lossless_verify_browser_hint">브라우저에서 Cloudflare 확인을 완료하세요. Laya에서 자동으로 마무리합니다.</string>
   <string name="lossless_verified_toast">%1$s 확인 완료</string>
   <string name="korean">한국어</string>
+    <string name="translation_engine">번역 엔진</string>
+    <string name="translation_engine_current">엔진: %1$s</string>
+    <string name="translation_engine_api_key">API 키</string>
+    <string name="translation_engine_region">리전 (예: koreacentral, 글로벌이면 비워두기)</string>
+    <string name="translation_engine_model">모델</string>
+    <string name="translation_engine_microsoft_hint">Azure AI Translator 키를 사용합니다 (Bing 번역기의 엔진). 무료 F0 요금제는 월 200만 자까지 무료입니다.</string>
+    <string name="translation_engine_gemini_hint">Google AI Studio에서 발급한 키. 가사가 번역을 위해 Google로 전송됩니다.</string>
+    <string name="translation_engine_claude_hint">Claude Console에서 발급한 키. 가사가 번역을 위해 Anthropic으로 전송됩니다. 더 저렴한 claude-haiku-5-5 모델도 쓸 수 있어요.</string>
+    <string name="translation_engine_fallback_hint">이 엔진이 응답하지 못하면 Google 번역을 대신 사용합니다.</string>
 </resources>

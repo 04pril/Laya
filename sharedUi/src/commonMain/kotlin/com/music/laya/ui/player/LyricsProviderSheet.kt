@@ -19,8 +19,14 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,6 +65,15 @@ internal fun LyricsProviderSheet(
     onSelect: (LyricsSource) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Pre-filled into the manual search, normally the track's own credits. */
+    searchTitle: String = "",
+    searchArtist: String = "",
+    /**
+     * Re-runs the lookup under a typed title and artist — for a cover, a
+     * mislabelled upload, or a catalogue (ALSong in particular) that spells the
+     * artist differently. Null hides the form.
+     */
+    onSearch: ((title: String, artist: String) -> Unit)? = null,
 ) {
     val savedOrder by PlayerSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
     val sources = remember(savedOrder) { LyricsSource.ordered(savedOrder) }
@@ -77,6 +92,13 @@ internal fun LyricsProviderSheet(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (onSearch != null) {
+                LyricsSearchForm(
+                    initialTitle = searchTitle,
+                    initialArtist = searchArtist,
+                    onSearch = onSearch,
+                )
+            }
             sources.forEach { source ->
                 LyricsProviderRow(
                     source = source,
@@ -180,6 +202,66 @@ private fun LyricsProviderRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+@Composable
+private fun LyricsSearchForm(
+    initialTitle: String,
+    initialArtist: String,
+    onSearch: (title: String, artist: String) -> Unit,
+) {
+    var title by remember(initialTitle) { mutableStateOf(initialTitle) }
+    var artist by remember(initialArtist) { mutableStateOf(initialArtist) }
+    val submit = { if (title.isNotBlank()) onSearch(title.trim(), artist.trim()) }
+    val colors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = Color.White,
+        unfocusedTextColor = Color.White.copy(alpha = 0.9f),
+        focusedBorderColor = Color.White.copy(alpha = 0.6f),
+        unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
+        focusedLabelColor = Color.White.copy(alpha = 0.8f),
+        unfocusedLabelColor = Color.White.copy(alpha = 0.5f),
+        cursorColor = Color.White,
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ROW_SHAPE)
+            .background(Color.White.copy(alpha = 0.05f))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = stringResource(Res.string.lyrics_search_hint),
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White.copy(alpha = 0.6f),
+        )
+        OutlinedTextField(
+            value = title,
+            onValueChange = { title = it },
+            label = { Text(stringResource(Res.string.lyrics_search_title)) },
+            singleLine = true,
+            colors = colors,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = artist,
+            onValueChange = { artist = it },
+            label = { Text(stringResource(Res.string.lyrics_search_artist)) },
+            singleLine = true,
+            colors = colors,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { submit() }),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(onClick = submit, enabled = title.isNotBlank()) {
+                Icon(Icons.Rounded.Search, contentDescription = null, tint = Color.White)
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(Res.string.lyrics_search_action), color = Color.White)
+            }
         }
     }
 }

@@ -146,3 +146,19 @@ settings.
 - Change tracks while a translation is loading and verify no stale text appears.
 - Enable **Reduce animations** and verify the particle transition is skipped.
 - Clear the app cache and verify original lyrics continue to work normally.
+
+## Translation engines
+
+Settings → Translation language → **Engine** picks who the translate button asks:
+
+| Engine | Needs | Notes |
+|---|---|---|
+| Google Translate | nothing | The keyless default, and the fallback for every other engine. |
+| Bing (Microsoft Translator) | Azure AI Translator key (+ region for a regional resource) | The engine behind Bing Translator; the free F0 tier covers 2M characters a month. |
+| Gemini | Google AI Studio API key; model (default `gemini-flash-latest`) | Lyrics are sent to Google's Gemini API. |
+| Claude | Claude Console API key; model (default `claude-opus-5-5`) | Lyrics are sent to Anthropic's Messages API with structured JSON output; `claude-haiku-5-5` is a cheaper option. |
+
+Keys stay on the device and are excluded from settings exports. If the chosen
+engine can't answer (no key, bad key, quota, a malformed reply), the Google
+path is used instead. Each engine's answers are cached separately, so changing
+engine or model never shows the previous engine's translation.

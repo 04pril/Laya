@@ -1,0 +1,208 @@
+package com.music.laya.data.lyrics
+
+import com.music.laya.platform.HttpRequest
+import com.music.laya.platform.NetHttp
+import com.music.laya.platform.ioDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+/**
+ * Line-synced lyrics from ALSong's lyric database (알송 가사).
+ *
+ * ALSong is the desktop player whose SOAP web service has carried crowd-synced
+ * `[mm:ss.xx]` LRC for Korean, Japanese and pop catalogues for two decades —
+ * strongest exactly where the Apple-backed hosts are thinnest. The protocol is
+ * the one the ALSong client itself speaks (see medAndro/lyrs-eggsong for the
+ * Lyrs plugin this follows): `GetResembleLyricList2` searches by title and
+ * artist, `GetLyricByID2` returns the document.
+ *
+ * Plain HTTP only: the host does not answer on 443. Android and iOS carry a
+ * cleartext exception for this one domain and nothing else.
+ *
+ * ### Matching
+ *
+ * The search answers with names only — no length — so a candidate is scored
+ * on how well its title and artist match, the best few are fetched, and the
+ * one whose last timestamp fits inside the playing track (and comes closest to
+ * its end) wins. A lyric that keeps going past the end of the song is a
+ * different edit, whatever it is called.
+ *
+ * When the title and artist find nothing the title is tried alone, the same
+ * waterfall the ALSong client uses — a YouTube channel name is very often not
+ * how ALSong spells the artist.
+ *
+ * ### Several lines on one stamp
+ *
+ * ALSong documents routinely stack the original, a pronunciation and a Korean
+ * translation under one timestamp. Only the first is kept as the sung line;
+ * translation is the translate button's job, and three lines lighting up at
+ * once is not a lyric.
+ */
+object Alsong {
+    private const val ENDPOINT = "http://lyrics.alsong.co.kr/alsongwebservice/service1.asmx"
+    private const val USER_AGENT = "gSOAP/2.7"
+
+    // The client key every ALSong build sends; not a user credential.
+    private const val ENC_DATA =
+        "7c2d15b8f51ac2f3b2a37d7a445c3158455defb8a58d621eb77a3ff8ae4921318e49cefe24e515f79892a4c29c9a3e20" +
+            "4358698c1cfe79c151c04f9561e945096ccd1d1c0a8d8f265a2f3fa7995939b21d8f663b246bbc433c7589da7e680475" +
+            "24b80e16f9671b6ea0faaf9d6cde1b7dbcf1b89aa8a1d67a8bbc566664342e12"
+
+    /** The service answers under either namespace depending on the mirror; this one first. */
+    private val NAMESPACES = listOf("ALSongWebServer", "ALSongWebService")
+
+    /** How many top-scored candidates are downloaded to be checked against the track length. */
+    private const val CANDIDATES = 3
+
+    /** A lyric may end this far past the track and still be the same recording (outro stamps). */
+    private const val OVERRUN_MS = 8_000L
+
+    data class Candidate(val id: String, val title: String, val artist: String, val album: String)
+
+    suspend fun lyrics(title: String, artist: String, durationMs: Long): List<LyricLine>? =
+        withContext(ioDispatcher) {
+            val cleanTitle = title.trim()
+            val cleanArtist = artist.trim()
+            if (cleanTitle.isEmpty()) return@withContext null
+
+            var found = search(cleanTitle, cleanArtist)
+            if (found.isEmpty() && cleanArtist.isNotEmpty()) found = search(cleanTitle, "")
+            if (found.isEmpty()) return@withContext null
+
+            val ranked = found
+                .distinctBy { it.id }
+                .sortedByDescending { score(it, cleanTitle, cleanArtist) }
+                .take(CANDIDATES)
+
+            val documents = coroutineScope {
+                ranked.map { candidate ->
+                    async { runCatching { lyricById(candidate.id) }.getOrNull() }
+                }.awaitAll()
+            }.filterNotNull().filter { lines -> lines.any { it.text.isNotBlank() } }
+            if (documents.isEmpty()) return@withContext null
+            if (durationMs <= 0L) return@withContext documents.first()
+
+            // Rank order is kept among the ones that fit; length only breaks a
+            // tie between a fitting lyric and one that runs on past the song.
+            val fitting = documents.filter { lastStamp(it) <= durationMs + OVERRUN_MS }
+            fitting.firstOrNull() ?: documents.minBy { abs(lastStamp(it) - durationMs) }
+        }
+
+    /** Raw search, exposed for tests and for any picker that wants to list matches. */
+    fun search(title: String, artist: String): List<Candidate> {
+        val body = soap(
+            "GetResembleLyricList2",
+            listOf("title" to title, "artist" to artist, "pageNo" to "1"),
+        ) ?: return emptyList()
+        return ITEM.findAll(body).mapNotNull { match ->
+            val item = match.groupValues[1]
+            val id = tag(item, "lyricID")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            Candidate(
+                id = id,
+                title = tag(item, "title").orEmpty(),
+                artist = tag(item, "artist").orEmpty(),
+                album = tag(item, "album").orEmpty(),
+            )
+        }.toList()
+    }
+
+    private fun lyricById(id: String): List<LyricLine>? {
+        val body = soap("GetLyricByID2", listOf("lyricID" to id)) ?: return null
+        val raw = tag(body, "lyric")?.takeIf { it.isNotBlank() } ?: return null
+        return parse(raw)
+    }
+
+    /**
+     * ALSong's LRC, with every stamp after the first on the same time dropped
+     * (see the class note) and `<br>` treated as a line break, which some older
+     * documents use instead of newlines.
+     */
+    internal fun parse(raw: String): List<LyricLine>? {
+        // Stamp -> the first sung text under it ("" while only a bare gap stamp was seen).
+        val byStamp = LinkedHashMap<String, String>()
+        raw.replace(BR, "\n").lineSequence().forEach { line ->
+            val stamps = STAMP.findAll(line).toList()
+            if (stamps.isEmpty()) return@forEach
+            val text = line.substring(stamps.last().range.last + 1).trim()
+            stamps.forEach { stamp ->
+                val current = byStamp[stamp.value]
+                if (current == null || (current.isEmpty() && text.isNotEmpty())) byStamp[stamp.value] = text
+            }
+        }
+        val lrc = byStamp.entries.joinToString("\n") { (stamp, text) -> stamp + text }
+        return LrcLib.parseLrc(lrc).takeIf { lines -> lines.any { it.text.isNotBlank() } }
+    }
+
+    private fun lastStamp(lines: List<LyricLine>): Long =
+        lines.lastOrNull { it.text.isNotBlank() }?.timeMs ?: 0L
+
+    private fun score(candidate: Candidate, title: String, artist: String): Int {
+        val t = candidate.title.comparable()
+        val a = candidate.artist.comparable()
+        val goalT = title.comparable()
+        val goalA = artist.comparable()
+        var score = 0
+        when {
+            t == goalT -> score += 50
+            t.isNotEmpty() && goalT.isNotEmpty() && (t.contains(goalT) || goalT.contains(t)) -> score += 20
+        }
+        if (goalA.isNotEmpty()) {
+            when {
+                a == goalA -> score += 30
+                a.isNotEmpty() && (a.contains(goalA) || goalA.contains(a)) -> score += 10
+            }
+        }
+        return score
+    }
+
+    private fun String.comparable() = lowercase().replace(NOT_WORD, "")
+
+    private fun soap(action: String, params: List<Pair<String, String>>): String? {
+        for (ns in NAMESPACES) {
+            val envelope = buildString {
+                append("""<?xml version="1.0" encoding="utf-8"?>""")
+                append("""<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" """)
+                append("""xmlns:xsd="http://www.w3.org/2001/XMLSchema" """)
+                append("""xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">""")
+                append("<soap:Body><").append(action).append(" xmlns=\"").append(ns).append("\">")
+                append("<encData>").append(ENC_DATA).append("</encData>")
+                params.forEach { (key, value) ->
+                    append('<').append(key).append('>')
+                    append("<![CDATA[").append(value.replace("]]>", "]]]]><![CDATA[>")).append("]]>")
+                    append("</").append(key).append('>')
+                }
+                append("</").append(action).append("></soap:Body></soap:Envelope>")
+            }
+            val body = runCatching {
+                val response = NetHttp.execute(
+                    HttpRequest(
+                        url = ENDPOINT,
+                        method = "POST",
+                        headers = mapOf("User-Agent" to USER_AGENT, "SOAPAction" to "$ns/$action"),
+                        body = envelope.encodeToByteArray(),
+                        contentType = "text/xml; charset=utf-8",
+                        callTimeoutMs = 8_000,
+                        connectTimeoutMs = 4_000,
+                    ),
+                )
+                if (response.isSuccessful) response.text() else null
+            }.getOrNull() ?: continue
+            if ("<soap:Fault>" in body) continue
+            return body
+        }
+        return null
+    }
+
+    private fun tag(xml: String, name: String): String? {
+        val match = Regex("<$name>(.*?)</$name>", RegexOption.DOT_MATCHES_ALL).find(xml) ?: return null
+        return EnhancedLrc.decodeEntities(match.groupValues[1].removeSurrounding("<![CDATA[", "]]>"))
+    }
+
+    private val ITEM = Regex("<ST_SEARCHLYRIC_LIST>(.*?)</ST_SEARCHLYRIC_LIST>", RegexOption.DOT_MATCHES_ALL)
+    private val STAMP = Regex("""\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?]""")
+    private val BR = Regex("""(?i)<br\s*/?>""")
+    private val NOT_WORD = Regex("""[\s.,!?'"`’‘“”()\[\]{}<>\-_~·・&/:;]""")
+}
