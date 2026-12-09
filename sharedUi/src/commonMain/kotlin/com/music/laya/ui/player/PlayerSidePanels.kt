@@ -47,6 +47,8 @@ fun LyricsSidePanel(
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
     onSearchLyrics: ((title: String, artist: String) -> Unit)? = null,
+    onPickAlsongLyrics: ((com.music.laya.data.lyrics.Alsong.Candidate) -> Unit)? = null,
+    pickedAlsongId: String? = null,
 ) {
     val haptics = rememberHaptics()
     val lyricsOffsetMs by PlayerSettings.lyricsOffsetMs.collectAsStateWithLifecycle()
@@ -134,6 +136,8 @@ fun LyricsSidePanel(
                 searchTitle = song.title,
                 searchArtist = song.artist,
                 onSearch = onSearchLyrics,
+                onPickAlsong = onPickAlsongLyrics,
+                pickedAlsongId = pickedAlsongId,
             )
         }
     }

@@ -91,6 +91,27 @@ object Alsong {
             fitting.firstOrNull() ?: documents.minBy { abs(lastStamp(it) - durationMs) }
         }
 
+    /**
+     * Every match for a typed title and artist, best first, for the provider sheet's list —
+     * the listener picks one by eye when the automatic choice is the wrong edit. Falls back
+     * to the title alone like [lyrics].
+     */
+    suspend fun candidates(title: String, artist: String): List<Candidate> = withContext(ioDispatcher) {
+        val cleanTitle = title.trim()
+        val cleanArtist = artist.trim()
+        if (cleanTitle.isEmpty()) return@withContext emptyList()
+        var found = runCatching { search(cleanTitle, cleanArtist) }.getOrDefault(emptyList())
+        if (found.isEmpty() && cleanArtist.isNotEmpty()) {
+            found = runCatching { search(cleanTitle, "") }.getOrDefault(emptyList())
+        }
+        found.distinctBy { it.id }.sortedByDescending { score(it, cleanTitle, cleanArtist) }
+    }
+
+    /** One document by its ALSong id, as picked from [candidates]. */
+    suspend fun lyricsById(id: String): List<LyricLine>? = withContext(ioDispatcher) {
+        runCatching { lyricById(id) }.getOrNull()
+    }
+
     /** Raw search, exposed for tests and for any picker that wants to list matches. */
     fun search(title: String, artist: String): List<Candidate> {
         val body = soap(

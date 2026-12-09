@@ -27,6 +27,8 @@
     <string name="lyrics_search_title">タイトル</string>
     <string name="lyrics_search_artist">アーティスト</string>
     <string name="lyrics_search_action">検索</string>
+    <string name="lyrics_alsong_results">ALSong の検索結果</string>
+    <string name="lyrics_alsong_none">ALSong に歌詞が見つかりません</string>
     <string name="clear">消去</string>
     <string name="close_lyrics">歌詞を閉じる</string>
     <string name="data_saver">Data-Saver</string>

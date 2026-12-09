@@ -791,6 +791,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var lyricsQuery by remember(song?.videoId) { mutableStateOf<Pair<String, String>?>(null) }
     // Bumped by every manual search, so answers from the lookup it replaced are dropped.
     val lyricsGeneration = remember(song?.videoId) { intArrayOf(0) }
+    // The ALSong lyric picked by hand from the provider sheet's result list, ticked there.
+    var pickedAlsongId by remember(song?.videoId) { mutableStateOf<String?>(null) }
     fun showLyrics(r: LyricsRepository.Result) { lyrics = r.lines; lyricsSource = r.source; lyricsChecked = true }
     fun fetchProvider(s: LyricsSource?) { // null = the automatic lookup across all enabled providers
         val sg = song ?: return
@@ -838,13 +840,37 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         providerStates = LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
         providerHits.clear()
         selectedProvider = null
+        pickedAlsongId = null
         lyrics = null
         lyricsSource = null
         lyricsChecked = false
         fetchProvider(null)
     }
+    fun pickAlsong(candidate: com.music.laya.data.lyrics.Alsong.Candidate) {
+        if (song == null) return
+        // Answers still coming from the automatic lookup must not replace the listener's pick.
+        val generation = ++lyricsGeneration[0]
+        pickedAlsongId = candidate.id
+        selectedProvider = LyricsSource.ALSONG
+        providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.FETCHING)
+        scope.launch {
+            val lines = com.music.laya.data.lyrics.Alsong.lyricsById(candidate.id)
+            if (generation != lyricsGeneration[0]) return@launch
+            if (lines == null) {
+                providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.NOT_FETCHED)
+                if (pickedAlsongId == candidate.id) pickedAlsongId = null
+                IosPlayerHost.showMessage(if (com.music.laya.data.settings.IosCustomization.language.value == "ko") "이 항목의 가사를 불러오지 못했어요" else "Couldn't load that lyric")
+                return@launch
+            }
+            val result = LyricsRepository.Result(LyricsSource.ALSONG, lines)
+            providerHits[LyricsSource.ALSONG] = result
+            providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.FOUND)
+            showLyrics(result)
+        }
+    }
     fun selectProvider(s: LyricsSource) {
         selectedProvider = s
+        if (s != LyricsSource.ALSONG) pickedAlsongId = null
         when (providerStates[s]) {
             LyricsProviderState.FOUND -> providerHits[s]?.let(::showLyrics)
             LyricsProviderState.NOT_FETCHED, null -> fetchProvider(s)
@@ -1916,6 +1942,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         lyricsProviderStates = providerStates,
                                         onSelectLyricsProvider = ::selectProvider,
                                         onSearchLyrics = ::searchLyrics,
+                                        onPickAlsongLyrics = ::pickAlsong,
+                                        pickedAlsongId = pickedAlsongId,
                                         lyricsUnavailable = lyricsChecked && lyrics == null,
                                         lyricsOffsetOpen = false,
                                         onDismissLyricsOffset = {},

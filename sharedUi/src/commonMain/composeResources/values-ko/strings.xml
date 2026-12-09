@@ -31,6 +31,8 @@
     <string name="lyrics_search_title">제목</string>
     <string name="lyrics_search_artist">아티스트</string>
     <string name="lyrics_search_action">검색</string>
+    <string name="lyrics_alsong_results">알송 검색 결과</string>
+    <string name="lyrics_alsong_none">알송에서 찾은 가사가 없어요</string>
     <string name="clear">지우기</string>
     <string name="close_lyrics">가사 닫기</string>
     <string name="data_saver">데이터 절약</string>

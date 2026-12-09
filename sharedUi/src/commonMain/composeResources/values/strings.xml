@@ -31,6 +31,8 @@
     <string name="lyrics_search_title">Title</string>
     <string name="lyrics_search_artist">Artist</string>
     <string name="lyrics_search_action">Search</string>
+    <string name="lyrics_alsong_results">ALSong results</string>
+    <string name="lyrics_alsong_none">No ALSong results</string>
     <string name="clear">Clear</string>
     <string name="close_lyrics">Close lyrics</string>
     <string name="data_saver">Data-Saver</string>
