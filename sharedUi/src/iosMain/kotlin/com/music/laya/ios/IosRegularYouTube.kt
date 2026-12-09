@@ -7,6 +7,7 @@ import com.music.laya.data.model.BrowseType
 import com.music.laya.data.model.BrowseItem
 
 import com.music.laya.data.innertube.InnertubeParser
+import com.music.laya.data.innertube.RegularYouTubeParser
 import com.music.laya.data.innertube.RegularYouTubeSearchHit
 import com.music.laya.data.innertube.RegularYouTubeSearchRanking
 import com.music.laya.data.innertube.StreamResolver
@@ -65,17 +66,15 @@ import platform.Foundation.languageCode
 
 /** Ordinary YouTube search and public audio playback, independent of the YouTube Music account. */
 internal object IosRegularYouTube {
-    private const val MAX_ALBUMS = 6
-    /** How far a near match's length may differ from the release's: an MV's intro or outro. */
-    private const val NEAR_MATCH_SECONDS = 25
-    private const val ORIGIN = "https://www.youtube.com"
-    private const val MAX_RESULTS = 30
+    private const val MAX_ALBUMS = RegularYouTubeParser.MAX_ALBUMS
+    private const val ORIGIN = RegularYouTubeParser.ORIGIN
+    private const val MAX_RESULTS = RegularYouTubeParser.MAX_RESULTS
     private const val MAX_RECORDING_CANDIDATES = 3
     private const val MAX_PREPARED_AUDIO = 32
     private const val PREPARED_AUDIO_SECONDS = 5 * 60L
     private const val UNKNOWN_EXPIRY_SECONDS = 60L
     private const val EXPIRY_MARGIN_SECONDS = 30L
-    private val videoIdPattern = Regex("[A-Za-z0-9_-]{11}")
+    private val videoIdPattern get() = RegularYouTubeParser.videoIdPattern
 
     @Volatile private var lastSearchRoute: String? = null
     private val catalogHttp = observedIosHttpClient(catalog = true, onRoute = { path, route ->
@@ -86,11 +85,11 @@ internal object IosRegularYouTube {
     }) {
         install(HttpTimeout) { requestTimeoutMillis = 12_000 }
     }
-    const val LIBRARY_PLAYLISTS = "youtube:playlists"
-    const val LIKED_MUSIC = "youtube:likes"
-    const val ARTIST_PREFIX = "youtube:artist:"
-    private const val PLAYLIST_PREFIX = "youtube:playlist:"
-    private val playlistIdPattern = Regex("[A-Za-z0-9_-]{2,128}")
+    const val LIBRARY_PLAYLISTS = RegularYouTubeParser.LIBRARY_PLAYLISTS
+    const val LIKED_MUSIC = RegularYouTubeParser.LIKED_MUSIC
+    const val ARTIST_PREFIX = RegularYouTubeParser.ARTIST_PREFIX
+    private const val PLAYLIST_PREFIX = RegularYouTubeParser.PLAYLIST_PREFIX
+    private val playlistIdPattern get() = RegularYouTubeParser.playlistIdPattern
     private val libraryHttp = observedIosHttpClient(catalog = false, onRoute = { path, route ->
         val operation = when {
             path == "/youtubei/v1/browse" -> "library list"
@@ -127,14 +126,7 @@ internal object IosRegularYouTube {
         locale = YouTubeLocale(gl = deviceLocale.countryCode.orEmpty(), hl = deviceLocale.languageCode)
     }
 
-    data class Audio(
-        val url: String, val length: Long, val kbps: Int, val mime: String, val profile: YouTubeClient,
-        val channelId: String? = null, val channelName: String? = null,
-    ) {
-        val headers get() = mapOf(HttpHeaders.UserAgent to profile.userAgent)
-    }
-
-    private data class Resolved(val videoId: String, val audio: Audio)
+    private data class Resolved(val videoId: String, val audio: RegularYouTubeParser.Audio)
 
     private data class Prepared(
         val resolved: Resolved,
@@ -167,8 +159,7 @@ internal object IosRegularYouTube {
         platform.Foundation.NSUserDefaults.standardUserDefaults.setObject(aliases() - songId, ALIAS_KEY)
     }
 
-    private fun artistKey(name: String): String = normalizeNfkc(name).lowercase().trim()
-        .removeSuffix(" - topic").filter(Char::isLetterOrDigit)
+    private fun artistKey(name: String): String = RegularYouTubeParser.artistKey(name)
 
     private suspend fun channelForArtist(song: Song, browseId: String?, name: String): String? {
         browseId?.takeIf(InnertubeParser::isYouTubeChannelId)?.let { return it }
@@ -220,17 +211,8 @@ internal object IosRegularYouTube {
         return Artist(id, thumbnail(metadata?.get("avatar")), metadata?.text("description"), songs)
     }
 
-    private fun channelVideos(page: JsonObject, id: String, name: String): List<Song> {
-        val contents = page["contents"] ?: return emptyList()
-        return objects(contents).mapNotNull(InnertubeParser::parseWebVideoRow)
-            .filter { it.durationMillis() > 0 && (it.artistId == null || it.artistId == id) }
-            .distinctBy { it.videoId }.take(MAX_RESULTS)
-            .map {
-                // Some channel rows supply a view count as their only metadata.
-                val (title, artist) = InnertubeParser.cleanVideoTitle(it.title, name)
-                it.copy(title = title, artist = artist, artistId = id)
-            }.toList()
-    }
+    private fun channelVideos(page: JsonObject, id: String, name: String): List<Song> =
+        RegularYouTubeParser.channelVideos(page, id, name)
 
     private fun playableVideoId(id: String): String =
         prepared.value[id]?.resolved?.videoId ?: savedAlias(id) ?: id
@@ -239,11 +221,7 @@ internal object IosRegularYouTube {
         val currentId = playableVideoId(seed.videoId)
         if (!videoIdPattern.matches(currentId)) return emptyList()
         val response = parseResponse(playback.next(YouTubeClient.WEB, videoId = currentId, playlistId = "RD$currentId"))
-        val playlist = response.obj("contents")?.obj("twoColumnWatchNextResults")?.obj("playlist") ?: return emptyList()
-        return objects(playlist).filter { it.obj("playlistPanelVideoRenderer") != null }
-            .mapNotNull(InnertubeParser::parseWebVideoRow)
-            .filter { it.videoId != currentId && it.videoId != seed.videoId && it.durationMillis() in 30_000L..900_000L }
-            .distinctBy { it.videoId }.take(MAX_RESULTS).toList()
+        return RegularYouTubeParser.autoplaySongs(response, currentId, seed.videoId)
     }
 
     fun discardAudio(songId: String, url: String) {
@@ -266,32 +244,9 @@ internal object IosRegularYouTube {
         }
     }
 
-    private data class Recording(val title: String, val author: String, val channel: String, val seconds: Int) {
-        fun isSameRelease(other: Recording, expectedTitle: Set<String>): Boolean =
-            channel == other.channel && author == other.author && seconds == other.seconds &&
-                titleAliases(other.title) == expectedTitle
+    private fun titleParts(title: String): List<String> = RegularYouTubeParser.titleParts(title)
 
-        /**
-         * The same song by the same artist, not the same release: the title carries the release's (an MV's
-         * "[MV]" or "Official Video" around it is fine), the uploader is the artist or their Topic channel, and the
-         * length is within [NEAR_MATCH_SECONDS] (an MV's intro or outro).
-         */
-        fun isNearMatch(other: Recording, expectedTitle: Set<String>, artist: String): Boolean {
-            val by = other.author.removeSuffix(" - Topic").trim()
-            val sameArtist = channel == other.channel || by.equals(artist, ignoreCase = true) ||
-                normalizeNfkc(by).lowercase().replace(" ", "") == normalizeNfkc(artist).lowercase().replace(" ", "")
-            val sameSong = expectedTitle.all { part -> normalizeNfkc(other.title).lowercase().contains(part) }
-            return sameArtist && sameSong && kotlin.math.abs(other.seconds - seconds) <= NEAR_MATCH_SECONDS
-        }
-    }
-
-    // The same official title can list the Korean and English names in either order, with either name repeated.
-    // Retain every distinct part, including edition marks such as "(Inst.)".
-    private fun titleParts(title: String): List<String> =
-        normalizeNfkc(title).split('(', ')', '[', ']').map { it.trim() }.filter { it.isNotEmpty() }
-
-    private fun titleAliases(title: String): Set<String> =
-        titleParts(title).map { it.lowercase() }.toSet()
+    private fun titleAliases(title: String): Set<String> = RegularYouTubeParser.titleAliases(title)
 
     suspend fun search(query: String): List<SearchResult> = coroutineScope {
         // Albums come from the songs' own results plus a second "<query> album" search asked alongside, listed under
@@ -321,11 +276,11 @@ internal object IosRegularYouTube {
         tracks + allAlbums.map { SearchResult.Browse(it) }
     }
 
-    internal fun isLibraryPlaylist(id: String) = id == LIKED_MUSIC || id.startsWith(PLAYLIST_PREFIX)
+    internal fun isLibraryPlaylist(id: String) = RegularYouTubeParser.isLibraryPlaylist(id)
 
     /** An album as YouTube itself keeps one: the release's auto-generated playlist (OLAK5uy_…), read without sign-in. */
-    internal const val ALBUM_PREFIX = "ytalbum:"
-    internal fun isAlbumPlaylist(id: String) = id.startsWith(ALBUM_PREFIX)
+    internal const val ALBUM_PREFIX = RegularYouTubeParser.ALBUM_PREFIX
+    internal fun isAlbumPlaylist(id: String) = RegularYouTubeParser.isAlbumPlaylist(id)
 
     /**
      * Albums for [query]: YouTube Music's album pages are blocked where its lists are, but every release also has a
@@ -335,67 +290,7 @@ internal object IosRegularYouTube {
      */
     suspend fun searchAlbums(query: String): List<BrowseItem> = albumsIn(searchResponse("$query album"))
 
-    private fun albumsIn(response: JsonObject): List<BrowseItem> {
-        val albums = linkedMapOf<String, BrowseItem>()
-        fun add(id: String?, rawTitle: String?, byline: String?, art: JsonElement?) {
-            if (id == null || !id.startsWith("OLAK5uy_") || id in albums || rawTitle.isNullOrBlank()) return
-            val artist = byline.orEmpty().removeSuffix(" - Topic").split(" • ").map { it.trim() }
-                .lastOrNull { it.isNotEmpty() && it != "앨범" && !it.equals("Album", ignoreCase = true) }.orEmpty()
-            val title = rawTitle.removePrefix("Album - ").removePrefix("앨범 - ")
-            albums[id] = BrowseItem(
-                browseId = ALBUM_PREFIX + id,
-                title = InnertubeParser.cleanVideoTitle(title, artist).first,
-                subtitle = artist,
-                thumbnailUrl = thumbnail(art),
-                type = BrowseType.ALBUM,
-            )
-        }
-        fun visit(node: JsonElement, depth: Int) {
-            if (depth > 40 || albums.size >= MAX_ALBUMS) return
-            when (node) {
-                is JsonObject -> {
-                    val watchCard = node.obj("universalWatchCardRenderer")
-                    val legacy = node.obj("playlistRenderer")
-                    val card = node.obj("lockupViewModel")
-                    when {
-                        watchCard != null -> {
-                            val header = watchCard.obj("header")?.obj("watchCardRichHeaderRenderer")
-                            val hero = watchCard.obj("callToAction")?.obj("watchCardHeroVideoRenderer")
-                            add(
-                                id = hero?.obj("navigationEndpoint")?.obj("watchPlaylistEndpoint")?.text("playlistId"),
-                                rawTitle = header?.label("title"),
-                                byline = header?.label("subtitle"),
-                                art = hero?.obj("heroImage")?.obj("singleHeroImageRenderer")?.get("thumbnail"),
-                            )
-                            watchCard.values.forEach { visit(it, depth + 1) }
-                        }
-                        legacy != null -> add(
-                            id = legacy.text("playlistId"),
-                            rawTitle = legacy.label("title"),
-                            byline = legacy.label("shortBylineText") ?: legacy.label("longBylineText"),
-                            art = legacy["thumbnails"] ?: legacy["thumbnail"],
-                        )
-                        card != null && card.text("contentId")?.startsWith("OLAK5uy_") == true -> {
-                            val metadata = card.obj("metadata")?.obj("lockupMetadataViewModel")
-                            add(
-                                id = card.text("contentId"),
-                                rawTitle = metadata?.obj("title")?.text("content"),
-                                byline = metadata?.obj("metadata")?.obj("contentMetadataViewModel")?.array("metadataRows")
-                                    ?.firstOrNull()?.let { it as? JsonObject }?.array("metadataParts")
-                                    ?.firstOrNull()?.let { it as? JsonObject }?.obj("text")?.text("content"),
-                                art = card["contentImage"],
-                            )
-                        }
-                        else -> node.values.forEach { visit(it, depth + 1) }
-                    }
-                }
-                is JsonArray -> node.forEach { visit(it, depth + 1) }
-                else -> Unit
-            }
-        }
-        visit(response, 0)
-        return albums.values.toList()
-    }
+    private fun albumsIn(response: JsonObject): List<BrowseItem> = RegularYouTubeParser.albumsIn(response)
 
     /** An album's tracks from its youtube.com playlist, a page at a time; no account. */
     internal suspend fun albumTracks(id: String, next: String?): LibraryTracks {
@@ -406,16 +301,7 @@ internal object IosRegularYouTube {
         return LibraryTracks(page.songs, page.continuation, received = page.songs.size)
     }
 
-    internal fun directPlaylistId(browseId: String): String? {
-        if (!browseId.startsWith("VL")) return null
-        val id = browseId.removePrefix("VL")
-        return when {
-            id == "LM" || id == "LL" -> LIKED_MUSIC
-            id == "WL" || id.startsWith("RD") || id.startsWith("OLAK") -> null
-            playlistIdPattern.matches(id) -> PLAYLIST_PREFIX + id
-            else -> null
-        }
-    }
+    internal fun directPlaylistId(browseId: String): String? = RegularYouTubeParser.directPlaylistId(browseId)
 
     internal suspend fun libraryAccount(): IosAccount {
         check(IosNative.host?.regularYouTubeLibraryDirect() == true) {
@@ -488,48 +374,15 @@ internal object IosRegularYouTube {
         return response
     }
 
-    private fun JsonObject.browseContent(): JsonElement =
-        this["contents"] ?: this["onResponseReceivedActions"] ?: this["onResponseReceivedEndpoints"]
-        ?: this["continuationContents"] ?: error("YouTube did not return a playlist")
+    private fun JsonObject.browseContent(): JsonElement = RegularYouTubeParser.browseContentOf(this)
 
-    private fun objects(node: JsonElement, depth: Int = 0): Sequence<JsonObject> = sequence {
-        if (depth > 32) return@sequence
-        when (node) {
-            is JsonObject -> {
-                yield(node)
-                for (value in node.values) yieldAll(objects(value, depth + 1))
-            }
-            is JsonArray -> for (value in node) yieldAll(objects(value, depth + 1))
-            else -> Unit
-        }
-    }
+    private fun objects(node: JsonElement, depth: Int = 0): Sequence<JsonObject> =
+        RegularYouTubeParser.objects(node, depth)
 
-    private fun thumbnail(node: JsonElement?): String? = node?.let {
-        objects(it).mapNotNull { picture -> picture.text("url")?.takeIf { url -> url.startsWith("https://") } }
-            .lastOrNull()
-    }
+    private fun thumbnail(node: JsonElement?): String? = RegularYouTubeParser.thumbnail(node)
 
-    private fun playlistCards(content: JsonElement): Sequence<ShelfItem> = objects(content).mapNotNull { row ->
-        val legacy = row.obj("gridPlaylistRenderer") ?: row.obj("playlistRenderer") ?: row.obj("compactPlaylistRenderer")
-        val card = row.obj("lockupViewModel")
-            ?.takeIf { it.text("contentType") == "LOCKUP_CONTENT_TYPE_PLAYLIST" }
-        val endpoint = legacy?.obj("navigationEndpoint")
-        val id = legacy?.text("playlistId") ?: card?.text("contentId")
-            ?: endpoint?.obj("watchEndpoint")?.text("playlistId")
-            ?: endpoint?.obj("watchPlaylistEndpoint")?.text("playlistId")
-            ?: endpoint?.obj("browseEndpoint")?.text("browseId")?.takeIf { it.startsWith("VL") }?.removePrefix("VL")
-        val browseId = id?.let { directPlaylistId("VL$it") }?.takeUnless { it == LIKED_MUSIC }
-            ?: return@mapNotNull null
-        val metadata = card?.obj("metadata")?.obj("lockupMetadataViewModel")
-        val title = legacy?.label("title") ?: metadata?.obj("title")?.text("content") ?: return@mapNotNull null
-        ShelfItem(
-            title = title,
-            subtitle = legacy?.label("videoCountText") ?: legacy?.label("shortBylineText").orEmpty(),
-            thumbnailUrl = thumbnail(legacy?.get("thumbnail") ?: legacy?.get("thumbnails") ?: card?.get("contentImage")),
-            videoId = null,
-            browseId = browseId,
-        )
-    }
+    private fun playlistCards(content: JsonElement): Sequence<ShelfItem> =
+        RegularYouTubeParser.playlistCards(content)
 
     /**
      * Like, dislike or clear a rating on www.youtube.com, as the signed-in account. YouTube and YouTube Music share
@@ -750,17 +603,7 @@ internal object IosRegularYouTube {
         return LibraryTracks(music, page.continuation, received = songs.size)
     }
 
-    private fun musicMetadata(response: JsonObject): Boolean? {
-        val details = response.obj("videoDetails")
-        val category = response.obj("microformat")?.obj("playerMicroformatRenderer")?.text("category")
-        val type = details?.text("musicVideoType")
-        return when {
-            type == "MUSIC_VIDEO_TYPE_ATV" || type == "MUSIC_VIDEO_TYPE_OMV" -> true
-            details?.text("author")?.endsWith(" - Topic", ignoreCase = true) == true -> true
-            category != null -> category.equals("Music", ignoreCase = true)
-            else -> null
-        }
-    }
+    private fun musicMetadata(response: JsonObject): Boolean? = RegularYouTubeParser.musicMetadata(response)
 
     private suspend fun checkMusicMetadata(account: IosAccount, videoId: String): Boolean {
         try {
@@ -783,60 +626,10 @@ internal object IosRegularYouTube {
         }
     }
 
-    private fun searchHits(response: JsonObject): List<RegularYouTubeSearchHit> {
-        val contents = response["contents"] ?: error("YouTube search did not return results")
-        val tracks = linkedMapOf<String, RegularYouTubeSearchHit>()
-        fun collect(element: JsonElement, depth: Int) {
-            if (depth > 32 || tracks.size >= MAX_RESULTS) return
-            when (element) {
-                is JsonObject -> {
-                    val video = element.obj("videoRenderer")
-                    if (video == null) {
-                        element.values.forEach { collect(it, depth + 1) }
-                    } else {
-                        val id = video.text("videoId")?.takeIf(videoIdPattern::matches) ?: return
-                        val title = video.label("title") ?: return
-                        val duration = video.label("lengthText") ?: return
-                        val byline = video.obj("ownerText") ?: video.obj("shortBylineText")
-                        val thumbnail = video.obj("thumbnail")?.array("thumbnails")?.lastOrNull() as? JsonObject
-                        val (cleanTitle, cleanArtist) = InnertubeParser.cleanVideoTitle(
-                            title, video.label("ownerText") ?: video.label("shortBylineText").orEmpty(),
-                        )
-                        val song = Song(
-                            videoId = id,
-                            title = cleanTitle,
-                            artist = cleanArtist,
-                            artistId = byline?.array("runs").orEmpty().firstNotNullOfOrNull {
-                                (it as? JsonObject)?.obj("navigationEndpoint")?.obj("browseEndpoint")
-                                    ?.text("browseId")?.takeIf(InnertubeParser::isYouTubeChannelId)
-                            },
-                            thumbnailUrl = thumbnail?.text("url")?.takeIf { it.startsWith("https://") },
-                            durationText = duration,
-                            isRegularYouTube = true,
-                        )
-                        val badges = video["ownerBadges"]?.let { objects(it) }.orEmpty()
-                            .mapNotNull { it.obj("metadataBadgeRenderer") }.toList()
-                        val officialArtist = badges.any {
-                            it.text("style") == "BADGE_STYLE_TYPE_VERIFIED_ARTIST" ||
-                                it.obj("icon")?.text("iconType") == "OFFICIAL_ARTIST_BADGE"
-                        }
-                        tracks[id] = RegularYouTubeSearchHit(
-                            song = song,
-                            officialArtist = officialArtist,
-                            verifiedChannel = badges.any { it.text("style") == "BADGE_STYLE_TYPE_VERIFIED" },
-                            musicVideoType = video.text("musicVideoType")?.removePrefix("MUSIC_VIDEO_TYPE_"),
-                        )
-                    }
-                }
-                is JsonArray -> element.forEach { collect(it, depth + 1) }
-                else -> Unit
-            }
-        }
-        collect(contents, 0)
-        return tracks.values.toList()
-    }
+    private fun searchHits(response: JsonObject): List<RegularYouTubeSearchHit> =
+        RegularYouTubeParser.searchHits(response)
 
-    suspend fun resolve(song: Song, lowQuality: Boolean): Audio {
+    suspend fun resolve(song: Song, lowQuality: Boolean): RegularYouTubeParser.Audio {
         if (song.isRegularYouTube) {
             lastSearchRoute?.let { TrackLog.d("Laya", "Regular YouTube route: last catalog search network=$it", about = song.videoId) }
         }
@@ -876,7 +669,7 @@ internal object IosRegularYouTube {
             }
             if (hls != null) return Picture(hls, profile.userAgent, hls = true)
             val mp4 = data.array("formats").orEmpty().filterIsInstance<JsonObject>()
-                .firstOrNull { it.text("itag") == "18" }?.let { readAudio(it, "video/mp4", profile) }
+                .firstOrNull { it.text("itag") == "18" }?.let { RegularYouTubeParser.readAudio(it, "video/mp4", profile) }
             if (mp4 != null) return Picture(mp4.url, profile.userAgent, hls = false)
         }
         return null
@@ -959,15 +752,10 @@ internal object IosRegularYouTube {
         return Resolved(selectedId, picked)
     }
 
-    private fun pickAdaptiveAudio(response: JsonObject, lowQuality: Boolean): Audio? {
-        val formats = response.obj("streamingData")?.array("adaptiveFormats").orEmpty()
-            .mapNotNull { it as? JsonObject }
-            .mapNotNull { readAudio(it, "audio/mp4", playerProfile) }
-        val audio = if (lowQuality) formats.minByOrNull { it.kbps } else formats.maxByOrNull { it.kbps }
-        return audio?.withChannel(response)
-    }
+    private fun pickAdaptiveAudio(response: JsonObject, lowQuality: Boolean): RegularYouTubeParser.Audio? =
+        RegularYouTubeParser.pickAdaptiveAudio(response, lowQuality, playerProfile)
 
-    private suspend fun probeAudio(audio: Audio, songId: String): Boolean =
+    private suspend fun probeAudio(audio: RegularYouTubeParser.Audio, songId: String): Boolean =
         StreamResolver.probePlaybackUrl(audio.url, songId, audio.headers, allowProgressiveMp4 = audio.mime == "video/mp4")
 
     private suspend fun matchVideo(song: Song): String? {
@@ -980,35 +768,10 @@ internal object IosRegularYouTube {
         return match.videoId
     }
 
-    private fun readAudio(format: JsonObject, mime: String, profile: YouTubeClient): Audio? {
-        val declared = format.text("mimeType") ?: return null
-        if (declared.substringBefore(';') != mime || "mp4a" !in declared) return null
-        val raw = format.text("url") ?: return null
-        val url = runCatching { Url(raw) }.getOrNull() ?: return null
-        if (url.protocol != URLProtocol.HTTPS || !url.host.endsWith(".googlevideo.com")) return null
-        val bitrate = if (mime == "audio/mp4") {
-            format.text("averageBitrate")?.toIntOrNull() ?: format.text("bitrate")?.toIntOrNull() ?: 0
-        } else 0 // The MP4's advertised bitrate includes video.
-        val length = format.text("contentLength")?.toLongOrNull() ?: url.parameters["clen"]?.toLongOrNull() ?: -1L
-        return Audio(raw, length, bitrate / 1_000, mime, profile)
-    }
-
-    private suspend fun progressiveAudio(videoId: String, visitor: String): Audio? {
+    private suspend fun progressiveAudio(videoId: String, visitor: String): RegularYouTubeParser.Audio? {
         val profile = YouTubeClient.IOS_PRODUCER
         TrackLog.d("Laya", "Regular YouTube: trying the same video as progressive MP4", about = videoId)
-        val response = playerResponse(videoId, visitor, profile)
-        if (response.playability() != "OK" || response.obj("videoDetails")?.text("videoId") != videoId) return null
-        return response.obj("streamingData")?.array("formats").orEmpty()
-            .mapNotNull { it as? JsonObject }
-            .firstOrNull { it.text("itag") == "18" }
-            ?.let { readAudio(it, "video/mp4", profile) }
-            ?.withChannel(response)
-    }
-
-    private fun Audio.withChannel(response: JsonObject): Audio {
-        val details = response.obj("videoDetails") ?: return this
-        val id = details.text("channelId")?.takeIf(InnertubeParser::isYouTubeChannelId) ?: return this
-        return copy(channelId = id, channelName = details.text("author"))
+        return RegularYouTubeParser.pickProgressiveAudio(playerResponse(videoId, visitor, profile), videoId, profile)
     }
 
     private suspend fun playerResponse(
@@ -1078,39 +841,11 @@ internal object IosRegularYouTube {
 
     private fun youtubeReleasePreviews(
         node: JsonElement, titles: Set<Set<String>>, depth: Int = 0,
-    ): Sequence<String> = sequence {
-        if (depth > 32) return@sequence
-        when (node) {
-            is JsonObject -> {
-                val card = node.obj("lockupViewModel")
-                if (card == null) {
-                    for (child in node.values) yieldAll(youtubeReleasePreviews(child, titles, depth + 1))
-                } else if (card.text("contentType") == "LOCKUP_CONTENT_TYPE_ALBUM") {
-                    val title = card.obj("metadata")?.obj("lockupMetadataViewModel")?.obj("title")?.text("content")
-                    if (title != null && titleAliases(title) in titles) {
-                        val inline = card.obj("itemPlayback")?.obj("inlinePlayerData")
-                        for (action in listOf("onVisible", "onSelect")) {
-                            val id = inline?.obj(action)?.obj("innertubeCommand")?.obj("watchEndpoint")?.text("videoId")
-                            if (id != null && videoIdPattern.matches(id)) yield(id)
-                        }
-                    }
-                }
-            }
-            is JsonArray -> for (child in node) yieldAll(youtubeReleasePreviews(child, titles, depth + 1))
-            else -> Unit
-        }
-    }
+    ): Sequence<String> = RegularYouTubeParser.youtubeReleasePreviews(node, titles, depth)
 
-    private fun JsonObject.recording(): Recording? {
-        val details = obj("videoDetails") ?: return null
-        val title = details.text("title") ?: return null
-        val author = details.text("author") ?: return null
-        val channel = details.text("channelId") ?: return null
-        val seconds = details.text("lengthSeconds")?.toIntOrNull()?.takeIf { it > 0 } ?: return null
-        return Recording(title, author, channel, seconds)
-    }
+    private fun JsonObject.recording(): RegularYouTubeParser.Recording? = RegularYouTubeParser.recordingOf(this)
 
-    private fun JsonObject.playability() = obj("playabilityStatus")?.text("status")
+    private fun JsonObject.playability() = RegularYouTubeParser.playabilityOf(this)
 
     private suspend fun guestBrowse(browseId: String?, continuation: String?): JsonObject {
         val profile = YouTubeClient.WEB
