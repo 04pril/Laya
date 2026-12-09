@@ -950,4 +950,8 @@
     <string name="direct_source_stream">สตรีมตรงจากแหล่งที่มา</string>
     <string name="direct_source_stream_subtitle">เล่นจากแหล่งที่อยู่เหนือ YouTube ตั้งแต่โน้ตแรก ไม่สลับกลางเพลง</string>
     <string name="direct_source_stream_in_party">ปิดอยู่ขณะอยู่ในปาร์ตี้ฟังด้วยกัน</string>
+    <string name="pipeline_decoder">ตัวถอดรหัส</string>
+    <string name="pipeline_dsp">DSP</string>
+    <string name="pipeline_eq_preset">พรีเซ็ต EQ</string>
+    <string name="pipeline_stereo_expand">ขยายสเตอริโอ</string>
 </resources>

@@ -55,6 +55,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
 import com.music.laya.data.model.LibraryState
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
@@ -313,6 +314,11 @@ fun DetailScreen(
      * wouldn't just be refused.
      */
     onToggleLibrary: (() -> Unit)? = null,
+    /**
+     * Whether a page with no library control still shows the greyed-out plus. False where the page can never be
+     * saved (the account's own playlist, opened from youtube.com), so a dead button isn't promised.
+     */
+    showLibraryPlaceholder: Boolean = true,
     /**
      * Subscribes to this artist's channel, or unsubscribes —
      * [DetailPage.subscription] says which way round. The artist page's answer
@@ -583,6 +589,7 @@ fun DetailScreen(
                         // A folder's credit says where its tracks live, not who made them.
                         onArtistClick = onArtistClick.takeIf { folder == null },
                         onToggleLibrary = onToggleLibrary,
+                        showLibraryPlaceholder = showLibraryPlaceholder,
                         onDownloadAll = (folder?.onDownload ?: onDownloadSongs)?.let { download -> { download(songs) } },
                     )
                 }
@@ -755,9 +762,14 @@ fun DetailScreen(
                             MessageState(stringResource(Res.string.nothing_matches, query))
                         }
                     }
+                    // Spotify fills in the video ID after the row is already visible. In playlist
+                    // order the source position identifies the same row throughout matching.
+                    val useSpotifyPositions = page.browseId.startsWith(SPOTIFY_PAGE_PREFIX) && songSort == SongSort.DEFAULT
                     itemsIndexed(
                         items = matches,
-                        key = { _, entry -> "${entry.index}_${entry.value.videoId}" },
+                        key = { _, entry ->
+                            if (useSpotifyPositions) "spotify_${entry.index}" else "${entry.index}_${entry.value.videoId}"
+                        },
                     ) { position, entry ->
                         val song = entry.value
                         val isCurrent = isCurrentRow(song)
@@ -915,6 +927,7 @@ private fun ReleaseHeader(
     onShuffle: () -> Unit,
     onArtistClick: ((String, String) -> Unit)?,
     onToggleLibrary: (() -> Unit)?,
+    showLibraryPlaceholder: Boolean,
     /** The Cached songs folder's: saves every track on it to Downloads. Null hides it. */
     onDownloadAll: (() -> Unit)? = null,
 ) {
@@ -1094,7 +1107,7 @@ private fun ReleaseHeader(
                         haptic = if (library.saved) Haptic.ToggleOff else Haptic.ToggleOn,
                         size = RELEASE_SIDE_BUTTON,
                     )
-                } else {
+                } else if (showLibraryPlaceholder) {
                     // Shown but greyed out for a guest, rather than leaving a
                     // hole beside Play.
                     CircleIconButton(

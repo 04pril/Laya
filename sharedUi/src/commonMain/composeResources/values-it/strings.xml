@@ -958,4 +958,8 @@
     <string name="direct_source_stream">Streaming diretto dalla fonte</string>
     <string name="direct_source_stream_subtitle">Riproduci dalle fonti sopra YouTube dalla prima nota, senza cambi a metà brano</string>
     <string name="direct_source_stream_in_party">Disattivato mentre sei in una sessione Ascoltare insieme</string>
+    <string name="pipeline_decoder">Decoder</string>
+    <string name="pipeline_dsp">DSP</string>
+    <string name="pipeline_eq_preset">Preset EQ</string>
+    <string name="pipeline_stereo_expand">Espansione stereo</string>
 </resources>

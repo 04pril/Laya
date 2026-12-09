@@ -85,6 +85,7 @@ fun MainViewController(
             override fun putLong(key: String, value: Long) { m[key] = value }
         },
         poTokenProvider = null,
+        uploadPoTokenProvider = iosUploadTokenProvider,
     )
     KaraokeModel.install { NSBundle.mainBundle.pathForResource("UVR_MDXNET_9482", "onnx")!! }
     KaraokeStems.install(LyricsTranslation.cacheDir!!.div("karaoke"))

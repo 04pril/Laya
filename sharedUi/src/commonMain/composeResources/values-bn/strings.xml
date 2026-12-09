@@ -952,4 +952,8 @@
     <string name="direct_source_stream">সরাসরি সোর্স স্ট্রিম</string>
     <string name="direct_source_stream_subtitle">প্রথম সুর থেকেই YouTube-এর উপরের সোর্স থেকে চালান, গানের মাঝে বদল ছাড়াই</string>
     <string name="direct_source_stream_in_party">একসাথে শুনুন পার্টিতে থাকার সময় বন্ধ</string>
+    <string name="pipeline_decoder">ডিকোডার</string>
+    <string name="pipeline_dsp">DSP</string>
+    <string name="pipeline_eq_preset">EQ প্রিসেট</string>
+    <string name="pipeline_stereo_expand">স্টিরিও এক্সপ্যান্ড</string>
 </resources>

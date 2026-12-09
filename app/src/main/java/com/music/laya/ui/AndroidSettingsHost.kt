@@ -306,6 +306,7 @@ object AndroidSettingsHost : SettingsHost {
         Toast.makeText(context, context.getString(R.string.image_cache_cleared), Toast.LENGTH_SHORT).show()
     }
 
+    /** Songs, canvas clips, artwork, and the share and remote-artwork leftovers; downloads stay. */
     override fun clearAllCache() = clearCaches()
 
     fun clearCaches(notify: Boolean = true) {

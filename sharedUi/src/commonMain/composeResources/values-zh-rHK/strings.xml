@@ -950,4 +950,8 @@
     <string name="direct_source_stream">直接從音源播放</string>
     <string name="direct_source_stream_subtitle">由第一個音符起就用排喺 YouTube 之上嘅音源播放，唔會喺歌曲中途切換</string>
     <string name="direct_source_stream_in_party">加入「一起聽」派對時關閉</string>
+    <string name="pipeline_decoder">解碼器</string>
+    <string name="pipeline_dsp">DSP</string>
+    <string name="pipeline_eq_preset">均衡器預設</string>
+    <string name="pipeline_stereo_expand">立體聲擴展</string>
 </resources>

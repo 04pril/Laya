@@ -9,13 +9,19 @@
 
 package com.music.laya.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -273,14 +279,14 @@ fun GlassNavBar(
 }
 
 /**
- * The tabs as a vertical glass column, for an unfolded Duo: placed in the side status column's strip, where
- * BitChord's system tab bar sits on the same device, so the tabs never fold away under a scroll (#18).
- * Same glyphs, tints, haptics and glass as [GlassNavBar]'s pill.
+ * The Duo's vertical glass column. The surviving tab stays in the same column as the other
+ * buttons shrink away, so the glass and its bottom anchor follow the scroll animation.
  */
 @Composable
 fun GlassTabRail(
     tabs: List<BottomTab>,
     selectedIndex: Int,
+    collapsedIndex: Int?,
     onTabSelected: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -295,20 +301,28 @@ fun GlassTabRail(
     ) {
         tabs.forEachIndexed { index, tab ->
             val isSelected = index == selectedIndex
-            // The indicator and the tint ease between tabs rather than jumping.
-            val fill by animateColorAsState(if (isSelected) indicator else Color.Transparent, label = "railIndicator")
-            val tint by animateColorAsState(if (isSelected) contentColor else unselectedColor, label = "railTint")
-            Box(
-                // The selection is a tall capsule filling the rail's width, as the system's vertical tab bar draws it.
-                Modifier.fillMaxWidth().height(64.dp).padding(vertical = 2.dp).clip(RoundedCornerShape(percent = 50)).background(fill)
-                    .clickable {
-                        if (!isSelected) haptics.play(Haptic.Select)
-                        onTabSelected(index)
-                    },
-                contentAlignment = Alignment.Center,
+            val visible = collapsedIndex == null || collapsedIndex == index
+            AnimatedVisibility(
+                visible = visible,
+                enter = expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
+                exit = shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut(),
             ) {
-                Icon(tab.icon, contentDescription = tab.label, tint = tint,
-                    modifier = Modifier.size(25.dp))
+                val compact = collapsedIndex == index
+                val highlighted = isSelected || compact
+                val height by animateDpAsState(if (compact) 44.dp else 64.dp, label = "railTabHeight")
+                val fill by animateColorAsState(if (highlighted) indicator else Color.Transparent, label = "railIndicator")
+                val tint by animateColorAsState(if (highlighted) contentColor else unselectedColor, label = "railTint")
+                Box(
+                    Modifier.fillMaxWidth().height(height).padding(vertical = 2.dp)
+                        .clip(pillShape).background(fill).clickable(enabled = visible) {
+                            if (!isSelected) haptics.play(Haptic.Select)
+                            onTabSelected(index)
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(tab.icon, contentDescription = tab.label, tint = tint,
+                        modifier = Modifier.size(25.dp))
+                }
             }
         }
     }

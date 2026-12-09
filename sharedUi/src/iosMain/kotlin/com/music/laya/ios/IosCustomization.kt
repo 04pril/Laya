@@ -36,6 +36,10 @@ interface IosCustomizationNative {
     fun importWireGuardFromClipboard(): String?
     /** Shows a file picker for a .conf; [done] gets null when it was imported, else why not. */
     fun pickWireGuardFile(done: (String?) -> Unit)
+    fun pickDeviceAudioFiles(done: (String?) -> Unit)
+    fun deviceAudioFilesJson(): String
+    fun deviceAudioFileUrl(id: String): String?
+    fun removeDeviceAudioFile(id: String): Boolean
     fun configureBrowser(store: WKWebsiteDataStore): Boolean
     fun applyLanguage(language: String)
     fun setCarScreenOn(enabled: Boolean)

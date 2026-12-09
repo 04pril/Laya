@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Alignment
@@ -185,6 +187,7 @@ internal sealed interface IosPage {
     data object Account : IosPage
     data object Spotify : IosPage
     data object YouTubePlaylists : IosPage
+    data object DeviceAudio : IosPage
     data object Equalizer : IosPage
     data object Sources : IosPage
     data object ListenTogether : IosPage
@@ -237,7 +240,7 @@ internal suspend fun loadDetail(base: DetailPage, onPlaylistOwnership: (Boolean)
     val fallback = base.thumbnailUrl
     fun List<Song>.withArt(art: String?) = if (art == null) this else map { if (it.thumbnailUrl == null) it.copy(thumbnailUrl = art) else it }
     return if (base.type == BrowseType.ARTIST) {
-        YtMusicRepository.artistPage(base.browseId).fold({ p ->
+        YtMusicRepository.artistPage(base.browseId, expandShelves = false).fold({ p ->
             base.copy(
                 songs = if (p.songs.isEmpty()) UiState.Error(getString(Res.string.no_tracks_here)) else UiState.Success(p.songs.withArt(fallback ?: p.thumbnailUrl)),
                 sections = p.sections,
@@ -257,6 +260,7 @@ internal suspend fun loadDetail(base: DetailPage, onPlaylistOwnership: (Boolean)
             base.copy(
                 songs = if (p.songs.isEmpty()) UiState.Error(getString(Res.string.no_tracks_here)) else UiState.Success(p.songs.withArt(fallback ?: header?.thumbnailUrl)),
                 suggestedSongs = p.suggested.withArt(fallback ?: header?.thumbnailUrl),
+                albumVersions = p.albumVersions,
                 continuation = p.continuation,
                 description = p.description,
                 title = if (base.title.isBlank()) header?.title ?: base.title else base.title,
@@ -338,6 +342,9 @@ internal fun IosSongMenu(
     /** Player-only rows, like Android's showSleepTimer / onCopyLog; null hides them. */
     sleepStatus: String? = null,
     onSleepTimer: (() -> Unit)? = null,
+    onLyricsOffset: (() -> Unit)? = null,
+    pictureVisible: Boolean = false,
+    onTogglePicture: (() -> Unit)? = null,
     onCopyLog: (() -> Unit)? = null,
     onSharePlaybackLog: (() -> Unit)? = null,
     /** Player-only, one at a time like Android: back to YouTube's audio, or the way out of that. Null hides the row. */
@@ -403,7 +410,7 @@ internal fun IosSongMenu(
             IosRemovalActions(song, playlistOwned, onCollectionChanged, onDismiss) { icon, label, enabled, onClick ->
                 ActionRow(icon, label, enabled, onClick)
             }
-            if (!song.isRegularYouTube) DownloadRow(song)
+            DownloadRow(song)
             Action(Icons.AutoMirrored.Rounded.PlaylistPlay, iosText("다음에 재생", "Play next"), onPlayNext)
             Action(Icons.AutoMirrored.Rounded.QueueMusic, iosText("재생 대기 목록에 추가", "Add to queue"), onAddToQueue)
             onStartRadio?.let { Action(Icons.Rounded.Radio, iosText("라디오 시작", "Start radio"), it) }
@@ -415,6 +422,12 @@ internal fun IosSongMenu(
                 val host = if (song.isRegularYouTube) "www.youtube.com" else "music.youtube.com"
                 shareText("https://$host/watch?v=${song.videoId}")
             }
+            onTogglePicture?.let {
+                val label = if (pictureVisible) iosText("오디오로 전환", "Switch to audio")
+                else iosText("동영상으로 전환", "Switch to video")
+                Action(Icons.Rounded.Videocam, label, it)
+            }
+            onLyricsOffset?.let { Action(Icons.Rounded.Tune, iosText("가사 싱크", "Lyrics offset"), it) }
             onCopyLog?.let { Action(Icons.Rounded.BugReport, iosText("로그 복사", "Copy log"), it) }
             onSharePlaybackLog?.let { Action(Icons.Rounded.BugReport, iosText("곡 재생 로그 공유", "Share playback log"), it) }
         }

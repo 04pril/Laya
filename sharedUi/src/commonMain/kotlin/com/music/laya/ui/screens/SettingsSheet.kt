@@ -699,7 +699,7 @@ fun SettingsScreen(
             }
             val preferMusicOnlyTitle = stringResource(Res.string.prefer_music_only)
             // Not an engine option: both phones' players decide a music video's picture by it.
-            row(preferMusicOnlyTitle, "video", "audio", "music video") {
+            row(preferMusicOnlyTitle, "video", "audio", "music video", "음원 버전 우선", "앨범 커버") {
                 SettingsRow(
                     icon = Icons.Rounded.SmartDisplay,
                     title = preferMusicOnlyTitle,

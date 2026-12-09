@@ -14,6 +14,9 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import com.music.laya.ui.components.longPressMenuClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -63,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import coil3.compose.AsyncImage
 import com.music.laya.data.model.BrowseItem
@@ -167,6 +171,7 @@ fun SearchScreen(
     emptyPrompt: String? = null,
     noResultsMessage: String? = null,
     recentQueries: List<String> = emptyList(),
+    dismissKeyboardOnResultsTap: Boolean = false,
 ) {
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
@@ -255,9 +260,22 @@ fun SearchScreen(
             }
         }
 
+        val dismissKeyboard = if (dismissKeyboardOnResultsTap) {
+            Modifier.pointerInput(focusManager, keyboardController) {
+                awaitEachGesture {
+                    // Leave taps on rows and drags to the result list and its children.
+                    val down = awaitFirstDown()
+                    val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+                    if ((up.position - down.position).getDistance() <= viewConfiguration.touchSlop) {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                    }
+                }
+            }
+        } else Modifier
         LazyColumn(
             state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
+            modifier = Modifier.weight(1f).fillMaxWidth().then(dismissKeyboard),
             contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding()),
         ) {
             when {
