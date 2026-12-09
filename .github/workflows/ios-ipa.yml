@@ -88,6 +88,11 @@ jobs:
           brew install xcodegen
           cd iosApp && xcodegen generate
 
+      # Xcode's link step looked for WireGuard/build/libytmuwg.a before the
+      # "Build app-local WireGuard" script phase had produced it; build it first.
+      - name: Build WireGuard engine
+        run: SDK_NAME=iphoneos bash WireGuard/build-ios.sh
+
       - name: Build app (unsigned)
         run: |
           set -o pipefail
