@@ -138,6 +138,7 @@ fun LyricsSidePanel(
                 onSearch = onSearchLyrics,
                 onPickAlsong = onPickAlsongLyrics,
                 pickedAlsongId = pickedAlsongId,
+                searchKey = song.videoId,
             )
         }
     }

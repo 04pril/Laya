@@ -85,8 +85,16 @@ internal fun LyricsProviderSheet(
     onPickAlsong: ((Alsong.Candidate) -> Unit)? = null,
     /** The ALSong lyric currently shown, ticked in the list. */
     pickedAlsongId: String? = null,
+    /**
+     * The track the search is for (its video id). What was typed for it is kept and put back
+     * the next time the sheet opens, rather than the credits it started from.
+     */
+    searchKey: String? = null,
 ) {
     val scope = rememberCoroutineScope()
+    val typed = remember(searchKey) { searchKey?.let(LyricsSearchMemory::typed) }
+    val startTitle = typed?.first ?: searchTitle
+    val startArtist = typed?.second ?: searchArtist
     // null = not searched yet; the list survives until the sheet closes.
     var alsongResults by remember { mutableStateOf<List<Alsong.Candidate>?>(null) }
     var alsongSearching by remember { mutableStateOf(false) }
@@ -101,7 +109,7 @@ internal fun LyricsProviderSheet(
     }
     // The track's own credits are listed as soon as the sheet opens; a typed search replaces them.
     LaunchedEffect(Unit) {
-        if (onPickAlsong != null && searchTitle.isNotBlank()) searchAlsong(searchTitle, searchArtist)
+        if (onPickAlsong != null && startTitle.isNotBlank()) searchAlsong(startTitle, startArtist)
     }
     val savedOrder by PlayerSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
     val sources = remember(savedOrder) { LyricsSource.ordered(savedOrder) }
@@ -135,9 +143,10 @@ internal fun LyricsProviderSheet(
             }
             if (onSearch != null || onPickAlsong != null) {
                 LyricsSearchForm(
-                    initialTitle = searchTitle,
-                    initialArtist = searchArtist,
+                    initialTitle = startTitle,
+                    initialArtist = startArtist,
                     onSearch = { title, artist ->
+                        searchKey?.let { LyricsSearchMemory.keep(it, title, artist) }
                         onSearch?.invoke(title, artist)
                         if (onPickAlsong != null) searchAlsong(title, artist)
                     },
@@ -396,5 +405,24 @@ private fun AlsongResultRow(candidate: Alsong.Candidate, picked: Boolean, onClic
                 modifier = Modifier.size(20.dp),
             )
         }
+    }
+}
+
+/**
+ * The title and artist last typed into the lyrics search for each track, this launch.
+ * Closing the sheet after picking a lyric used to throw the edit away, so reopening it
+ * meant correcting the same name again.
+ */
+internal object LyricsSearchMemory {
+    private const val TRACKS = 200
+    private val typed = LinkedHashMap<String, Pair<String, String>>()
+
+    // Only the sheet touches this, on the main thread.
+    fun typed(key: String): Pair<String, String>? = typed[key]
+
+    fun keep(key: String, title: String, artist: String) {
+        typed.remove(key)
+        typed[key] = title to artist
+        while (typed.size > TRACKS) typed.remove(typed.keys.first())
     }
 }

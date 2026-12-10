@@ -1496,11 +1496,13 @@ object AppSettings {
         }
     }
 
-    fun alsongPin(videoId: String): String? = synchronized(alsongPins) { alsongPins[videoId] }
+    private val alsongPinsLock = kotlinx.atomicfu.locks.SynchronizedObject()
+
+    fun alsongPin(videoId: String): String? = kotlinx.atomicfu.locks.synchronized(alsongPinsLock) { alsongPins[videoId] }
 
     /** Null forgets the track's pick, so its lyrics are looked up automatically again. */
     fun setAlsongPin(videoId: String, lyricId: String?) {
-        val saved = synchronized(alsongPins) {
+        val saved = kotlinx.atomicfu.locks.synchronized(alsongPinsLock) {
             if (lyricId == null) {
                 if (alsongPins.remove(videoId) == null) return
             } else {
