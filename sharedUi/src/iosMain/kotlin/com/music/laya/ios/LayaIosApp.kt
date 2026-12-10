@@ -829,9 +829,35 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             }
         }
     }
+    // An ALSong lyric picked by hand earlier for this track: shown again, and the automatic
+    // lookup is skipped so a different edit can never replace it. Falls back to that lookup
+    // when the pick can no longer be fetched.
+    fun showPinnedAlsong(id: String) {
+        val sg = song ?: return
+        val generation = ++lyricsGeneration[0]
+        pickedAlsongId = id
+        selectedProvider = LyricsSource.ALSONG
+        providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.FETCHING)
+        scope.launch {
+            val lines = com.music.laya.data.lyrics.Alsong.lyricsById(id)
+            if (generation != lyricsGeneration[0] || song?.videoId != sg.videoId) return@launch
+            if (lines == null) {
+                pickedAlsongId = null
+                selectedProvider = null
+                providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.NOT_FETCHED)
+                fetchProvider(null)
+                return@launch
+            }
+            val result = LyricsRepository.Result(LyricsSource.ALSONG, lines)
+            providerHits[LyricsSource.ALSONG] = result
+            providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.FOUND)
+            showLyrics(result)
+        }
+    }
     LaunchedEffect(song?.videoId, durationKnown, syncedLyrics, lyricsSourceSet) {
         if (song == null || !durationKnown) return@LaunchedEffect
-        fetchProvider(null)
+        val pinned = AppSettings.alsongPin(song.videoId)
+        if (pinned != null && syncedLyrics) showPinnedAlsong(pinned) else fetchProvider(null)
     }
     fun searchLyrics(title: String, artist: String) {
         if (song == null || title.isBlank()) return
@@ -841,6 +867,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         providerHits.clear()
         selectedProvider = null
         pickedAlsongId = null
+        AppSettings.setAlsongPin(song.videoId, null)
         lyrics = null
         lyricsSource = null
         lyricsChecked = false
@@ -866,11 +893,16 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             providerHits[LyricsSource.ALSONG] = result
             providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.FOUND)
             showLyrics(result)
+            // Remembered for the track, so it opens on this lyric next time too.
+            AppSettings.setAlsongPin(song.videoId, candidate.id)
         }
     }
     fun selectProvider(s: LyricsSource) {
         selectedProvider = s
-        if (s != LyricsSource.ALSONG) pickedAlsongId = null
+        if (s != LyricsSource.ALSONG) {
+            pickedAlsongId = null
+            song?.let { AppSettings.setAlsongPin(it.videoId, null) }
+        }
         when (providerStates[s]) {
             LyricsProviderState.FOUND -> providerHits[s]?.let(::showLyrics)
             LyricsProviderState.NOT_FETCHED, null -> fetchProvider(s)

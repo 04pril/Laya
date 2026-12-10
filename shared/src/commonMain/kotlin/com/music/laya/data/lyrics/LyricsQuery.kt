@@ -41,13 +41,19 @@ fun String.forLyricsSearch(): String {
 fun String.artistForLyricsSearch(): String =
     removeSuffix(" - Topic").trim().ifBlank { trim() }
 
+/** [forLyricsSearch] by name, for callers outside Kotlin's extension syntax (the lyrics search box). */
+fun cleanLyricsTitle(title: String): String = title.forLyricsSearch()
+
+/** [artistForLyricsSearch] by name, for the lyrics search box. */
+fun cleanLyricsArtist(artist: String): String = artist.artistForLyricsSearch()
+
 private val WHITESPACE = Regex("""\s+""")
 
 private val CREDITS = listOf(
-    // Bracketed credits: (feat. X), [ft. X], (with X).
-    Regex("""\s*[(\[]\s*(feat|ft|featuring|with)\b[^)\]]*[)\]]""", RegexOption.IGNORE_CASE),
-    // The same, unbracketed and running to the end of the title.
-    Regex("""\s+(feat|ft|featuring)\.?\s+.*$""", RegexOption.IGNORE_CASE),
+    // Bracketed credits: (feat. X), [ft. X], (with X), and the full-width and lenticular forms.
+    Regex("""\s*[(\[（【〔]\s*(feat|ft|featuring|with|prod)\b[^)\]）】〕]*[)\]）】〕]""", RegexOption.IGNORE_CASE),
+    // The same, unbracketed and running to the end of the title, "feat.X" with no space included.
+    Regex("""\s*(?<![\p{L}\p{N}])(feat|ft|featuring)(\.\s*|\s+).*$""", RegexOption.IGNORE_CASE),
     // How the upload was labelled, not what was recorded.
     Regex(
         """\s*[(\[]\s*(official\s*)?(music\s*)?""" +

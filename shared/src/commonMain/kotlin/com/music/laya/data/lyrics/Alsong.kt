@@ -68,13 +68,12 @@ object Alsong {
             val cleanArtist = artist.trim()
             if (cleanTitle.isEmpty()) return@withContext null
 
-            var found = search(cleanTitle, cleanArtist)
-            if (found.isEmpty() && cleanArtist.isNotEmpty()) found = search(cleanTitle, "")
+            val (found, goalTitle, goalArtist) = waterfall(cleanTitle, cleanArtist, durationMs)
             if (found.isEmpty()) return@withContext null
 
             val ranked = found
                 .distinctBy { it.id }
-                .sortedByDescending { score(it, cleanTitle, cleanArtist) }
+                .sortedByDescending { score(it, goalTitle, goalArtist) }
                 .take(CANDIDATES)
 
             val documents = coroutineScope {
@@ -87,8 +86,11 @@ object Alsong {
 
             // Rank order is kept among the ones that fit; length only breaks a
             // tie between a fitting lyric and one that runs on past the song.
+            // Among those, one that carries ALSong's stacked pronunciation and translation
+            // is the reason anyone turns this source on, so it goes before a bare one.
             val fitting = documents.filter { lastStamp(it) <= durationMs + OVERRUN_MS }
-            fitting.firstOrNull() ?: documents.minBy { abs(lastStamp(it) - durationMs) }
+            fitting.firstOrNull(::stacked) ?: fitting.firstOrNull()
+                ?: documents.minBy { abs(lastStamp(it) - durationMs) }
         }
 
     /**
@@ -96,16 +98,37 @@ object Alsong {
      * the listener picks one by eye when the automatic choice is the wrong edit. Falls back
      * to the title alone like [lyrics].
      */
-    suspend fun candidates(title: String, artist: String): List<Candidate> = withContext(ioDispatcher) {
+    suspend fun candidates(title: String, artist: String, durationMs: Long = 0L): List<Candidate> = withContext(ioDispatcher) {
         val cleanTitle = title.trim()
         val cleanArtist = artist.trim()
         if (cleanTitle.isEmpty()) return@withContext emptyList()
-        var found = runCatching { search(cleanTitle, cleanArtist) }.getOrDefault(emptyList())
-        if (found.isEmpty() && cleanArtist.isNotEmpty()) {
-            found = runCatching { search(cleanTitle, "") }.getOrDefault(emptyList())
-        }
-        found.distinctBy { it.id }.sortedByDescending { score(it, cleanTitle, cleanArtist) }
+        val (found, goalTitle, goalArtist) = waterfall(cleanTitle, cleanArtist, durationMs)
+        found.distinctBy { it.id }.sortedByDescending { score(it, goalTitle, goalArtist) }
     }
+
+    private data class Found(val candidates: List<Candidate>, val title: String, val artist: String)
+
+    /**
+     * The ALSong client's waterfall — title and artist, then the title alone — tried first
+     * with the catalogue's own spelling of the track ([CatalogName]) and then with the one
+     * given. The spelling that found something is what the matches are scored against.
+     */
+    private fun waterfall(title: String, artist: String, durationMs: Long): Found {
+        val catalogue = runCatching { CatalogName.lookup(title, artist, durationMs) }.getOrNull()
+        val spellings = buildList {
+            if (catalogue != null) add(catalogue.title to catalogue.artist)
+            add(title to artist)
+        }.distinct()
+        for ((t, a) in spellings) {
+            if (t.isBlank()) continue
+            var found = runCatching { search(t, a) }.getOrDefault(emptyList())
+            if (found.isEmpty() && a.isNotEmpty()) found = runCatching { search(t, "") }.getOrDefault(emptyList())
+            if (found.isNotEmpty()) return Found(found, t, a)
+        }
+        return Found(emptyList(), title, artist)
+    }
+
+    private fun stacked(lines: List<LyricLine>): Boolean = lines.any { it.annotations.isNotEmpty() }
 
     /** One document by its ALSong id, as picked from [candidates]. */
     suspend fun lyricsById(id: String): List<LyricLine>? = withContext(ioDispatcher) {

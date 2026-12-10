@@ -1483,6 +1483,36 @@ object AppSettings {
         applyTranslationEngines()
     }
 
+    /**
+     * The ALSong lyric picked by hand for a track, by its video id, so the track
+     * opens on it again next time. Newest last; at most [MAX_ALSONG_PINS].
+     */
+    private val alsongPins: LinkedHashMap<String, String> by lazy {
+        LinkedHashMap<String, String>().also { map ->
+            prefs.getString(KEY_ALSONG_PINS, "").orEmpty().lineSequence().forEach { line ->
+                val at = line.indexOf('=')
+                if (at > 0 && at < line.length - 1) map[line.substring(0, at)] = line.substring(at + 1)
+            }
+        }
+    }
+
+    fun alsongPin(videoId: String): String? = synchronized(alsongPins) { alsongPins[videoId] }
+
+    /** Null forgets the track's pick, so its lyrics are looked up automatically again. */
+    fun setAlsongPin(videoId: String, lyricId: String?) {
+        val saved = synchronized(alsongPins) {
+            if (lyricId == null) {
+                if (alsongPins.remove(videoId) == null) return
+            } else {
+                alsongPins.remove(videoId)
+                alsongPins[videoId] = lyricId
+                while (alsongPins.size > MAX_ALSONG_PINS) alsongPins.remove(alsongPins.keys.first())
+            }
+            alsongPins.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        }
+        prefs.edit().putString(KEY_ALSONG_PINS, saved).apply()
+    }
+
     fun setTranslationPrompt(prompt: String) {
         translationPrompt.value = prompt.trim()
         prefs.edit().putString(KEY_TRANSLATION_PROMPT, translationPrompt.value).apply()
@@ -2229,6 +2259,8 @@ object AppSettings {
     private const val KEY_CLAUDE_API_KEY = "claude_api_key"
     private const val KEY_CLAUDE_MODEL = "claude_model"
     private const val KEY_TRANSLATION_PROMPT = "translation_prompt"
+    private const val KEY_ALSONG_PINS = "alsong_pins"
+    private const val MAX_ALSONG_PINS = 1000
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
     private const val KEY_CANVAS_OVER_CELLULAR = "canvas_over_cellular"
     private const val KEY_SPOTIFY_CANVAS_AUTO_HIDE = "spotify_canvas_auto_hide"
