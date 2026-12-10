@@ -138,7 +138,7 @@ object JioSaavnService {
                 .forEach { (k, v) -> parameters.append(k, v) }
         }.buildString()
         val response = withContext(ioDispatcher) {
-            NetHttp.execute(HttpRequest(url, headers = HEADERS, callTimeoutMs = 6_000, connectTimeoutMs = 4_000))
+            NetHttp.executeSuspend(HttpRequest(url, headers = HEADERS, callTimeoutMs = 6_000, connectTimeoutMs = 4_000))
         }
         if (response.code != 200) {
             TrackLog.w(TAG, "Saavn $method failed: HTTP ${response.code}")

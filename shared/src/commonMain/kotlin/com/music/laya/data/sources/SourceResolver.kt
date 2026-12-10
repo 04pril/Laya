@@ -1096,8 +1096,14 @@ object SourceResolver {
             }
         }
         val satisfied: (Pair<MusicSource, SourceStream>?) -> Boolean = { candidate ->
-            candidate != null && !candidate.second.belowRequest &&
-                (!atmosWanted() || candidate.second.format.isDolbyAtmos)
+            val stream = candidate?.second
+            stream != null && !stream.belowRequest &&
+                when (request) {
+                    is StreamRequest.Lossless ->
+                        if (atmosWanted()) stream.format.isDolbyAtmos
+                        else stream.format.isLossless == true || stream.format.isDolbyAtmos
+                    else -> true
+                }
         }
         try {
             while (running.isNotEmpty()) {

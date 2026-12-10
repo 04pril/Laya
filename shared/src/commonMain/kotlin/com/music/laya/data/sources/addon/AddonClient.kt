@@ -349,7 +349,7 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
             }
             val sentAt = currentTimeMillis()
 
-            val response = NetHttp.execute(
+            val response = NetHttp.executeSuspend(
                 HttpRequest(
                     url = url,
                     headers = mapOf("Accept" to "application/json", "User-Agent" to userAgent),

@@ -1103,6 +1103,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 "native playback error code=\(ns?.code ?? 0) underlyingCode=\(under?.code ?? 0) httpStatus=\(httpStatus)")
         }
         nativeLog("AudioEngine: item failed: \(message) \(detail) mime=\(loaders[ObjectIdentifier(item)]?.mimeType ?? "?") log=\(item.errorLog()?.events.last.map { "\($0.errorStatusCode) \($0.errorDomain)" } ?? "-")", warn: true)
+        cancelSwap()
         cancelFade()
         clearNextOnMain()
         player.pause()
@@ -1263,6 +1264,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Point the status observation and the end/fail notifications at [item].
     private func becomeCurrent(_ item: AVPlayerItem) {
         currentItem = item
+        currentItemSounded = false
         // The loader dispatches back to main, after the caller reports the queue advance to Kotlin.
         loaders[ObjectIdentifier(item)]?.replayTerminalFailure()
         lastWatchedPosition = -1
@@ -1387,7 +1389,9 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             seekTiming = nil
             settledSeek = nil
             becomeCurrent(now)
+            currentItemSounded = playing
             listener?.onAdvancedToNext()
+            reportProgress()
         }
     }
 
@@ -1405,10 +1409,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     private func reportProgress() {
         guard let item = player.currentItem else { return }
-        let position = seekingToMs.map { Double($0) / 1000 } ?? player.currentTime().seconds
+        let position = (seekingToMs ?? pendingSeekMs).map { Double($0) / 1000 } ?? player.currentTime().seconds
         let duration = streamDuration(of: item)
         let isPlaying = player.timeControlStatus == .playing
         let isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        if isPlaying { currentItemSounded = true }
         wasPlaying = isPlaying || isBuffering
         listener?.onProgress(
             positionMs: position.isFinite ? Int64(position * 1000) : 0,
@@ -1426,6 +1431,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var swapObservation: NSKeyValueObservation?
     private var preparingSwap = false
     private var swapGen = 0
+    private var swapMinRemainingSec: Double = 0
+    private var currentItemSounded = false
     private static let swapAssetQueue = DispatchQueue(label: "laya.swap-asset", qos: .userInitiated)
     private static let swapBuildTimeout: TimeInterval = 4
     private static let swapReadyTimeout: TimeInterval = 8
@@ -1434,17 +1441,34 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// loads and seeks on the idle deck while the old one keeps playing, starts on the clock at the moment the old one
     /// reaches the same point, and takes over with a short crossfade (Android's smoothSwapCurrentTrackVersion).
     /// Gives up quietly (the old copy plays on) if anything gets in the way: a seek, a pause, a blend, a stop.
-    func swapCurrent(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64) {
-        onMain { self.swapOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes) }
+    func swapCurrent(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64, minRemainingMs: Int64) {
+        onMain { self.swapOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes, minRemainingMs: minRemainingMs) }
     }
 
-    private func swapOnMain(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64) {
+    private func isCurrentItemUnheard(_ item: AVPlayerItem) -> Bool {
+        !currentItemSounded && player.timeControlStatus != .playing &&
+            (item.status == .unknown || (item.currentTime().seconds.isFinite && item.currentTime().seconds <= 0.05))
+    }
+
+    private func hasRemainingForSwap(_ referenceItem: AVPlayerItem, atPositionSec overridePos: Double? = nil) -> Bool {
+        guard swapMinRemainingSec > 0 else { return true }
+        let duration = streamDuration(of: referenceItem)
+        let position = overridePos ?? (seekingToMs ?? pendingSeekMs).map { Double($0) / 1000 } ?? player.currentTime().seconds
+        guard duration.isFinite, duration > 0, position.isFinite else { return false }
+        return duration - position >= swapMinRemainingSec
+    }
+
+    private func swapOnMain(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64, minRemainingMs: Int64) {
         cancelSwap()
-        // Allow preparation while the opening copy is still .unknown: if the better source opens first, it takes over
-        // immediately at 0 s instead of waiting on a stalled YouTube proxy fetch; if the opening copy opens first,
-        // swapAlign crossfades at the live playhead as usual.
+        swapMinRemainingSec = Double(max(0, minRemainingMs)) / 1000
+        // Allow preparation while the opening copy is still unheard: if the better source opens first, it takes over
+        // immediately at 0 s (or pendingSeekMs) instead of waiting on a stalled YouTube proxy fetch; if the opening
+        // copy starts sounding first, swapAlign crossfades at the live playhead as usual.
         guard fade == nil, !parked, let old = currentItem, player.currentItem === old, old.status != .failed
         else { return swapRefused("skipped") }
+        if !isCurrentItemUnheard(old) && !hasRemainingForSwap(old) {
+            return swapRefused("too close to track end; staying on the playing copy")
+        }
         let gen = swapGen
         preparingSwap = true
         Self.swapAssetQueue.async { [weak self, weak old] in
@@ -1500,8 +1524,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 guard let self, gen == self.swapGen else { return }
                 if item.status == .readyToPlay {
                     self.swapObservation = nil
-                    if let old = self.currentItem, self.player.currentItem === old, old.status == .unknown {
+                    if let old = self.currentItem, self.player.currentItem === old, self.isCurrentItemUnheard(old) {
                         self.swapTakeOverUnopened(deck, item, gen)
+                    } else if let old = self.currentItem, self.player.currentItem === old, !self.hasRemainingForSwap(old) {
+                        self.cancelSwap()
+                        self.swapRefused("too close to track end; staying on the playing copy")
                     } else {
                         self.swapAlign(item, deck, gen, attempt: 0)
                     }
@@ -1516,27 +1543,48 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Takes over immediately when the better source became ready while the opening copy has still never sounded.
     private func swapTakeOverUnopened(_ deck: AVQueuePlayer, _ item: AVPlayerItem, _ gen: Int) {
         guard gen == swapGen, swapItem === item, let old = currentItem, player.currentItem === old else { return }
-        if old.status == .readyToPlay {
+        if !isCurrentItemUnheard(old) {
+            if !hasRemainingForSwap(old) {
+                cancelSwap()
+                return swapRefused("too close to track end; staying on the playing copy")
+            }
             return swapAlign(item, deck, gen, attempt: 0)
         }
-        if let seekMs = pendingSeekMs {
-            pendingSeekMs = nil
+        let targetSeekMs = pendingSeekMs ?? seekingToMs
+        if let seekMs = targetSeekMs, seekMs > 0, !hasRemainingForSwap(item, atPositionSec: Double(seekMs) / 1000) {
+            cancelSwap()
+            return swapRefused("too close to track end; staying on the playing copy")
+        }
+        if let seekMs = targetSeekMs {
+            // Keep pendingSeekMs intact until takeover commits, so if the opening item becomes ready first it still seeks.
             deck.seek(to: CMTime(seconds: Double(seekMs) / 1000, preferredTimescale: 1000),
                       toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                 DispatchQueue.main.async {
                     guard let self, gen == self.swapGen, self.swapItem === item else { return }
-                    self.finishUnopenedSwap(deck, item, gen)
+                    self.finishUnopenedSwap(deck, item, gen, soughtMs: seekMs)
                 }
             }
             return
         }
-        finishUnopenedSwap(deck, item, gen)
+        finishUnopenedSwap(deck, item, gen, soughtMs: nil)
     }
 
-    private func finishUnopenedSwap(_ deck: AVQueuePlayer, _ item: AVPlayerItem, _ gen: Int) {
+    private func finishUnopenedSwap(_ deck: AVQueuePlayer, _ item: AVPlayerItem, _ gen: Int, soughtMs: Int64?) {
         guard gen == swapGen, swapItem === item, let oldItem = currentItem, player.currentItem === oldItem else { return }
-        if oldItem.status == .readyToPlay {
+        if !isCurrentItemUnheard(oldItem) {
+            if !hasRemainingForSwap(oldItem) {
+                cancelSwap()
+                return swapRefused("too close to track end; staying on the playing copy")
+            }
             return swapAlign(item, deck, gen, attempt: 0)
+        }
+        if let seekMs = soughtMs ?? pendingSeekMs ?? seekingToMs, seekMs > 0,
+           !hasRemainingForSwap(item, atPositionSec: Double(seekMs) / 1000) {
+            cancelSwap()
+            return swapRefused("too close to track end; staying on the playing copy")
+        }
+        if soughtMs != nil, pendingSeekMs == soughtMs {
+            pendingSeekMs = nil
         }
         swapItem = nil
         swapObservation = nil
@@ -1560,15 +1608,19 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         materializeNextIfDue()
         reportProgress()
         updateNowPlayingTiming()
-        nativeLog("AudioEngine: source swapped directly before opening copy was ready")
+        nativeLog("AudioEngine: source swapped directly before opening copy sounded")
         listener?.onSourceSwap(applied: true)
     }
 
     /// Cues the copy a moment ahead of the playing one and starts it at the host time the old one gets there.
     private func swapAlign(_ item: AVPlayerItem, _ deck: AVQueuePlayer, _ gen: Int, attempt: Int) {
-        guard gen == swapGen, player.currentItem === currentItem else { return }
+        guard gen == swapGen, let old = currentItem, player.currentItem === old else { return }
+        if !hasRemainingForSwap(old) {
+            cancelSwap()
+            return swapRefused("too close to track end; staying on the playing copy")
+        }
         let rate = max(speed, 0.1)
-        let running = player.timeControlStatus != .paused
+        let running = player.timeControlStatus == .playing
         // A FLAC cue is far more data than an Opus one; the lead grows each time the copy can't get there in time.
         let target = player.currentTime().seconds + (running ? (1.5 + 1.5 * Double(attempt)) * Double(rate) : 0)
         func retry() {
@@ -1579,7 +1631,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             DispatchQueue.main.async {
                 guard let self, gen == self.swapGen else { return }
                 guard done else { return retry() }
-                guard running else { return self.swapCommit(deck, item, gen) }
+                if !running {
+                    if self.player.timeControlStatus == .playing { return retry() }
+                    return self.swapCommit(deck, item, gen)
+                }
                 // Buffered at the cue before it is asked to sound. Started cold, a streaming FLAC stalls at once, and a deck
                 // started with automaticallyWaitsToMinimizeStalling off stays stopped after a stall (Play had to be pressed).
                 // preroll throws unless the deck is ready and stopped.
@@ -1603,6 +1658,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// The copy is sounding in step with the old one: it becomes the current track, and the old one fades out under it.
     private func swapCommit(_ deck: AVQueuePlayer, _ item: AVPlayerItem, _ gen: Int) {
         guard gen == swapGen, swapItem === item else { return }
+        if let oldItem = currentItem, !hasRemainingForSwap(oldItem) {
+            cancelSwap()
+            return swapRefused("too close to track end; staying on the playing copy")
+        }
         swapItem = nil
         swapObservation = nil
         let out = player

@@ -119,4 +119,19 @@ class DirectAnswerTest {
         )
         assertEquals("qobuz", ranked?.first?.configId)
     }
+
+    @Test
+    fun waitForAllWithSatisfiedGraceDoesNotCancelConfirmedFlacForUnidentifiedStream() = runBlocking {
+        val unidentifiedTop = Fake("addon", "https://addon/x", delayMs = 0, format = StreamFormat())
+        val confirmedFlac = Fake("qobuz", "https://qobuz/x", delayMs = 100, format = StreamFormat(codec = "flac"))
+        val ranked = SourceResolver.bestAcross(
+            listOf(unidentifiedTop, confirmedFlac),
+            target,
+            StreamRequest.Lossless,
+            waitForAll = true,
+            respectSourceOrder = true,
+            satisfiedGraceMs = 30,
+        )
+        assertEquals("qobuz", ranked?.first?.configId)
+    }
 }
