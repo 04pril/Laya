@@ -2,6 +2,7 @@ package com.music.laya.proxy
 
 import android.app.Activity
 import android.content.ContentResolver
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.net.Uri
@@ -26,6 +27,7 @@ import com.music.laya.data.AppProxyRoute
 import java.io.IOException
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -38,7 +40,7 @@ import kotlinx.coroutines.withContext
 object WireGuardConfImporter {
     class InvalidExtension : IOException("Expected a .conf document")
 
-    suspend fun importAndActivate(context: Context, uri: Uri) = withContext(Dispatchers.IO) {
+    suspend fun readProfile(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
         val resolver: ContentResolver = context.contentResolver
         val displayName = resolver.query(
             uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null,
@@ -51,13 +53,18 @@ object WireGuardConfImporter {
         ) {
             throw InvalidExtension()
         }
-        val profile = resolver.openInputStream(uri)?.use(WireGuardProfileStore::readPlaintext)
+        resolver.openInputStream(uri)?.use(WireGuardProfileStore::readPlaintext)
             ?: throw IOException("Unable to read configuration")
-        // Native validates the WireGuard profile before it is stored, and the
-        // private key is persisted encrypted with AndroidKeyStore AES-GCM.
-        WireGuardProfileStore.saveValidated(context, profile)
+    }
+
+    internal fun saveProfile(context: Context, profile: String, activate: Boolean, allowEndpointDns: Boolean) {
+        WireGuardProfileStore.saveValidated(context, profile, allowEndpointDns)
+        if (!activate) return
         // commit() is synchronous. The helper process will kill this process
         // immediately after confirmation, so queued .apply() is not safe.
+        if (AppProxyStore.scope(context) == com.music.laya.data.AppProxyScope.OFF) {
+            AppProxyStore.saveScope(context, com.music.laya.data.AppProxyScope.ALL)
+        }
         AppProxyStore.save(
             context,
             AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 9),
@@ -67,6 +74,7 @@ object WireGuardConfImporter {
 
 class WireGuardImportUiState internal constructor(
     val openConf: () -> Unit,
+    val importClipboard: () -> Unit,
     val importing: Boolean,
     val error: String?,
     val restartRequired: Boolean,
@@ -74,33 +82,57 @@ class WireGuardImportUiState internal constructor(
 )
 
 @Composable
-fun rememberWireGuardImportUiState(): WireGuardImportUiState {
+fun rememberWireGuardImportUiState(activateOnImport: Boolean = true): WireGuardImportUiState {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var importing by remember { mutableStateOf(false) }
     var restartRequired by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && !importing && !restartRequired) {
-            scope.launch {
-                importing = true
-                error = null
+    var pendingConsent by remember { mutableStateOf<String?>(null) }
+    fun runImport(read: suspend () -> String, allowEndpointDns: Boolean = false) {
+        if (importing || restartRequired) return
+        importing = true
+        error = null
+        scope.launch {
+            try {
+                val profile = read()
                 try {
-                    WireGuardConfImporter.importAndActivate(context, uri)
+                    withContext(Dispatchers.IO) {
+                        WireGuardConfImporter.saveProfile(context, profile, activateOnImport, allowEndpointDns)
+                    }
                     restartRequired = true
-                } catch (_: WireGuardConfImporter.InvalidExtension) {
-                    error = context.getString(R.string.fourpril_conf_extension_error)
-                } catch (_: LinkageError) {
-                    error = context.getString(R.string.fourpril_conf_engine_error)
-                } catch (_: Exception) {
-                    // Do not show malformed profile text, native exceptions or
-                    // private keys. Both pages use a non-sensitive error.
-                    error = context.getString(R.string.fourpril_conf_import_error)
-                } finally {
-                    importing = false
+                } catch (_: WireGuardEndpoint.ConsentRequired) {
+                    pendingConsent = profile
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: WireGuardConfImporter.InvalidExtension) {
+                error = context.getString(R.string.fourpril_conf_extension_error)
+            } catch (_: LinkageError) {
+                error = context.getString(R.string.fourpril_conf_engine_error)
+            } catch (_: Exception) {
+                error = context.getString(R.string.fourpril_conf_import_error)
+            } finally {
+                importing = false
             }
         }
+    }
+    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) runImport({ WireGuardConfImporter.readProfile(context, uri) })
+    }
+    pendingConsent?.let { profile ->
+        AlertDialog(
+            onDismissRequest = { pendingConsent = null },
+            title = { Text(stringResource(R.string.wireguard_dns_consent_title)) },
+            text = { Text(stringResource(R.string.wireguard_dns_consent_message)) },
+            dismissButton = { TextButton(onClick = { pendingConsent = null }) { Text(stringResource(R.string.cancel)) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingConsent = null
+                    runImport({ profile }, allowEndpointDns = true)
+                }) { Text(stringResource(R.string.wireguard_dns_consent_allow)) }
+            },
+        )
     }
     return WireGuardImportUiState(
         openConf = {
@@ -111,6 +143,13 @@ fun rememberWireGuardImportUiState(): WireGuardImportUiState {
                 // Acceptable document names are enforced after selection.
                 importer.launch(arrayOf("*/*"))
             }
+        },
+        importClipboard = {
+            val clipboard = context.getSystemService(ClipboardManager::class.java)
+            val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+            if (text.isNullOrBlank()) {
+                error = context.getString(R.string.fourpril_conf_import_error)
+            } else runImport({ text })
         },
         importing = importing,
         error = error,
