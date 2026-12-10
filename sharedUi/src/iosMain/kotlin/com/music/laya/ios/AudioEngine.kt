@@ -1,5 +1,7 @@
 package com.music.laya.ios
 
+class IosPlaybackRequest(val id: String, val uptime: Double)
+
 /**
  * The audio output, implemented in Swift on AVFoundation (iosApp/iosApp/AudioEngine.swift)
  * and handed to Kotlin through `MainViewController(engine)`. Kotlin decides what plays,
@@ -7,10 +9,12 @@ package com.music.laya.ios
  */
 interface AudioEngine {
     /** Start [url] from the beginning, dropping anything queued. Each HTTP request carries [headers] and asks for at most [chunkBytes]. */
-    fun play(url: String, headers: Map<String, String>, mimeType: String, contentLength: Long, chunkBytes: Long, fileDurationMs: Long)
+    fun play(url: String, headers: Map<String, String>, mimeType: String, contentLength: Long, chunkBytes: Long, fileDurationMs: Long, request: IosPlaybackRequest, path: String)
 
     /** Queue the track after the current one so it starts gaplessly, even with the screen locked. */
-    fun setNext(url: String, headers: Map<String, String>, mimeType: String, contentLength: Long, chunkBytes: Long, fileDurationMs: Long)
+    fun setNext(url: String, headers: Map<String, String>, mimeType: String, contentLength: Long, chunkBytes: Long, fileDurationMs: Long, preparation: Long)
+    /** Main thread only. Takes the prepared item without emitting an automatic queue-advance callback. */
+    fun promoteNext(preparation: Long, request: IosPlaybackRequest): Boolean
     /** Clear the upcoming item, optionally aborting an in-progress handoff. */
     fun clearNext(cancelTransition: Boolean = false)
 
@@ -30,7 +34,7 @@ interface AudioEngine {
 
     fun pause()
     fun resume()
-    fun seekTo(positionMs: Long)
+    fun seekTo(positionMs: Long, request: IosPlaybackRequest? = null)
     fun stop()
     fun dismissNowPlaying()
 

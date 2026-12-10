@@ -13,6 +13,12 @@ final class TidalHlsServer {
         /// Sent with every upstream fetch: a YouTube stream wants its minting client's headers (none for Tidal).
         var headers: [String: String] = [:]
         var network = NetworkReport()
+        var timings: [WeakTiming] = []
+    }
+
+    private final class WeakTiming {
+        weak var value: PlaybackByteTiming?
+        init(_ value: PlaybackByteTiming) { self.value = value }
     }
 
     private struct NetworkReport {
@@ -26,12 +32,256 @@ final class TidalHlsServer {
         var slowFetches: [String] = []
     }
 
-    private final class MetricsCollector: NSObject, URLSessionTaskDelegate {
-        let record: (Int, URLSessionTaskMetrics) -> Void
-        init(record: @escaping (Int, URLSessionTaskMetrics) -> Void) { self.record = record }
+    private final class StreamSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var bridges: [Int: SegmentBridge] = [:]
+        private var session: URLSession!
+
+        override init() {
+            super.init()
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 12
+            config.timeoutIntervalForResource = 18
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        }
+
+        func start(_ request: URLRequest, bridge: SegmentBridge) -> URLSessionDataTask {
+            let task = session.dataTask(with: request)
+            lock.lock()
+            bridges[task.taskIdentifier] = bridge
+            lock.unlock()
+            bridge.attach(task)
+            task.resume()
+            return task
+        }
+
+        private func bridge(for task: URLSessionTask, remove: Bool = false) -> SegmentBridge? {
+            lock.lock(); defer { lock.unlock() }
+            return remove ? bridges.removeValue(forKey: task.taskIdentifier) : bridges[task.taskIdentifier]
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard let bridge = bridge(for: dataTask) else { return completionHandler(.cancel) }
+            completionHandler(bridge.accept(response as? HTTPURLResponse) ? .allow : .cancel)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            bridge(for: dataTask)?.enqueue(data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            bridge(for: task, remove: true)?.complete(error)
+        }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-            record(task.taskIdentifier, metrics)
+            bridge(for: task)?.record(metrics)
+        }
+    }
+
+    private final class SegmentBridge {
+        private static let highWaterBytes = 256 * 1024
+        private static let lowWaterBytes = 128 * 1024
+
+        private weak var server: TidalHlsServer?
+        private let connection: NWConnection
+        private let key: ObjectIdentifier
+        private let playlist: String
+        private let segment: Int
+        private let head: Bool
+        private let requestedRange: String?
+        private let observe: Bool
+
+        private var task: URLSessionDataTask?
+        private var sentHeaders = false
+        private var status = 0
+        private var remaining: Int64?
+        private var pending: [(data: Data, isBody: Bool)] = []
+        private var pendingIndex = 0
+        private var pendingBytes = 0
+        private var sending = false
+        private var suspended = false
+        private var upstreamDone = false
+        private var closed = false
+        private var firstByteNotified = false
+
+        init(server: TidalHlsServer, connection: NWConnection, playlist: String, segment: Int,
+             head: Bool, requestedRange: String?, observe: Bool) {
+            self.server = server
+            self.connection = connection
+            self.key = ObjectIdentifier(connection)
+            self.playlist = playlist
+            self.segment = segment
+            self.head = head
+            self.requestedRange = requestedRange
+            self.observe = observe
+        }
+
+        func attach(_ task: URLSessionDataTask) {
+            self.task = task
+        }
+
+        func accept(_ response: HTTPURLResponse?) -> Bool {
+            let code = response?.statusCode ?? 0
+            let rawRange = response?.value(forHTTPHeaderField: "Content-Range")
+            let range = PlaybackContentRange(rawRange)
+            let expected = response?.expectedContentLength ?? -1
+            let encoding = response?.value(forHTTPHeaderField: "Content-Encoding")
+            let valid = response?.url?.scheme == "https" && (code == 200 || code == 206) &&
+                (encoding == nil || encoding?.lowercased() == "identity") &&
+                (head || requestedRange == nil || code == 206) &&
+                (code != 206 || (range.map { info in
+                    (expected < 0 || expected == info.length) &&
+                        (requestedRange.map(info.matches(requested:)) ?? true)
+                } ?? false))
+            let length = (code == 206 ? range?.length : nil) ?? (expected >= 0 ? expected : nil)
+            server?.queue.async { [self] in
+                guard !closed else { return }
+                status = code
+                guard valid else {
+                    recordFailure(code: URLError.badServerResponse.rawValue)
+                    return
+                }
+                remaining = head ? 0 : length
+                sentHeaders = true
+                if observe { server?.playlists[playlist]?.network.replies += 1 }
+                let label = code == 206 ? "206 Partial Content" : "200 OK"
+                let header = server?.responseHeader(status: label, type: "audio/mp4", length: length,
+                                                    range: code == 206 ? rawRange : nil) ?? Data()
+                push(header, isBody: false)
+            }
+            return valid
+        }
+
+        func enqueue(_ data: Data) {
+            guard !head, !data.isEmpty else { return }
+            server?.queue.async { [self] in
+                guard !closed, sentHeaders else { return }
+                if let rem = remaining {
+                    if Int64(data.count) > rem {
+                        recordFailure(code: URLError.badServerResponse.rawValue)
+                        cancel()
+                        return
+                    }
+                    remaining = rem - Int64(data.count)
+                }
+                push(data, isBody: true)
+            }
+        }
+
+        func complete(_ error: Error?) {
+            server?.queue.async { [self] in
+                guard !closed else { return }
+                if !sentHeaders {
+                    let errCode = (error as NSError?)?.code ?? 0
+                    if errCode != NSURLErrorCancelled { recordFailure(code: errCode) }
+                    if let header = server?.responseHeader(status: "502 Bad Gateway", type: "text/plain", length: 0) {
+                        connection.send(content: header, completion: .contentProcessed { [weak self] _ in
+                            self?.close()
+                        })
+                    } else {
+                        close()
+                    }
+                    return
+                }
+                if let error, (error as NSError).code != NSURLErrorCancelled {
+                    recordFailure(code: (error as NSError).code)
+                    close()
+                    return
+                }
+                if let rem = remaining, rem != 0 {
+                    recordFailure(code: URLError.networkConnectionLost.rawValue)
+                    close()
+                    return
+                }
+                upstreamDone = true
+                if !sending && pendingIndex >= pending.count { close() }
+            }
+        }
+
+        func record(_ metrics: URLSessionTaskMetrics) {
+            guard observe else { return }
+            server?.queue.async { [self] in
+                server?.recordMetrics(id: playlist, segment: segment, metrics: metrics)
+            }
+        }
+
+        func cancel() {
+            if closed { return }
+            closed = true
+            pending.removeAll()
+            pendingIndex = 0
+            pendingBytes = 0
+            if suspended {
+                suspended = false
+                task?.resume()
+            }
+            task?.cancel()
+            task = nil
+            server?.tasks[key] = nil
+            connection.cancel()
+        }
+
+        private func close() {
+            if closed { return }
+            closed = true
+            pending.removeAll()
+            pendingIndex = 0
+            pendingBytes = 0
+            task = nil
+            server?.tasks[key] = nil
+            connection.cancel()
+        }
+
+        private func recordFailure(code: Int) {
+            guard observe else { return }
+            server?.playlists[playlist]?.network.lastFailure = "segment=\(segment) HTTP=\(status) errorCode=\(code)"
+        }
+
+        private func push(_ data: Data, isBody: Bool) {
+            pending.append((data, isBody))
+            pendingBytes += data.count
+            if isBody && !suspended && pendingBytes >= Self.highWaterBytes {
+                suspended = true
+                task?.suspend()
+            }
+            if !sending { pump() }
+        }
+
+        private func pump() {
+            guard !closed else { return }
+            if pendingIndex >= pending.count {
+                pending.removeAll(keepingCapacity: true)
+                pendingIndex = 0
+                sending = false
+                if upstreamDone { close() }
+                return
+            }
+            sending = true
+            let entry = pending[pendingIndex]
+            pendingIndex += 1
+            if pendingIndex > 16 && pendingIndex * 2 >= pending.count {
+                pending.removeFirst(pendingIndex)
+                pendingIndex = 0
+            }
+            connection.send(content: entry.data, completion: .contentProcessed { [weak self] error in
+                guard let self, let server = self.server else { return }
+                server.queue.async {
+                    guard !self.closed else { return }
+                    if error != nil { self.cancel(); return }
+                    self.pendingBytes = max(0, self.pendingBytes - entry.data.count)
+                    if entry.isBody && !self.firstByteNotified {
+                        self.firstByteNotified = true
+                        server.playlists[self.playlist]?.timings.forEach { $0.value?.delivered() }
+                    }
+                    if self.suspended && self.pendingBytes <= Self.lowWaterBytes {
+                        self.suspended = false
+                        self.task?.resume()
+                    }
+                    self.pump()
+                }
+            })
         }
     }
 
@@ -40,19 +290,17 @@ final class TidalHlsServer {
     private var port: NWEndpoint.Port?
     private var playlists: [String: Playlist] = [:]
     private var playlistOrder: [String] = []
-    private var tasks: [ObjectIdentifier: URLSessionTask] = [:]
-    private var observedTasks: [Int: (id: String, segment: Int)] = [:]
+    private var tasks: [ObjectIdentifier: SegmentBridge] = [:]
+    private var sessions: [PlaybackNetworkRoute: StreamSession] = [:]
     private var shouldObserve: Bool { LayaAppIdentity.scheme == "layatest" }
-    private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 12
-        config.timeoutIntervalForResource = 18
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let collector = shouldObserve ? MetricsCollector { [weak self] id, metrics in
-            self?.queue.async { [weak self] in self?.recordMetrics(task: id, metrics: metrics) }
-        } : nil
-        return URLSession(configuration: config, delegate: collector, delegateQueue: nil)
-    }()
+
+    private func sessionForMedia() -> StreamSession {
+        let route = PlaybackNetworkRoute.current
+        if let session = sessions[route] { return session }
+        let session = StreamSession()
+        sessions[route] = session
+        return session
+    }
 
     func start() {
         queue.async { self.startIfNeeded() }
@@ -161,6 +409,14 @@ final class TidalHlsServer {
         }
     }
 
+    func observeFirstByte(for url: URL, timing: PlaybackByteTiming) {
+        let id = url.deletingLastPathComponent().lastPathComponent
+        queue.sync {
+            playlists[id]?.timings.removeAll { $0.value == nil }
+            playlists[id]?.timings.append(WeakTiming(timing))
+        }
+    }
+
     func diagnostics(for url: URL) -> [String] {
         queue.sync {
             let id = url.deletingLastPathComponent().lastPathComponent
@@ -175,23 +431,22 @@ final class TidalHlsServer {
         }
     }
 
-    private func recordMetrics(task: Int, metrics: URLSessionTaskMetrics) {
-        guard let observed = observedTasks.removeValue(forKey: task),
-              let transfer = metrics.transactionMetrics.last,
+    private func recordMetrics(id: String, segment: Int, metrics: URLSessionTaskMetrics) {
+        guard let transfer = metrics.transactionMetrics.last,
               transfer.resourceFetchType == .networkLoad,
               let reply = transfer.response as? HTTPURLResponse, [200, 206].contains(reply.statusCode) else { return }
         let ms = Int(metrics.taskInterval.duration * 1000)
         let route = transfer.isProxyConnection ? "proxy" : "direct"
-        if transfer.isProxyConnection { playlists[observed.id]?.network.proxied += 1 }
-        else { playlists[observed.id]?.network.direct += 1 }
-        playlists[observed.id]?.network.bytes += transfer.countOfResponseBodyBytesReceived
-        if let slowest = playlists[observed.id]?.network.slowestMs, ms > slowest {
-            playlists[observed.id]?.network.slowestMs = ms
+        if transfer.isProxyConnection { playlists[id]?.network.proxied += 1 }
+        else { playlists[id]?.network.direct += 1 }
+        playlists[id]?.network.bytes += transfer.countOfResponseBodyBytesReceived
+        if let slowest = playlists[id]?.network.slowestMs, ms > slowest {
+            playlists[id]?.network.slowestMs = ms
         }
-        if ms >= 750, let count = playlists[observed.id]?.network.slowFetches.count {
-            if count >= 12 { playlists[observed.id]?.network.slowFetches.removeFirst() }
-            playlists[observed.id]?.network.slowFetches.append(
-                "tidal slow fetch: segment=\(observed.segment) elapsedMs=\(ms) route=\(route)"
+        if ms >= 750, let count = playlists[id]?.network.slowFetches.count {
+            if count >= 12 { playlists[id]?.network.slowFetches.removeFirst() }
+            playlists[id]?.network.slowFetches.append(
+                "tidal slow fetch: segment=\(segment) elapsedMs=\(ms) route=\(route)"
             )
         }
     }
@@ -256,66 +511,44 @@ final class TidalHlsServer {
         upstream.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let range = lines.dropFirst().first(where: { $0.lowercased().hasPrefix("range:") })?
             .dropFirst(6).trimmingCharacters(in: .whitespaces)
-        if let range, range.range(of: #"^bytes=[0-9]*-[0-9]*$"#, options: .regularExpression) != nil {
+        if let range, range.range(of: #"^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$"#, options: .regularExpression) != nil {
             upstream.setValue(range, forHTTPHeaderField: "Range")
         } else if playlist.requiresByteRanges && !head {
             respond(connection, status: "416 Range Not Satisfiable")
             return
         }
 
+        let session = sessionForMedia()
+        let observe = shouldObserve && !head
+        if observe { playlists[playlistId]?.network.requests += 1 }
         let key = ObjectIdentifier(connection)
-        let completed: (Data?, URLResponse?, Error?) -> Void = { [weak self] data, response, error in
-            guard let self else { return }
-            self.queue.async {
-                guard self.tasks.removeValue(forKey: key) != nil else { return }
-                guard let response = response as? HTTPURLResponse, response.url?.scheme == "https",
-                      [200, 206].contains(response.statusCode),
-                      !playlist.requiresByteRanges || head || response.statusCode == 206,
-                      let data else {
-                    if self.shouldObserve {
-                        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                        let code = (error as NSError?)?.code ?? 0
-                        self.playlists[playlistId]?.network.lastFailure = "segment=\(index) HTTP=\(status) errorCode=\(code)"
-                    }
-                    self.respond(connection, status: "502 Bad Gateway")
-                    return
-                }
-                if self.shouldObserve && !head { self.playlists[playlistId]?.network.replies += 1 }
-                self.respond(connection, status: response.statusCode == 206 ? "206 Partial Content" : "200 OK",
-                             type: "audio/mp4", body: data, head: head,
-                             length: head && response.expectedContentLength >= 0 ? response.expectedContentLength : nil,
-                             range: response.value(forHTTPHeaderField: "Content-Range"))
-            }
+        let bridge = SegmentBridge(
+            server: self,
+            connection: connection,
+            playlist: playlistId,
+            segment: index,
+            head: head,
+            requestedRange: upstream.value(forHTTPHeaderField: "Range"),
+            observe: observe
+        )
+        tasks[key] = bridge
+        _ = session.start(upstream, bridge: bridge)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in
+            self?.tasks.removeValue(forKey: key)?.cancel()
+            connection.cancel()
         }
-        let task: URLSessionTask
-        if head {
-            task = session.dataTask(with: upstream) { _, response, error in completed(Data(), response, error) }
-        } else {
-            task = session.downloadTask(with: upstream) { file, response, error in
-                // An audio fragment should be small. Download to disk before allocating a response buffer.
-                let bytes = file.flatMap { url -> Data? in
-                    guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                          size <= 8 * 1024 * 1024 else { return nil }
-                    return try? Data(contentsOf: url)
-                }
-                completed(bytes, response, error)
-            }
-        }
-        tasks[key] = task
-        if shouldObserve && !head {
-            if observedTasks.count >= 256 { observedTasks.removeAll(keepingCapacity: true) }
-            observedTasks[task.taskIdentifier] = (playlistId, index)
-            playlists[playlistId]?.network.requests += 1
-        }
-        task.resume()
+    }
+
+    private func responseHeader(status: String, type: String, length: Int64?, range: String? = nil) -> Data {
+        var fields = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\n"
+        if let length { fields += "Content-Length: \(length)\r\n" }
+        if let range { fields += "Content-Range: \(range)\r\n" }
+        return Data((fields + "Connection: close\r\n\r\n").utf8)
     }
 
     private func respond(_ connection: NWConnection, status: String = "200 OK", type: String = "text/plain",
                          body: Data = Data(), head: Bool = false, length: Int64? = nil, range: String? = nil) {
-        var header = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(length ?? Int64(body.count))\r\n"
-        if let range { header += "Content-Range: \(range)\r\n" }
-        header += "Connection: close\r\n\r\n"
-        var response = Data(header.utf8)
+        var response = responseHeader(status: status, type: type, length: length ?? Int64(body.count), range: range)
         if !head { response.append(body) }
         connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
     }

@@ -12,6 +12,18 @@ import com.music.laya.data.sources.TrackMatcher
 import kotlinx.coroutines.Deferred
 import java.util.concurrent.ConcurrentHashMap
 
+internal data class UpgradePlayhead(val entryGeneration: Long, val seekGeneration: Long, val position: Long) {
+    fun canCommit(live: UpgradePlayhead, warmedThrough: Long): Boolean =
+        entryGeneration == live.entryGeneration && seekGeneration == live.seekGeneration &&
+            live.position >= position && live.position < warmedThrough
+
+    fun rollbackPosition(live: UpgradePlayhead, latestSeekPosition: Long?): Long? {
+        if (entryGeneration != live.entryGeneration) return null
+        val floor = if (seekGeneration == live.seekGeneration) position else latestSeekPosition ?: live.position
+        return maxOf(live.position, floor).coerceAtLeast(0L)
+    }
+}
+
 /**
  * The second look: a track that started on less than was asked for gets the
  * question asked again, properly, while it plays.

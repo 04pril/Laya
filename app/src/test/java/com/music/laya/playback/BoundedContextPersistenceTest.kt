@@ -12,6 +12,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.Executor
 
 class BoundedContextPersistenceTest {
 
@@ -287,14 +288,37 @@ class BoundedContextPersistenceTest {
             sourceSnapshot = context(canonical, source),
         )
 
-        BoundedContextPersistence.saveImmediately(state)
+        BoundedContextPersistence.save(state)
         BoundedContextPersistence.savePlaybackState("stale", 99_000L)
         assertEquals(1_000L, requireNotNull(BoundedContextPersistence.load()).positionMs)
         BoundedContextPersistence.savePlaybackState("current", 2_000L)
         assertEquals(2_000L, requireNotNull(BoundedContextPersistence.load()).positionMs)
-        BoundedContextPersistence.clearImmediately()
+        BoundedContextPersistence.clear()
         assertTrue(prefs.getAll().isEmpty())
         assertNull(BoundedContextPersistence.load())
+    }
+
+    @Test
+    fun `a queued save cannot restore a snapshot superseded by a newer clear and save`() {
+        val operations = ArrayDeque<Runnable>()
+        BoundedContextPersistence.initForTesting(prefs, Executor { operations.addLast(it) })
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val canonical = listOf(song("track-0"))
+        val initial = state(
+            canonical, source, QueueWindow(1).startAt(0).snapshot(),
+            entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+            currentIndex = 0, positionMs = 1_000L, sourceSnapshot = context(canonical, source),
+        )
+        BoundedContextPersistence.save(initial)
+        BoundedContextPersistence.clear()
+        BoundedContextPersistence.save(initial.copy(positionMs = 5_000L))
+
+        operations.removeFirst().run()
+        assertNull(BoundedContextPersistence.load())
+        operations.removeFirst().run()
+        assertNull(BoundedContextPersistence.load())
+        operations.removeFirst().run()
+        assertEquals(5_000L, BoundedContextPersistence.load()?.positionMs)
     }
 
     @Test

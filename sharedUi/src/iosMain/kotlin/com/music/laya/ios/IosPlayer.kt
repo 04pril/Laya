@@ -71,6 +71,7 @@ import com.music.laya.ui.player.handoffPlayerVersion
 import com.music.laya.ui.player.VersionPlaybackMode
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -97,6 +98,9 @@ import kotlinx.coroutines.withContext
 import platform.Foundation.NSDate
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSOperationQueue
+import platform.Foundation.NSProcessInfo
+import platform.Foundation.NSUUID
+import com.music.laya.data.sources.SourceConfig
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.cant_cast_track
 import com.music.laya.sharedui.resources.couldnt_play_song
@@ -497,16 +501,19 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         party.onLocalIntent()
     }
 
+    private fun playbackRequest() = IosPlaybackRequest(NSUUID().UUIDString, NSProcessInfo.processInfo.systemUptime)
+
     fun play(songs: List<Song>, startIndex: Int, continuation: String? = null) = intent {
+        val request = playbackRequest()
         resetMix(continuation.takeUnless { ListenTogether.state.value.inParty })
         autoplayJob?.cancel()
         val entries = songs.map { it.asQueueEntry(QueueTier.CONTEXT) }
         if (AppSettings.shuffleEnabled.value) {
             queue = QueueTimeline.shuffledStartingOrder(entries, startIndex)
-            start(0)
+            start(0, request = request)
         } else {
             queue = entries
-            start(startIndex)
+            start(startIndex, request = request)
         }
     }
 
@@ -522,8 +529,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private fun autoNext() = if (AppSettings.repeatMode.value == RepeatModes.ONE) index else manualNext()
 
     fun next() = intent {
-        if (manualNext() < 0 && continueMix { manualNext().takeIf { it >= 0 }?.let { start(it) } }) return@intent
-        manualNext().takeIf { it >= 0 }?.let { start(it) }
+        val request = playbackRequest()
+        if (manualNext() < 0 && continueMix { manualNext().takeIf { it >= 0 }?.let { start(it, request = request) } }) return@intent
+        manualNext().takeIf { it >= 0 }?.let { start(it, request = request, promote = true) }
     }
     fun previous() = intent { if (hasPrevious) start(index - 1) else rawSeek(0) }
     fun jumpTo(i: Int) = intent { if (i in queue.indices) start(i) }
@@ -544,11 +552,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     fun seekTo(ms: Long) = intent { rawSeek(ms) }
 
     private fun rawSeek(ms: Long) {
+        val request = playbackRequest()
+        song?.let { TrackLog.d("Laya", "iosPlayback id=${request.id} event=seekRequested targetMs=$ms", about = it.videoId) }
         song?.let { playbackLog.event(it.videoId, "seek requested fromMs=${position.positionMs} toMs=$ms") }
         cancelAutoMixVisual()
         if (pendingMs != null) { pendingMs = ms; position.seeks++; position.report(ms); return }
         if (IosCast.active) { castSeekAt = NSDate().timeIntervalSinceReferenceDate; IosCast.native?.seekTo(ms) } else
-        engine.seekTo(ms)
+        engine.seekTo(ms, request)
         position.seeks++
         position.report(ms)
     }
@@ -585,6 +595,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     fun stopAndDismiss() = intent {
         dismissalGeneration++
+        startupRequest = null
+        preparedNext = null
+        nextGeneration++
         castReconcileJob?.cancel(); castLoading = null
         versionSwitching = false; upgrading = false; playingFromSource = false; handing = false
         startJob?.cancel(); nextJob?.cancel(); upgradeJob?.cancel(); autoplayJob?.cancel()
@@ -997,8 +1010,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     fun seekFraction(f: Float) { if (durationMs > 0) seekTo((f * durationMs).toLong()) }
 
     /** YouTube's own stream for [videoId], the only path before addons existed. */
-    private suspend fun youtube(videoId: String): Opened {
-        val url = StreamResolver.resolve(videoId)
+    private suspend fun youtube(videoId: String, foreground: Boolean = true): Opened {
+        val url = StreamResolver.resolve(videoId, foreground = foreground)
+        val length = StreamResolver.parseContentLength(url)
         // googlevideo URLs carry the format as ?mime=audio%2Fmp4
         val mime = url.substringAfter("mime=", "audio%2Fmp4").substringBefore('&').replace("%2F", "/")
         val headers = StreamResolver.mediaHeadersFor(url)
@@ -1006,10 +1020,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         IosLongStream.hlsFor(videoId, url, headers, mime)?.let { hls ->
             return Opened(hls, emptyMap(), "application/vnd.apple.mpegurl", -1L, "YouTube")
         }
-        return Opened(url, headers, mime, StreamResolver.contentLength(videoId) ?: -1L, "YouTube")
+        return Opened(url, headers, mime, length ?: -1L, "YouTube")
     }
 
-    private suspend fun regularYouTube(song: Song): Opened {
+    private suspend fun regularYouTube(song: Song, foreground: Boolean = true): Opened {
         val mode = when (IosCustomization.playbackMode.value) {
             IosPlaybackMode.REGULAR_YOUTUBE -> " (YouTube-only mode)"
             IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS -> " (YouTube + addons mode)"
@@ -1020,7 +1034,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         // unavailable" whatever the region (#69). Only the signed-in, upload-hinted resolver can open them.
         if (UploadedTracks.contains(song.videoId)) {
             TrackLog.d("Laya", "Regular YouTube: own upload; asking the signed-in resolver", about = song.videoId)
-            return youtube(song.videoId)
+            return youtube(song.videoId, foreground)
         }
         val audio = try {
             IosRegularYouTube.resolve(song, AppSettings.effectiveAudioQuality == AudioQuality.LOW)
@@ -1030,7 +1044,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             if (!Innertube.cookie.isNullOrBlank() && UPLOAD_ID.matches(song.videoId)) {
                 UploadedTracks.mark(song.videoId)
                 try {
-                    return youtube(song.videoId).also {
+                    return youtube(song.videoId, foreground).also {
                         TrackLog.d("Laya", "Regular YouTube: playing it as the account's own upload", about = song.videoId)
                     }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -1138,13 +1152,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
         if (UploadedTracks.contains(song.videoId)) {
             TrackLog.d("Laya", "YouTube Music: resolving the account's upload", about = song.videoId)
-            return youtube(song.videoId)
+            return youtube(song.videoId, foreground = !patient)
         }
-        if (direct && !allowsAddons(song)) return regularYouTube(song)
+        if (direct && !allowsAddons(song)) return regularYouTube(song, foreground = !patient)
         // Reverted by hand: YouTube's own audio, whatever the track was queued from, until "Upgrade quality".
         if (IosOriginalVersion.isPinned(song.videoId)) {
-            if (direct) return regularYouTube(song)
-            youtubeSeedFor(song)?.let { return youtube(it) }
+            if (direct) return regularYouTube(song, foreground = !patient)
+            youtubeSeedFor(song)?.let { return youtube(it, foreground = !patient) }
         }
         val target = playbackMatchTarget(song)
         SourceRegistry.parseTrackKey(song.videoId)?.let { (configId, trackId) ->
@@ -1157,8 +1171,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 TrackLog.d("Laya", "${SourceRegistry.config(configId)?.displayName ?: "source"} failed this track lately; " +
                     (other?.let { "playing it from ${it.first.displayName}" } ?: "playing YouTube's copy"), about = song.videoId)
                 if (other != null) return fromSource(other.second)
-                if (direct) return regularYouTube(song)
-                youtubeSeedFor(song)?.let { return youtube(it) }
+                if (direct) return regularYouTube(song, foreground = !patient)
+                youtubeSeedFor(song)?.let { return youtube(it, foreground = !patient) }
             }
             // Addon rows play as the row the listener picked, never its Atmos sibling or YouTube's copy (MIX_PARAM).
             val mix = if (SourceRegistry.config(configId)?.kind == SourceKind.ADDON) {
@@ -1183,12 +1197,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             )
             if (stream == null) {
                 late.cancel()
-                if (direct) return regularYouTube(song)
+                if (direct) return regularYouTube(song, foreground = !patient)
                 error("No enabled source could serve ${song.title}")
             }
             return fromSource(stream, late.takeIf { !it.isCompleted })
         }
-        if (!canSubstitute(song)) return if (direct) regularYouTube(song) else youtube(song.videoId)
+        if (!canSubstitute(song)) return if (direct) regularYouTube(song, foreground = !patient) else youtube(song.videoId, foreground = !patient)
         if (!direct && directActive()) {
             // Direct Source Stream (Android's DirectSourceGate): the sources are waited for and their answer plays
             // from the first note. YouTube only when nothing answered in time; a lookup still going swaps in later.
@@ -1198,14 +1212,14 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 val o = fromSource(found)
                 return Opened(o.url, o.headers, o.mime, o.length, o.sourceName, o.format, sourceConfigId = o.sourceConfigId, direct = true)
             }
-            val onYouTube = youtube(song.videoId)
+            val onYouTube = youtube(song.videoId, foreground = !patient)
             return if (lookup.isActive) Opened(onYouTube.url, onYouTube.headers, onYouTube.mime, onYouTube.length, onYouTube.sourceName, pending = lookup)
             else onYouTube
         }
         if (direct) return openWithDirectAddons(song, patient)
         if (patient) {
             val warmed = runCatching { SourceResolver.prefetchSubstitute(target, patient = true, respectSourceOrder = true) }.getOrNull()
-            return warmed?.let { fromSource(it) } ?: youtube(song.videoId)
+            return warmed?.let { fromSource(it) } ?: youtube(song.videoId, foreground = false)
         }
         val late = CompletableDeferred<SourceStream?>()
         val lookup = scope.async(ioDispatcher) { withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) { SourceResolver.substituteForYouTube(target, late, respectSourceOrder = true) } }
@@ -1226,14 +1240,14 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     private suspend fun openWithDirectAddons(song: Song, patient: Boolean): Opened {
-        if (!canSubstitute(song)) return regularYouTube(song)
+        if (!canSubstitute(song)) return regularYouTube(song, foreground = !patient)
         if (patient || IosCast.active) {
             val match = tryDirectAddonMatch(song, patient = true)
             val opened = match?.let { fromSource(it) }
             if (opened != null && (!IosCast.active || opened.headers.isEmpty() && !IosLongStream.isLoopback(opened.url))) {
                 return opened
             }
-            return regularYouTube(song)
+            return regularYouTube(song, foreground = !patient)
         }
         // The lookup may continue after the direct stream is handed to the player.
         val lookup = scope.async(ioDispatcher) { tryDirectAddonMatch(song) }
@@ -1258,13 +1272,68 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
     }
 
-    private suspend fun resolveInto(song: Song, next: Boolean) = withContext(ioDispatcher) {
-        val o = open(song, patient = next)
+    private data class NextPolicy(
+        val mode: IosPlaybackMode,
+        val quality: AudioQuality,
+        val premium: Boolean,
+        val sources: List<SourceConfig>,
+        val direct: Boolean,
+        val uploaded: Boolean,
+        val pinned: Boolean,
+        val download: String?,
+        val route: List<String>,
+        val ruledOut: Set<String>,
+        val sessionVersion: Int,
+        val sessionEpoch: Long,
+    )
+
+    private fun nextPolicy(song: Song) = NextPolicy(
+        IosCustomization.playbackMode.value, AppSettings.effectiveAudioQuality, StreamResolver.premiumAudio(),
+        SourceRegistry.configs.value, directActive(), UploadedTracks.contains(song.videoId),
+        IosOriginalVersion.isPinned(song.videoId), IosDownloads.fileUrl(song.videoId), engine.outputRoute().take(2),
+        PlaybackFailures.ruledOut(playbackMatchTarget(song)),
+        IosAuth.sessionVersion.value, StreamResolver.sessionEpoch,
+    )
+
+    private data class PreparedNext(
+        val generation: Long, val song: Song, val policy: NextPolicy, val opened: Opened,
+    )
+    private var nextGeneration = 0L
+    private var preparedNext: PreparedNext? = null
+
+    private fun pathOf(o: Opened) = when {
+        o.url.startsWith("file:") -> "download"
+        IosLongStream.isLoopback(o.url) -> "hls"
+        else -> "cold"
+    }
+
+    private suspend fun resolveInto(
+        song: Song, request: IosPlaybackRequest? = null, preparation: Long? = null, policy: NextPolicy? = null,
+    ) = withContext(ioDispatcher) {
+        val began = NSProcessInfo.processInfo.systemUptime
+        val o = open(song, patient = preparation != null)
         try {
             // Commit the resolved item on the same thread that cancels or replaces the queue.
-            withContext(Dispatchers.Main.immediate) {
-                hand(song, o, next)
-                if (!next) watchUpgrade(song, o)
+            withContext(Dispatchers.Main.immediate) commit@{
+                if (preparation != null) {
+                    val preparedPolicy = checkNotNull(policy)
+                    if (preparation != nextGeneration || queue.getOrNull(autoNext()) != song ||
+                        preparedPolicy.sessionVersion != IosAuth.sessionVersion.value ||
+                        preparedPolicy.sessionEpoch != StreamResolver.sessionEpoch
+                    ) {
+                        o.pending?.cancel()
+                        return@commit
+                    }
+                    preparedNext = PreparedNext(preparation, song, preparedPolicy, o)
+                    hand(song, o, next = true)
+                } else {
+                    checkNotNull(request)
+                    TrackLog.d("Laya", "iosPlayback id=${request.id} event=resolved path=${pathOf(o)} " +
+                        "resolveMs=${((NSProcessInfo.processInfo.systemUptime - began) * 1000).toLong()} " +
+                        "elapsedMs=${((NSProcessInfo.processInfo.systemUptime - request.uptime) * 1000).toLong()}", about = song.videoId)
+                    hand(song, o, next = false, request = request)
+                    watchUpgrade(song, o)
+                }
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             o.pending?.cancel()
@@ -1273,7 +1342,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     /** Gives the engine [o] and records what it is, for Karaoke and the nerd stats. */
-    private fun hand(song: Song, o: Opened, next: Boolean, swap: Boolean = false) {
+    private fun hand(song: Song, o: Opened, next: Boolean, swap: Boolean = false, request: IosPlaybackRequest? = null) {
         if (swap) {
             // A new request can replace a pending swap. Keep the copy the engine is still playing.
             if (swapFrom?.first != song.videoId) swapFrom = playingOpened?.takeIf { it.first == song.videoId }
@@ -1287,13 +1356,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         })
         if (next) {
             syncTransition() // plan first: the engine parks the track by it
-            engine.setNext(o.url, o.headers, o.mime, o.length, chunkBytesFor(o.url), o.fileDurationMs)
+            engine.setNext(o.url, o.headers, o.mime, o.length, chunkBytesFor(o.url), o.fileDurationMs, nextGeneration)
         }
         else if (swap) engine.swapCurrent(o.url, o.headers, o.mime, o.length, chunkBytesFor(o.url))
         else {
-            engine.play(o.url, o.headers, o.mime, o.length, chunkBytesFor(o.url), o.fileDurationMs)
-            // Queued behind the engine's own hop to the main thread, so it lands after the old track is stopped.
-            scope.launch { handing = false }
+            engine.play(o.url, o.headers, o.mime, o.length, chunkBytesFor(o.url), o.fileDurationMs, request ?: playbackRequest(), pathOf(o))
+            handing = false
         }
     }
 
@@ -1347,6 +1415,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * track at the old one's playhead (past the end of a shorter song, so it never played), and a retry resumed there.
      */
     private var handing = false
+    private var startupRequest: IosPlaybackRequest? = null
 
     /** What the engine was last handed as the next track, for the second look when it starts by itself. */
     @Volatile private var queuedOpened: Pair<String, Opened>? = null
@@ -1585,7 +1654,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
     }
 
-    private fun start(i: Int, fromMs: Long = 0) {
+    private fun start(i: Int, fromMs: Long = 0, request: IosPlaybackRequest = playbackRequest(), promote: Boolean = false) {
         cancelAutoMixVisual()
         // The last pair's seek-bar marker and nerd stats' "analysed": automix() states this pair's once the track
         // reports a length.
@@ -1595,6 +1664,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         // A track starting: what the last one's versions were playing is no longer wanted.
         versionOpened.clear()
         val song = queue.getOrNull(i) ?: return
+        val prepared = preparedNext?.takeIf {
+            promote && !IosCast.active && !handing && AppSettings.repeatMode.value != RepeatModes.ONE &&
+                it.generation == nextGeneration && i == preloaded && it.song == song && it.policy == nextPolicy(song)
+        }?.takeIf { engine.promoteNext(it.generation, request) }
+        nextGeneration++
+        preparedNext = null
         cancelAutoplayWait()
         swapFrom = null
         if (usesRegularYouTube(song) && (fromMs == 0L || song.queueEntryId != this.song?.queueEntryId)) {
@@ -1611,10 +1686,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         index = i
         NerdStats.onTrackTransition(song.videoId)
         TrackLog.onTrackStarted(song.videoId)
+        TrackLog.d("Laya", "iosPlayback id=${request.id} event=requested promoted=${prepared != null}", about = song.videoId)
         playbackLog.start(song.videoId, fromMs, "play requested")
         pendingMs = null
         isLoading = true
         handing = true
+        startupRequest = request
         durationMs = 0
         position.report(fromMs)
         IosPlayerStore.saveQueue(queue, i)
@@ -1626,10 +1703,28 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             if (mixContinuation != null && queue.lastIndex - index <= 1) loadMixPage()
             return castLoad(song, fromMs, play = true)
         }
+        queuedOpened = null
+        if (prepared != null) {
+            handing = false
+            note(song, prepared.opened, next = false, why = "promoted next")
+            watchUpgrade(song, prepared.opened)
+            announce()
+            preResolveNext()
+            topUpAutoplay()
+            return
+        }
+        engine.clearNext(cancelTransition = true)
         startJob = scope.launch {
-            runCatching { resolveInto(song, next = false) }
+            runCatching {
+                try {
+                    resolveInto(song, request = request)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    if (!isActive) throw cancelled
+                    resolveInto(song, request = request)
+                }
+            }
                 .onFailure {
-                    if (it is kotlinx.coroutines.CancellationException) return@onFailure
+                    if (it is kotlinx.coroutines.CancellationException && !isActive) return@onFailure
                     println("IosPlayer: ${it.message ?: it}")
                     if (it is StreamResolver.PermanentlyUnplayableException) {
                         if (usesRegularYouTube(song)) {
@@ -1680,6 +1775,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private fun preResolveNext() {
         if (IosCast.active) return castReconcile()
         nextJob?.cancel()
+        val generation = ++nextGeneration
+        preparedNext = null
         preloaded = autoNext()
         val upcoming = queue.getOrNull(preloaded) ?: return engine.clearNext()
         val at = preloaded
@@ -1692,7 +1789,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     // Android's automix_opus reads: Automix measures YouTube's copy now, while the play waits for the
                     // window, or the next track is analysed too late to blend. The play's copy replaces it in hand().
                     if (AppSettings.smartFadeEnabled.value && !upcoming.isVideo && streams[upcoming.videoId] == null) {
-                        runCatching { youtube(upcoming.videoId) }.getOrNull()?.let { yt ->
+                        runCatching { youtube(upcoming.videoId, foreground = false) }.getOrNull()?.let { yt ->
                             if (streams[upcoming.videoId] == null) streams[upcoming.videoId] = KaraokeSource(yt.url, yt.headers, yt.mime, yt.length)
                         }
                     }
@@ -1718,7 +1815,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                         IosPlayerStore.saveQueue(queue, index)
                     }
                 } else upcoming
-                resolveInto(next, next = true)
+                resolveInto(next, preparation = generation, policy = nextPolicy(next))
             }.onFailure { failure ->
                 if (failure !is CancellationException) {
                     TrackLog.w("Laya", "Next track preparation failed (${failure::class.simpleName})", about = upcoming.videoId)
@@ -1845,6 +1942,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             return
         }
         if ((handing && isLoading) || autoplayEndJob?.isActive == true) return
+        if (isPlaying) startupRequest = null
         song?.let { playbackLog.progress(it.videoId, positionMs, durationMs, isPlaying, isBuffering) }
         if (isPlaying) unproven?.let { (id, configs) ->
             val now = song
@@ -1937,7 +2035,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     override fun onEnded() {
-        if (IosCast.active) return
+        if (IosCast.active || handing) return
         song?.let { playbackLog.event(it.videoId, "track ended positionMs=${position.positionMs}") }
         if (sleepAfterTrack) { cancelSleep(); isPlaying = false; PlaybackTracker.onPlaybackFinished(trackedSec); IosScrobbler.onStopped(); return }
         fun advance() = autoNext().let {
@@ -1948,7 +2046,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     override fun onAdvancedToNext() {
-        if (IosCast.active || preloaded !in queue.indices) return
+        if (IosCast.active || handing || preloaded !in queue.indices) return
+        startupRequest = null
         if (preloaded != index) {
             cancelAutoplayWait()
             autoplayJob?.cancel()
@@ -1981,6 +2080,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     override fun onError(message: String, httpStatus: Int) {
+        if (handing) return
         println("IosPlayer: $message ($httpStatus)")
         val failed = song ?: run { isLoading = false; return }
         if (IosDeviceAudio.isImported(failed.videoId)) {
@@ -2010,6 +2110,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val failedEntry = failed.queueEntryId
         NerdStats.clearDeclared(failed.videoId)
         val at = position.positionMs
+        val request = startupRequest ?: playbackRequest()
         isLoading = true
         upgradeJob?.cancel()
         startJob = scope.launch {
@@ -2033,7 +2134,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     withContext(ioDispatcher) { youtubeFallback(failed) }
                 }
                 if (song?.queueEntryId != failedEntry || song?.videoId != failed.videoId) return@launch
-                hand(failed, o, next = false)
+                hand(failed, o, next = false, request = request)
                 if (at > 0) engine.seekTo(at)
                 preResolveNext()
             }.onFailure {
@@ -2078,9 +2179,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         isLoading = true
         val failedEntry = song?.queueEntryId
         val generation = dismissalGeneration
+        val request = startupRequest ?: playbackRequest()
         scope.launch {
             delay(recoverCount * 1000L)
-            if (generation == dismissalGeneration && song?.queueEntryId == failedEntry && song?.videoId == failed.videoId) start(index, at)
+            if (generation == dismissalGeneration && song?.queueEntryId == failedEntry && song?.videoId == failed.videoId) start(index, at, request)
         }
     }
 

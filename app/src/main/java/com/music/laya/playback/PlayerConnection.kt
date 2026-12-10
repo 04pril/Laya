@@ -36,12 +36,11 @@ import com.music.laya.data.sources.trackUri
 import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.download.Downloads
 import com.music.laya.ui.rememberIsForeground
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.await
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /** Snapshot of playback state, driven by the MediaController. */
 data class PlayerState(
@@ -122,6 +121,7 @@ suspend fun MediaController.playBoundedContext(
     source: QueueSource,
     continuationToken: String?,
     shuffle: Boolean = QueueShuffle.enabled.value,
+    tap: PlaybackTap = PlaybackTap.now(),
 ) {
     val token = BoundedContextRequests.put(
         BoundedContextRequests.Request(
@@ -137,7 +137,7 @@ suspend fun MediaController.playBoundedContext(
             SessionCommand(ACTION_START_BOUNDED_CONTEXT, Bundle.EMPTY),
             // Keep the existing key until the service-side command rename. The
             // value is now a process-local request token, never a Song list.
-            bundleOf(EXTRA_BOUNDED_CONTEXT_SONGS to token),
+            bundleOf(EXTRA_BOUNDED_CONTEXT_SONGS to token, EXTRA_PLAY_TAP_ID to tap.id, EXTRA_PLAY_TAP_AT to tap.startedAt),
         ).await()
     } catch (error: Throwable) {
         BoundedContextRequests.discard(token)
@@ -890,58 +890,49 @@ fun mediaIdIn(uri: Uri): String? = if (uri.authority == "source") {
     uri.getQueryParameter("v")
 }
 
-/**
- * Replaces the queue with [songs] and starts it.
- *
- * Suspending because of the mapping: [toMediaItem] is not the cheap struct copy
- * it looks like — it builds a URI and a metadata bundle per track, and asks
- * [Downloads] whether the file it has on record for the track is still on disk,
- * which is a `stat` per downloaded song. One track's worth of that is nothing.
- * A playlist's worth is hundreds of milliseconds of it, and run inline it lands
- * on the frame that handles the tap, so the page freezes before the music
- * starts. Built off the main thread and handed to the player back on it, which
- * is where Media3 requires the call to be made.
- */
-suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int) {
+internal data class FullQueueRequest(val songs: List<Song>, val index: Int, val tap: PlaybackTap)
+
+internal val fullQueueRequests = ConcurrentHashMap<Long, FullQueueRequest>()
+
+/** The service starts the playable window before building the rest of the queue. */
+suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int, tap: PlaybackTap = PlaybackTap.now()) {
     if (songs.isEmpty()) return
-    sendCustomCommand(
-        SessionCommand(ACTION_CLEAR_BOUNDED_CONTEXT, Bundle.EMPTY),
-        Bundle.EMPTY,
-    ).await()
-    // A queue started while shuffle is on goes in shuffled rather than being
-    // played out of order — see [QueueShuffle]. The track the user picked still
-    // leads, so it ends up at the top instead of at [startIndex].
-    val shuffled = QueueShuffle.enabled.value
-    val items = withContext(Dispatchers.Default) {
-        val songsWithIds = songs.map { song ->
-            if (song.queueEntryId == null) song.copy(queueEntryId = java.util.UUID.randomUUID().toString()) else song
-        }
-        val contextEntries = songsWithIds.filter { it.queueTier == QueueTier.CONTEXT }
-        val canonicalIndexMap = contextEntries.mapIndexed { idx, s -> s.queueEntryId!! to idx }.toMap()
-
-        val queue = if (shuffled) {
-            QueueShuffle.startingOrder(songsWithIds, startIndex.coerceIn(songsWithIds.indices))
-        } else {
-            songsWithIds
-        }
-        val mediaItems = queue.map { song ->
-            val item = song.toMediaItem()
-            val cIndex = if (song.queueTier == QueueTier.CONTEXT) {
-                canonicalIndexMap[song.queueEntryId]
-            } else null
-            if (cIndex != null) QueueShuffle.withQueueMetadata(item, newCanonicalIndex = cIndex) else item
-        }
-
-        val canonicalMediaItems = contextEntries.mapIndexed { idx, s ->
-            QueueShuffle.withQueueMetadata(s.toMediaItem(), newCanonicalIndex = idx)
-        }
-        QueueShuffle.setCanonicalContext(canonicalMediaItems)
-
-        mediaItems
+    fullQueueRequests[tap.id] = FullQueueRequest(songs, startIndex, tap)
+    try {
+        sendCustomCommand(
+            SessionCommand(ACTION_START_FULL_QUEUE, Bundle.EMPTY),
+            bundleOf(EXTRA_PLAY_TAP_ID to tap.id),
+        ).await()
+    } finally {
+        fullQueueRequests.remove(tap.id)
     }
-    setMediaItems(items, queueStartIndex(startIndex, items.size, shuffled), 0L)
-    prepare()
-    play()
+}
+
+internal class FullQueuePlan(songs: List<Song>, index: Int, shuffled: Boolean) {
+    private val records = songs.map { song ->
+        if (song.queueEntryId == null) song.copy(queueEntryId = java.util.UUID.randomUUID().toString()) else song
+    }
+    private val context = records.indices.filter { records[it].queueTier == QueueTier.CONTEXT }
+    private val canonicalIndex = context.withIndex().associate { (canonical, index) -> index to canonical }
+    val start = queueStartIndex(index, records.size, shuffled)
+    private val order = if (shuffled) {
+        val selected = index.coerceIn(records.indices)
+        val rest = records.indices.filter { it != selected }
+        val contextRemaining = rest.filter { records[it].queueTier == QueueTier.CONTEXT }
+        listOf(selected) + rest.filter { records[it].queueTier == QueueTier.USER_QUEUE } +
+            QueueShuffle.avoidIdentityShuffle(contextRemaining, contextRemaining.shuffled()) +
+            rest.filter { records[it].queueTier == QueueTier.AUTOPLAY }.shuffled()
+    } else records.indices.toList()
+    private val items = arrayOfNulls<MediaItem>(records.size)
+
+    val size get() = order.size
+
+    private fun materialize(index: Int): MediaItem = items[index] ?: records[index].toMediaItem().let { item ->
+        canonicalIndex[index]?.let { QueueShuffle.withQueueMetadata(item, newCanonicalIndex = it) } ?: item
+    }.also { items[index] = it }
+
+    fun items(from: Int, to: Int): List<MediaItem> = (from until to).map { materialize(order[it]) }
+    fun canonicalItems(): List<MediaItem> = context.map(::materialize)
 }
 
 /**

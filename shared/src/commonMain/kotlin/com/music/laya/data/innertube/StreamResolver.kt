@@ -7,19 +7,28 @@ import com.music.laya.platform.ConcurrentMap
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.ioDispatcher
 import io.ktor.http.Url
+import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okio.IOException
 import kotlin.concurrent.Volatile
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * Turns a videoId into a URL ExoPlayer can actually stream.
@@ -62,13 +71,12 @@ object StreamResolver {
 
     /** Drops the remembered stream URLs, so the next play resolves afresh: for a setting that changes the pick. */
     fun forgetResolved() {
-        recent.clear()
+        synchronized(recentLock) { recent.clear() }
     }
-
 
     private const val TAG = "Laya"
 
-        /**
+    /**
      * @return a directly streamable URL that has been proven to serve bytes,
      *   or throws with a reason worth showing.
      *
@@ -76,29 +84,14 @@ object StreamResolver {
      * starting a track, and ExoPlayer asks again for every re-open: each seek
      * outside the buffer, and each range the cache fills in.
      */
-    suspend fun resolve(videoId: String): String {
+    suspend fun resolve(videoId: String, foreground: Boolean = true): String {
         StreamPlatform.init()
         external(videoId, maxKbps())?.let { return it.url }
 
-        recent[videoId]
-            ?.takeIf { MonotonicClock.nowMs() - it.at < URL_TTL_MS }
-            ?.let { return it.url }
-
-        // A verdict, not a failure: asking again cannot change the answer, so
-        // every caller after the first is told so without a request being sent.
-        // See [rememberUnplayable] for why this is the fix for "stuck loading".
-        if (StreamPlatform.newPipeAvailable || !UploadedTracks.contains(videoId)) {
-            unplayableReason(videoId)?.let { throw PermanentlyUnplayableException(it) }
-        }
-
-        val stream = coalescedResolve(videoId)
-
-        // The container carries no bitrate field, so this is the only place the
-        // real figure is ever known.
-        NerdStats.onStreamPicked(videoId, stream.kbps)
-        stream.loudnessDb?.let { loudness[videoId] = it }
-        return stream.url
+        return coalescedResolve(videoId, foreground)
     }
+
+    suspend fun warmUrl(videoId: String): String = resolve(videoId, foreground = false)
 
     /** Per-track loudness, read once and kept for as long as the process runs. */
     private val loudness = ConcurrentMap<String, Double>()
@@ -177,80 +170,41 @@ object StreamResolver {
      * exclusions go with it: a client refused while anonymous is owed a fresh
      * hearing now that there is a session to send.
      */
+    /** Monotonic counter bumped on every [onSessionChanged] so callers can reject stale pre-switch work. */
+    val sessionEpoch: Long get() = playbackResolutionSession.version
+
     fun onSessionChanged() {
-        InnerTubeXResolver.onSessionChanged()
-        val pending = synchronized(inFlightLock) {
-            inFlight.values.toList().also { inFlight.clear() }
+        playbackResolutionSession.reset {
+            forgetResolved()
+            unplayable.clear()
+            UploadedTracks.clear()
+            InnerTubeXResolver.onSessionChanged()
         }
-        pending.forEach { it.cancel() }
-        recent.clear()
-        unplayable.clear()
-        UploadedTracks.clear()
     }
 
     private const val UNPLAYABLE_TTL_MS = 10 * 60 * 1000L
 
-    /**
-     * One walk per videoId at a time.
-     *
-     * [AudioCache]'s read-ahead resolves the queued track before it is
-     * reached, to warm the cache; if the queue advances faster than that
-     * walk finishes, playback calls [resolve] for the same track a second
-     * time before the first walk has populated [recent]. Left alone, that is
-     * two full client walks in flight for the same track at once, each
-     * paying for the other's requests — round trips measured elsewhere in
-     * this file at ~250ms stretched past 3s under exactly this contention.
-     * A second caller for a videoId already being resolved waits on the
-     * first walk instead of starting its own.
-     *
-     * Parented to [resolverScope] rather than the caller's own coroutine, so
-     * that a caller giving up on its own timeout — see
-     * [PlaybackService][com.music.laya.playback.PlaybackService] —
-     * cancels only its own wait, not the walk a second caller may still be
-     * waiting on. Being parented elsewhere is also why the walk has to be told
-     * whose it is — [TrackLog.about] — rather than inheriting it: this is the
-     * single largest producer of lines in the log, and every one of them was
-     * previously filed against whatever happened to be playing while the walk
-     * ran, which for read-ahead is the track before this one.
-     */    private suspend fun coalescedResolve(videoId: String): Stream {
-        synchronized(inFlightLock) { inFlight[videoId] }?.let { return it.await() }
-        // Started lazily so that losing the race below costs nothing: the walk
-        // that gets discarded has not run a line, so cancelling it fires no
-        // requests and leaves no half-finished deferred behind.
-        val walk = resolverScope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) {
-            resolveUncached(videoId).also { remember(videoId, it.url) }
+    private val resolutions = PlaybackResolutionFlights<String, String>()
+
+    private suspend fun coalescedResolve(videoId: String, foreground: Boolean): String =
+        resolutions.resolve(videoId, foreground, TrackLog.about(videoId), cached = {
+            cachedUrl(videoId) ?: run {
+                if (StreamPlatform.newPipeAvailable || !UploadedTracks.contains(videoId)) {
+                    unplayableReason(videoId)?.let { throw PermanentlyUnplayableException(it) }
+                }
+                null
+            }
+        }) {
+            val stream = resolveUncached(videoId)
+            commit {
+                stream.loudnessDb?.let { loudness[videoId] = it }
+                NerdStats.onStreamPicked(videoId, stream.kbps)
+                remember(videoId, stream.url)
+            }
+            stream.url
         }
-        val running = synchronized(inFlightLock) { inFlight[videoId] ?: run { inFlight[videoId] = walk; null } }
-        if (running != null) {
-            walk.cancel()
-            return running.await()
-        }
-        // Unregistered by the walk's own completion rather than by the awaiter,
-        // which is the difference between coalescing and only appearing to.
-        //
-        // This used to be `try { deferred.await() } finally { inFlight.remove }`,
-        // and the finally is the bug: the walk is parented to [resolverScope]
-        // precisely so a caller giving up does not kill it, so a caller that
-        // gives up — which is every read-ahead resolve the queue moves past, and
-        // every [PlaybackService] resolve that hits its own timeout — took the
-        // still-running walk out of the map on its way out. The next caller then
-        // found nothing in flight and started a second full walk against the
-        // same videoId, which is exactly what the logs show: two overlapping
-        // resolves for one track, 4472ms and 4620ms, 2.8s of them concurrent,
-        // each paying for the other's round trips. The doc comment above
-        // promised one walk per videoId and the finally guaranteed the opposite.
-        walk.invokeOnCompletion { synchronized(inFlightLock) { if (inFlight[videoId] === walk) inFlight.remove(videoId) } }
-        walk.start()
-        return walk.await()
-    }
 
-    private val inFlightLock = SynchronizedObject()
-
-    private val inFlight = HashMap<String, Deferred<Stream>>()
-
-    private val resolverScope = CoroutineScope(SupervisorJob() + ioDispatcher)
-
-    private suspend fun resolveUncached(videoId: String): Stream {
+    private suspend fun PlaybackResolutionFlights.Epoch.resolveUncached(videoId: String): Stream {
         val resolveStart = MonotonicClock.nowMs()
         val privateUpload = UploadedTracks.contains(videoId) && !StreamPlatform.newPipeAvailable
         val stream = try {
@@ -305,7 +259,7 @@ object StreamResolver {
             // A public player cannot make an availability verdict for a private upload.
             if (privateUpload) throw e
             (permanentReason(e) ?: refusedByYouTube(videoId))?.let { reason ->
-                rememberUnplayable(videoId, reason)
+                commit { rememberUnplayable(videoId, reason) }
                 TrackLog.w(TAG, "$videoId is not playable: $reason; not asking again for 10 minutes")
                 throw PermanentlyUnplayableException(reason)
             }
@@ -383,7 +337,8 @@ object StreamResolver {
             return null
         }
         TrackLog.d(TAG, "resolved $videoId as an upload via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
-        UploadedTracks.mark(videoId)
+        val epoch = currentCoroutineContext()[PlaybackResolutionFlights.Epoch]
+        if (epoch != null) epoch.commit { UploadedTracks.mark(videoId) } else UploadedTracks.mark(videoId)
         return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
     }
 
@@ -746,7 +701,7 @@ object StreamResolver {
         // The signed-in upload CDN can refuse an address while the same client can still
         // resolve a fresh one. Reopen the upload without excluding that client for ten minutes.
         if (host.endsWith(".c.youtube.com") && parsed.encodedPath == "/videoplayback") {
-            val videoId = recent.entries.firstOrNull { it.value.url == url }?.key ?: return
+            val videoId = cachedVideoId(url) ?: return
             if (discardCachedUrl(videoId, url)) {
                 TrackLog.w(TAG, "Upload media HTTP $responseCode; discarded cached URL for $videoId", about = videoId)
             }
@@ -755,9 +710,13 @@ object StreamResolver {
         // A module's stream URL answering 404 must not bench a YouTube client.
         if (host != "googlevideo.com" && !host.endsWith(".googlevideo.com")) return
         val videoId = InnerTubeXResolver.onRefused(url)
-            ?: recent.entries.firstOrNull { it.value.url == url }?.key
+            ?: cachedVideoId(url)
             ?: return
         discardCachedUrl(videoId, url)
+    }
+
+    private fun cachedVideoId(url: String): String? = synchronized(recentLock) {
+        recent.entries.firstOrNull { it.value.url == url }?.key
     }
 
     private fun discardCachedUrl(videoId: String, url: String): Boolean = synchronized(recentLock) {
@@ -771,7 +730,7 @@ object StreamResolver {
      * not in [recent] (any non-YouTube source) is left alone.
      */
     fun onPlaybackStalled(url: String) {
-        recent.entries.firstOrNull { it.value.url == url }?.key?.let { discardCachedUrl(it, url) }
+        cachedVideoId(url)?.let { discardCachedUrl(it, url) }
     }
 
     // ---- Failsafe -----------------------------------------------------------
@@ -909,10 +868,12 @@ object StreamResolver {
      * so read-ahead would have no way to know when it was finished. Resolving
      * is memoised, so asking costs nothing beyond the first time.
      */
-    suspend fun contentLength(videoId: String): Long? =
-        queryParam(resolve(videoId), "clen")?.toLongOrNull()
+    suspend fun contentLength(videoId: String, foreground: Boolean = true): Long? =
+        parseContentLength(resolve(videoId, foreground = foreground))
 
-    private class Resolved(val url: String, val at: Long)
+    fun parseContentLength(url: String): Long? = queryParam(url, "clen")?.toLongOrNull()
+
+    fun cachedContentLength(videoId: String): Long? = cachedUrl(videoId)?.let(::parseContentLength)
 
     /**
      * Stream URLs already resolved, by videoId — and, since [resolve] only ever
@@ -925,22 +886,176 @@ object StreamResolver {
      * enough to fail a play. Twenty minutes covers a track and the seeking
      * around it while staying well inside the window where the URL is good.
      */
-    private val recent = ConcurrentMap<String, Resolved>()
+    private val recent = LinkedHashMap<String, Resolved>()
     private val recentLock = SynchronizedObject()
 
     private const val URL_TTL_MS = 20 * 60 * 1000L
 
+    private class Resolved(val url: String, val at: Long) {
+        fun expired(now: Long): Boolean = now - at >= URL_TTL_MS
+    }
+
+    private fun cachedUrl(videoId: String): String? = synchronized(recentLock) {
+        val entry = recent.remove(videoId) ?: return@synchronized null
+        if (entry.expired(MonotonicClock.nowMs())) return@synchronized null
+        recent[videoId] = entry
+        entry.url
+    }
+
     /** Enough for the queue in hand; this is a latency cache, not a store. */
     private const val MAX_REMEMBERED = 32
 
-    private fun remember(videoId: String, url: String): Unit = synchronized(recentLock) {
+    internal fun remember(videoId: String, url: String, at: Long = MonotonicClock.nowMs()): Unit = synchronized(recentLock) {
+        recent.remove(videoId)
         if (recent.size >= MAX_REMEMBERED) {
-            val cutoff = MonotonicClock.nowMs() - URL_TTL_MS
-            recent.entries.forEach { (id, stream) ->
-                if (stream.at < cutoff) recent.remove(id)
+            val now = MonotonicClock.nowMs()
+            val entries = recent.values.iterator()
+            while (entries.hasNext()) {
+                if (entries.next().expired(now)) entries.remove()
             }
-            if (recent.size >= MAX_REMEMBERED) recent.clear()
+            if (recent.size >= MAX_REMEMBERED) recent.remove(recent.keys.first())
         }
-        recent[videoId] = Resolved(url, MonotonicClock.nowMs())
+        recent[videoId] = Resolved(url, at)
+    }
+}
+
+private val playbackResolutionSession = PlaybackResolutionSession()
+
+internal class PlaybackResolutionSession {
+    private val lock = SynchronizedObject()
+    private var epoch: Job = SupervisorJob()
+    private var epochVersion = 0L
+
+    val version: Long get() = synchronized(lock) { epochVersion }
+
+    inline fun <T> withEpoch(block: (Job) -> T): T = synchronized(lock) { block(epoch) }
+
+    fun reset(clear: () -> Unit = {}) {
+        val previous = synchronized(lock) {
+            val old = epoch
+            epoch = SupervisorJob()
+            epochVersion++
+            clear()
+            old
+        }
+        previous.cancel()
+    }
+}
+
+/** Resolution outlives its waiters, but not the playback epoch. Proxy routing is fixed for the process. */
+class PlaybackResolutionFlights<K, V : Any> internal constructor(
+    private val session: PlaybackResolutionSession,
+    private val dispatcher: CoroutineDispatcher,
+    private val onReset: () -> Unit = {},
+) {
+    constructor(onReset: () -> Unit = {}) : this(playbackResolutionSession, ioDispatcher, onReset)
+
+    class Epoch internal constructor(private val session: PlaybackResolutionSession, private val job: Job) :
+        AbstractCoroutineContextElement(Key) {
+        internal companion object Key : CoroutineContext.Key<Epoch>
+
+        fun <T> commit(block: () -> T): T = session.withEpoch {
+            if (it !== job) throw CancellationException("Playback session changed")
+            block()
+        }
+    }
+
+    private class Flight<V>(val priority: ExtractionPriority, val result: Deferred<V>)
+
+    private val inFlight = HashMap<K, Flight<V>>()
+    private var seenEpoch: Job? = null
+
+    private fun refresh(epoch: Job) {
+        if (seenEpoch === epoch) return
+        inFlight.clear()
+        if (seenEpoch != null) onReset()
+        seenEpoch = epoch
+    }
+
+    fun <T> read(block: () -> T): T = session.withEpoch {
+        refresh(it)
+        block()
+    }
+
+    suspend fun resolve(
+        key: K,
+        foreground: Boolean = true,
+        context: CoroutineContext = EmptyCoroutineContext,
+        cached: () -> V? = { null },
+        load: suspend Epoch.() -> V,
+    ): V {
+        currentCoroutineContext().ensureActive()
+        val (epoch, flight) = session.withEpoch { job ->
+            refresh(job)
+            cached()?.let { return it }
+            val epoch = Epoch(session, job)
+            val flight = inFlight[key] ?: run {
+                val priority = ExtractionPriority(foreground)
+                val result = CoroutineScope(job + dispatcher).async(
+                    context + epoch + priority, start = CoroutineStart.LAZY,
+                ) { epoch.load() }
+                val pending = Flight(priority, result)
+                inFlight[key] = pending
+                result.invokeOnCompletion {
+                    session.withEpoch { if (inFlight[key] === pending) inFlight.remove(key) }
+                }
+                pending
+            }
+            if (foreground) flight.priority.promote()
+            epoch to flight
+        }
+        val value = flight.result.await()
+        return epoch.commit { value }
+    }
+}
+
+internal class ExtractionPriority(foreground: Boolean) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ExtractionPriority>
+
+    private val promoted = atomic(foreground)
+    val isForeground: Boolean get() = promoted.value
+
+    fun promote() { promoted.value = true }
+}
+
+internal class ExtractionGate {
+    private class Waiter(val priority: ExtractionPriority?) {
+        val ready = CompletableDeferred<Unit>()
+        val foreground: Boolean get() = priority?.isForeground != false
+    }
+
+    private val lock = SynchronizedObject()
+    private var holder: Waiter? = null
+    private val queue = ArrayList<Waiter>()
+
+    suspend fun <T> withPermit(block: suspend () -> T): T {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        val waiter = Waiter(context[ExtractionPriority])
+        val acquired = synchronized(lock) {
+            if (holder == null) {
+                holder = waiter
+                true
+            } else {
+                queue.add(waiter)
+                false
+            }
+        }
+        try {
+            if (!acquired) waiter.ready.await()
+            context.ensureActive()
+            return block()
+        } finally {
+            val next = synchronized(lock) {
+                if (holder === waiter) {
+                    val index = queue.indexOfFirst { it.foreground }.takeIf { it >= 0 } ?: 0
+                    (if (queue.isEmpty()) null else queue.removeAt(index)).also { holder = it }
+                } else {
+                    queue.remove(waiter)
+                    null
+                }
+            }
+            next?.ready?.complete(Unit)
+        }
     }
 }

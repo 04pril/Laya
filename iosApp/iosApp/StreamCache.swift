@@ -32,8 +32,8 @@ final class StreamCache {
             entry = Entry(cache: self, url: url, headers: headers, path: path(key), id: String(name.prefix(6)))
             entries[key] = entry
         }
-        lock.unlock()
         entry.retain()
+        lock.unlock()
         return entry
     }
 
@@ -66,6 +66,11 @@ final class StreamCache {
         lock.unlock()
         guard let entry, entry.state.complete else { return false }
         return entry.flacInfo != nil
+    }
+
+    func hasCompleteStream(_ url: URL) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return entries[url.absoluteString]?.state.complete == true
     }
 
     /// Every cached file no reader holds: Settings' Clear cache and its automatic clearing (#27). The one playing,
@@ -113,10 +118,12 @@ final class StreamCache {
         // Guarded by `lock`: read by any thread, written on the cache queue.
         private var _written: Int64 = 0
         private var _length: Int64?
+        private var _acceptsRanges = false
+        private var _receivedHeaders = false
         private var _status = 0 // a refusal the retries gave up on
         private var _complete = false
         private var refs = 0
-        private var waiters: [Int: (need: Int64?, queue: DispatchQueue, block: () -> Void)] = [:]
+        private var waiters: [Int: (need: Int64?, headers: Bool, queue: DispatchQueue, block: () -> Void)] = [:]
         private var nextToken = 0
         /// Opened on demand and closed once nobody holds the entry, so idle entries don't pin descriptors. Guarded by `lock`.
         private var rfd: Int32 = -1
@@ -128,6 +135,8 @@ final class StreamCache {
         private var wfd: Int32 = -1
         private var skip: Int64 = 0
         private var requestedOffset: Int64 = 0
+        private var responseEnd: Int64?
+        private var partialResponse = false
         private var attempt = 0
         private var progressed = false
         private var connections = 0
@@ -160,9 +169,9 @@ final class StreamCache {
         deinit { if wfd >= 0 { close(wfd) }; if rfd >= 0 { close(rfd) } }
 
         var inUse: Bool { lock.lock(); defer { lock.unlock() }; return refs > 0 }
-        var state: (written: Int64, length: Int64?, complete: Bool, status: Int) {
+        var state: (written: Int64, length: Int64?, complete: Bool, status: Int, acceptsRanges: Bool, receivedHeaders: Bool) {
             lock.lock(); defer { lock.unlock() }
-            return (_written, _length, _complete, _status)
+            return (_written, _length, _complete, _status, _acceptsRanges, _receivedHeaders)
         }
         /// FLAC's STREAMINFO, once the first 26 bytes are on disk.
         var flacInfo: ChunkedResourceLoader.FlacInfo? { ChunkedResourceLoader.parseFlac(read(at: 0, count: 26)) }
@@ -183,15 +192,15 @@ final class StreamCache {
         }
 
         /// Waits for the byte count, or for the content length when `need` is nil. A terminal result wakes either.
-        func wait(for need: Int64?, on queue: DispatchQueue, _ block: @escaping () -> Void) -> Int {
+        func wait(for need: Int64?, headers: Bool = false, on queue: DispatchQueue, _ block: @escaping () -> Void) -> Int {
             lock.lock()
             nextToken += 1
             let token = nextToken
-            if canWake(need) {
+            if canWake(need, headers: headers) {
                 lock.unlock()
                 queue.async(execute: block)
             } else {
-                waiters[token] = (need, queue, block)
+                waiters[token] = (need, headers, queue, block)
                 lock.unlock()
             }
             return token
@@ -200,8 +209,8 @@ final class StreamCache {
         func cancelWait(_ token: Int) { lock.lock(); waiters[token] = nil; lock.unlock() }
 
         /// Called with the entry lock held.
-        private func canWake(_ need: Int64?) -> Bool {
-            _complete || _status != 0 || (need.map { _written >= $0 } ?? (_length != nil))
+        private func canWake(_ need: Int64?, headers: Bool) -> Bool {
+            _complete || _status != 0 || (headers ? _receivedHeaders : (need.map { _written >= $0 } ?? (_length != nil)))
         }
 
         fileprivate func retain() {
@@ -237,7 +246,7 @@ final class StreamCache {
 
         private func wake() {
             lock.lock()
-            let due = waiters.filter { canWake($0.value.need) }
+            let due = waiters.filter { canWake($0.value.need, headers: $0.value.headers) }
             due.keys.forEach { waiters[$0] = nil }
             lock.unlock()
             due.values.forEach { $0.queue.async(execute: $0.block) }
@@ -265,10 +274,13 @@ final class StreamCache {
             // A one-byte cache repeatedly failed to resume in a Qobuz report. Fetch from zero and skip the cached byte.
             requestedOffset = s.written == 1 ? 0 : s.written
             for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             request.setValue("bytes=\(requestedOffset)-", forHTTPHeaderField: "Range")
             connections += 1
             progressed = false
             skip = 0
+            responseEnd = nil
+            partialResponse = false
             nativeLog("StreamCache[\(id)]: connection #\(connections) \(url.host ?? "?") bytes=\(requestedOffset)- (attempt \(attempt))")
             task = session?.dataTask(with: request)
             task?.resume()
@@ -353,17 +365,29 @@ final class StreamCache {
                 lock.lock(); _length = total; lock.unlock()
                 return finish()
             }
-            guard (200...299).contains(status) else {
+            guard status == 200 || status == 206 else {
                 completionHandler(.cancel)
                 if status == 429 || status >= 500 || status == 0 {
                     return retry(status: status, retryAfter: http?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 0)
                 }
                 return fail(status)
             }
+            let range = PlaybackContentRange(http?.value(forHTTPHeaderField: "Content-Range"))
+            let encoding = http?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+            let length = status == 206 ? range?.total : (response.expectedContentLength > 0 ? response.expectedContentLength : nil)
+            if (status == 206 && range?.start != requestedOffset) || (encoding != nil && encoding != "identity") ||
+                length.map({ $0 < written || (written > 0 && state.length != nil && state.length != $0) }) == true {
+                completionHandler(.cancel)
+                return fail(NSURLErrorBadServerResponse)
+            }
             skip = status == 200 ? written : written - requestedOffset
-            let length = Self.total(http?.value(forHTTPHeaderField: "Content-Range"))
-                ?? (status == 200 && response.expectedContentLength > 0 ? response.expectedContentLength : nil)
-            if let length { lock.lock(); _length = length; lock.unlock() }
+            partialResponse = status == 206
+            responseEnd = status == 206 ? range.map { $0.end + 1 } : length
+            lock.lock()
+            _acceptsRanges = status == 206 || http?.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "bytes"
+            _receivedHeaders = true
+            if let length { _length = length }
+            lock.unlock()
             wake() // readers waiting only for the length
             completionHandler(.allow)
         }
@@ -377,9 +401,13 @@ final class StreamCache {
                 skip -= Int64(drop)
             }
             if chunk.isEmpty { return }
-            let ok = chunk.withUnsafeBytes { write(wfd, $0.baseAddress, chunk.count) } == chunk.count
-            guard ok else { dataTask.cancel(); task = nil; return fail(NSURLErrorCannotWriteToFile) }
-            lock.lock(); _written += Int64(chunk.count); lock.unlock()
+            if let end = responseEnd, Int64(chunk.count) > end - state.written {
+                dataTask.cancel()
+                return fail(NSURLErrorBadServerResponse)
+            }
+            let count = chunk.withUnsafeBytes { write(wfd, $0.baseAddress, chunk.count) }
+            if count > 0 { lock.lock(); _written += Int64(count); lock.unlock() }
+            guard count == chunk.count else { dataTask.cancel(); return fail(NSURLErrorCannotWriteToFile) }
             progressed = true
             if state.written >> 22 != (state.written - Int64(chunk.count)) >> 22 { print("StreamCache[\(id)]: \(state.written >> 20) MB of \(state.length.map { String($0 >> 20) } ?? "?")") }
             wake()
@@ -389,7 +417,8 @@ final class StreamCache {
             guard finished === task else { return }
             let s = state
             if let error, (error as NSError).code == NSURLErrorCancelled { return }
-            if error == nil, s.length == nil || s.written >= s.length! {
+            if error == nil, skip == 0, (responseEnd == nil || s.written == responseEnd),
+               s.length.map({ s.written == $0 }) ?? !partialResponse {
                 lock.lock(); _length = _length ?? _written; lock.unlock()
                 return finish()
             }

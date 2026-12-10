@@ -218,6 +218,7 @@ import com.music.laya.playback.canRevertToOriginal
 import com.music.laya.playback.hasYouTubeOriginal
 import com.music.laya.playback.loadAutoplayTracks
 import com.music.laya.playback.playSongs
+import com.music.laya.playback.PlaybackTap
 import com.music.laya.playback.playBoundedContext
 import com.music.laya.playback.contextEntryKey
 import com.music.laya.playback.toMediaItem
@@ -1637,6 +1638,7 @@ private fun LayaApp(
         boundedContext: Boolean = false,
         continuationToken: String? = null,
     ) {
+        val tap = PlaybackTap.now()
         // A Spotify page lists songs it has not found on YouTube Music yet (or
         // never will); those can't be queued, so play the rest in their order.
         if (allSongs.getOrNull(allIndex)?.isUnresolvedSpotify == true) return
@@ -1666,14 +1668,14 @@ private fun LayaApp(
                     source = source,
                     upcomingPartyTracks = upcomingPartyTracks,
                 )
-                c.playSongs(timeline, 0)
+                c.playSongs(timeline, 0, tap)
             } else {
                 // A Cast session still owns the full queue on the phone so the
                 // receiver can follow its existing queue semantics. The bounded
                 // service path is local-player-only; the service repeats this
                 // guard for commands that race a newly connected receiver.
                 if (boundedContext && !CastController.state.value.casting) {
-                    c.playBoundedContext(songs, index, source, continuationToken)
+                    c.playBoundedContext(songs, index, source, continuationToken, tap = tap)
                 } else {
                     val result = QueueCoordinator.buildContextQueue(
                         currentTimeline = currentTimeline,
@@ -1682,7 +1684,7 @@ private fun LayaApp(
                         selectedIndex = index,
                         contextSource = source,
                     )
-                    c.playSongs(result.timeline, result.startIndex)
+                    c.playSongs(result.timeline, result.startIndex, tap)
                 }
             }
             if (com.music.laya.data.settings.IosCustomization.openPlayer.value) {

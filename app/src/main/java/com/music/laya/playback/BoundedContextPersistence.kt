@@ -53,9 +53,11 @@ object BoundedContextPersistence {
 
     /** Test-only dependency injection; production uses [init]. */
     @Synchronized
-    internal fun initForTesting(testPrefs: SharedPreferences) {
+    internal fun initForTesting(testPrefs: SharedPreferences, executor: Executor = Executor { it.run() }) {
         prefs = testPrefs
-        writer = Executor { it.run() }
+        writer = executor
+        generation++
+        revision++
     }
 
     /**
@@ -68,44 +70,25 @@ object BoundedContextPersistence {
     private var writer: Executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "bounded-context-save").apply { isDaemon = true }
     }
-    private var pending: State? = null
-
-    /** Bumped by every clear and synchronous write, so an older queued write is dropped. */
     private var generation = 0L
+    private var revision = 0L
 
+    @Synchronized
     fun save(state: State) {
-        synchronized(this) {
-            val queued = pending != null
-            pending = state
-            if (queued) return
-        }
-        writer.execute(::flushPending)
-    }
-
-    private fun flushPending() {
-        val (state, startedAt) = synchronized(this) {
-            val next = pending ?: return
-            pending = null
-            next to generation
-        }
-        val encoded = encode(state) ?: return
-        synchronized(this) {
-            if (startedAt != generation) return
-            write(state, encoded).apply()
+        val version = ++revision
+        val target = prefs
+        writer.execute {
+            if (!isCurrent(version)) return@execute
+            val encoded = encode(state) ?: return@execute
+            if (isCurrent(version)) write(target, state, encoded).commit()
         }
     }
 
-    fun saveImmediately(state: State) {
-        synchronized(this) {
-            generation += 1
-            pending = null
-        }
-        val encoded = encode(state) ?: return
-        synchronized(this) { write(state, encoded).commit() }
-    }
+    @Synchronized
+    private fun isCurrent(version: Long) = version == revision
 
-    private fun write(state: State, encoded: String): SharedPreferences.Editor =
-        prefs.edit()
+    private fun write(target: SharedPreferences, state: State, encoded: String): SharedPreferences.Editor =
+        target.edit()
             .putString(KEY_STATE, encoded)
             .putString(KEY_CURRENT_ENTRY_ID, state.entries.getOrNull(state.currentIndex)?.song?.queueEntryId)
             .putLong(KEY_POSITION, state.positionMs.coerceAtLeast(0L))
@@ -120,11 +103,14 @@ object BoundedContextPersistence {
      */
     @Synchronized
     fun savePlaybackState(currentEntryId: String?, positionMs: Long) {
-        if (currentEntryId.isNullOrBlank() || !prefs.contains(KEY_STATE)) return
-        if (runCatching { prefs.getString(KEY_CURRENT_ENTRY_ID, null) }.getOrNull() != currentEntryId) return
-        prefs.edit()
-            .putLong(KEY_POSITION, positionMs.coerceAtLeast(0L))
-            .apply()
+        if (currentEntryId.isNullOrBlank()) return
+        val target = prefs
+        val queue = generation
+        writer.execute {
+            if (synchronized(this) { queue != generation } || !target.contains(KEY_STATE)) return@execute
+            if (runCatching { target.getString(KEY_CURRENT_ENTRY_ID, null) }.getOrNull() != currentEntryId) return@execute
+            target.edit().putLong(KEY_POSITION, positionMs.coerceAtLeast(0L)).apply()
+        }
     }
 
     /** A malformed snapshot is treated as absent by design. */
@@ -142,16 +128,10 @@ object BoundedContextPersistence {
 
     @Synchronized
     fun clear() {
-        generation += 1
-        pending = null
-        prefs.edit().clear().apply()
-    }
-
-    @Synchronized
-    fun clearImmediately() {
-        generation += 1
-        pending = null
-        prefs.edit().clear().commit()
+        generation++
+        revision++
+        val target = prefs
+        writer.execute { target.edit().clear().commit() }
     }
 
     /** Visible to JVM tests; the Android wrapper above remains the only writer. */
