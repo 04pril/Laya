@@ -14,6 +14,23 @@ enum PlaybackDuration {
         native.isFinite && file.isFinite && file > 0 && abs(native - file * 2) < max(0.25, file * 0.02)
     }
 
+    /// Whether a playback failure at `position` is close enough to a confirmed track length to treat as track end.
+    /// Delivering the last byte alone does not confirm playback has reached the end.
+    static func isFailureNearEnd(
+        position: Double,
+        exactDuration: Double?,
+        nativeDuration: Double,
+        deliveredEnd: Bool,
+        margin: Double = 3
+    ) -> Bool {
+        guard position.isFinite, position > 0 else { return false }
+        if let exact = exactDuration, exact.isFinite, exact > 0 {
+            return position >= exact - margin
+        }
+        guard deliveredEnd, nativeDuration.isFinite, nativeDuration > 0 else { return false }
+        return position >= nativeDuration - margin
+    }
+
     /// AudioToolbox reads the AAC packet timing independently of AVPlayer's fragmented MP4 timeline.
     /// AudioFileOpenURL can read on-disk metadata, so callers run it off the main thread.
     static func estimateAAC(in url: URL) -> Double? {

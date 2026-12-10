@@ -13,15 +13,17 @@ final class RangeReadAhead {
     typealias Fetch = (_ start: Int64, _ end: Int64, _ done: @escaping (Data?) -> Void) -> (() -> Void)
 
     private struct Slot {
+        let id: UInt64
         let end: Int64
         var cancel: () -> Void = {}
         var data: Data?
-        var waiting: ((Data?) -> Void)?
+        var waiters: [(Data?) -> Void] = []
     }
 
     let depth: Int
     private let fetch: Fetch
     private var slots: [Int64: Slot] = [:]
+    private var nextSlotId: UInt64 = 0
 
     init(depth: Int, fetch: @escaping Fetch) {
         self.depth = depth
@@ -43,14 +45,20 @@ final class RangeReadAhead {
             offset = end + 1
         }
         let wanted = Set(window.map { $0.0 })
-        for (start, slot) in slots where !wanted.contains(start) && slot.waiting == nil {
+        for (start, slot) in slots where !wanted.contains(start) && slot.waiters.isEmpty {
             slot.cancel()
             slots[start] = nil
         }
         for (start, end) in window where slots[start] == nil {
-            slots[start] = Slot(end: end)
-            let cancel = fetch(start, end) { [weak self] data in self?.landed(start, end: end, data: data) }
-            slots[start]?.cancel = cancel
+            nextSlotId &+= 1
+            let slotId = nextSlotId
+            slots[start] = Slot(id: slotId, end: end)
+            let cancel = fetch(start, end) { [weak self] data in
+                self?.landed(start, end: end, slotId: slotId, data: data)
+            }
+            if slots[start]?.id == slotId {
+                slots[start]?.cancel = cancel
+            }
         }
     }
 
@@ -62,28 +70,34 @@ final class RangeReadAhead {
             slots[start] = nil
             deliver(data)
         } else {
-            slot.waiting = deliver
+            slot.waiters.append(deliver)
             slots[start] = slot
         }
         return true
     }
 
     func cancelAll() {
-        let all = slots.values
+        let all = Array(slots.values)
         slots.removeAll()
         for slot in all {
             slot.cancel()
-            slot.waiting?(nil)
+            for waiter in slot.waiters {
+                waiter(nil)
+            }
         }
     }
 
-    private func landed(_ start: Int64, end: Int64, data: Data?) {
-        guard var slot = slots[start], slot.end == end else { return }
+    private func landed(_ start: Int64, end: Int64, slotId: UInt64, data: Data?) {
+        guard var slot = slots[start], slot.id == slotId, slot.end == end else { return }
         // Only a complete range counts; a short one is fetched again the usual way.
         let complete = data.map { $0.count == Int(end - start + 1) } ?? false
-        if let waiting = slot.waiting {
+        if !slot.waiters.isEmpty {
+            let waiters = slot.waiters
             slots[start] = nil
-            waiting(complete ? data : nil)
+            let payload = complete ? data : nil
+            for waiter in waiters {
+                waiter(payload)
+            }
         } else if complete {
             slot.data = data
             slots[start] = slot

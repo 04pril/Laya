@@ -66,7 +66,9 @@ import com.music.laya.playback.toneCurve
 import com.music.laya.playback.QueueEdits
 import com.music.laya.playback.QueueTimeline
 import com.music.laya.playback.QueueTimeline.asQueueEntry
+import com.music.laya.ui.player.QualitySwapDecision
 import com.music.laya.ui.player.RepeatModes
+import com.music.laya.ui.player.evaluateQualitySwap
 import com.music.laya.ui.player.handoffPlayerVersion
 import com.music.laya.ui.player.VersionPlaybackMode
 import kotlin.concurrent.Volatile
@@ -615,7 +617,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         ListeningRecorder.onStopped()
         PlaybackTracker.onTrackChanged(trackedSec); trackedSec = 0
         queue = emptyList(); index = -1; preloaded = -1; pendingMs = null
-        isPlaying = false; isLoading = false; durationMs = 0; position.report(0)
+        isPlaying = false; isLoading = false; durationMs = 0; currentTrackSounded = false; position.report(0)
         removal = null
         Karaoke.trackChanged(null)
         IosPlayerStore.clear()
@@ -1441,6 +1443,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * track at the old one's playhead (past the end of a shorter song, so it never played), and a retry resumed there.
      */
     private var handing = false
+    private var currentTrackSounded = false
     private var startupRequest: IosPlaybackRequest? = null
 
     /** What the engine was last handed as the next track, for the second look when it starts by itself. */
@@ -1545,14 +1548,31 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         } finally { NerdStats.onLosslessRaceEnd(song.videoId) }
     }
 
+    private fun reliableMetadataDurationSec(song: Song): Int? {
+        val target = playbackMatchTarget(song)
+        if (target.isVideo || target.title.isBlank()) return null
+        return target.durationSec?.takeIf { it > 0 }
+    }
+
+    private fun qualitySwapDecision(song: Song, candidateDurationSec: Int?): QualitySwapDecision =
+        evaluateQualitySwap(
+            candidateDurationSec = candidateDurationSec,
+            playingDurationMs = durationMs,
+            positionMs = position.positionMs,
+            minRemainingMs = UPGRADE_MIN_REMAINING_MS,
+            hasSounded = currentTrackSounded,
+            reliableMetadataDurationSec = reliableMetadataDurationSec(song),
+            sameRecording = SourceResolver::sameRecordingAs,
+        )
+
     /** Swaps [better] in under [song] if it beats [current] and is the same recording; the copy handed, or null. */
     private suspend fun swapIn(song: Song, better: SourceStream, current: StreamFormat?): Opened? {
         if (this.song?.videoId != song.videoId) return null
         if (!SourceResolver.worthSwapping(better.format, current)) return null
-        if (!SourceResolver.sameRecordingAs(better.durationSec, durationMs.takeIf { it > 0 }?.let { (it / 1000).toInt() })) return null
-        if (durationMs - position.positionMs < UPGRADE_MIN_REMAINING_MS) return null
+        if (qualitySwapDecision(song, better.durationSec) != QualitySwapDecision.ALLOW) return null
         val opened = withContext(ioDispatcher) { fromSource(better) }
         if (this.song?.videoId != song.videoId) return null
+        if (qualitySwapDecision(song, better.durationSec) != QualitySwapDecision.ALLOW) return null
         hand(song, opened, next = false, swap = true) // the engine crossfades it in at the position it has reached
         preResolveNext() // the swap dropped the engine's queued item
         return opened
@@ -1604,6 +1624,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     TrackLog.d("Laya", "iOS version handoff $mode at $resumeAt ms", about = s.videoId)
                     PlaybackTracker.onVersionSwapped(s, swapped)
                     queue = queue.toMutableList().also { it[at] = swapped }
+                    if (mode == VersionPlaybackMode.START) currentTrackSounded = false
                     hand(swapped, o, next = false, swap = mode == VersionPlaybackMode.SWAP)
                     if (mode == VersionPlaybackMode.START && resumeAt > 0) engine.seekTo(resumeAt)
                 }
@@ -1678,13 +1699,23 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 val better = patient ?: quick
                 NerdStats.onLosslessRaceEnd(s.videoId)
                 if (song?.videoId != s.videoId) return@launch
-                if (durationMs - position.positionMs < UPGRADE_MIN_REMAINING_MS) return@launch
-                if (better == null || !SourceResolver.sameRecordingAs(better.durationSec, durationMs.takeIf { it > 0 }?.let { (it / 1000).toInt() })) {
-                    IosPlayerHost.showMessage(Res.string.no_better_copy, s.title)
+                if (better == null) {
+                    if (!currentTrackSounded || durationMs - position.positionMs >= UPGRADE_MIN_REMAINING_MS) {
+                        IosPlayerHost.showMessage(Res.string.no_better_copy, s.title)
+                    }
                     return@launch
+                }
+                when (qualitySwapDecision(s, better.durationSec)) {
+                    QualitySwapDecision.TOO_CLOSE_TO_END -> return@launch
+                    QualitySwapDecision.NOT_SAME_RECORDING -> {
+                        IosPlayerHost.showMessage(Res.string.no_better_copy, s.title)
+                        return@launch
+                    }
+                    QualitySwapDecision.ALLOW -> Unit
                 }
                 val o = withContext(ioDispatcher) { fromSource(better) }
                 if (song?.videoId != s.videoId) return@launch
+                if (qualitySwapDecision(s, better.durationSec) != QualitySwapDecision.ALLOW) return@launch
                 hand(s, o, next = false, swap = true)
                 preResolveNext()
             } finally { upgrading = false; NerdStats.onLosslessRaceEnd(s.videoId) }
@@ -1745,6 +1776,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         pendingMs = null
         isLoading = true
         handing = true
+        currentTrackSounded = false
         startupRequest = request
         durationMs = 0
         position.report(fromMs)
@@ -1998,7 +2030,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             return
         }
         if ((handing && isLoading) || autoplayEndJob?.isActive == true) return
-        if (isPlaying) startupRequest = null
+        if (isPlaying) {
+            startupRequest = null
+            currentTrackSounded = true
+        }
         song?.let { playbackLog.progress(it.videoId, positionMs, durationMs, isPlaying, isBuffering) }
         if (isPlaying) unproven?.let { (id, configs) ->
             val now = song
@@ -2104,6 +2139,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     override fun onAdvancedToNext() {
         if (IosCast.active || handing || preloaded !in queue.indices) return
         startupRequest = null
+        currentTrackSounded = true
         if (preloaded != index) {
             cancelAutoplayWait()
             autoplayJob?.cancel()

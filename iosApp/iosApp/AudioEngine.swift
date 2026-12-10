@@ -1129,12 +1129,16 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         !atStatedEnd(item) && (item.status == .failed || item.error != nil || failedItems.contains(ObjectIdentifier(item)))
     }
 
-    /// Within the last seconds of the length the stream states (only googlevideo URLs state one), or, for any source,
-    /// with the whole file already delivered: a failure or stall then can only be the end of the audio.
+    /// Within the last seconds of a confirmed length (the stream's stated length, or a finite native length after the
+    /// whole file has been delivered). If the position cannot be confirmed near the end, treat the error as a failure.
     private func atStatedEnd(_ item: AVPlayerItem) -> Bool {
         guard let loader = loaders[ObjectIdentifier(item)] else { return false }
-        if let hint = loader.durationHint, hint > 0 { return item.currentTime().seconds >= hint - 3 }
-        return loader.deliveredEnd && item.currentTime().seconds > 0
+        return PlaybackDuration.isFailureNearEnd(
+            position: item.currentTime().seconds,
+            exactDuration: exactDuration(of: item),
+            nativeDuration: item.duration.seconds,
+            deliveredEnd: loader.deliveredEnd
+        )
     }
 
     /// Twice a second, independent of the periodic observer (which goes quiet when playback stalls): a track whose
