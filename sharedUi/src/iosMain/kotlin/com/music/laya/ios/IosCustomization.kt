@@ -234,6 +234,7 @@ internal fun IosTranslationEnginePicker(onDismiss: () -> Unit) {
     var geminiModel by remember { mutableStateOf(AppSettings.geminiModel.value) }
     var claudeKey by remember { mutableStateOf(AppSettings.claudeApiKey.value) }
     var claudeModel by remember { mutableStateOf(AppSettings.claudeModel.value) }
+    var prompt by remember { mutableStateOf(AppSettings.translationPrompt.value) }
 
     @Composable fun field(label: String, value: String, secret: Boolean, onChange: (String) -> Unit) {
         OutlinedTextField(
@@ -273,12 +274,12 @@ internal fun IosTranslationEnginePicker(onDismiss: () -> Unit) {
                 when (provider) {
                     TranslationProvider.GOOGLE -> Unit
                     TranslationProvider.MICROSOFT -> {
+                        hint(iosText(
+                            "Azure AI Translator 키가 있어야 해요 (Bing 번역기의 엔진). 무료 F0 요금제는 월 200만 자까지 무료예요. 키가 없으면 Google 번역으로 대신 번역하고 그렇다고 알려줘요.",
+                            "Needs an Azure AI Translator key (the engine behind Bing Translator); the free F0 tier covers 2 million characters a month. Without one, Google Translate stands in and you're told so.",
+                        ))
                         field(keyLabel, microsoftKey, true) { microsoftKey = it }
                         field(iosText("리전 (예: koreacentral, 글로벌이면 비우기)", "Region (e.g. koreacentral; blank for global)"), microsoftRegion, false) { microsoftRegion = it }
-                        hint(iosText(
-                            "Azure AI Translator 키 (Bing 번역기의 엔진). 무료 F0 요금제는 월 200만 자까지 무료입니다.",
-                            "An Azure AI Translator key (the engine behind Bing Translator). The free F0 tier covers 2 million characters a month.",
-                        ))
                     }
                     TranslationProvider.GEMINI -> {
                         field(keyLabel, geminiKey, true) { geminiKey = it }
@@ -297,6 +298,21 @@ internal fun IosTranslationEnginePicker(onDismiss: () -> Unit) {
                         ))
                     }
                 }
+                if (provider == TranslationProvider.GEMINI || provider == TranslationProvider.CLAUDE) {
+                    OutlinedTextField(
+                        value = prompt,
+                        onValueChange = { prompt = it },
+                        label = { Text(iosText("번역 프롬프트 (선택)", "Translation prompt (optional)")) },
+                        placeholder = { Text(iosText("예: 반말로, 고유명사는 원문 그대로", "e.g. casual tone; keep names as written")) },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                    hint(iosText(
+                        "AI 엔진이 번역할 때 기본 지시에 덧붙여 따라요. 한 줄에 번역 하나라는 규칙은 항상 지켜요.",
+                        "The AI engines follow this on top of their own instructions; one translation per line always holds.",
+                    ))
+                }
                 if (provider != TranslationProvider.GOOGLE) {
                     hint(iosText(
                         "이 엔진이 응답하지 못하면 Google 번역을 대신 사용합니다.",
@@ -310,6 +326,7 @@ internal fun IosTranslationEnginePicker(onDismiss: () -> Unit) {
                 AppSettings.setMicrosoftTranslator(microsoftKey, microsoftRegion)
                 AppSettings.setGemini(geminiKey, geminiModel)
                 AppSettings.setClaude(claudeKey, claudeModel)
+                AppSettings.setTranslationPrompt(prompt)
                 AppSettings.setTranslationProvider(provider)
                 onDismiss()
             }) { Text(iosText("저장", "Save")) }

@@ -37,9 +37,9 @@ import kotlin.math.abs
  * ### Several lines on one stamp
  *
  * ALSong documents routinely stack the original, a pronunciation and a Korean
- * translation under one timestamp. Only the first is kept as the sung line;
- * translation is the translate button's job, and three lines lighting up at
- * once is not a lyric.
+ * translation under one timestamp — the three-line view ALSong is known for.
+ * The first is the sung line; the rest ride along as its [LyricLine.annotations]
+ * and are drawn small underneath it, so all three read as one row.
  */
 object Alsong {
     private const val ENDPOINT = "http://lyrics.alsong.co.kr/alsongwebservice/service1.asmx"
@@ -137,24 +137,46 @@ object Alsong {
     }
 
     /**
-     * ALSong's LRC, with every stamp after the first on the same time dropped
-     * (see the class note) and `<br>` treated as a line break, which some older
-     * documents use instead of newlines.
+     * ALSong's LRC: the first text on each stamp is the sung line and the
+     * others on the same stamp become its annotations (see the class note);
+     * `<br>` counts as a line break, which some older documents use instead of
+     * newlines.
      */
     internal fun parse(raw: String): List<LyricLine>? {
-        // Stamp -> the first sung text under it ("" while only a bare gap stamp was seen).
-        val byStamp = LinkedHashMap<String, String>()
+        // Stamp -> every sung text under it, in document order (empty while only a bare gap stamp was seen).
+        val byStamp = LinkedHashMap<String, MutableList<String>>()
         raw.replace(BR, "\n").lineSequence().forEach { line ->
             val stamps = STAMP.findAll(line).toList()
             if (stamps.isEmpty()) return@forEach
             val text = line.substring(stamps.last().range.last + 1).trim()
             stamps.forEach { stamp ->
-                val current = byStamp[stamp.value]
-                if (current == null || (current.isEmpty() && text.isNotEmpty())) byStamp[stamp.value] = text
+                val texts = byStamp.getOrPut(stamp.value) { mutableListOf() }
+                if (text.isNotEmpty() && text !in texts) texts += text
             }
         }
-        val lrc = byStamp.entries.joinToString("\n") { (stamp, text) -> stamp + text }
-        return LrcLib.parseLrc(lrc).takeIf { lines -> lines.any { it.text.isNotBlank() } }
+        val annotations = HashMap<Long, List<String>>()
+        val lrc = byStamp.entries.joinToString("\n") { (stamp, texts) ->
+            if (texts.size > 1) {
+                stampMs(stamp)?.let { annotations[it] = texts.drop(1) }
+            }
+            stamp + texts.firstOrNull().orEmpty()
+        }
+        return LrcLib.parseLrc(lrc)
+            .map { line -> annotations[line.timeMs]?.takeIf { !line.isGap }?.let { line.copy(annotations = it) } ?: line }
+            .takeIf { lines -> lines.any { it.text.isNotBlank() } }
+    }
+
+    /** `[mm:ss.xx]` in milliseconds, read the way [LrcLib.parseLrc] reads it. */
+    private fun stampMs(stamp: String): Long? {
+        val match = STAMP_PARTS.matchEntire(stamp) ?: return null
+        val (minutes, seconds, fraction) = match.destructured
+        val fractionMs = when (fraction.length) {
+            1 -> fraction.toLong() * 100
+            2 -> fraction.toLong() * 10
+            3 -> fraction.toLong()
+            else -> 0L
+        }
+        return minutes.toLong() * 60_000 + seconds.toLong() * 1_000 + fractionMs
     }
 
     private fun lastStamp(lines: List<LyricLine>): Long =
@@ -224,6 +246,7 @@ object Alsong {
 
     private val ITEM = Regex("<ST_SEARCHLYRIC_LIST>(.*?)</ST_SEARCHLYRIC_LIST>", RegexOption.DOT_MATCHES_ALL)
     private val STAMP = Regex("""\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?]""")
+    private val STAMP_PARTS = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
     private val BR = Regex("""(?i)<br\s*/?>""")
     private val NOT_WORD = Regex("""[\s.,!?'"`’‘“”()\[\]{}<>\-_~·・&/:;]""")
 }

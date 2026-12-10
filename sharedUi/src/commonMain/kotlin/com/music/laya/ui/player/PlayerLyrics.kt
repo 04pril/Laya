@@ -301,6 +301,11 @@ private const val BACKING_FADE_LEAD = 1.6f
  * lead's glow inset so the two read as one line rather than two rows.
  */
 private val SUB_LYRIC_FONT_SIZE = 20.sp
+// ALSong's three-line rows: original, pronunciation and translation must fit together.
+private val STACKED_LYRIC_FONT_SIZE = 24.sp
+private val STACKED_LYRIC_LINE_HEIGHT = 30.sp
+private val STACKED_SUB_FONT_SIZE = 16.sp
+private val STACKED_SUB_LINE_HEIGHT = 21.sp
 private val SUB_LYRIC_LINE_HEIGHT = 25.sp
 private val SUB_BACKING_FONT_SIZE = 16.sp
 private val SUB_BACKING_LINE_HEIGHT = 21.sp
@@ -499,7 +504,8 @@ private const val LYRICS_UNAVAILABLE_FADE_MS = 900
 internal sealed interface LyricsTranslationUiState {
     data object Idle : LyricsTranslationUiState
     data object Loading : LyricsTranslationUiState
-    data class Ready(val lines: List<LyricLine>) : LyricsTranslationUiState
+    /** [engine]: which translator wrote [lines], for the status line ("" for none named). */
+    data class Ready(val lines: List<LyricLine>, val engine: String = "") : LyricsTranslationUiState
     data object SameLanguage : LyricsTranslationUiState
 }
 
@@ -2035,7 +2041,14 @@ internal fun LyricsPanel(
         }
     }
     val clock = rememberLyricClock(trackKey, playhead, panelPlaying)
-    val subReveal = rememberSubLyricsReveal(subLines, trackKey)
+    // A source that ships its own lines under each one (ALSong's pronunciation and
+    // translation) shows them small underneath until a translation is asked for,
+    // and the whole stack is set smaller so the three lines fit as one row.
+    val stacked = remember(lines) { lines.any { it.annotations.isNotEmpty() } }
+    val shownSubLines = subLines ?: remember(lines, stacked) {
+        if (stacked) lines.map { LyricLine(timeMs = it.timeMs, text = it.annotations.joinToString("\n")) } else null
+    }
+    val subReveal = rememberSubLyricsReveal(shownSubLines, trackKey)
 
     val isSynced = remember(lines) { lines.any { it.timeMs > 0L } }
     // Only a song that actually names a second voice is laid out as one. A
@@ -2460,8 +2473,8 @@ internal fun LyricsPanel(
                 val alignEnd = duet && line.alignment == LyricAlignment.End
                 val style = if (isSynced) {
                     MaterialTheme.typography.headlineLarge.copy(
-                        fontSize = 34.sp,
-                        lineHeight = 41.sp,
+                        fontSize = if (stacked) STACKED_LYRIC_FONT_SIZE else 34.sp,
+                        lineHeight = if (stacked) STACKED_LYRIC_LINE_HEIGHT else 41.sp,
                         fontWeight = FontWeight.ExtraBold,
                         textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
                     )
@@ -2607,8 +2620,8 @@ internal fun LyricsPanel(
                 // seeks to the same place.
                 val sub = subReveal.lines?.getOrNull(index)
                 val subStyle = style.copy(
-                    fontSize = SUB_LYRIC_FONT_SIZE,
-                    lineHeight = SUB_LYRIC_LINE_HEIGHT,
+                    fontSize = if (stacked && subLines == null) STACKED_SUB_FONT_SIZE else SUB_LYRIC_FONT_SIZE,
+                    lineHeight = if (stacked && subLines == null) STACKED_SUB_LINE_HEIGHT else SUB_LYRIC_LINE_HEIGHT,
                     fontWeight = FontWeight.Bold,
                 )
                 // The answering voice is only on screen while it is being sung,
@@ -2672,7 +2685,7 @@ internal fun LyricsPanel(
                     )
                     // A line the service handed back unchanged ("falling
                     // down" in a Korean song) gets no second copy of itself.
-                    sub?.takeIf { it.text.differsFrom(line.text) }?.let { subLine ->
+                    sub?.takeIf { it.text.isNotBlank() && it.text.differsFrom(line.text) }?.let { subLine ->
                         PanelVoice(
                             line = subLine,
                             clock = clock,
@@ -3387,7 +3400,22 @@ internal fun rememberLyricsTranslation(
                         )
                     ) {
                         is LyricsTranslationResult.Translated -> {
-                            translationState = LyricsTranslationUiState.Ready(result.lines)
+                            translationState = LyricsTranslationUiState.Ready(result.lines, result.engine)
+                            // The chosen engine could not answer and Google stood in: say so,
+                            // rather than letting a weaker translation pass as the chosen one's.
+                            val chosen = com.music.laya.data.lyrics.TranslationEngines.provider
+                            if (result.engine.isNotEmpty() && result.engine != chosen.label) {
+                                val noKey = !com.music.laya.data.lyrics.TranslationEngines.configured(chosen)
+                                val korean = configuredLocale.startsWith("ko")
+                                PlayerPlatform.host.showMessage(
+                                    when {
+                                        noKey && korean -> "${chosen.label} API 키가 없어 ${result.engine}(으)로 번역했어요"
+                                        noKey -> "No ${chosen.label} API key; translated with ${result.engine}"
+                                        korean -> "${chosen.label} 번역에 실패해 ${result.engine}(으)로 번역했어요"
+                                        else -> "${chosen.label} couldn't translate; used ${result.engine} instead"
+                                    },
+                                )
+                            }
                             lyricsDisplayMode = LyricsDisplayMode.Translated
                             translationTransition++
                             haptics.play(Haptic.ToggleOn)
@@ -3469,7 +3497,9 @@ internal fun rememberLyricsTranslation(
         romanizationState is LyricsTranslationUiState.Loading ->
             stringResource(Res.string.romanizing_lyrics)
         showingTranslation ->
-            stringResource(Res.string.lyrics_translated_to, translationLanguageName)
+            stringResource(Res.string.lyrics_translated_to, translationLanguageName) +
+                ((translationState as? LyricsTranslationUiState.Ready)?.engine?.takeIf { it.isNotEmpty() }
+                    ?.let { " · $it" } ?: "")
         showingRomanization ->
             stringResource(Res.string.lyrics_romanized)
         translationState is LyricsTranslationUiState.SameLanguage ->

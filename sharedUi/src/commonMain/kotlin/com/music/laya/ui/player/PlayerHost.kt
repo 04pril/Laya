@@ -382,7 +382,8 @@ data class PartyUi(
 )
 
 sealed interface LyricsTranslationResult {
-    data class Translated(val lines: List<LyricLine>) : LyricsTranslationResult
+    /** [engine]: the translator that answered, by name ("" when the host does not say). */
+    data class Translated(val lines: List<LyricLine>, val engine: String = "") : LyricsTranslationResult
     data class SameLanguage(val language: String) : LyricsTranslationResult
     data object Unavailable : LyricsTranslationResult
 }

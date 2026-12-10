@@ -59,6 +59,9 @@ object TranslationEngines {
     @Volatile var claudeApiKey: String = ""
     @Volatile var claudeModel: String = DEFAULT_CLAUDE_MODEL
 
+    /** The listener's own instructions for the AI engines (tone, honorifics, names to keep...); blank for none. */
+    @Volatile var customPrompt: String = ""
+
     const val DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
     const val DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 
@@ -76,8 +79,8 @@ object TranslationEngines {
     fun cacheTag(which: TranslationProvider = provider): String = when (which) {
         TranslationProvider.GOOGLE -> ""
         TranslationProvider.MICROSOFT -> "microsoft"
-        TranslationProvider.GEMINI -> "gemini:${geminiModel.trim()}"
-        TranslationProvider.CLAUDE -> "claude:${claudeModel.trim()}"
+        TranslationProvider.GEMINI -> "gemini:${geminiModel.trim()}${promptTag()}"
+        TranslationProvider.CLAUDE -> "claude:${claudeModel.trim()}${promptTag()}"
     }
 
     suspend fun translate(
@@ -101,6 +104,9 @@ object TranslationEngines {
     }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    /** A changed prompt is a different translation: keep its answers apart in the cache. */
+    private fun promptTag(): String = customPrompt.trim().takeIf { it.isNotEmpty() }?.let { ":p" + it.hashCode().toUInt().toString(16) }.orEmpty()
 
     // ---------------------------------------------------------------- Microsoft
 
@@ -147,7 +153,10 @@ object TranslationEngines {
             "tone and line breaks natural for a singer. Return exactly one translation per input line, " +
             "in the same order and the same count; never merge, split, skip or explain lines. " +
             "Keep names, ad-libs and onomatopoeia as they are when they have no translation. " +
-            "Also report the main source language of the lyrics as a BCP-47 tag in \"source_language\"."
+            "Also report the main source language of the lyrics as a BCP-47 tag in \"source_language\"." +
+            customPrompt.trim().takeIf { it.isNotEmpty() }?.let {
+                "\n\nThe listener's own instructions (follow them, but always keep one translation per line):\n$it"
+            }.orEmpty()
 
     private fun linesJson(texts: List<String>): String = buildJsonArray { texts.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } }.toString()
 

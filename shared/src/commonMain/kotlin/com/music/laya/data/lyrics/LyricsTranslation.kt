@@ -45,6 +45,8 @@ object LyricsTranslation {
             val lines: List<LyricLine>,
             val sourceLanguage: String,
             val fromCache: Boolean,
+            /** Which engine's words these are — shown next to the translation. */
+            val engine: String = TranslationProvider.GOOGLE.label,
         ) : Result
 
         data class SameLanguage(val language: String) : Result
@@ -149,7 +151,7 @@ object LyricsTranslation {
         val provider = TranslationEngines.provider
         if (provider != TranslationProvider.GOOGLE && TranslationEngines.configured(provider)) {
             val engineKey = cacheKey(trackId, target + '\u0000' + TranslationEngines.cacheTag(provider), slots)
-            cachedResult(engineKey, lines, slots, target)?.let { return it }
+            cachedResult(engineKey, lines, slots, target, provider.label)?.let { return it }
             val answer = TranslationEngines.translate(provider, slots.map { it.text }, target)
             if (answer != null) {
                 val source = canonicalLanguage(answer.sourceLanguage).ifBlank { "und" }
@@ -159,7 +161,7 @@ object LyricsTranslation {
                 return if (sameLanguage(source, target)) {
                     Result.SameLanguage(source)
                 } else {
-                    Result.Translated(rebuild(lines, slots, answer.translations), source, fromCache = false)
+                    Result.Translated(rebuild(lines, slots, answer.translations), source, fromCache = false, engine = provider.label)
                 }
             }
         }
@@ -296,6 +298,7 @@ object LyricsTranslation {
         lines: List<LyricLine>,
         slots: List<TextSlot>,
         target: String,
+        engine: String = TranslationProvider.GOOGLE.label,
     ): Result? {
         val cached = memory.get(key) ?: readCache(key)?.also { memory.put(key, it) }
         if (cached == null || cached.version != CACHE_VERSION || cached.texts.size != slots.size) return null
@@ -306,6 +309,7 @@ object LyricsTranslation {
                 lines = rebuild(lines, slots, cached.texts),
                 sourceLanguage = cached.sourceLanguage,
                 fromCache = true,
+                engine = engine,
             )
         }
     }

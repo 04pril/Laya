@@ -482,6 +482,8 @@ object AppSettings {
     val geminiModel = MutableStateFlow(com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL)
     val claudeApiKey = MutableStateFlow("")
     val claudeModel = MutableStateFlow(com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL)
+    /** Extra instructions the AI translation engines (Gemini, Claude) follow; blank for none. */
+    val translationPrompt = MutableStateFlow("")
 
     /**
      * Plays a looping video behind the cover art on the player when one is
@@ -963,6 +965,7 @@ object AppSettings {
         geminiModel.value = prefs.getString(KEY_GEMINI_MODEL, "").orEmpty().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL }
         claudeApiKey.value = prefs.getString(KEY_CLAUDE_API_KEY, "").orEmpty()
         claudeModel.value = prefs.getString(KEY_CLAUDE_MODEL, "").orEmpty().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL }
+        translationPrompt.value = prefs.getString(KEY_TRANSLATION_PROMPT, "").orEmpty()
         applyTranslationEngines()
         if (highPerformanceMode.value) {
             reduceAnimation.value = false
@@ -1480,6 +1483,12 @@ object AppSettings {
         applyTranslationEngines()
     }
 
+    fun setTranslationPrompt(prompt: String) {
+        translationPrompt.value = prompt.trim()
+        prefs.edit().putString(KEY_TRANSLATION_PROMPT, translationPrompt.value).apply()
+        applyTranslationEngines()
+    }
+
     /** Hands the saved choice to the shared translation code, which keeps no settings of its own. */
     private fun applyTranslationEngines() {
         val engines = com.music.laya.data.lyrics.TranslationEngines
@@ -1490,6 +1499,7 @@ object AppSettings {
         engines.geminiModel = geminiModel.value
         engines.claudeApiKey = claudeApiKey.value
         engines.claudeModel = claudeModel.value
+        engines.customPrompt = translationPrompt.value
     }
 
     fun setSyncedLyrics(value: Boolean) {
@@ -2218,6 +2228,7 @@ object AppSettings {
     private const val KEY_GEMINI_MODEL = "gemini_model"
     private const val KEY_CLAUDE_API_KEY = "claude_api_key"
     private const val KEY_CLAUDE_MODEL = "claude_model"
+    private const val KEY_TRANSLATION_PROMPT = "translation_prompt"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
     private const val KEY_CANVAS_OVER_CELLULAR = "canvas_over_cellular"
     private const val KEY_SPOTIFY_CANVAS_AUTO_HIDE = "spotify_canvas_auto_hide"
