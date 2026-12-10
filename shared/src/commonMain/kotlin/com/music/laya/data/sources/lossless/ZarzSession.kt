@@ -72,8 +72,15 @@ class ZarzSession internal constructor(
     val appVersion: String,
     private val userAgent: () -> String,
     private val execute: (HttpRequest) -> HttpResponse,
+    private val sleep: suspend (Long) -> Unit,
 ) {
-    constructor(appVersion: String, userAgent: () -> String) : this(appVersion, userAgent, NetHttp::execute)
+    internal constructor(
+        appVersion: String,
+        userAgent: () -> String,
+        execute: (HttpRequest) -> HttpResponse,
+    ) : this(appVersion, userAgent, execute, ::delay)
+
+    constructor(appVersion: String, userAgent: () -> String) : this(appVersion, userAgent, NetHttp::execute, ::delay)
 
     @Serializable
     private data class Record(
@@ -89,6 +96,7 @@ class ZarzSession internal constructor(
 
     private val key = "zarz_session_" + appVersion.substringBefore('@')
     private val mutex = Mutex()
+    private val requestGate = Mutex()
     private val stateLock = SynchronizedObject()
     private var record: Record = LosslessStore.read(key)
         ?.let { runCatching { json.decodeFromString(Record.serializer(), it) }.getOrNull() }
@@ -290,40 +298,59 @@ class ZarzSession internal constructor(
     suspend fun get(path: String): JsonObject = call("GET", path, null, emptyMap())
 
     private suspend fun call(method: String, path: String, text: String?, headers: Map<String, String>): JsonObject {
-        refresh(onlyIfDue = true)
-        var providerRetries = 0
-        while (true) {
-            val current = currentRecord()
-            if (!current.usable(Clock.System.now())) {
-                mutex.withLock { lose(current) }
-                throw VerificationRequired()
-            }
-            val signed = signedHeaders(
-                current, method, "/v2" + path.substringBefore('?'), text.orEmpty(),
-                Clock.System.now().toEpochMilliseconds(), randomHex(12),
-            )
-            val json = if (text != null) mapOf("Content-Type" to "application/json") else emptyMap()
-            val response = send(method, BASE + path, text, signed + json + headers)
-            val error = runCatching { parse(response) }.getOrNull()
-            val code = error?.str("code")?.uppercase().orEmpty()
-            val origin = error?.str("origin")?.lowercase().orEmpty()
-            val rejected = (origin.isEmpty() || origin == "gateway") &&
-                ((response.code == 401 && code == "SESSION_INVALID") || (response.code == 428 && code == "VERIFY_REQUIRED"))
-            when {
-                response.code in 200..299 -> return parse(response)
-                response.code == 503 && origin == "provider" && code == "PROVIDER_UNAVAILABLE" && providerRetries < 2 -> {
-                    providerRetries++
-                    delay(PROVIDER_RETRY_MS)
-                }
-                rejected -> {
-                    mutex.withLock { lose(current, VerificationLoss.Rejected) }
+        requestGate.withLock {
+            refresh(onlyIfDue = true)
+            var providerRetries = 0
+            var rateLimitRetries = 0
+            while (true) {
+                val current = currentRecord()
+                if (!current.usable(Clock.System.now())) {
+                    mutex.withLock { lose(current) }
                     throw VerificationRequired()
                 }
-                else -> throw ZarzException(
-                    "HTTP ${response.code} for $path" + (error?.str("error")?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()),
+                val signed = signedHeaders(
+                    current, method, "/v2" + path.substringBefore('?'), text.orEmpty(),
+                    Clock.System.now().toEpochMilliseconds(), randomHex(12),
                 )
+                val json = if (text != null) mapOf("Content-Type" to "application/json") else emptyMap()
+                val response = send(method, BASE + path, text, signed + json + headers)
+                val error = runCatching { parse(response) }.getOrNull()
+                val code = error?.str("code")?.uppercase().orEmpty()
+                val origin = error?.str("origin")?.lowercase().orEmpty()
+                val rejected = (origin.isEmpty() || origin == "gateway") &&
+                    ((response.code == 401 && code == "SESSION_INVALID") || (response.code == 428 && code == "VERIFY_REQUIRED"))
+                when {
+                    response.code in 200..299 -> return parse(response)
+                    response.code == 429 && rateLimitRetries < MAX_RATE_LIMIT_RETRIES -> {
+                        rateLimitRetries++
+                        sleep(rateLimitDelayMs(response, error, rateLimitRetries))
+                    }
+                    response.code == 503 && origin == "provider" && code == "PROVIDER_UNAVAILABLE" && providerRetries < 2 -> {
+                        providerRetries++
+                        sleep(PROVIDER_RETRY_MS)
+                    }
+                    rejected -> {
+                        mutex.withLock { lose(current, VerificationLoss.Rejected) }
+                        throw VerificationRequired()
+                    }
+                    else -> throw ZarzException(
+                        "HTTP ${response.code} for $path" + (error?.str("error")?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()),
+                    )
+                }
             }
         }
+    }
+
+    private fun rateLimitDelayMs(response: HttpResponse, error: JsonObject?, attempt: Int): Long {
+        val headerSec = response.headers.entries
+            .firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
+            ?.value?.firstOrNull()?.trim()?.toLongOrNull()
+        val bodySec = error?.get("retry_after")
+            ?.let { runCatching { it.jsonPrimitive.contentOrNull?.toLongOrNull() }.getOrNull() }
+        val advisedMs = (headerSec ?: bodySec)?.takeIf { it > 0 }
+            ?.coerceAtMost(RATE_LIMIT_MAX_MS / 1_000L)?.times(1_000L)
+        val fallbackMs = RATE_LIMIT_BASE_MS * attempt
+        return (advisedMs ?: fallbackMs).coerceIn(RATE_LIMIT_MIN_MS, RATE_LIMIT_MAX_MS)
     }
 
     /** Mornye refreshes within the last hour of a session's life; a failure leaves the old one in use. */
@@ -398,6 +425,10 @@ class ZarzSession internal constructor(
         private const val WINDOW_SECONDS = 300L
         private const val CALL_TIMEOUT_MS = 30_000L
         private const val PROVIDER_RETRY_MS = 1_500L
+        private const val MAX_RATE_LIMIT_RETRIES = 2
+        private const val RATE_LIMIT_BASE_MS = 1_200L
+        private const val RATE_LIMIT_MIN_MS = 500L
+        private const val RATE_LIMIT_MAX_MS = 5_000L
         private const val TAG = "Laya"
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 

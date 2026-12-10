@@ -596,6 +596,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     fun stopAndDismiss() = intent {
         dismissalGeneration++
         startupRequest = null
+        preparedNext?.opened?.pending?.cancel()
         preparedNext = null
         nextGeneration++
         castReconcileJob?.cancel(); castLoading = null
@@ -1183,31 +1184,40 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 }
             } else null
             val late = CompletableDeferred<SourceStream?>()
-            val askedAt = com.music.laya.platform.currentTimeMillis()
-            val stream = withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS * 6) {
-                SourceResolver.resolve(
-                    configId, trackId, target, mix, late, allowYouTubeFallback = !direct, respectSourceOrder = true,
+            var handedLate = false
+            try {
+                val askedAt = com.music.laya.platform.currentTimeMillis()
+                val stream = withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS * 6) {
+                    SourceResolver.resolve(
+                        configId, trackId, target, mix, late, allowYouTubeFallback = !direct, respectSourceOrder = true,
+                    )
+                }
+                TrackLog.d(
+                    "Laya",
+                    "iOS resolve of '${song.title}' (${SourceRegistry.config(configId)?.displayName ?: configId}) took " +
+                        "${com.music.laya.platform.currentTimeMillis() - askedAt}ms → ${stream?.format?.summary ?: "nothing"}",
+                    about = song.videoId,
                 )
+                if (stream == null) {
+                    if (direct) return regularYouTube(song, foreground = !patient)
+                    error("No enabled source could serve ${song.title}")
+                }
+                val pendingLate = late.takeIf { !it.isCompleted }
+                val opened = fromSource(stream, pendingLate)
+                handedLate = pendingLate != null
+                return opened
+            } finally {
+                if (!handedLate) late.cancel()
             }
-            TrackLog.d(
-                "Laya",
-                "iOS resolve of '${song.title}' (${SourceRegistry.config(configId)?.displayName ?: configId}) took " +
-                    "${com.music.laya.platform.currentTimeMillis() - askedAt}ms → ${stream?.format?.summary ?: "nothing"}",
-                about = song.videoId,
-            )
-            if (stream == null) {
-                late.cancel()
-                if (direct) return regularYouTube(song, foreground = !patient)
-                error("No enabled source could serve ${song.title}")
-            }
-            return fromSource(stream, late.takeIf { !it.isCompleted })
         }
         if (!canSubstitute(song)) return if (direct) regularYouTube(song, foreground = !patient) else youtube(song.videoId, foreground = !patient)
         if (!direct && directActive()) {
             // Direct Source Stream (Android's DirectSourceGate): the sources are waited for and their answer plays
             // from the first note. YouTube only when nothing answered in time; a lookup still going swaps in later.
             val lookup = directLookup(song, target)
-            val found = withTimeoutOrNull(DIRECT_LOOKUP_TIMEOUT_MS) { runCatching { lookup.await() }.getOrNull() }
+            val found = withTimeoutOrNull(DIRECT_LOOKUP_TIMEOUT_MS) {
+                try { lookup.await() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Throwable) { null }
+            }
             if (found != null) {
                 val o = fromSource(found)
                 return Opened(o.url, o.headers, o.mime, o.length, o.sourceName, o.format, sourceConfigId = o.sourceConfigId, direct = true)
@@ -1223,20 +1233,36 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
         val late = CompletableDeferred<SourceStream?>()
         val lookup = scope.async(ioDispatcher) { withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) { SourceResolver.substituteForYouTube(target, late, respectSourceOrder = true) } }
-        val fallback = scope.async(ioDispatcher) { runCatching { youtube(song.videoId) } }
-        // First past the post. A YouTube answer that failed has not won anything.
-        val quick: SourceStream? = select {
-            lookup.onAwait { it }
-            fallback.onAwait { r -> if (r.isSuccess) null else lookup.await() }
+        var handedPending: Deferred<SourceStream?>? = null
+        try {
+            return coroutineScope {
+                val fallback = async { runCatching { youtube(song.videoId) } }
+                // First past the post. A YouTube answer that failed has not won anything.
+                val quick: SourceStream? = select {
+                    lookup.onAwait { it }
+                    fallback.onAwait { r -> if (r.isSuccess) null else lookup.await() }
+                }
+                if (quick != null) {
+                    fallback.cancel()
+                    val pendingLate = late.takeIf { !it.isCompleted }
+                    val opened = fromSource(quick, pendingLate)
+                    handedPending = pendingLate
+                    return@coroutineScope opened
+                }
+                val onYouTube = fallback.await().getOrThrow()
+                // The lookup is still looking (or missed): what it lands on later swaps in mid-song.
+                if (lookup.isActive) {
+                    lookup.invokeOnCompletion { late.cancel() }
+                    handedPending = lookup
+                    Opened(onYouTube.url, onYouTube.headers, onYouTube.mime, onYouTube.length, onYouTube.sourceName, pending = lookup)
+                } else {
+                    onYouTube
+                }
+            }
+        } finally {
+            if (handedPending !== lookup) lookup.cancel()
+            if (handedPending !== late && handedPending !== lookup) late.cancel()
         }
-        if (quick != null) {
-            fallback.cancel()
-            return fromSource(quick, late.takeIf { !it.isCompleted })
-        }
-        val onYouTube = fallback.await().getOrThrow()
-        // The lookup is still looking (or missed): what it lands on later swaps in mid-song.
-        return if (lookup.isActive) Opened(onYouTube.url, onYouTube.headers, onYouTube.mime, onYouTube.length, onYouTube.sourceName, pending = lookup)
-        else onYouTube.also { late.cancel() }
     }
 
     private suspend fun openWithDirectAddons(song: Song, patient: Boolean): Opened {
@@ -1460,17 +1486,28 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      */
     private fun watchUpgrade(song: Song, o: Opened) {
         upgradeJob?.cancel()
-        upgradeJob = scope.launch {
+        val pending = o.pending
+        val job = scope.launch {
             var playing = o
-            o.pending?.let { pending ->
+            if (pending != null) {
                 NerdStats.onLosslessRaceStart(song.videoId) // the player's "Upgrading quality" label, as on Android
-                val better = try { runCatching { pending.await() }.getOrNull() } finally { NerdStats.onLosslessRaceEnd(song.videoId) }
+                val better = try {
+                    pending.await()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    NerdStats.onLosslessRaceEnd(song.videoId)
+                }
                 if (better != null) swapIn(song, better, o.format)?.let { playing = it }
             }
             if (this@IosPlayer.song?.videoId != song.videoId || !wantsSecondLook(song, playing)) return@launch
             val found = lookAgain(song, playing, byHand = false) ?: return@launch
             swapIn(song, found, playing.format)
         }
+        if (pending != null) job.invokeOnCompletion { pending.cancel() }
+        upgradeJob = job
     }
 
     /** Whether [playing] is still short of what the connection asks for, and the sources may be asked again. */
@@ -1680,6 +1717,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             }
         }
         nextGeneration++
+        if (prepared == null) preparedNext?.opened?.pending?.cancel()
         preparedNext = null
         cancelAutoplayWait()
         swapFrom = null
@@ -1792,6 +1830,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         if (IosCast.active) return castReconcile()
         nextJob?.cancel()
         val generation = ++nextGeneration
+        preparedNext?.opened?.pending?.cancel()
         preparedNext = null
         preloaded = autoNext()
         val upcoming = queue.getOrNull(preloaded) ?: return engine.clearNext()
@@ -1853,6 +1892,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     /** What the receiver can open by itself, or null (with a notice) for a local file or a source that needs headers. */
     private suspend fun castItem(s: Song, patient: Boolean): CastItem? {
         val o = withContext(ioDispatcher) { runCatching { open(s, patient) }.getOrNull() }
+        o?.pending?.cancel()
         if (o == null || o.url.startsWith("file:") || (o.sourceName != "YouTube" && o.headers.isNotEmpty())) return null
         return CastItem(o.url, o.mime, s.videoId, s.title, s.artist, s.albumName, s.thumbnailUrl?.takeIf { it.startsWith("http") })
     }
