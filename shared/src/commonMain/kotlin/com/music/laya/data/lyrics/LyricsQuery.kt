@@ -26,6 +26,7 @@ package com.music.laya.data.lyrics
 fun String.forLyricsSearch(): String {
     var name = this
     CREDITS.forEach { pattern -> name = pattern.replace(name, " ") }
+    name = name.withoutLatinGloss()
     return name.replace(WHITESPACE, " ").trim().trimEnd(',', '-', '–', '—').trim()
         // A title that was *only* packaging is no title at all; better to ask
         // with what we were given than with nothing.
@@ -41,13 +42,35 @@ fun String.forLyricsSearch(): String {
 fun String.artistForLyricsSearch(): String =
     removeSuffix(" - Topic").trim().ifBlank { trim() }
 
+/** [forLyricsSearch] by name, for callers outside Kotlin's extension syntax (the lyrics search box). */
+fun cleanLyricsTitle(title: String): String = title.forLyricsSearch()
+
+/** [artistForLyricsSearch] by name, for the lyrics search box. */
+fun cleanLyricsArtist(artist: String): String = artist.artistForLyricsSearch()
+
+/**
+ * "未完成タイムリミッター - Mikansei Time" → "未完成タイムリミッター": a romanised or English
+ * name that the upload put after the original-script one. Catalogues filed the song by its
+ * own name long before YouTube added the gloss, so asking with it only loses matches. Only
+ * a wholly Latin tail after a title written in another script comes off; "Song - Remix",
+ * whose head is Latin too, is left alone.
+ */
+private fun String.withoutLatinGloss(): String {
+    val match = GLOSS.find(this) ?: return this
+    val head = substring(0, match.range.first)
+    return if (NON_LATIN.containsMatchIn(head)) head else this
+}
+
+private val GLOSS = Regex("""\s+[-–—~/|]\s+[A-Za-zÀ-ɏ0-9\s'’!?.,:&()\[\]-]+$""")
+private val NON_LATIN = Regex("""[぀-ヿ㐀-䶿一-鿿가-힯ᄀ-ᇿ㄰-㆏ｦ-ﾟ]""")
+
 private val WHITESPACE = Regex("""\s+""")
 
 private val CREDITS = listOf(
-    // Bracketed credits: (feat. X), [ft. X], (with X).
-    Regex("""\s*[(\[]\s*(feat|ft|featuring|with)\b[^)\]]*[)\]]""", RegexOption.IGNORE_CASE),
-    // The same, unbracketed and running to the end of the title.
-    Regex("""\s+(feat|ft|featuring)\.?\s+.*$""", RegexOption.IGNORE_CASE),
+    // Bracketed credits: (feat. X), [ft. X], (with X), and the full-width and lenticular forms.
+    Regex("""\s*[(\[（【〔]\s*(feat|ft|featuring|with|prod)\b[^)\]）】〕]*[)\]）】〕]""", RegexOption.IGNORE_CASE),
+    // The same, unbracketed and running to the end of the title, "feat.X" with no space included.
+    Regex("""\s*(?<![\p{L}\p{N}])(feat|ft|featuring)(\.\s*|\s+).*$""", RegexOption.IGNORE_CASE),
     // How the upload was labelled, not what was recorded.
     Regex(
         """\s*[(\[]\s*(official\s*)?(music\s*)?""" +

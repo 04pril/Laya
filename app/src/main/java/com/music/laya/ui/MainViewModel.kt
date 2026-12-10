@@ -436,6 +436,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Re-runs the lookup for the current track under a typed title and artist,
+     * from the provider drawer's search form. Every provider starts over from
+     * "not fetched", and a later pick in the drawer keeps asking under the
+     * typed words rather than the track's own credits, until the track changes.
+     */
+    fun searchLyrics(title: String, artist: String) {
+        val base = currentLyricsRequest ?: return
+        if (title.isBlank()) return
+        val request = base.copy(title = title.trim(), artist = artist.trim())
+        val sources = AppSettings.lyricsSources.value.ifEmpty { return }
+        lyricsGeneration += 1
+        val generation = lyricsGeneration
+        currentLyricsRequest = request
+        selectedLyricsSource = null
+        manualLyricsJobs.values.forEach(Job::cancel)
+        manualLyricsJobs.clear()
+        lyricsProviderResults.clear()
+        _lyricsProviderStates.value =
+            LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+        _lyrics.value = null
+        _lyricsSource.value = null
+        _lyricsChecked.value = false
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch {
+            val found = LyricsRepository.lyrics(
+                request.videoId, request.title, request.artist, request.durationMs, request.album, sources,
+                AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+                onSourceStarted = { source -> providerStarted(generation, source) },
+                onSourceResult = { source, result -> providerFinished(generation, source, result) },
+                onSourceCancelled = { source -> providerCancelled(generation, source) },
+            )
+            if (generation != lyricsGeneration) return@launch
+            val selected = selectedLyricsSource?.let(lyricsProviderResults::get) ?: found
+            _lyrics.value = selected?.lines
+            _lyricsSource.value = selected?.source
+            _lyricsChecked.value = true
+        }
+    }
+
+    /**
      * Selects a provider from the player drawer. Completed hits are applied
      * from memory; misses are inert; only an untouched provider goes online.
      */

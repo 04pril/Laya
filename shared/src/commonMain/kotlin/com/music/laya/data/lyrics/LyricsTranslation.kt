@@ -45,6 +45,8 @@ object LyricsTranslation {
             val lines: List<LyricLine>,
             val sourceLanguage: String,
             val fromCache: Boolean,
+            /** Which engine's words these are — shown next to the translation. */
+            val engine: String = TranslationProvider.GOOGLE.label,
         ) : Result
 
         data class SameLanguage(val language: String) : Result
@@ -141,21 +143,31 @@ object LyricsTranslation {
 
         val slots = flatten(lines)
         if (slots.isEmpty()) return Result.Unavailable
-        val cacheKey = cacheKey(trackId, target, slots)
-        val cached = memory.get(cacheKey) ?: readCache(cacheKey)?.also {
-            memory.put(cacheKey, it)
-        }
-        if (cached != null && cached.version == CACHE_VERSION && cached.texts.size == slots.size) {
-            return if (sameLanguage(cached.sourceLanguage, target)) {
-                Result.SameLanguage(cached.sourceLanguage)
-            } else {
-                Result.Translated(
-                    lines = rebuild(lines, slots, cached.texts),
-                    sourceLanguage = cached.sourceLanguage,
-                    fromCache = true,
-                )
+
+        // The listener's chosen engine first, when it has its key. Its answers
+        // are cached under their own key so switching engines (or models)
+        // never shows the other one's translation. Any failure falls through
+        // to the keyless Google path below rather than leaving the button dead.
+        val provider = TranslationEngines.provider
+        if (provider != TranslationProvider.GOOGLE && TranslationEngines.configured(provider)) {
+            val engineKey = cacheKey(trackId, target + '\u0000' + TranslationEngines.cacheTag(provider), slots)
+            cachedResult(engineKey, lines, slots, target, provider.label)?.let { return it }
+            val answer = TranslationEngines.translate(provider, slots.map { it.text }, target)
+            if (answer != null) {
+                val source = canonicalLanguage(answer.sourceLanguage).ifBlank { "und" }
+                val entry = CachedTranslation(sourceLanguage = source, targetLanguage = target, texts = answer.translations)
+                memory.put(engineKey, entry)
+                writeCache(engineKey, entry)
+                return if (sameLanguage(source, target)) {
+                    Result.SameLanguage(source)
+                } else {
+                    Result.Translated(rebuild(lines, slots, answer.translations), source, fromCache = false, engine = provider.label)
+                }
             }
         }
+
+        val cacheKey = cacheKey(trackId, target, slots)
+        cachedResult(cacheKey, lines, slots, target)?.let { return it }
 
         val batches = batches(slots)
         val answers = coroutineScope {
@@ -279,6 +291,27 @@ object LyricsTranslation {
             sourceLanguage = source,
             fromCache = false,
         )
+    }
+
+    private suspend fun cachedResult(
+        key: String,
+        lines: List<LyricLine>,
+        slots: List<TextSlot>,
+        target: String,
+        engine: String = TranslationProvider.GOOGLE.label,
+    ): Result? {
+        val cached = memory.get(key) ?: readCache(key)?.also { memory.put(key, it) }
+        if (cached == null || cached.version != CACHE_VERSION || cached.texts.size != slots.size) return null
+        return if (sameLanguage(cached.sourceLanguage, target)) {
+            Result.SameLanguage(cached.sourceLanguage)
+        } else {
+            Result.Translated(
+                lines = rebuild(lines, slots, cached.texts),
+                sourceLanguage = cached.sourceLanguage,
+                fromCache = true,
+                engine = engine,
+            )
+        }
     }
 
     private fun flatten(lines: List<LyricLine>): List<TextSlot> = buildList {

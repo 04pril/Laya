@@ -157,6 +157,7 @@ internal sealed interface IosPage {
     class Detail(val page: DetailPage) : IosPage
     class Mood(val item: MoodGenre, val shelves: UiState<List<HomeShelf>>) : IosPage
     data object Customization : IosPage
+    data object LyricsSources : IosPage
     data object Settings : IosPage
     data class SettingsSection(val category: com.music.laya.ui.screens.SettingsCategory) : IosPage
     data object HomeLayout : IosPage

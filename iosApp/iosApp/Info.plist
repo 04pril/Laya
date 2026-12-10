@@ -29,6 +29,15 @@
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
+		<!-- ALSong's lyric web service only answers plain http. -->
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>lyrics.alsong.co.kr</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<!-- Replay and lyrics cards: "Save" adds the picture to the photo library (add-only, nothing is read). -->
 	<key>NSMicrophoneUsageDescription</key>

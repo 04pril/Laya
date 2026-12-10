@@ -23,6 +23,12 @@
     <string name="cast_row_subtitle">Chromecast and Google Cast speakers</string>
     <string name="channel_count">%1$dch</string>
     <string name="choose_lyrics_provider">歌詞の提供元を選択</string>
+    <string name="lyrics_search_hint">別のタイトルやアーティストで検索</string>
+    <string name="lyrics_search_title">タイトル</string>
+    <string name="lyrics_search_artist">アーティスト</string>
+    <string name="lyrics_search_action">検索</string>
+    <string name="lyrics_alsong_results">ALSong の検索結果</string>
+    <string name="lyrics_alsong_none">ALSong に歌詞が見つかりません</string>
     <string name="clear">消去</string>
     <string name="close_lyrics">歌詞を閉じる</string>
     <string name="data_saver">Data-Saver</string>

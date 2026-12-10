@@ -1265,4 +1265,13 @@
     <string name="lossless_verify_restart">New verification</string>
     <string name="lossless_verified_until">Verified · until %1$s</string>
     <string name="korean">한국어</string>
+    <string name="translation_engine">Translation engine</string>
+    <string name="translation_engine_current">Engine: %1$s</string>
+    <string name="translation_engine_api_key">API key</string>
+    <string name="translation_engine_region">Region (e.g. koreacentral; blank for global)</string>
+    <string name="translation_engine_model">Model</string>
+    <string name="translation_engine_microsoft_hint">Uses an Azure AI Translator key (the engine behind Bing Translator). The free F0 tier includes 2 million characters a month.</string>
+    <string name="translation_engine_gemini_hint">Key from Google AI Studio. Lyrics are sent to Google to be translated.</string>
+    <string name="translation_engine_claude_hint">Key from the Claude Console. Lyrics are sent to Anthropic to be translated; a cheaper model such as claude-haiku-5-5 also works.</string>
+    <string name="translation_engine_fallback_hint">If this engine cannot answer, Google Translate is used instead.</string>
 </resources>

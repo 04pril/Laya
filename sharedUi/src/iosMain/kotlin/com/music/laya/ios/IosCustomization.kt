@@ -12,7 +12,10 @@ import androidx.compose.ui.unit.sp
 import com.music.laya.ui.screens.SettingsGroup
 import com.music.laya.ui.screens.SettingsRow
 import com.music.laya.ui.screens.RowDivider
+import com.music.laya.data.lyrics.TranslationProvider
 import com.music.laya.data.settings.AppSettings
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.music.laya.data.settings.IosCustomization as Prefs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -59,7 +62,10 @@ internal fun IosLanguagePicker(onDismiss: () -> Unit) {
 }
 
 @Composable
-internal fun IosCustomizationScreen(bottom: androidx.compose.ui.unit.Dp) {
+internal fun IosCustomizationScreen(
+    bottom: androidx.compose.ui.unit.Dp,
+    onLyricsSources: () -> Unit = {},
+) {
     @Composable fun switch(checked: Boolean, onChange: (Boolean) -> Unit) {
         Switch(checked, onChange, colors = SwitchDefaults.colors(
             checkedTrackColor = MaterialTheme.colorScheme.primary,
@@ -107,6 +113,22 @@ internal fun IosCustomizationScreen(bottom: androidx.compose.ui.unit.Dp) {
             RowDivider()
             val blur by AppSettings.lyricsBlur.collectAsState()
             SettingsRow(title = iosText("가사 흐림 효과", "Lyrics blur"), onClick = { AppSettings.setLyricsBlur(!blur) }, trailing = { switch(blur, AppSettings::setLyricsBlur) })
+            RowDivider()
+            val enabledSources by AppSettings.lyricsSources.collectAsState()
+            SettingsRow(
+                title = iosText("가사 제공자", "Lyrics providers"),
+                value = enabledSources.size.toString(),
+                onClick = onLyricsSources,
+            )
+            RowDivider()
+            val engine by AppSettings.translationProvider.collectAsState()
+            var pickingEngine by remember { mutableStateOf(false) }
+            SettingsRow(
+                title = iosText("가사 번역 엔진", "Lyrics translation engine"),
+                value = engine.label,
+                onClick = { pickingEngine = true },
+            )
+            if (pickingEngine) IosTranslationEnginePicker(onDismiss = { pickingEngine = false })
             RowDivider()
             toggle("한글·영문 폰트 개별 설정", "Separate Korean and Latin fonts", "separate_fonts", Prefs.separateFonts)
         }
@@ -196,4 +218,119 @@ private fun formatCacheSize(bytes: Long): String = when {
     bytes >= 1L shl 20 -> "${bytes / (1L shl 20)} MB"
     bytes >= 1L shl 10 -> "${bytes / (1L shl 10)} KB"
     else -> "$bytes B"
+}
+
+/**
+ * Which engine the lyrics translate button asks, and the listener's own key for it. Saved on
+ * Save only; keys stay on the device, are never exported, and go to their own service alone.
+ * An engine that can't answer (no key, bad key, quota) falls back to keyless Google Translate.
+ */
+@Composable
+internal fun IosTranslationEnginePicker(onDismiss: () -> Unit) {
+    var provider by remember { mutableStateOf(AppSettings.translationProvider.value) }
+    var microsoftKey by remember { mutableStateOf(AppSettings.microsoftTranslatorKey.value) }
+    var microsoftRegion by remember { mutableStateOf(AppSettings.microsoftTranslatorRegion.value) }
+    var geminiKey by remember { mutableStateOf(AppSettings.geminiApiKey.value) }
+    var geminiModel by remember { mutableStateOf(AppSettings.geminiModel.value) }
+    var claudeKey by remember { mutableStateOf(AppSettings.claudeApiKey.value) }
+    var claudeModel by remember { mutableStateOf(AppSettings.claudeModel.value) }
+    var prompt by remember { mutableStateOf(AppSettings.translationPrompt.value) }
+
+    @Composable fun field(label: String, value: String, secret: Boolean, onChange: (String) -> Unit) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onChange,
+            label = { Text(label) },
+            singleLine = true,
+            visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        )
+    }
+    @Composable fun hint(text: String) {
+        Text(
+            text,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+            modifier = Modifier.padding(top = 8.dp),
+        )
+    }
+    val keyLabel = iosText("API 키", "API key")
+    val modelLabel = iosText("모델", "Model")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(iosText("가사 번역 엔진", "Lyrics translation engine")) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                TranslationProvider.entries.forEach { option ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { provider = option }.padding(vertical = 2.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = provider == option, onClick = { provider = option })
+                        Text(option.label, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+                when (provider) {
+                    TranslationProvider.GOOGLE -> Unit
+                    TranslationProvider.MICROSOFT -> {
+                        hint(iosText(
+                            "Azure AI Translator 키가 있어야 해요 (Bing 번역기의 엔진). 무료 F0 요금제는 월 200만 자까지 무료예요. 키가 없으면 Google 번역으로 대신 번역하고 그렇다고 알려줘요.",
+                            "Needs an Azure AI Translator key (the engine behind Bing Translator); the free F0 tier covers 2 million characters a month. Without one, Google Translate stands in and you're told so.",
+                        ))
+                        field(keyLabel, microsoftKey, true) { microsoftKey = it }
+                        field(iosText("리전 (예: koreacentral, 글로벌이면 비우기)", "Region (e.g. koreacentral; blank for global)"), microsoftRegion, false) { microsoftRegion = it }
+                    }
+                    TranslationProvider.GEMINI -> {
+                        field(keyLabel, geminiKey, true) { geminiKey = it }
+                        field(modelLabel, geminiModel, false) { geminiModel = it }
+                        hint(iosText(
+                            "Google AI Studio에서 발급한 키. 가사가 번역을 위해 Google로 전송됩니다.",
+                            "A Google AI Studio key. Lyrics are sent to Google to be translated.",
+                        ))
+                    }
+                    TranslationProvider.CLAUDE -> {
+                        field(keyLabel, claudeKey, true) { claudeKey = it }
+                        field(modelLabel, claudeModel, false) { claudeModel = it }
+                        hint(iosText(
+                            "Claude Console에서 발급한 키. 가사가 번역을 위해 Anthropic으로 전송됩니다. 더 저렴한 claude-haiku-5-5도 쓸 수 있어요.",
+                            "A Claude Console key. Lyrics are sent to Anthropic to be translated; the cheaper claude-haiku-5-5 also works.",
+                        ))
+                    }
+                }
+                if (provider == TranslationProvider.GEMINI || provider == TranslationProvider.CLAUDE) {
+                    OutlinedTextField(
+                        value = prompt,
+                        onValueChange = { prompt = it },
+                        label = { Text(iosText("번역 프롬프트 (선택)", "Translation prompt (optional)")) },
+                        placeholder = { Text(iosText("예: 반말로, 고유명사는 원문 그대로", "e.g. casual tone; keep names as written")) },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                    hint(iosText(
+                        "AI 엔진이 번역할 때 기본 지시에 덧붙여 따라요. 한 줄에 번역 하나라는 규칙은 항상 지켜요.",
+                        "The AI engines follow this on top of their own instructions; one translation per line always holds.",
+                    ))
+                }
+                if (provider != TranslationProvider.GOOGLE) {
+                    hint(iosText(
+                        "이 엔진이 응답하지 못하면 Google 번역을 대신 사용합니다.",
+                        "If this engine can't answer, Google Translate is used instead.",
+                    ))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                AppSettings.setMicrosoftTranslator(microsoftKey, microsoftRegion)
+                AppSettings.setGemini(geminiKey, geminiModel)
+                AppSettings.setClaude(claudeKey, claudeModel)
+                AppSettings.setTranslationPrompt(prompt)
+                AppSettings.setTranslationProvider(provider)
+                onDismiss()
+            }) { Text(iosText("저장", "Save")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(iosText("취소", "Cancel")) } },
+    )
 }

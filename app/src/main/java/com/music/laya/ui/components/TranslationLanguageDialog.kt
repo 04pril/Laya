@@ -82,6 +82,8 @@ fun TranslationLanguageDialog(
     val shape = RoundedCornerShape(ALERT_CORNER)
     val appLocale = AppCompatDelegate.getApplicationLocales().get(0) ?: Locale.getDefault()
     var query by remember { mutableStateOf("") }
+    val translationProvider by AppSettings.translationProvider.collectAsStateWithLifecycle()
+    var showEngine by remember { mutableStateOf(false) }
 
     // Names are resolved once per locale rather than per row per frame: the
     // list is long, the platform lookup is not free, and the filter below reads
@@ -218,12 +220,19 @@ fun TranslationLanguageDialog(
             // list this long the way out has to stay where it was put.
             AlertRule()
             AlertAction(
+                label = stringResource(R.string.translation_engine_current, translationProvider.label),
+                emphasised = false,
+                onClick = { showEngine = true },
+            )
+            AlertRule()
+            AlertAction(
                 label = stringResource(R.string.done),
                 emphasised = true,
                 onClick = onDismiss,
             )
         }
     }
+    if (showEngine) TranslationEngineDialog(onDismiss = { showEngine = false })
 }
 
 @Composable

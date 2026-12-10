@@ -758,6 +758,10 @@ fun NowPlayingScreen(
      */
     windowHeight: Dp,
     modifier: Modifier = Modifier,
+    /** Manual lyrics search from the provider sheet; null hides the form. */
+    onSearchLyrics: ((title: String, artist: String) -> Unit)? = null,
+    onPickAlsongLyrics: ((com.music.laya.data.lyrics.Alsong.Candidate) -> Unit)? = null,
+    pickedAlsongId: String? = null,
 ) {
     val density = LocalDensity.current
     val haptics = rememberHaptics()
@@ -1632,6 +1636,12 @@ fun NowPlayingScreen(
                 states = lyricsProviderStates,
                 onSelect = onSelectLyricsProvider,
                 onDismiss = { showLyricsProviders = false },
+                searchTitle = com.music.laya.data.lyrics.cleanLyricsTitle(song.title),
+                searchArtist = com.music.laya.data.lyrics.cleanLyricsArtist(song.artist),
+                onSearch = onSearchLyrics,
+                onPickAlsong = onPickAlsongLyrics,
+                pickedAlsongId = pickedAlsongId,
+                searchKey = song.videoId,
             )
         }
         if (showAudioPipeline) {
