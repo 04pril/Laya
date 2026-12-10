@@ -1664,10 +1664,21 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         // A track starting: what the last one's versions were playing is no longer wanted.
         versionOpened.clear()
         val song = queue.getOrNull(i) ?: return
-        val prepared = preparedNext?.takeIf {
-            promote && !IosCast.active && !handing && AppSettings.repeatMode.value != RepeatModes.ONE &&
-                it.generation == nextGeneration && i == preloaded && it.song == song && it.policy == nextPolicy(song)
-        }?.takeIf { engine.promoteNext(it.generation, request) }
+        val candidate = preparedNext
+        var promoteSkip: String? = null
+        val prepared = if (!promote || candidate == null) null else {
+            val policyNow = nextPolicy(song)
+            when {
+                IosCast.active -> { promoteSkip = "cast"; null }
+                handing -> { promoteSkip = "handing"; null }
+                AppSettings.repeatMode.value == RepeatModes.ONE -> { promoteSkip = "repeatOne"; null }
+                candidate.generation != nextGeneration -> { promoteSkip = "generation"; null }
+                i != preloaded || candidate.song != song -> { promoteSkip = "track"; null }
+                candidate.policy != policyNow -> { promoteSkip = "policy"; null }
+                !engine.promoteNext(candidate.generation, request) -> { promoteSkip = "engine"; null }
+                else -> candidate
+            }
+        }
         nextGeneration++
         preparedNext = null
         cancelAutoplayWait()
@@ -1686,7 +1697,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         index = i
         NerdStats.onTrackTransition(song.videoId)
         TrackLog.onTrackStarted(song.videoId)
-        TrackLog.d("Laya", "iosPlayback id=${request.id} event=requested promoted=${prepared != null}", about = song.videoId)
+        TrackLog.d(
+            "Laya",
+            "iosPlayback id=${request.id} event=requested promoted=${prepared != null}" +
+                (promoteSkip?.let { " promoteSkip=$it" } ?: ""),
+            about = song.videoId,
+        )
         playbackLog.start(song.videoId, fromMs, "play requested")
         pendingMs = null
         isLoading = true

@@ -45,8 +45,144 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     }()
     private var didLogGoogleAACHeader = false
     private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
+    private var activeFetches: [ChunkFetch] = []
+    private var rangeCache = RangeMemoryCache(limitBytes: 4 * 1024 * 1024)
     private var cancelled: Set<ObjectIdentifier> = []
     private var invalidated = false
+
+    private struct RangeMemoryCache {
+        private struct Segment {
+            var start: Int64
+            var data: Data
+            var lastUsed: UInt64
+        }
+
+        let limitBytes: Int
+        private var segments: [Segment] = []
+        private var totalBytes = 0
+        private var clock: UInt64 = 0
+
+        init(limitBytes: Int) { self.limitBytes = limitBytes }
+
+        mutating func clear() {
+            segments.removeAll()
+            totalBytes = 0
+        }
+
+        mutating func read(from start: Int64, maxEnd end: Int64) -> Data? {
+            guard start <= end else { return nil }
+            for i in segments.indices {
+                let seg = segments[i]
+                let segEnd = seg.start + Int64(seg.data.count)
+                if start >= seg.start && start < segEnd {
+                    clock &+= 1
+                    segments[i].lastUsed = clock
+                    let lower = Int(start - seg.start)
+                    let upper = Int(min(end + 1, segEnd) - seg.start)
+                    return Data(seg.data[lower..<upper])
+                }
+            }
+            return nil
+        }
+
+        mutating func store(offset: Int64, data: Data) {
+            guard !data.isEmpty, data.count <= limitBytes else { return }
+            clock &+= 1
+            let tick = clock
+            let newStart = offset
+            let newEnd = offset + Int64(data.count)
+
+            var firstMatch: Int?
+            var lastMatch: Int?
+            for i in segments.indices {
+                let seg = segments[i]
+                let segEnd = seg.start + Int64(seg.data.count)
+                if segEnd >= newStart && seg.start <= newEnd {
+                    if firstMatch == nil { firstMatch = i }
+                    lastMatch = i
+                }
+            }
+
+            let insertedIndex: Int
+            if let first = firstMatch, let last = lastMatch {
+                let mergedStart = min(newStart, segments[first].start)
+                let mergedEnd = max(newEnd, segments[last].start + Int64(segments[last].data.count))
+                let mergedLen = Int(mergedEnd - mergedStart)
+                let removedBytes = segments[first...last].reduce(0) { $0 + $1.data.count }
+                if mergedLen <= limitBytes {
+                    var merged = Data(count: mergedLen)
+                    for i in first...last {
+                        let seg = segments[i]
+                        let pos = Int(seg.start - mergedStart)
+                        merged.replaceSubrange(pos..<(pos + seg.data.count), with: seg.data)
+                    }
+                    let pos = Int(newStart - mergedStart)
+                    merged.replaceSubrange(pos..<(pos + data.count), with: data)
+                    segments.replaceSubrange(first...last, with: [Segment(start: mergedStart, data: merged, lastUsed: tick)])
+                    totalBytes += merged.count - removedBytes
+                    insertedIndex = first
+                } else {
+                    segments.replaceSubrange(first...last, with: [Segment(start: newStart, data: data, lastUsed: tick)])
+                    totalBytes += data.count - removedBytes
+                    insertedIndex = first
+                }
+            } else {
+                let index = segments.firstIndex(where: { $0.start > newStart }) ?? segments.count
+                segments.insert(Segment(start: newStart, data: data, lastUsed: tick), at: index)
+                totalBytes += data.count
+                insertedIndex = index
+            }
+
+            let protectedStart = segments[insertedIndex].start
+            while totalBytes > limitBytes, segments.count > 1 {
+                guard let victim = segments.indices
+                    .filter({ segments[$0].start != protectedStart })
+                    .min(by: { segments[$0].lastUsed < segments[$1].lastUsed }) else { break }
+                totalBytes -= segments[victim].data.count
+                segments.remove(at: victim)
+            }
+        }
+    }
+
+    private final class ChunkWaiter {
+        let loadingRequest: AVAssetResourceLoadingRequest
+        let key: ObjectIdentifier
+        var next: Int64
+        let end: Int64
+        let chunkEnd: Int64
+        let attempt: Int
+        let probe: Bool
+        let began: TimeInterval
+
+        init(_ loadingRequest: AVAssetResourceLoadingRequest, start: Int64, end: Int64, chunkEnd: Int64, attempt: Int, began: TimeInterval) {
+            self.loadingRequest = loadingRequest
+            self.key = ObjectIdentifier(loadingRequest)
+            self.next = start
+            self.end = end
+            self.chunkEnd = chunkEnd
+            self.attempt = attempt
+            self.probe = start == 0 && end == 1
+            self.began = began
+        }
+    }
+
+    private final class ChunkFetch {
+        let requestStart: Int64
+        var limit: Int64
+        var received: Int64
+        var deliveredLimit: Int64
+        var task: URLSessionDataTask?
+        var waiters: [ChunkWaiter] = []
+        var detachedAt: TimeInterval?
+        var completed = false
+
+        init(requestStart: Int64, limit: Int64) {
+            self.requestStart = requestStart
+            self.limit = limit
+            self.received = requestStart
+            self.deliveredLimit = requestStart
+        }
+    }
 
     init(source: URL, headers: [String: String], mimeType: String, knownLength: Int64?, chunkBytes: Int64,
          fastProxyOpening: Bool = false) {
@@ -92,6 +228,9 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             self.readAhead.cancelAll()
             self.tasks.values.forEach { $0.cancel() }
             self.tasks.removeAll()
+            self.activeFetches.forEach { $0.task?.cancel() }
+            self.activeFetches.removeAll()
+            self.rangeCache.clear()
             self.releaseStreaming()
         }
     }
@@ -155,9 +294,34 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         cancelled.insert(key)
         startupTrace?.cancelled += 1
         tasks.removeValue(forKey: key)?.cancel()
+        detachWaiter(key: key)
         if let s = serves.removeValue(forKey: key) {
             if let t = s.token { entry?.cancelWait(t) }
             if rangeServe === s { rangeServe = nil; wakeRangeWaiter() }
+        }
+    }
+
+    private func detachWaiter(key: ObjectIdentifier) {
+        let now = ProcessInfo.processInfo.systemUptime
+        for fetch in activeFetches {
+            let before = fetch.waiters.count
+            fetch.waiters.removeAll { $0.key == key }
+            if before > 0 && fetch.waiters.isEmpty && fetch.detachedAt == nil {
+                fetch.detachedAt = now
+            }
+        }
+        trimDetachedFetches()
+    }
+
+    private func trimDetachedFetches(maxDetached: Int = 1) {
+        let detached = activeFetches
+            .filter { !$0.completed && $0.waiters.isEmpty }
+            .sorted { ($0.detachedAt ?? 0) < ($1.detachedAt ?? 0) }
+        guard detached.count > maxDetached else { return }
+        for victim in detached.prefix(detached.count - maxDetached) {
+            victim.completed = true
+            victim.task?.cancel()
+            activeFetches.removeAll { $0 === victim }
         }
     }
 
@@ -277,27 +441,54 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         if streaming { return stream(loadingRequest, from: start, end: end, attempt: attempt) }
         if start > end {
             loadingRequest.finishLoading()
-            tasks.removeValue(forKey: key)
             return
         }
         let chunkEnd = min(end, start + chunkBytes - 1)
         let headerEnd = Int64(GoogleAACPriming.headerBytes - 1)
-        // If a range can see the edited moov, fetch enough of the prefix to normalize it as a unit.
-        // The first two-byte type probe cannot see the edit and doesn't need to wait for more bytes.
-        let readsHeader = handlesGoogleAACHeader && start <= headerEnd && chunkEnd >= 8
+        let isOpeningProbe = start == 0 && end == 1
+        let readsHeader = handlesGoogleAACHeader && (isOpeningProbe || (start <= headerEnd && chunkEnd >= 8))
+        let began = ProcessInfo.processInfo.systemUptime
+
+        // Serve directly from memory when bytes (and content length, if requested) are already cached.
+        if loadingRequest.contentInformationRequest == nil || knownLength != nil,
+           let cached = rangeCache.read(from: start, maxEnd: chunkEnd) {
+            if let length = knownLength { loadingRequest.contentInformationRequest?.contentLength = length }
+            if loadingRequest.dataRequest == nil {
+                loadingRequest.finishLoading()
+            } else {
+                deliver(cached, request: loadingRequest, start: start, began: began, probe: isOpeningProbe)
+                advance(loadingRequest, next: start + Int64(cached.count), end: end)
+            }
+            return
+        }
+
         // On a slow connection the ranges after this one are already on their way (RangeReadAhead): this one may have
         // landed, or be about to. The header range is always asked for itself, it is normalized as a unit.
         if slowConnection, !readsHeader, loadingRequest.dataRequest != nil {
             readAhead.plan(after: chunkEnd, limit: min(end, (knownLength ?? Int64.max) - 1), chunkBytes: chunkBytes)
         }
-        let began = ProcessInfo.processInfo.systemUptime
         if !readsHeader, readAhead.take(start, end: chunkEnd, { [weak self] data in
             guard let self else { return }
             guard let data else { return self.request(loadingRequest, from: start, end: end, attempt: attempt) } // the usual way
+            self.rangeCache.store(offset: start, data: data)
             guard self.isActive(loadingRequest) else { return }
-            self.deliver(data, request: loadingRequest, start: start, began: began, probe: start == 0 && end == 1)
+            self.deliver(data, request: loadingRequest, start: start, began: began, probe: isOpeningProbe)
             self.advance(loadingRequest, next: start + Int64(data.count), end: end)
         }) { return }
+
+        // Join an in-flight chunk fetch that already covers [start] instead of opening a duplicate HTTP request.
+        if let existing = activeFetches.first(where: { fetch in
+            !fetch.completed &&
+                fetch.requestStart <= start &&
+                start >= fetch.deliveredLimit &&
+                start <= fetch.limit &&
+                (loadingRequest.contentInformationRequest == nil || knownLength != nil || fetch.requestStart == 0)
+        }) {
+            existing.detachedAt = nil
+            existing.waiters.append(ChunkWaiter(loadingRequest, start: start, end: end, chunkEnd: chunkEnd, attempt: attempt, began: began))
+            return
+        }
+
         request(loadingRequest, from: start, end: end, attempt: attempt)
     }
 
@@ -314,15 +505,21 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     private func request(_ loadingRequest: AVAssetResourceLoadingRequest, from start: Int64, end: Int64, attempt: Int) {
-        let key = ObjectIdentifier(loadingRequest)
         guard isActive(loadingRequest) else { return }
         let chunkEnd = min(end, start + chunkBytes - 1)
         let headerEnd = Int64(GoogleAACPriming.headerBytes - 1)
-        let readsHeader = handlesGoogleAACHeader && start <= headerEnd && chunkEnd >= 8
+        let isOpeningProbe = start == 0 && end == 1
+        let readsHeader = handlesGoogleAACHeader && (isOpeningProbe || (start <= headerEnd && chunkEnd >= 8))
         let requestStart = readsHeader ? 0 : start
-        let requestEnd = readsHeader
-            ? min(max(headerEnd, min(chunkEnd, chunkBytes - 1)), (knownLength ?? Int64.max) - 1)
-            : chunkEnd
+        let requestEnd: Int64
+        if isOpeningProbe {
+            // Pull the opening chunk on the initial 2-byte probe so AVPlayer's immediate 0+EOF follow-up hits memory.
+            requestEnd = min(chunkBytes - 1, (knownLength ?? Int64.max) - 1)
+        } else if readsHeader {
+            requestEnd = min(max(headerEnd, min(chunkEnd, chunkBytes - 1)), (knownLength ?? Int64.max) - 1)
+        } else {
+            requestEnd = chunkEnd
+        }
 
         var request = rangeRequest(from: requestStart, to: requestEnd)
         let host = source.host ?? ""
@@ -332,11 +529,11 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             ? Self.proxyOpeningTimeouts[attempt] : nil
         if let openingTimeout { request.timeoutInterval = openingTimeout }
 
+        trimDetachedFetches(maxDetached: 1)
         let began = ProcessInfo.processInfo.systemUptime
         startupTrace?.httpStarted += 1
-        var received = requestStart
-        var next = start
-        var limit = requestEnd
+        let chunkFetch = ChunkFetch(requestStart: requestStart, limit: requestEnd)
+        chunkFetch.waiters.append(ChunkWaiter(loadingRequest, start: start, end: end, chunkEnd: chunkEnd, attempt: attempt, began: began))
         var header = Data()
         var normalize = readsHeader
         var refusal: Int?
@@ -344,8 +541,9 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         var accepted = false
         var stopAfterWindow = false
         var openEnded200 = false
-        let task = http.task(request, on: queue, response: { [weak self] response in
-            guard let self, self.isActive(loadingRequest) else { return false }
+
+        let task = http.task(request, on: queue, response: { [weak self, weak chunkFetch] response in
+            guard let self, let chunkFetch, !self.invalidated, !chunkFetch.completed else { return false }
             if start > 2_000_000, Self.injectedFailures > 0 {
                 Self.injectedFailures -= 1
                 refusal = Self.injectedStatus
@@ -358,7 +556,7 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             let encoding = response?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
             guard encoding == nil || encoding == "identity" else { refusal = status; return false }
             if status == 206, let range, range.start == requestStart, range.end <= requestEnd {
-                limit = range.end
+                chunkFetch.limit = range.end
             } else if status != 200 || requestStart != 0 {
                 refusal = status
                 return false
@@ -369,19 +567,28 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             }
             if self.knownLength == nil {
                 self.knownLength = range?.total ?? (status == 200 ? response.flatMap { $0.expectedContentLength > 0 ? $0.expectedContentLength : nil } : nil)
-                if let length = self.knownLength { loadingRequest.contentInformationRequest?.contentLength = length }
             }
-            if let length = self.knownLength { limit = min(limit, length - 1) }
+            if let length = self.knownLength {
+                chunkFetch.limit = min(chunkFetch.limit, length - 1)
+                for waiter in chunkFetch.waiters where self.isActive(waiter.loadingRequest) {
+                    waiter.loadingRequest.contentInformationRequest?.contentLength = length
+                }
+                let infoOnly = chunkFetch.waiters.filter { self.isActive($0.loadingRequest) && $0.loadingRequest.dataRequest == nil }
+                if !infoOnly.isEmpty {
+                    chunkFetch.waiters.removeAll { $0.loadingRequest.dataRequest == nil }
+                    for waiter in infoOnly { waiter.loadingRequest.finishLoading() }
+                }
+            }
             accepted = true
             return true
-        }, data: { [weak self] bytes in
-            guard let self, self.isActive(loadingRequest), received <= limit else { return }
-            let bounded = bytes.prefix(Int(min(Int64(bytes.count), limit - received + 1)))
+        }, data: { [weak self, weak chunkFetch] bytes in
+            guard let self, let chunkFetch, !self.invalidated, !chunkFetch.completed, chunkFetch.received <= chunkFetch.limit else { return }
+            let bounded = bytes.prefix(Int(min(Int64(bytes.count), chunkFetch.limit - chunkFetch.received + 1)))
             var output = bounded
-            var offset = received
-            received += Int64(bounded.count)
+            var offset = chunkFetch.received
+            chunkFetch.received += Int64(bounded.count)
             if normalize {
-                let need = Int(min(Int64(GoogleAACPriming.headerBytes), limit + 1))
+                let need = Int(min(Int64(GoogleAACPriming.headerBytes), chunkFetch.limit + 1))
                 let take = min(need - header.count, output.count)
                 header.append(output.prefix(take))
                 guard header.count == need else { return }
@@ -396,40 +603,82 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                 normalize = false
             }
             if offset == 0, self.chunkFlac == nil { self.chunkFlac = Self.parseFlac(output) }
-            let skip = Int(max(0, next - offset))
-            let supplied = output.dropFirst(skip).prefix(Int(max(0, chunkEnd - next + 1)))
-            if !supplied.isEmpty, loadingRequest.dataRequest != nil {
-                self.deliver(supplied, request: loadingRequest, start: next, began: began, probe: start == 0 && end == 1)
-                next += Int64(supplied.count)
+            self.rangeCache.store(offset: offset, data: output)
+            let outputEnd = offset + Int64(output.count)
+            chunkFetch.deliveredLimit = max(chunkFetch.deliveredLimit, outputEnd)
+
+            var remaining: [ChunkWaiter] = []
+            var finished: [ChunkWaiter] = []
+            for waiter in chunkFetch.waiters {
+                guard self.isActive(waiter.loadingRequest) else { continue }
+                if waiter.loadingRequest.dataRequest != nil, outputEnd > waiter.next, waiter.next <= waiter.chunkEnd {
+                    let skip = Int(max(0, waiter.next - offset))
+                    let take = Int(min(Int64(output.count - skip), waiter.chunkEnd - waiter.next + 1))
+                    if take > 0 {
+                        let supplied = output.dropFirst(skip).prefix(take)
+                        self.deliver(supplied, request: waiter.loadingRequest, start: waiter.next, began: waiter.began, probe: waiter.probe)
+                        waiter.next += Int64(supplied.count)
+                    }
+                }
+                if waiter.next > waiter.chunkEnd {
+                    finished.append(waiter)
+                } else {
+                    remaining.append(waiter)
+                }
             }
-            if stopAfterWindow, received > limit { self.tasks[key]?.cancel() }
-        }, complete: { [weak self] error in
-            guard let self, self.isActive(loadingRequest) else { return }
-            self.tasks[key] = nil
+            chunkFetch.waiters = remaining
+            for waiter in finished {
+                self.advance(waiter.loadingRequest, next: waiter.next, end: waiter.end)
+            }
+            if chunkFetch.waiters.isEmpty && chunkFetch.detachedAt == nil {
+                chunkFetch.detachedAt = ProcessInfo.processInfo.systemUptime
+                self.trimDetachedFetches(maxDetached: 1)
+            }
+            if stopAfterWindow, chunkFetch.received > chunkFetch.limit { chunkFetch.task?.cancel() }
+        }, complete: { [weak self, weak chunkFetch] error in
+            guard let self, let chunkFetch, !self.invalidated else { return }
+            let wasCancelledLocally = chunkFetch.completed
+            chunkFetch.completed = true
+            self.activeFetches.removeAll { $0 === chunkFetch }
             let seconds = ProcessInfo.processInfo.systemUptime - began
-            self.startupTrace?.completeHTTP(after: seconds)
+            if !wasCancelledLocally { self.startupTrace?.completeHTTP(after: seconds) }
+            let waiters = chunkFetch.waiters.filter { self.isActive($0.loadingRequest) }
+            chunkFetch.waiters.removeAll()
+
             if let refusal {
-                self.rangeFailure(loadingRequest, start: next, end: end, attempt: attempt, status: refusal)
-            } else if accepted, (received > limit || (openEnded200 && error == nil && received > requestStart)) {
-                if openEnded200 && received <= limit {
-                    self.knownLength = received
+                for waiter in waiters {
+                    self.rangeFailure(waiter.loadingRequest, start: waiter.next, end: waiter.end, attempt: waiter.attempt, status: refusal)
+                }
+            } else if accepted, (chunkFetch.received > chunkFetch.limit || (openEnded200 && error == nil && chunkFetch.received > requestStart)) {
+                if openEnded200 && chunkFetch.received <= chunkFetch.limit {
+                    self.knownLength = chunkFetch.received
                     self.deliveredEnd = true
                 }
+                let fetchedBytes = chunkFetch.received - requestStart
                 if seconds >= Self.slowRangeSec {
-                    nativeLog(String(format: "Loader: slow range, %lld KB at %lld took %.1f s", (next - start) / 1024, start, seconds), warn: true)
+                    nativeLog(String(format: "Loader: slow range, %lld KB at %lld took %.1f s", fetchedBytes / 1024, requestStart, seconds), warn: true)
                 }
-                if !self.slowConnection, seconds >= Self.readAheadAfterSec, next - start >= Self.readAheadMinBytes {
+                if !self.slowConnection, seconds >= Self.readAheadAfterSec, fetchedBytes >= Self.readAheadMinBytes {
                     self.slowConnection = true
                     nativeLog("Loader: slow connection; fetching \(self.readAhead.depth) more ranges at once")
                 }
-                if loadingRequest.dataRequest == nil || (openEnded200 && received <= limit) { loadingRequest.finishLoading() }
-                else { self.advance(loadingRequest, next: next, end: end) }
-            } else {
+                for waiter in waiters {
+                    if waiter.loadingRequest.dataRequest == nil || (openEnded200 && chunkFetch.received <= chunkFetch.limit) {
+                        waiter.loadingRequest.finishLoading()
+                    } else {
+                        self.advance(waiter.loadingRequest, next: waiter.next, end: waiter.end)
+                    }
+                }
+            } else if !wasCancelledLocally {
                 let transport = injectedError ?? (error as NSError?) ?? NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)
-                self.rangeFailure(loadingRequest, start: next, end: end, attempt: attempt, error: transport, openingTimeout: openingTimeout)
+                for waiter in waiters {
+                    self.rangeFailure(waiter.loadingRequest, start: waiter.next, end: waiter.end, attempt: waiter.attempt,
+                                      error: transport, openingTimeout: openingTimeout)
+                }
             }
         }, metrics: { [weak self] metrics in self?.recordRoute(metrics) })
-        tasks[key] = task
+        chunkFetch.task = task
+        activeFetches.append(chunkFetch)
         task.resume()
     }
 

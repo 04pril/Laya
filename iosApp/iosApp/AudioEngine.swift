@@ -514,7 +514,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         guard Thread.isMainThread, heldCalls == nil, nextPreparation == preparation,
               fade == nil, joinScheduled == nil, swapItem == nil, reopening == nil,
               let old = currentItem, player.currentItem === old,
-              let next = nextItem, next.status == .readyToPlay, !hasFailed(next) else { return false }
+              let next = nextItem, next.status != .failed, !hasFailed(next) else { return false }
         if parked {
             guard idle.currentItem === next, idle.rate == 0, parkedCueMs <= 0, next.currentTime() == .zero else { return false }
         } else {
@@ -1392,8 +1392,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// The other copy of the playing track (a better source landing mid-song), loading and cued on the idle deck.
     private var swapItem: AVPlayerItem?
     private var swapObservation: NSKeyValueObservation?
-    /** A swap asked for while the playing copy was still opening, waiting on that copy's status (see swapOnMain). */
-    private var deferredSwap: NSKeyValueObservation?
     private var preparingSwap = false
     private var swapGen = 0
     private static let swapAssetQueue = DispatchQueue(label: "laya.swap-asset", qos: .userInitiated)
@@ -1410,24 +1408,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     private func swapOnMain(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64) {
         cancelSwap()
-        // The playing copy still opening: the better copy usually arrives before it (Tidal's FLAC found 0.4 s after a
-        // YouTube start that sounded at 1.2 s), and was skipped, leaving the whole track on AAC. It waits instead and
-        // swaps in the moment the playing copy is ready; a stop, a new track or another swap drops the wait.
-        if fade == nil, !parked, let old = currentItem, player.currentItem === old, old.status == .unknown {
-            let generation = swapGen
-            deferredSwap = old.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-                DispatchQueue.main.async {
-                    guard let self, generation == self.swapGen, item.status != .unknown, self.deferredSwap != nil else { return }
-                    self.deferredSwap = nil
-                    guard item === self.currentItem, item.status == .readyToPlay else {
-                        return self.swapRefused("dropped; the playing copy did not open")
-                    }
-                    self.swapOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes)
-                }
-            }
-            return nativeLog("AudioEngine: source swap waits for the playing copy to open")
-        }
-        guard fade == nil, !parked, let old = currentItem, player.currentItem === old, old.status == .readyToPlay
+        // Allow preparation while the opening copy is still .unknown: if the better source opens first, it takes over
+        // immediately at 0 s instead of waiting on a stalled YouTube proxy fetch; if the opening copy opens first,
+        // swapAlign crossfades at the live playhead as usual.
+        guard fade == nil, !parked, let old = currentItem, player.currentItem === old, old.status != .failed
         else { return swapRefused("skipped") }
         let gen = swapGen
         preparingSwap = true
@@ -1444,7 +1428,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 self.preparingSwap = false
                 nativeLog("AudioEngine: source swap asset built in \(elapsedMs) ms off main")
                 guard let built, let old, self.currentItem === old, self.player.currentItem === old,
-                      old.status == .readyToPlay, self.fade == nil, !self.parked else {
+                      old.status != .failed, self.fade == nil, !self.parked else {
                     built?.loader?.cancelAll()
                     return self.swapRefused("dropped during preparation; staying on the playing copy")
                 }
@@ -1484,13 +1468,68 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 guard let self, gen == self.swapGen else { return }
                 if item.status == .readyToPlay {
                     self.swapObservation = nil
-                    self.swapAlign(item, deck, gen, attempt: 0)
+                    if let old = self.currentItem, self.player.currentItem === old, old.status == .unknown {
+                        self.swapTakeOverUnopened(deck, item, gen)
+                    } else {
+                        self.swapAlign(item, deck, gen, attempt: 0)
+                    }
                 } else if item.status == .failed {
                     self.cancelSwap()
                     self.swapRefused("failed to load; staying on the playing copy", warn: true)
                 }
             }
         }
+    }
+
+    /// Takes over immediately when the better source became ready while the opening copy has still never sounded.
+    private func swapTakeOverUnopened(_ deck: AVQueuePlayer, _ item: AVPlayerItem, _ gen: Int) {
+        guard gen == swapGen, swapItem === item, let old = currentItem, player.currentItem === old else { return }
+        if old.status == .readyToPlay {
+            return swapAlign(item, deck, gen, attempt: 0)
+        }
+        if let seekMs = pendingSeekMs {
+            pendingSeekMs = nil
+            deck.seek(to: CMTime(seconds: Double(seekMs) / 1000, preferredTimescale: 1000),
+                      toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, gen == self.swapGen, self.swapItem === item else { return }
+                    self.finishUnopenedSwap(deck, item, gen)
+                }
+            }
+            return
+        }
+        finishUnopenedSwap(deck, item, gen)
+    }
+
+    private func finishUnopenedSwap(_ deck: AVQueuePlayer, _ item: AVPlayerItem, _ gen: Int) {
+        guard gen == swapGen, swapItem === item, let oldItem = currentItem, player.currentItem === oldItem else { return }
+        if oldItem.status == .readyToPlay {
+            return swapAlign(item, deck, gen, attempt: 0)
+        }
+        swapItem = nil
+        swapObservation = nil
+        let out = player
+        let paused = out.timeControlStatus == .paused
+        player = deck
+        idle = out
+        deck.volume = appGain
+        IosDsp.shared.reset()
+        becomeCurrent(item)
+        dropItem(oldItem)
+        out.pause()
+        out.removeAllItems()
+        out.volume = appGain
+        if paused {
+            deck.pause()
+        } else {
+            activateSession()
+            go()
+        }
+        materializeNextIfDue()
+        reportProgress()
+        updateNowPlayingTiming()
+        nativeLog("AudioEngine: source swapped directly before opening copy was ready")
+        listener?.onSourceSwap(applied: true)
     }
 
     /// Cues the copy a moment ahead of the playing one and starts it at the host time the old one gets there.
@@ -1594,8 +1633,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     @discardableResult
     private func cancelSwap(resume: Bool = true) -> Bool {
         swapGen += 1
-        let wasPreparing = deferredSwap != nil || preparingSwap
-        deferredSwap = nil
+        let wasPreparing = preparingSwap
         preparingSwap = false
         guard let item = swapItem else { return wasPreparing }
         swapItem = nil
