@@ -89,4 +89,34 @@ class DirectAnswerTest {
         val ranked = SourceResolver.bestAcross(listOf(aac, flac), target, StreamRequest.Best, respectSourceOrder = true)
         assertEquals("flac", ranked?.first?.configId)
     }
+
+    @Test
+    fun waitForAllWithSatisfiedGraceDoesNotBlockOnStuckHigherRank() = runBlocking {
+        val stuckTidal = Fake("tidal", "https://tidal/x", delayMs = 10_000, format = StreamFormat(codec = "flac"))
+        val readyQobuz = Fake("qobuz", "https://qobuz/x", format = StreamFormat(codec = "flac"))
+        val ranked = SourceResolver.bestAcross(
+            listOf(stuckTidal, readyQobuz),
+            target,
+            StreamRequest.Lossless,
+            waitForAll = true,
+            respectSourceOrder = true,
+            satisfiedGraceMs = 50,
+        )
+        assertEquals("qobuz", ranked?.first?.configId)
+    }
+
+    @Test
+    fun waitForAllWithSatisfiedGraceStillWaitsPastLossyForLossless() = runBlocking {
+        val fastLossy = Fake("jiosaavn", "https://jiosaavn/x", delayMs = 0, format = StreamFormat(codec = "aac", kbps = 320))
+        val slowerFlac = Fake("qobuz", "https://qobuz/x", delayMs = 120, format = StreamFormat(codec = "flac"))
+        val ranked = SourceResolver.bestAcross(
+            listOf(fastLossy, slowerFlac),
+            target,
+            StreamRequest.Lossless,
+            waitForAll = true,
+            respectSourceOrder = true,
+            satisfiedGraceMs = 50,
+        )
+        assertEquals("qobuz", ranked?.first?.configId)
+    }
 }

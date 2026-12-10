@@ -27,26 +27,26 @@ actual object NetHttp {
         }
     }
 
-    actual fun execute(request: HttpRequest): HttpResponse = try {
-        runBlocking {
-            val r = client.request(request.url) {
-                method = HttpMethod.parse(request.method)
-                request.headers.forEach { (k, v) -> header(k, v) }
-                request.contentType?.let { contentType(ContentType.parse(it)) }
-                request.body?.let { setBody(it) }
-                    ?: if (request.method in setOf("POST", "PUT", "PATCH")) setBody(ByteArray(0)) else Unit
-                timeout {
-                    request.callTimeoutMs?.let { requestTimeoutMillis = it }
-                    request.connectTimeoutMs?.let { connectTimeoutMillis = it }
-                }
+    actual suspend fun executeSuspend(request: HttpRequest): HttpResponse = try {
+        val r = client.request(request.url) {
+            method = HttpMethod.parse(request.method)
+            request.headers.forEach { (k, v) -> header(k, v) }
+            request.contentType?.let { contentType(ContentType.parse(it)) }
+            request.body?.let { setBody(it) }
+                ?: if (request.method in setOf("POST", "PUT", "PATCH")) setBody(ByteArray(0)) else Unit
+            timeout {
+                request.callTimeoutMs?.let { requestTimeoutMillis = it }
+                request.connectTimeoutMs?.let { connectTimeoutMillis = it }
             }
-            HttpResponse(r.status.value, r.headers.entries().associate { it.key to it.value }, r.bodyAsBytes(), r.call.request.url.toString())
         }
+        HttpResponse(r.status.value, r.headers.entries().associate { it.key to it.value }, r.bodyAsBytes(), r.call.request.url.toString())
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         throw HttpException(e.message ?: "http failure", e)
     }
+
+    actual fun execute(request: HttpRequest): HttpResponse = runBlocking { executeSuspend(request) }
 
     /**
      * The first [maxBytes] of [url]'s body and the status; the rest is never downloaded, even from a host that ignores

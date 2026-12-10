@@ -269,7 +269,7 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
             body: String? = null,
             contentType: String? = null,
         ): Pair<Int, JsonElement?> = withContext(ioDispatcher) {
-            val response = NetHttp.execute(
+            val response = NetHttp.executeSuspend(
                 HttpRequest(
                     url = url,
                     method = method,

@@ -25,7 +25,8 @@ class HttpResponse(
 
 class HttpException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
-/** Blocking HTTP. Throws [HttpException] on transport failure; non-2xx is a normal response. */
+/** HTTP client. Throws [HttpException] on transport failure; non-2xx is a normal response. */
 expect object NetHttp {
     fun execute(request: HttpRequest): HttpResponse
+    suspend fun executeSuspend(request: HttpRequest): HttpResponse
 }

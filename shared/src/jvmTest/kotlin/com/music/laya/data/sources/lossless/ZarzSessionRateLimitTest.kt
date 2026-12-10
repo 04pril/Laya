@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
@@ -25,7 +26,7 @@ class ZarzSessionRateLimitTest {
     private suspend fun withSession(
         appName: String,
         sleeps: MutableList<Long> = mutableListOf(),
-        execute: (HttpRequest) -> HttpResponse,
+        execute: suspend (HttpRequest) -> HttpResponse,
         block: suspend (ZarzSession) -> Unit,
     ) {
         val beforeRead = LosslessStore.read
@@ -135,6 +136,31 @@ class ZarzSessionRateLimitTest {
             assertTrue(executedIds.any { it.contains("first") })
             assertTrue(executedIds.any { it.contains("third") })
             assertTrue(executedIds.none { it.contains("skipped") })
+        }
+    }
+
+    @Test
+    fun cancellingInFlightSuspendRequestReleasesGateImmediately() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        withSession("rl-cancel-inflight", execute = { req ->
+            val body = req.body?.decodeToString().orEmpty()
+            if (body.contains("hung")) {
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            HttpResponse(200, emptyMap(), """{"ok":"next"}""".encodeToByteArray(), req.url)
+        }) { session ->
+            val hung = launch(Dispatchers.Default) {
+                session.post("/dl/tid", buildJsonObject { put("id", "hung") })
+            }
+            entered.await()
+            val next = async(Dispatchers.Default) {
+                session.post("/dl/tid", buildJsonObject { put("id", "next") })
+            }
+            hung.cancel(CancellationException("skipped"))
+            hung.join()
+            val result = next.await()
+            assertEquals("next", result["ok"]?.jsonPrimitive?.content)
         }
     }
 }

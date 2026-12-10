@@ -71,16 +71,16 @@ enum class VerificationLoss { Expired, Rejected }
 class ZarzSession internal constructor(
     val appVersion: String,
     private val userAgent: () -> String,
-    private val execute: (HttpRequest) -> HttpResponse,
+    private val execute: suspend (HttpRequest) -> HttpResponse,
     private val sleep: suspend (Long) -> Unit,
 ) {
     internal constructor(
         appVersion: String,
         userAgent: () -> String,
-        execute: (HttpRequest) -> HttpResponse,
+        execute: suspend (HttpRequest) -> HttpResponse,
     ) : this(appVersion, userAgent, execute, ::delay)
 
-    constructor(appVersion: String, userAgent: () -> String) : this(appVersion, userAgent, NetHttp::execute, ::delay)
+    constructor(appVersion: String, userAgent: () -> String) : this(appVersion, userAgent, NetHttp::executeSuspend, ::delay)
 
     @Serializable
     private data class Record(

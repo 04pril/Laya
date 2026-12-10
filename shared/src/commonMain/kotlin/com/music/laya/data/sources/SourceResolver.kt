@@ -504,7 +504,14 @@ object SourceResolver {
             // slow module or addon backend holding the FLAC, so the next track
             // was pinned to JioSaavn's 320 and only reached lossless through a
             // mid-track upgrade — the break this lookup exists to avoid.
-            bestAcross(ranked, target, request, waitForAll = true, respectSourceOrder = respectSourceOrder) ?: return null
+            bestAcross(
+                ranked,
+                target,
+                request,
+                waitForAll = true,
+                respectSourceOrder = respectSourceOrder,
+                satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
+            ) ?: return null
         } else {
             val quick = ranked.filter { it.kind.worthPrefetching }
             if (quick.isEmpty()) return null
@@ -624,6 +631,7 @@ object SourceResolver {
             request,
             waitForAll = true,
             respectSourceOrder = respectSourceOrder,
+            satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
             strictLength = !byHand,
             // A manual upgrade uses the same artist requirements as first play.
             requireSharedArtist = !byHand,
@@ -1025,6 +1033,7 @@ object SourceResolver {
         late: CompletableDeferred<SourceStream?>? = null,
         respectSourceOrder: Boolean = false,
         sourceOrderGraceMs: Long = SOURCE_ORDER_GRACE_MS,
+        satisfiedGraceMs: Long? = null,
         accept: suspend (MusicSource, SourceStream) -> Boolean = { _, _ -> true },
     ): Pair<MusicSource, SourceStream>? {
         // The searches run under their own job rather than this call's, so the
@@ -1086,22 +1095,51 @@ object SourceResolver {
                 running.remove(done)
             }
         }
+        val satisfied: (Pair<MusicSource, SourceStream>?) -> Boolean = { candidate ->
+            candidate != null && !candidate.second.belowRequest &&
+                (!atmosWanted() || candidate.second.format.isDolbyAtmos)
+        }
         try {
             while (running.isNotEmpty()) {
                 collectReady(running)
-                if (best != null && !waitForAll) break
+                if (best != null && (!waitForAll || (satisfiedGraceMs != null && satisfied(best)))) break
             }
-            if (respectSourceOrder && !waitForAll && best != null && sourceOrderGraceMs > 0) {
-                val completed = withTimeoutOrNull(sourceOrderGraceMs) {
-                    while (true) {
-                        val rank = rank(checkNotNull(best).first)
-                        val higher = running.filter { rankedSearches.getValue(it) < rank }
-                        if (higher.isEmpty()) break
-                        collectReady(higher)
-                    }
-                    true
+            val graceMs = when {
+                best == null -> 0L
+                !waitForAll && respectSourceOrder -> sourceOrderGraceMs
+                waitForAll && satisfiedGraceMs != null && satisfied(best) -> satisfiedGraceMs
+                else -> 0L
+            }
+            if (graceMs > 0 && running.isNotEmpty()) {
+                val higherOnly = respectSourceOrder
+                val pending = if (higherOnly) {
+                    val rank = rank(checkNotNull(best).first)
+                    running.filter { rankedSearches.getValue(it) < rank }
+                } else {
+                    running.toList()
                 }
-                if (completed == null) TrackLog.d(TAG, "source order: higher-ranked lookup exceeded ${sourceOrderGraceMs}ms grace")
+                if (pending.isNotEmpty()) {
+                    val completed = withTimeoutOrNull(graceMs) {
+                        while (true) {
+                            val targets = if (higherOnly) {
+                                val rank = rank(checkNotNull(best).first)
+                                running.filter { rankedSearches.getValue(it) < rank }
+                            } else {
+                                running.toList()
+                            }
+                            if (targets.isEmpty()) break
+                            collectReady(targets)
+                        }
+                        true
+                    }
+                    if (completed == null) {
+                        TrackLog.d(
+                            TAG,
+                            if (higherOnly) "source order: higher-ranked lookup exceeded ${graceMs}ms grace"
+                            else "source lookup: slower sources exceeded ${graceMs}ms grace",
+                        )
+                    }
+                }
             }
             if (respectSourceOrder) {
                 best?.let { (source, stream) ->
@@ -1134,6 +1172,7 @@ object SourceResolver {
     }
 
     private const val SOURCE_ORDER_GRACE_MS = 250L
+    private const val PATIENT_SATISFIED_GRACE_MS = 3_000L
 
     /** The first of [running] to answer lossless (or Atmos), or null once none has. */
     private suspend fun firstLossless(
