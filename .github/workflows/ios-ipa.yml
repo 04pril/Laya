@@ -14,7 +14,7 @@ on:
       version:
         description: "Version to stamp into the app"
         required: false
-        default: "1.9.7-alsong"
+        default: "0.0.0-dev"
 
 # A newer push replaces a run still queued or building.
 concurrency:
@@ -44,7 +44,7 @@ jobs:
         id: version
         run: |
           version="${{ inputs.version || '' }}"
-          [ -n "$version" ] || version="1.9.7-alsong-${GITHUB_SHA::7}"
+          [ -n "$version" ] || version="0.0.0-dev"
           echo "value=$version" >> "$GITHUB_OUTPUT"
           echo "Building $version from $GITHUB_REF_NAME"
 
@@ -145,19 +145,6 @@ jobs:
             --entitlements iosApp/iosApp/iosApp.entitlements "$APP"
           codesign --verify --strict --verbose=2 "$APP"
 
-      # The app must carry this branch's Kotlin code (ALSong, translation engines, provider page);
-      # Kotlin/Native keeps string literals as UTF-16, so look for both encodings in the binary.
-      - name: Check the build has the ALSong and translation code
-        shell: python3 {0}
-        run: |
-          data = open("build/dd/Build/Products/Release-iphoneos/Laya.app/Laya", "rb").read()
-          missing = [s for s in ("Lyrics translation engine", "GetResembleLyricList2", "Lyrics providers")
-                     if s.encode("utf-8") not in data and s.encode("utf-16-le") not in data]
-          print("binary size", len(data), "missing", missing)
-          if missing:
-              print("::error title=stale Kotlin framework::missing " + ", ".join(missing))
-              raise SystemExit(1)
-
       - name: Package .ipa
         run: |
           mkdir -p dist build/ipa/Payload
@@ -166,6 +153,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ios-ipa-${{ steps.version.outputs.value }}
+          name: ios-ipa
           path: dist/*.ipa
           if-no-files-found: error
