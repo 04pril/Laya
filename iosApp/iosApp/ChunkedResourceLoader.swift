@@ -46,7 +46,7 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private var didLogGoogleAACHeader = false
     private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
     private var activeFetches: [ChunkFetch] = []
-    private var rangeCache = RangeMemoryCache(limitBytes: 4 * 1024 * 1024)
+    private var rangeCache = RangeMemoryCache(limitBytes: 10 * 1024 * 1024)
     private var cancelled: Set<ObjectIdentifier> = []
     private var invalidated = false
 
@@ -512,13 +512,10 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         let readsHeader = handlesGoogleAACHeader && (isOpeningProbe || (start <= headerEnd && chunkEnd >= 8))
         let requestStart = readsHeader ? 0 : start
         let requestEnd: Int64
-        if isOpeningProbe {
-            // Pull the opening chunk on the initial 2-byte probe so AVPlayer's immediate 0+EOF follow-up hits memory.
-            requestEnd = min(chunkBytes - 1, (knownLength ?? Int64.max) - 1)
-        } else if readsHeader {
-            requestEnd = min(max(headerEnd, min(chunkEnd, chunkBytes - 1)), (knownLength ?? Int64.max) - 1)
+        if readsHeader {
+            requestEnd = min(max(headerEnd, chunkBytes - 1), (knownLength ?? Int64.max) - 1)
         } else {
-            requestEnd = chunkEnd
+            requestEnd = min(start + chunkBytes - 1, (knownLength ?? Int64.max) - 1)
         }
 
         var request = rangeRequest(from: requestStart, to: requestEnd)

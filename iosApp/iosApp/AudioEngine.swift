@@ -434,6 +434,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var preparingNext: Int?
     /// The asset being inspected before insertion, so a queue change can cancel its pending reads.
     private var preparingNextAsset: Built?
+    /// Resolved metadata for the track currently building in [preparingNext], so manual Next can promote it too.
+    private var preparingNextPending: PendingNext?
     private var nextGeneration = 0
     private var nextPreparation: Int64?
     /// How long the next track's length may take to read before it is queued without the end correction.
@@ -456,6 +458,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         nextGeneration &+= 1
         let generation = nextGeneration
         preparingNext = generation
+        preparingNextPending = p
         let asked = CACurrentMediaTime()
         Self.assetQueue.async { [weak self] in
             let built = Self.build(url: p.url, headers: p.headers, mimeType: p.mimeType,
@@ -470,7 +473,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 if took > 1 {
                     nativeLog(String(format: "AudioEngine: the next track's asset took %.1f s to create (off main)", took), warn: true)
                 }
-                guard let built else { self.preparingNext = nil; return }
+                guard let built else {
+                    self.preparingNext = nil
+                    self.preparingNextPending = nil
+                    return
+                }
                 self.preparingNextAsset = built
                 if file != nil || built.loader?.durationHint != nil || p.mimeType.hasPrefix("audio/flac") {
                     // A boundary change on an already enqueued item can interrupt the outgoing audio.
@@ -500,6 +507,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         guard preparingNext == generation, currentItem != nil, let built = preparingNextAsset else { return }
         preparingNext = nil
         preparingNextAsset = nil
+        preparingNextPending = nil
         let item = adopt(built)
         if let file { fileDurations.setObject(file, forKey: item.asset) }
         configurePlaybackEnd(for: item, nativeDuration: nativeDuration, beforeInsertion: true)
@@ -511,57 +519,77 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     func promoteNext(preparation: Int64, request: IosPlaybackRequest) -> Bool {
-        guard Thread.isMainThread, heldCalls == nil, nextPreparation == preparation,
-              fade == nil, joinScheduled == nil, swapItem == nil, reopening == nil,
-              let old = currentItem, player.currentItem === old,
-              let next = nextItem, next.status != .failed, !hasFailed(next) else { return false }
-        if parked {
-            guard idle.currentItem === next, idle.rate == 0, parkedCueMs <= 0, next.currentTime() == .zero else { return false }
-        } else {
-            let items = player.items()
-            guard items.count == 2, items[1] === next else { return false }
+        guard Thread.isMainThread, heldCalls == nil, fade == nil, joinScheduled == nil, reopening == nil else {
+            return false
         }
+        if nextPreparation == preparation, swapItem == nil,
+           let old = currentItem, player.currentItem === old,
+           let next = nextItem, next.status != .failed, !hasFailed(next) {
+            if parked {
+                guard idle.currentItem === next, idle.rate == 0, parkedCueMs <= 0, next.currentTime() == .zero else { return false }
+            } else {
+                let items = player.items()
+                guard items.count == 2, items[1] === next else { return false }
+            }
 
-        cancelSwap(resume: false)
-        endRebuffer("skipped")
-        nextItem = nil
-        nextPreparation = nil
-        player.pause()
-        if parked {
-            idle.cancelPendingPrerolls()
-            next.cancelPendingSeeks()
-            swap(&player, &idle)
-            idle.removeAllItems()
-        } else {
-            player.advanceToNextItem()
+            cancelSwap(resume: false)
+            endRebuffer("skipped")
+            nextItem = nil
+            nextPreparation = nil
+            player.pause()
+            if parked {
+                idle.cancelPendingPrerolls()
+                next.cancelPendingSeeks()
+                swap(&player, &idle)
+                idle.removeAllItems()
+            } else {
+                player.advanceToNextItem()
+            }
+            parked = false
+            parkedCueMs = -1
+            fadeSkipped = false
+            easing = false
+            rampedSpeed = nil
+            transition = Transition()
+            IosTransition.shared.end()
+            EqualizerTuning.fades = false
+            pendingSeekMs = nil
+            seekTiming = nil
+            settledSeek = nil
+            queuedStart = nil
+            dropItem(old)
+            IosDsp.shared.reset()
+            setSkipping(false)
+            becomeCurrent(next)
+            updateFadeTimer()
+            activateSession()
+            beginPlaybackTiming(PlaybackTiming(request: request, path: "promoted-next"))
+            go()
+            reportProgress()
+            updateNowPlayingTiming()
+            return true
         }
-        parked = false
-        parkedCueMs = -1
-        fadeSkipped = false
-        easing = false
-        rampedSpeed = nil
-        transition = Transition()
-        IosTransition.shared.end()
-        EqualizerTuning.fades = false
-        pendingSeekMs = nil
-        seekTiming = nil
-        settledSeek = nil
-        queuedStart = nil
-        dropItem(old)
-        IosDsp.shared.reset()
-        setSkipping(false)
-        becomeCurrent(next)
-        updateFadeTimer()
-        activateSession()
-        beginPlaybackTiming(PlaybackTiming(request: request, path: "promoted-next"))
-        go()
-        reportProgress()
-        updateNowPlayingTiming()
+        let held = (pendingNext?.preparation == preparation ? pendingNext : nil)
+            ?? (preparingNextPending?.preparation == preparation ? preparingNextPending : nil)
+        guard let pending = held else { return false }
+        pendingNext = nil
+        preparingNextPending = nil
+        playOnMain(
+            url: pending.url,
+            headers: pending.headers,
+            mimeType: pending.mimeType,
+            contentLength: pending.contentLength,
+            chunkBytes: pending.chunkBytes,
+            fileDurationMs: pending.fileDurationMs,
+            asked: CACurrentMediaTime(),
+            trace: PlaybackTiming(request: request, path: "promoted-pending")
+        )
         return true
     }
 
     private func cancelNextPreparation() {
         preparingNext = nil
+        preparingNextPending = nil
         guard let built = preparingNextAsset else { return }
         preparingNextAsset = nil
         built.loader?.cancelAll()
