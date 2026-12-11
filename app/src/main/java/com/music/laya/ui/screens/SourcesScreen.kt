@@ -155,7 +155,9 @@ fun SourcesScreen(
     var verifying by remember { mutableStateOf<Pair<LosslessProvider, String>?>(null) }
     verifying?.let { (provider, configId) ->
         LosslessVerifyDialog(provider) {
-            if (!provider.session.verified.value) SourceRegistry.setEnabled(configId, false)
+            val verified = provider.session.verified.value
+            SourceRegistry.setEnabled(configId, verified)
+            LosslessSource.reverifyFinished(configId, verified)
             verifying = null
         }
     }
@@ -299,11 +301,15 @@ fun SourcesScreen(
                             ({ enabled ->
                                 if (config.kind == SourceKind.JIOSAAVN && enabled && !config.enabled) {
                                     onConfirmJioSaavn()
+                                } else if (config.kind.isLossless && enabled) {
+                                    // Drop any stale session before verification without flipping the switch on early;
+                                    // otherwise watchExpiry's verified=false collector can turn the row off and queue reverify.
+                                    LosslessSource.toggled(true, LosslessSource.providerFor(config.kind))
+                                        ?.let { verifying = it to config.id }
                                 } else {
                                     SourceRegistry.setEnabled(config.id, enabled)
                                     if (config.kind.isLossless) {
-                                        LosslessSource.toggled(enabled, LosslessSource.providerFor(config.kind))
-                                            ?.let { verifying = it to config.id }
+                                        LosslessSource.toggled(false, LosslessSource.providerFor(config.kind))
                                     }
                                 }
                             })

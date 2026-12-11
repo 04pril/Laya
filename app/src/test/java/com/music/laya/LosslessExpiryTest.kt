@@ -12,6 +12,7 @@ import com.music.laya.data.sources.lossless.VerificationLoss
 import com.music.laya.data.sources.lossless.VerificationRequired
 import com.music.laya.data.sources.lossless.ZarzSession
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -298,5 +299,30 @@ class LosslessExpiryTest {
 
         assertEquals(null, LosslessSource.toggled(on = false, LosslessProvider.Qobuz))
         assertFalse(LosslessProvider.Qobuz.session.verified.value)
+    }
+
+    @Test
+    fun `verified drop during a loss already reports expired so watchExpiry never drops the notice`() = runBlocking {
+        store["zarz_session_order-test"] = record(future)
+        val session = ZarzSession("order-test@1") { "test" }
+        assertTrue(session.verified.value)
+        var expiredWhenUnverified: Boolean? = null
+        var lossWhenUnverified: VerificationLoss? = null
+        // Dispatchers.Unconfined runs synchronously on the _verified.value = false assignment itself.
+        val observer = launch(Dispatchers.Unconfined) {
+            session.verified.collect { verified ->
+                if (!verified && expiredWhenUnverified == null) {
+                    expiredWhenUnverified = session.expired.value
+                    lossWhenUnverified = session.verificationLoss.value
+                }
+            }
+        }
+
+        store["zarz_session_order-test"] = record(past)
+        session.reload()
+
+        assertEquals(true, expiredWhenUnverified)
+        assertEquals(VerificationLoss.Expired, lossWhenUnverified)
+        observer.cancel()
     }
 }

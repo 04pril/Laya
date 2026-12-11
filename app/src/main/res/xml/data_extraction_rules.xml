@@ -9,6 +9,8 @@
         <exclude domain="sharedpref" path="laya_auth_plain.xml" />
         <exclude domain="sharedpref" path="laya_sources.xml" />
         <exclude domain="sharedpref" path="laya_sources_plain.xml" />
+        <exclude domain="sharedpref" path="laya_lossless.xml" />
+        <exclude domain="sharedpref" path="laya_lossless_plain.xml" />
         <exclude domain="sharedpref" path="laya_app_proxy_secret.xml" />
         <!-- Playback queues are local session state; do not resurrect them after reinstall. -->
         <exclude domain="sharedpref" path="laya_last_played.xml" />
@@ -20,6 +22,8 @@
         <exclude domain="sharedpref" path="laya_auth_plain.xml" />
         <exclude domain="sharedpref" path="laya_sources.xml" />
         <exclude domain="sharedpref" path="laya_sources_plain.xml" />
+        <exclude domain="sharedpref" path="laya_lossless.xml" />
+        <exclude domain="sharedpref" path="laya_lossless_plain.xml" />
         <exclude domain="sharedpref" path="laya_app_proxy_secret.xml" />
         <!-- Playback queues are local session state; do not resurrect them after reinstall. -->
         <exclude domain="sharedpref" path="laya_last_played.xml" />

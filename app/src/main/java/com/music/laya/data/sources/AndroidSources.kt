@@ -36,6 +36,9 @@ class AndroidSourcesHost(context: Context) : AndroidSourcesBehaviour() {
     private val prefs: SharedPreferences =
         EncryptedPrefs.open(context, "laya_sources", "laya_sources_plain")
 
+    override val persistInitialSeed: Boolean
+        get() = !EncryptedPrefs.isTransientFallback("laya_sources")
+
     override var storedSources: String?
         get() = prefs.getString("sources", null)
         set(value) = prefs.edit().putString("sources", value).apply()

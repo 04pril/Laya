@@ -41,7 +41,7 @@ buildscript {
  * No "v" in the name — the in-app updater reads it as a number; the "v" is the
  * release tag's alone.
  */
-extra["layaVersionCode"] = 70
+extra["layaVersionCode"] = 71
 extra["layaVersionName"] = "1.9.9"
 
 /*
@@ -63,7 +63,7 @@ extra["layaVersionName"] = "1.9.9"
  * the phone compares the watch's installed APK with the one it carries, so a
  * beta watch app shows "Update available" as soon as the phone has the release.
  */
-extra["layaBetaSuffix"] = "beta3"
+extra["layaBetaSuffix"] = "beta8"
 
 plugins {
     id("com.android.application") version "8.10.1" apply false

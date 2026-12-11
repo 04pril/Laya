@@ -13,6 +13,7 @@
     </queries>
     <!-- Tells Wi-Fi from mobile data, so the matching quality ceiling applies. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- "Display over other apps": lets the lock-screen player start from the
          background as the screen comes on. Asked for only when that setting is on. -->
@@ -530,6 +531,16 @@
         <receiver
             android:name=".data.sources.LosslessReminderReceiver"
             android:exported="false" />
+
+        <!-- Re-arms lossless renewal alarms after reboot or update (protected system broadcasts). -->
+        <receiver
+            android:name=".data.sources.LosslessAlarmRestoreReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name="androidx.media3.session.MediaButtonReceiver"

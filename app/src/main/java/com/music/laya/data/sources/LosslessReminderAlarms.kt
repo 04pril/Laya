@@ -13,47 +13,162 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.music.laya.MainActivity
 import com.music.laya.R
+import com.music.laya.auth.EncryptedPrefs
 import com.music.laya.data.sources.lossless.LosslessProvider
 import com.music.laya.data.sources.lossless.LosslessReminders
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Android's half of [LosslessReminders]: an alarm at each lead renews the session in the background, which needs
- * no captcha, and a notification goes up only when that fails. Tapping it opens the app, which tries once more and
- * says how it went ([LosslessRenewLink]).
+ * Android's half of [LosslessReminders]: schedules early silent renewal alarms well ahead of expiry
+ * so Doze/inexact-alarm delays do not miss the session end, plus the final reminder leads that
+ * surface a notification only if renewal still failed and the session remains near expiry.
  */
 object LosslessReminderAlarms {
     private const val CHANNEL_ID = "lossless_sessions"
     internal const val EXTRA_PROVIDER = "lossless_provider"
     internal const val EXTRA_MINUTES = "lossless_minutes"
+    internal const val EXTRA_NOTIFY_ON_FAILURE = "lossless_notify_on_failure"
+
+    private const val MIDPOINT_SLOT = 120
+    private val EARLY_LEADS_MINUTES = listOf(360, 180)
+    internal val ALL_SLOTS = listOf(360, 180, MIDPOINT_SLOT) + LosslessReminders.LEADS_MINUTES
+    private const val MIN_MIDPOINT_REMAINING_MS = 90 * 60_000L
+    private const val STALE_ALARM_MARGIN_MS = 30 * 60_000L
+    private const val RESTORE_RENEW_WINDOW_MS = 6 * 60 * 60_000L
+
+    internal data class ScheduledAlarm(
+        val slot: Int,
+        val minutesBefore: Int,
+        val triggerAtMs: Long,
+        val notifyOnFailure: Boolean,
+    )
+
+    internal fun alarmPlan(nowMs: Long, expiresAtMs: Long): List<ScheduledAlarm> {
+        val remaining = expiresAtMs - nowMs
+        if (remaining <= 0L) return emptyList()
+        val planned = mutableListOf<ScheduledAlarm>()
+        for (lead in EARLY_LEADS_MINUTES) {
+            val at = expiresAtMs - lead * 60_000L
+            if (at > nowMs) {
+                planned += ScheduledAlarm(slot = lead, minutesBefore = lead, triggerAtMs = at, notifyOnFailure = false)
+            }
+        }
+        if (planned.isEmpty() && remaining > MIN_MIDPOINT_REMAINING_MS) {
+            val at = nowMs + remaining / 2L
+            val minutesBefore = ((expiresAtMs - at) / 60_000L).toInt().coerceAtLeast(1)
+            planned += ScheduledAlarm(slot = MIDPOINT_SLOT, minutesBefore = minutesBefore, triggerAtMs = at, notifyOnFailure = false)
+        }
+        for (lead in LosslessReminders.LEADS_MINUTES) {
+            val at = expiresAtMs - lead * 60_000L
+            if (at > nowMs) {
+                planned += ScheduledAlarm(slot = lead, minutesBefore = lead, triggerAtMs = at, notifyOnFailure = true)
+            }
+        }
+        return planned
+    }
+
+    internal fun isAlreadySafelyRenewed(nowMs: Long, expiresAtMs: Long?, alarmMinutes: Int): Boolean {
+        if (expiresAtMs == null) return false
+        val safeMarginMs = alarmMinutes.coerceAtLeast(60) * 60_000L + STALE_ALARM_MARGIN_MS
+        return expiresAtMs - nowMs > safeMarginMs
+    }
+
+    internal fun shouldNotifyFailure(
+        notifyOnFailure: Boolean,
+        nowMs: Long,
+        expiresAtMs: Long?,
+        alarmMinutes: Int,
+    ): Boolean {
+        if (!notifyOnFailure) return false
+        if (expiresAtMs == null) return false
+        return !isAlreadySafelyRenewed(nowMs, expiresAtMs, alarmMinutes)
+    }
+
+    internal fun shouldRenewOnRestore(nowMs: Long, expiresAtMs: Long?): Boolean =
+        expiresAtMs != null && expiresAtMs > nowMs && expiresAtMs - nowMs <= RESTORE_RENEW_WINDOW_MS
 
     /** Call once at startup, after the sources are loaded. */
     fun install(context: Context, scope: CoroutineScope) {
         val app = context.applicationContext
-        LosslessReminders.watch(
-            scope,
-            cancel = { provider -> LosslessReminders.LEADS_MINUTES.forEach { alarms(app).cancel(alarm(app, provider, it)) } },
-            // Inexact: a reminder minutes late still lands inside the session's last hour, and needs no exact-alarm permission.
-            schedule = { provider, minutes, at -> alarms(app).setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, alarm(app, provider, minutes)) },
-        )
+        LosslessProvider.all.forEach { provider ->
+            scope.launch {
+                provider.session.expiresAtMs.collect { end ->
+                    cancelAll(app, provider)
+                    if (end == null) return@collect
+                    scheduleAll(app, provider, System.currentTimeMillis(), end)
+                }
+            }
+        }
+    }
+
+    internal fun rescheduleAll(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        val app = context.applicationContext
+        LosslessProvider.all.forEach { provider ->
+            cancelAll(app, provider)
+            val end = provider.session.expiresAtMs.value ?: return@forEach
+            scheduleAll(app, provider, nowMs, end)
+        }
+    }
+
+    private fun cancelAll(app: Context, provider: LosslessProvider) {
+        val manager = alarms(app)
+        ALL_SLOTS.forEach { slot ->
+            manager.cancel(alarm(app, provider, slot, slot, notifyOnFailure = slot in LosslessReminders.LEADS_MINUTES))
+        }
+        // Cancel legacy 1.9.8 alarms scheduled under provider.id.hashCode() * 100 + minutes.
+        LosslessReminders.LEADS_MINUTES.forEach { lead ->
+            manager.cancel(
+                PendingIntent.getBroadcast(
+                    app,
+                    provider.id.hashCode() * 100 + lead,
+                    Intent(app, LosslessReminderReceiver::class.java)
+                        .putExtra(EXTRA_PROVIDER, provider.id)
+                        .putExtra(EXTRA_MINUTES, lead),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+        }
+    }
+
+    private fun scheduleAll(app: Context, provider: LosslessProvider, nowMs: Long, endMs: Long) {
+        val manager = alarms(app)
+        alarmPlan(nowMs, endMs).forEach { item ->
+            // Inexact: early slots sit hours ahead of expiry, so Doze batching lands well before the session ends.
+            manager.setAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                item.triggerAtMs,
+                alarm(app, provider, item.slot, item.minutesBefore, item.notifyOnFailure),
+            )
+        }
     }
 
     private fun alarms(context: Context) = context.getSystemService(AlarmManager::class.java)
 
-    private fun alarm(context: Context, provider: LosslessProvider, minutes: Int): PendingIntent = PendingIntent.getBroadcast(
+    private fun alarm(
+        context: Context,
+        provider: LosslessProvider,
+        slot: Int,
+        minutes: Int,
+        notifyOnFailure: Boolean,
+    ): PendingIntent = PendingIntent.getBroadcast(
         context,
-        requestCode(provider, minutes),
+        requestCode(provider, slot),
         Intent(context, LosslessReminderReceiver::class.java)
             .putExtra(EXTRA_PROVIDER, provider.id)
-            .putExtra(EXTRA_MINUTES, minutes),
+            .putExtra(EXTRA_MINUTES, minutes)
+            .putExtra(EXTRA_NOTIFY_ON_FAILURE, notifyOnFailure),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    private fun requestCode(provider: LosslessProvider, minutes: Int) = provider.id.hashCode() * 100 + minutes
+    private fun requestCode(provider: LosslessProvider, slot: Int) = provider.id.hashCode() * 1000 + slot
 
     internal fun notifyFailed(context: Context, provider: LosslessProvider, minutes: Int) {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -84,18 +199,61 @@ object LosslessReminderAlarms {
     }
 }
 
-/** A reminder's alarm: renew quietly; only a failure reaches the shade. */
+/** A reminder's alarm: renew quietly; only a genuine near-expiry failure reaches the shade. */
 class LosslessReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val provider = intent.getStringExtra(LosslessReminderAlarms.EXTRA_PROVIDER)?.let(LosslessReminders::provider) ?: return
         val minutes = intent.getIntExtra(LosslessReminderAlarms.EXTRA_MINUTES, 0)
+        val notifyOnFailure = intent.getBooleanExtra(LosslessReminderAlarms.EXTRA_NOTIFY_ON_FAILURE, true)
         val app = context.applicationContext
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                if (LosslessReminders.renew(provider) is LosslessReminders.Outcome.Failed) {
-                    LosslessReminderAlarms.notifyFailed(app, provider, minutes)
+                if (EncryptedPrefs.isTransientFallback("laya_lossless")) return@launch
+                val beforeEnd = provider.session.expiresAtMs.value ?: return@launch
+                if (LosslessReminderAlarms.isAlreadySafelyRenewed(System.currentTimeMillis(), beforeEnd, minutes)) {
+                    LosslessReminderAlarms.dismiss(app, provider)
+                    return@launch
                 }
+                when (LosslessReminders.renew(provider)) {
+                    is LosslessReminders.Outcome.Renewed -> LosslessReminderAlarms.dismiss(app, provider)
+                    LosslessReminders.Outcome.Failed -> {
+                        val afterEnd = provider.session.expiresAtMs.value
+                        if (LosslessReminderAlarms.shouldNotifyFailure(notifyOnFailure, System.currentTimeMillis(), afterEnd, minutes)) {
+                            LosslessReminderAlarms.notifyFailed(app, provider, minutes)
+                        }
+                    }
+                }
+                EncryptedPrefs.flush("laya_lossless")
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+}
+
+/** Re-arms lossless renewal alarms after device reboot or app update, renewing right away if close to expiry. */
+class LosslessAlarmRestoreReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        val app = context.applicationContext
+        val pending = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                if (EncryptedPrefs.isTransientFallback("laya_lossless")) return@launch
+                val now = System.currentTimeMillis()
+                // Stay within BroadcastReceiver's ~10s budget even if the network stalls right after boot.
+                withTimeoutOrNull(8_000L) {
+                    coroutineScope {
+                        LosslessProvider.all
+                            .filter { LosslessReminderAlarms.shouldRenewOnRestore(now, it.session.expiresAtMs.value) }
+                            .map { provider -> async { runCatching { LosslessReminders.renew(provider) } } }
+                            .awaitAll()
+                    }
+                }
+                LosslessReminderAlarms.rescheduleAll(app)
+                EncryptedPrefs.flush("laya_lossless")
             } finally {
                 pending.finish()
             }

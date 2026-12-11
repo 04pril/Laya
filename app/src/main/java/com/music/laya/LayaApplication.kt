@@ -141,8 +141,11 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
                 com.music.laya.data.sources.lossless.LosslessStore.read = { prefs.getString(it, null) }
                 com.music.laya.data.sources.lossless.LosslessStore.write = { key, value -> prefs.edit().putString(key, value).apply() }
             }
-            // A session that ran out while the app was closed is reported (and its source switched off) like any other.
-            com.music.laya.data.sources.lossless.LosslessProvider.all.forEach { it.session.reload() }
+            val losslessStoreDegraded = com.music.laya.auth.EncryptedPrefs.isTransientFallback("laya_lossless")
+            if (!losslessStoreDegraded) {
+                // A session that ran out while the app was closed is reported (and its source switched off) like any other.
+                com.music.laya.data.sources.lossless.LosslessProvider.all.forEach { it.session.reload() }
+            }
             // Tidal's DASH manifests, played by ExoPlayer from a file; segment URLs are absolute.
             java.io.File(cacheDir, "lossless-manifests").let { dir ->
                 dir.deleteRecursively()
@@ -152,20 +155,22 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
                 }
             }
             SourceRegistry.init(AndroidSourcesHost(this))
-            com.music.laya.data.sources.LosslessSource.watchExpiry(CoroutineScope(Dispatchers.Main)) { provider ->
-                val notice = if (provider.session.verificationLoss.value == VerificationLoss.Rejected) {
-                    R.string.lossless_verify_rejected_notice
-                } else {
-                    R.string.lossless_verify_expired_notice
+            if (!losslessStoreDegraded) {
+                com.music.laya.data.sources.LosslessSource.watchExpiry(CoroutineScope(Dispatchers.Main)) { provider ->
+                    val notice = if (provider.session.verificationLoss.value == VerificationLoss.Rejected) {
+                        R.string.lossless_verify_rejected_notice
+                    } else {
+                        R.string.lossless_verify_expired_notice
+                    }
+                    android.widget.Toast.makeText(
+                        this,
+                        getString(notice, provider.label),
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
                 }
-                android.widget.Toast.makeText(
-                    this,
-                    getString(notice, provider.label),
-                    android.widget.Toast.LENGTH_LONG,
-                ).show()
+                // Renews a session before it ends even with the app closed; a failure is a notification.
+                com.music.laya.data.sources.LosslessReminderAlarms.install(this, CoroutineScope(Dispatchers.Main))
             }
-            // Renews a session before it ends even with the app closed; a failure is a notification.
-            com.music.laya.data.sources.LosslessReminderAlarms.install(this, CoroutineScope(Dispatchers.Main))
             AndroidStreamHooks.initInnerTubeX(this)
             // Its own directory: canvas clips are looping video, not audio, and
             // belong in a cache AudioCache's own limit and eviction policy were

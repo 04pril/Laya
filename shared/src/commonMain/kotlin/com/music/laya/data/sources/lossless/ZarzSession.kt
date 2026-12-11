@@ -11,7 +11,13 @@ import io.ktor.http.encodeURLParameter
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -185,9 +191,10 @@ class ZarzSession internal constructor(
 
     private fun loseLocked(stale: Record, reason: VerificationLoss = VerificationLoss.Expired) {
         if (record != stale || stale.sessionId.isBlank()) return
-        saveLocked(stale.cleared())
+        // Mark expired before clearing verified so collectors watching verified=false see this as a real loss.
         _verificationLoss.value = reason
         _expired.value = true
+        saveLocked(stale.cleared())
         _lost.tryEmit(Unit)
     }
 
@@ -196,9 +203,13 @@ class ZarzSession internal constructor(
         record = LosslessStore.read(key)
             ?.let { runCatching { json.decodeFromString(Record.serializer(), it) }.getOrNull() }
             ?: record
-        _verified.value = record.usable(Clock.System.now())
-        _expiresAt.value = record.expiry()?.takeIf { _verified.value }?.toEpochMilliseconds()
-        if (!_verified.value) loseLocked(record)
+        val usable = record.usable(Clock.System.now())
+        if (!usable && record.sessionId.isNotBlank()) {
+            loseLocked(record)
+        } else {
+            _verified.value = usable
+            _expiresAt.value = record.expiry()?.takeIf { usable }?.toEpochMilliseconds()
+        }
     }
 
     private fun save(next: Record) = synchronized(stateLock) {
@@ -353,8 +364,44 @@ class ZarzSession internal constructor(
         return (advisedMs ?: fallbackMs).coerceIn(RATE_LIMIT_MIN_MS, RATE_LIMIT_MAX_MS)
     }
 
-    /** Mornye refreshes within the last hour of a session's life; a failure leaves the old one in use. */
-    private suspend fun refresh(onlyIfDue: Boolean): Boolean = mutex.withLock {
+    private val refreshScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private var activeRefresh: Deferred<Boolean>? = null
+
+    /**
+     * Mornye refreshes within the last hour of a session's life; a failure leaves the old one in use.
+     *
+     * Runs on [refreshScope] so a cancelled caller returns promptly without waiting for a slow
+     * refresh, while an in-flight broker refresh still finishes and saves any rotated credentials.
+     */
+    private suspend fun refresh(onlyIfDue: Boolean): Boolean {
+        coroutineContext.ensureActive()
+        val deferred = synchronized(stateLock) {
+            val existing = activeRefresh?.takeIf { it.isActive }
+            if (existing != null) {
+                existing
+            } else {
+                val now = Clock.System.now()
+                val current = record
+                val expiry = current.expiry() ?: return false
+                if (!current.usable(now) || (onlyIfDue && expiry - now > 1.hours)) return false
+                lateinit var job: Deferred<Boolean>
+                job = refreshScope.async {
+                    try {
+                        performRefresh(onlyIfDue)
+                    } finally {
+                        synchronized(stateLock) {
+                            if (activeRefresh === job) activeRefresh = null
+                        }
+                    }
+                }
+                activeRefresh = job
+                job
+            }
+        }
+        return deferred.await()
+    }
+
+    private suspend fun performRefresh(onlyIfDue: Boolean): Boolean = mutex.withLock {
         val now = Clock.System.now()
         val current = currentRecord()
         val expiry = current.expiry() ?: return@withLock false
@@ -392,7 +439,7 @@ class ZarzSession internal constructor(
         url: String,
         body: String?,
         headers: Map<String, String>,
-        useAppProxyWhenEnabled: Boolean = false,
+        useAppProxyWhenEnabled: Boolean = true,
     ): HttpResponse =
         withContext(ioDispatcher) {
             execute(

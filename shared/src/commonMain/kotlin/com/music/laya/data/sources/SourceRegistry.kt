@@ -122,7 +122,7 @@ object SourceRegistry {
         // disabled source, the next launch would otherwise believe the forced
         // opt-out had already happened and silently restore the old on state.
         publish(after, persist = false)
-        if (after != stored || !jioOptInMigrationDone || !orderUnified) {
+        if (host.persistInitialSeed && (after != stored || !jioOptInMigrationDone || !orderUnified)) {
             host.storedSources = json.encodeToString(ListSerializer(SourceConfig.serializer()), after)
             host.jioSaavnOptInDone = true
             host.sourceOrderUnified = true
