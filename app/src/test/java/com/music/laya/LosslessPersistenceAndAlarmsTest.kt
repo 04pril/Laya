@@ -3,14 +3,13 @@ package com.music.laya
 import android.content.SharedPreferences
 import com.music.laya.auth.EncryptedPrefs
 import com.music.laya.data.sources.LosslessReminderAlarms
-import com.music.laya.data.sources.SourceConfig
 import com.music.laya.data.sources.SourceKind
 import com.music.laya.data.sources.SourceRegistry
 import com.music.laya.data.sources.SourcesHost
+import com.music.laya.data.sources.lossless.VerificationLoss
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -26,29 +25,24 @@ class LosslessPersistenceAndAlarmsTest {
     }
 
     @Test
-    fun `transient fallback merge preserves existing encrypted addons and sessions`() {
+    fun `fallback reverification replaces only the renewed provider session`() {
+        val renewed = """{"session_id":"new-session"}"""
         val encrypted = InMemoryPrefs(
             mutableMapOf(
-                "sources" to """[{"id":"custom-addon","kind":"ADDON","baseUrl":"https://addon.example"}]""",
-                "zarz_session_tidal-web" to """{"session_id":"real-session"}""",
+                "zarz_session_tidal-web" to """{"session_id":"old-session"}""",
+                "zarz_session_qobuz" to """{"session_id":"unchanged-session"}""",
             ),
         )
         val plain = InMemoryPrefs(
             mutableMapOf(
-                "sources" to """[{"id":"default-only","kind":"YOUTUBE"}]""",
-                "zarz_session_tidal-web" to """{"session_id":""}""",
-                "new_key_only_in_plain" to "kept",
+                "zarz_session_tidal-web" to renewed,
             ),
         )
 
-        val result = EncryptedPrefs.mergePlainEntries(plain, encrypted, overwriteExisting = false)
+        EncryptedPrefs.recover(plain, encrypted, overwriteExisting = true) { plain.edit().clear().commit() }
 
-        assertTrue(result.committed)
-        assertEquals(0, result.unmatched)
-        assertEquals(1, result.copied)
-        assertTrue(encrypted.getString("sources", null)!!.contains("custom-addon"))
-        assertTrue(encrypted.getString("zarz_session_tidal-web", null)!!.contains("real-session"))
-        assertEquals("kept", encrypted.getString("new_key_only_in_plain", null))
+        assertEquals(renewed, encrypted.getString("zarz_session_tidal-web", null))
+        assertEquals("""{"session_id":"unchanged-session"}""", encrypted.getString("zarz_session_qobuz", null))
     }
 
     @Test
@@ -56,30 +50,66 @@ class LosslessPersistenceAndAlarmsTest {
         val encrypted = InMemoryPrefs(mutableMapOf())
         val plain = InMemoryPrefs(mutableMapOf("sources" to "saved-from-plain", "flag" to true))
 
-        val result = EncryptedPrefs.mergePlainEntries(plain, encrypted, overwriteExisting = true)
+        EncryptedPrefs.recover(plain, encrypted, overwriteExisting = true) { plain.edit().clear().commit() }
 
-        assertTrue(result.committed)
-        assertEquals(0, result.unmatched)
-        assertEquals(2, result.copied)
         assertEquals("saved-from-plain", encrypted.getString("sources", null))
         assertTrue(encrypted.getBoolean("flag", false))
     }
 
     @Test
-    fun `SourceRegistry init does not persist seeded defaults on transient fallback`() {
+    fun `toggling a built-in during transient fallback cannot replace saved custom sources`() {
+        val savedSources = """[{"id":"custom-addon","kind":"ADDON","baseUrl":"https://addon.example"}]"""
+        val encrypted = InMemoryPrefs(mutableMapOf("sources" to savedSources))
+        val plain = InMemoryPrefs(mutableMapOf())
         val fakeHost = object : SourcesHost {
-            override var storedSources: String? = null
+            override var storedSources: String?
+                get() = plain.getString("sources", null)
+                set(value) = plain.edit().putString("sources", value).apply()
             override var jioSaavnOptInDone: Boolean = false
             override var sourceOrderUnified: Boolean = false
             override val persistInitialSeed: Boolean = false
         }
 
         SourceRegistry.init(fakeHost)
+        val builtIn = SourceRegistry.configs.value.first { it.kind != SourceKind.YOUTUBE }
+        SourceRegistry.setEnabled(builtIn.id, !builtIn.enabled)
+        assertTrue(plain.contains("sources"))
+        EncryptedPrefs.recover(plain, encrypted, overwriteExisting = false) { plain.edit().clear().commit() }
 
-        assertNull("must not overwrite fallback prefs with defaults", fakeHost.storedSources)
+        assertEquals(savedSources, encrypted.getString("sources", null))
         assertFalse(fakeHost.jioSaavnOptInDone)
         assertFalse(fakeHost.sourceOrderUnified)
         assertTrue(SourceRegistry.configs.value.any { it.kind == SourceKind.YOUTUBE })
+    }
+
+    @Test
+    fun `renewal after a failed migration wins on the next launch`() {
+        val key = "zarz_session_tidal-web"
+        val plain = InMemoryPrefs(mutableMapOf(key to "fallback"))
+        val encrypted = InMemoryPrefs(mutableMapOf(key to "expired"))
+        encrypted.commitSucceeds = false
+        val active = EncryptedPrefs.recover(plain, encrypted, overwriteExisting = true) { error("not migrated") }
+        encrypted.commitSucceeds = true
+        active.edit().putString(key, "renewed").apply()
+        val reopened = EncryptedPrefs.recover(plain, encrypted, overwriteExisting = true) { plain.edit().clear().commit() }
+
+        assertEquals("renewed", reopened.getString(key, null))
+        assertFalse(plain.contains(key))
+    }
+
+    @Test
+    fun `unreadable unrelated encrypted entries do not crash or fail per-key recovery`() {
+        val key = "zarz_session_tidal-web"
+        val plain = InMemoryPrefs(mutableMapOf(key to "renewed"))
+        val encrypted = InMemoryPrefs(mutableMapOf(key to "expired", "corrupt" to "bad")).apply {
+            throwOnGetAll = true
+        }
+
+        val active = EncryptedPrefs.recover(plain, encrypted, overwriteExisting = true) { plain.edit().clear().commit() }
+
+        assertTrue(active === encrypted)
+        assertEquals("renewed", encrypted.getString(key, null))
+        assertFalse(plain.contains(key))
     }
 
     @Test
@@ -113,10 +143,29 @@ class LosslessPersistenceAndAlarmsTest {
         val renewedEnd = now + 10 * 60 * 60_000L
         val expiringEnd = now + 45 * 60_000L
 
-        assertFalse(LosslessReminderAlarms.shouldNotifyFailure(notifyOnFailure = false, now, expiringEnd, 180))
-        assertFalse(LosslessReminderAlarms.shouldNotifyFailure(notifyOnFailure = true, now, renewedEnd, 60))
-        assertFalse(LosslessReminderAlarms.shouldNotifyFailure(notifyOnFailure = true, now, null, 60))
-        assertTrue(LosslessReminderAlarms.shouldNotifyFailure(notifyOnFailure = true, now, expiringEnd, 60))
+        assertFalse(LosslessReminderAlarms.shouldNotifyFailure(false, now, expiringEnd, 180, sessionLost = false))
+        assertFalse(LosslessReminderAlarms.shouldNotifyFailure(true, now, renewedEnd, 60, sessionLost = false))
+        assertTrue(LosslessReminderAlarms.shouldNotifyFailure(true, now, expiringEnd, 60, sessionLost = false))
+    }
+
+    @Test
+    fun `only user-facing alarms notify when failed renewal loses the session`() {
+        val now = 1_000_000_000_000L
+
+        assertFalse(LosslessReminderAlarms.shouldNotifyFailure(false, now, null, 180, sessionLost = true))
+        assertFalse(LosslessReminderAlarms.shouldNotifyFailure(true, now, null, 30, sessionLost = false))
+        assertTrue(LosslessReminderAlarms.shouldNotifyFailure(true, now, null, 30, sessionLost = true))
+    }
+
+    @Test
+    fun `only a future deadline uses the countdown message`() {
+        val now = 1_000_000L
+        assertEquals(R.string.lossless_renew_failed_body, LosslessReminderAlarms.failureBody(now, now + 1, null))
+        assertEquals(R.string.lossless_verify_expired_notice, LosslessReminderAlarms.failureBody(now, now, null))
+        assertEquals(R.string.lossless_verify_expired_notice, LosslessReminderAlarms.failureBody(now, null, VerificationLoss.Expired))
+        assertEquals(R.string.lossless_verify_rejected_notice, LosslessReminderAlarms.failureBody(now, null, VerificationLoss.Rejected))
+        assertEquals(R.string.lossless_verify_rejected_notice, LosslessReminderAlarms.failureBody(now, now + 60_000L, VerificationLoss.Rejected))
+        assertEquals(R.string.lossless_verify_expired_notice, LosslessReminderAlarms.failureBody(now, now + 60_000L, VerificationLoss.Expired))
     }
 
     @Test
@@ -129,7 +178,12 @@ class LosslessPersistenceAndAlarmsTest {
     }
 
     private class InMemoryPrefs(private val map: MutableMap<String, Any?>) : SharedPreferences {
-        override fun getAll(): MutableMap<String, *> = HashMap(map)
+        var commitSucceeds = true
+        var throwOnGetAll = false
+        override fun getAll(): MutableMap<String, *> {
+            if (throwOnGetAll) throw SecurityException("unreadable unrelated key")
+            return HashMap(map)
+        }
         override fun getString(key: String?, defValue: String?): String? = (map[key] as? String) ?: defValue
         override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
             @Suppress("UNCHECKED_CAST") ((map[key] as? Set<String>)?.toMutableSet() ?: defValues)
@@ -138,11 +192,11 @@ class LosslessPersistenceAndAlarmsTest {
         override fun getFloat(key: String?, defValue: Float): Float = (map[key] as? Float) ?: defValue
         override fun getBoolean(key: String?, defValue: Boolean): Boolean = (map[key] as? Boolean) ?: defValue
         override fun contains(key: String?): Boolean = map.containsKey(key)
-        override fun edit(): SharedPreferences.Editor = Editor(map)
+        override fun edit(): SharedPreferences.Editor = Editor(map, commitSucceeds)
         override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
         override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
 
-        private class Editor(private val target: MutableMap<String, Any?>) : SharedPreferences.Editor {
+        private class Editor(private val target: MutableMap<String, Any?>, private val commitSucceeds: Boolean) : SharedPreferences.Editor {
             private val pending = LinkedHashMap<String, Any?>()
             private var clear = false
             override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
@@ -154,6 +208,7 @@ class LosslessPersistenceAndAlarmsTest {
             override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
             override fun clear() = apply { clear = true }
             override fun commit(): Boolean {
+                if (!commitSucceeds) return false
                 if (clear) target.clear()
                 pending.forEach { (k, v) -> if (v == null) target.remove(k) else target[k] = v }
                 return true

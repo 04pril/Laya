@@ -1,0 +1,102 @@
+import Foundation
+
+@main
+enum PlaybackStreamingTests {
+    static func main() throws {
+        cacheCoalescesAndKeepsNewestBytes()
+        cacheEnforcesBudgetWhenAppending()
+        try chunkedBodyEndsOnlyOnCleanEOF()
+        try fixedLengthAndHeadBodiesStayUnframed()
+        print("PASS: byte-range cache merging and eviction; HLS segment framing and truncation")
+    }
+
+    private static func cacheCoalescesAndKeepsNewestBytes() {
+        var cache = ChunkedResourceLoader.RangeMemoryCache(limitBytes: 18)
+        cache.store(offset: 14, data: Data([14, 15]))
+        cache.store(offset: 0, data: Data([0, 1]))
+        cache.store(offset: 2, data: Data([2, 3]))
+        cache.store(offset: 4, data: Data([4, 5]))
+        precondition(cache.read(from: 0, maxEnd: 15) == Data([0, 1, 2, 3, 4, 5]), "Contiguous appends must preserve the full prefix")
+
+        cache.store(offset: 4, data: Data([40, 41, 6, 7]))
+        precondition(cache.read(from: 2, maxEnd: 15) == Data([2, 3, 40, 41, 6, 7]), "Overlapping writes must replace old bytes")
+        precondition(cache.read(from: 8, maxEnd: 15) == nil, "A gap must not be readable before it is filled")
+
+        cache.store(offset: 8, data: Data([8, 9, 10, 11, 12, 13]))
+        precondition(cache.read(from: 0, maxEnd: 15) == Data([0, 1, 2, 3, 40, 41, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+                     "A write touching both sides of a gap must make the entire range readable")
+
+        cache.store(offset: 30, data: Data([30, 31]))
+        precondition(cache.read(from: 0, maxEnd: 15)?.count == 16, "Merged bytes must count only once against the budget")
+        cache.store(offset: 32, data: Data([32]))
+        precondition(cache.read(from: 0, maxEnd: 15) == nil, "Merged bytes must still count toward eviction")
+    }
+
+    private static func cacheEnforcesBudgetWhenAppending() {
+        var cache = ChunkedResourceLoader.RangeMemoryCache(limitBytes: 8)
+        cache.store(offset: 20, data: Data([20, 21]))
+        cache.store(offset: 10, data: Data([10, 11]))
+        cache.store(offset: 0, data: Data([0, 1]))
+        cache.store(offset: 2, data: Data([2, 3]))
+        precondition(cache.read(from: 10, maxEnd: 11) == Data([10, 11]), "An append that exactly fills the budget must not evict")
+        precondition(cache.read(from: 20, maxEnd: 21) == Data([20, 21]), "Both separate ranges must fit at the budget")
+
+        cache.store(offset: 4, data: Data([4, 5]))
+        precondition(cache.read(from: 10, maxEnd: 11) == nil, "An append over budget must evict the least recently used range")
+        precondition(cache.read(from: 20, maxEnd: 21) == Data([20, 21]), "Eviction must preserve the recently read range")
+        precondition(cache.read(from: 0, maxEnd: 5) == Data([0, 1, 2, 3, 4, 5]), "Eviction must preserve the appended range")
+
+        cache.store(offset: 6, data: Data([6, 7, 8]))
+        cache.store(offset: 30, data: Data([30, 31, 32]))
+        precondition(cache.read(from: 0, maxEnd: 5) == nil, "A single range cannot grow beyond the whole budget")
+        precondition(cache.read(from: 6, maxEnd: 8) == Data([6, 7, 8]), "An oversized append must keep the newly arrived bytes")
+        precondition(cache.read(from: 20, maxEnd: 21) == Data([20, 21]), "The discarded prefix must not still count against the budget")
+        precondition(cache.read(from: 30, maxEnd: 32) == Data([30, 31, 32]), "Freed space must be reusable")
+    }
+
+    private static func chunkedBodyEndsOnlyOnCleanEOF() throws {
+        var body = TidalHlsServer.SegmentBody(length: nil, head: false)
+        precondition(body.isChunked, "A GET without a length must use chunked encoding")
+        let first = body.frame(Data("0123456789".utf8))
+        let second = body.frame(Data([0x00, 0xff]))
+        precondition(first == Data("a\r\n0123456789\r\n".utf8) && second == Data([0x32, 13, 10, 0x00, 0xff, 13, 10]),
+                     "Each chunk needs a hexadecimal length and CRLF delimiters around the unchanged body bytes")
+        let terminal = try body.finish(nil)
+        precondition(terminal == Data("0\r\n\r\n".utf8), "Clean upstream EOF must send the terminal chunk")
+
+        for code: URLError.Code in [.networkConnectionLost, .cancelled] {
+            do {
+                _ = try body.finish(URLError(code))
+                preconditionFailure("A dropped or cancelled upstream must not produce a terminal chunk")
+            } catch let error as URLError {
+                precondition(error.code == code, "The upstream failure must propagate")
+            }
+        }
+    }
+
+    private static func fixedLengthAndHeadBodiesStayUnframed() throws {
+        var body = TidalHlsServer.SegmentBody(length: 3, head: false)
+        precondition(!body.isChunked)
+        precondition(body.frame(Data([1, 2])) == Data([1, 2]), "A known-length segment must send raw bytes")
+        do {
+            _ = try body.finish(nil)
+            preconditionFailure("A short fixed-length body must fail even on a clean upstream EOF")
+        } catch let error as URLError {
+            precondition(error.code == .networkConnectionLost)
+        }
+        precondition(body.frame(Data([3])) == Data([3]))
+        let fixedEnd = try body.finish(nil)
+        precondition(fixedEnd == nil, "A complete fixed-length segment needs no terminal chunk")
+
+        let head = TidalHlsServer.SegmentBody(length: nil, head: true)
+        let headEnd = try head.finish(nil)
+        precondition(!head.isChunked && headEnd == nil, "A HEAD response must not send a chunked body")
+    }
+}
+
+// The standalone test does not link the app's logging and proxy frameworks.
+func nativeLog(_ message: String, warn: Bool = false) {}
+func YTMUWGActiveThisLaunch() -> Bool { false }
+func YTMUWGCatalogOnlyThisLaunch() -> Bool { false }
+func YTMUWGCurrentState() -> (rawValue: Int, unused: Void) { (0, ()) }
+func YTMUWGActiveKind() -> String { "" }

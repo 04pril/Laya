@@ -34,7 +34,7 @@ abstract class AndroidSourcesBehaviour : SourcesHost {
 class AndroidSourcesHost(context: Context) : AndroidSourcesBehaviour() {
     // Same repair and degradation as AuthStore; see EncryptedPrefs.
     private val prefs: SharedPreferences =
-        EncryptedPrefs.open(context, "laya_sources", "laya_sources_plain")
+        EncryptedPrefs.open(context, "laya_sources", "laya_sources_plain", preferPlainOnRecovery = false)
 
     override val persistInitialSeed: Boolean
         get() = !EncryptedPrefs.isTransientFallback("laya_sources")

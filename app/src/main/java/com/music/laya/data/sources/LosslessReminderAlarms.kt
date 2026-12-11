@@ -16,6 +16,7 @@ import com.music.laya.R
 import com.music.laya.auth.EncryptedPrefs
 import com.music.laya.data.sources.lossless.LosslessProvider
 import com.music.laya.data.sources.lossless.LosslessReminders
+import com.music.laya.data.sources.lossless.VerificationLoss
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
@@ -86,10 +87,15 @@ object LosslessReminderAlarms {
         nowMs: Long,
         expiresAtMs: Long?,
         alarmMinutes: Int,
-    ): Boolean {
-        if (!notifyOnFailure) return false
-        if (expiresAtMs == null) return false
-        return !isAlreadySafelyRenewed(nowMs, expiresAtMs, alarmMinutes)
+        sessionLost: Boolean,
+    ): Boolean = notifyOnFailure && (expiresAtMs != null || sessionLost) &&
+        !isAlreadySafelyRenewed(nowMs, expiresAtMs, alarmMinutes)
+
+    internal fun failureBody(nowMs: Long, expiresAtMs: Long?, loss: VerificationLoss?): Int = when {
+        loss == VerificationLoss.Rejected -> R.string.lossless_verify_rejected_notice
+        loss == VerificationLoss.Expired -> R.string.lossless_verify_expired_notice
+        expiresAtMs != null && expiresAtMs > nowMs -> R.string.lossless_renew_failed_body
+        else -> R.string.lossless_verify_expired_notice
     }
 
     internal fun shouldRenewOnRestore(nowMs: Long, expiresAtMs: Long?): Boolean =
@@ -102,7 +108,12 @@ object LosslessReminderAlarms {
             scope.launch {
                 provider.session.expiresAtMs.collect { end ->
                     cancelAll(app, provider)
-                    if (end == null) return@collect
+                    if (end == null) {
+                        if (!provider.session.expired.value && provider.session.verificationLoss.value == null) {
+                            dismiss(app, provider)
+                        }
+                        return@collect
+                    }
                     scheduleAll(app, provider, System.currentTimeMillis(), end)
                 }
             }
@@ -170,7 +181,11 @@ object LosslessReminderAlarms {
 
     private fun requestCode(provider: LosslessProvider, slot: Int) = provider.id.hashCode() * 1000 + slot
 
-    internal fun notifyFailed(context: Context, provider: LosslessProvider, minutes: Int) {
+    internal fun notifyFailed(
+        context: Context, provider: LosslessProvider, minutes: Int,
+        nowMs: Long, expiresAtMs: Long?, loss: VerificationLoss?,
+        stillEligible: () -> Boolean = { true },
+    ) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, context.getString(R.string.lossless_channel), NotificationManager.IMPORTANCE_DEFAULT),
@@ -183,13 +198,24 @@ object LosslessReminderAlarms {
                 .putExtra(EXTRA_PROVIDER, provider.id),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val body = failureBody(nowMs, expiresAtMs, loss)
+        val approaching = body == R.string.lossless_renew_failed_body
+        val title = if (approaching) R.string.lossless_expiring_title else R.string.lossless_verify_title
+        val text = if (approaching) {
+            val minutesLeft = 1 + (requireNotNull(expiresAtMs) - nowMs - 1) / 60_000L
+            context.getString(body, minutesLeft)
+        } else context.getString(body, provider.label)
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_logo)
-            .setContentTitle(context.getString(R.string.lossless_expiring_title, provider.label))
-            .setContentText(context.getString(R.string.lossless_renew_failed_body, minutes))
+            .setContentTitle(context.getString(title, provider.label))
+            .setContentText(text)
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
+        if (!stillEligible()) {
+            dismiss(context, provider)
+            return
+        }
         // Without the notification permission nothing shows; the in-app notice still covers the session's end.
         runCatching { NotificationManagerCompat.from(context).notify(provider.id.hashCode(), notification) }
     }
@@ -210,7 +236,8 @@ class LosslessReminderReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 if (EncryptedPrefs.isTransientFallback("laya_lossless")) return@launch
-                val beforeEnd = provider.session.expiresAtMs.value ?: return@launch
+                val beforeEnd = provider.session.expiresAtMs.value
+                if (beforeEnd == null && !provider.session.expired.value && provider.session.verificationLoss.value == null) return@launch
                 if (LosslessReminderAlarms.isAlreadySafelyRenewed(System.currentTimeMillis(), beforeEnd, minutes)) {
                     LosslessReminderAlarms.dismiss(app, provider)
                     return@launch
@@ -219,8 +246,15 @@ class LosslessReminderReceiver : BroadcastReceiver() {
                     is LosslessReminders.Outcome.Renewed -> LosslessReminderAlarms.dismiss(app, provider)
                     LosslessReminders.Outcome.Failed -> {
                         val afterEnd = provider.session.expiresAtMs.value
-                        if (LosslessReminderAlarms.shouldNotifyFailure(notifyOnFailure, System.currentTimeMillis(), afterEnd, minutes)) {
-                            LosslessReminderAlarms.notifyFailed(app, provider, minutes)
+                        val loss = provider.session.verificationLoss.value
+                        val sessionLost = provider.session.expired.value || loss != null
+                        val now = System.currentTimeMillis()
+                        if (LosslessReminderAlarms.shouldNotifyFailure(notifyOnFailure, now, afterEnd, minutes, sessionLost)) {
+                            LosslessReminderAlarms.notifyFailed(app, provider, minutes, now, afterEnd, loss) {
+                                provider.session.expiresAtMs.value != null ||
+                                    provider.session.expired.value ||
+                                    provider.session.verificationLoss.value != null
+                            }
                         }
                     }
                 }

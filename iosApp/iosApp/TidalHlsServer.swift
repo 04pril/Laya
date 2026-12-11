@@ -80,6 +80,36 @@ final class TidalHlsServer {
         }
     }
 
+    struct SegmentBody {
+        private var remaining: Int64?
+        var isChunked: Bool { remaining == nil }
+
+        init(length: Int64?, head: Bool) {
+            remaining = head ? 0 : length
+        }
+
+        mutating func frame(_ data: Data) -> Data? {
+            if let remaining {
+                guard Int64(data.count) <= remaining else { return nil }
+                self.remaining = remaining - Int64(data.count)
+                return data
+            }
+            var chunk = Data("\(String(data.count, radix: 16))\r\n".utf8)
+            chunk.append(data)
+            chunk.append(contentsOf: [13, 10])
+            return chunk
+        }
+
+        func finish(_ error: Error?) throws -> Data? {
+            if let error { throw error }
+            if let remaining {
+                guard remaining == 0 else { throw URLError(.networkConnectionLost) }
+                return nil
+            }
+            return Data("0\r\n\r\n".utf8)
+        }
+    }
+
     private final class SegmentBridge {
         private static let highWaterBytes = 256 * 1024
         private static let lowWaterBytes = 128 * 1024
@@ -94,9 +124,8 @@ final class TidalHlsServer {
         private let observe: Bool
 
         private var task: URLSessionDataTask?
-        private var sentHeaders = false
         private var status = 0
-        private var remaining: Int64?
+        private var body: SegmentBody?
         private var pending: [(data: Data, isBody: Bool)] = []
         private var pendingIndex = 0
         private var pendingBytes = 0
@@ -143,12 +172,12 @@ final class TidalHlsServer {
                     recordFailure(code: URLError.badServerResponse.rawValue)
                     return
                 }
-                remaining = head ? 0 : length
-                sentHeaders = true
+                let body = SegmentBody(length: length, head: head)
+                self.body = body
                 if observe { server?.playlists[playlist]?.network.replies += 1 }
                 let label = code == 206 ? "206 Partial Content" : "200 OK"
                 let header = server?.responseHeader(status: label, type: "audio/mp4", length: length,
-                                                    range: code == 206 ? rawRange : nil) ?? Data()
+                                                    range: code == 206 ? rawRange : nil, chunked: body.isChunked) ?? Data()
                 push(header, isBody: false)
             }
             return valid
@@ -157,23 +186,20 @@ final class TidalHlsServer {
         func enqueue(_ data: Data) {
             guard !head, !data.isEmpty else { return }
             server?.queue.async { [self] in
-                guard !closed, sentHeaders else { return }
-                if let rem = remaining {
-                    if Int64(data.count) > rem {
-                        recordFailure(code: URLError.badServerResponse.rawValue)
-                        cancel()
-                        return
-                    }
-                    remaining = rem - Int64(data.count)
+                guard !closed, body != nil else { return }
+                guard let frame = body?.frame(data) else {
+                    recordFailure(code: URLError.badServerResponse.rawValue)
+                    cancel()
+                    return
                 }
-                push(data, isBody: true)
+                push(frame, isBody: true)
             }
         }
 
         func complete(_ error: Error?) {
             server?.queue.async { [self] in
                 guard !closed else { return }
-                if !sentHeaders {
+                guard let body else {
                     let errCode = (error as NSError?)?.code ?? 0
                     if errCode != NSURLErrorCancelled { recordFailure(code: errCode) }
                     if let header = server?.responseHeader(status: "502 Bad Gateway", type: "text/plain", length: 0) {
@@ -185,13 +211,11 @@ final class TidalHlsServer {
                     }
                     return
                 }
-                if let error, (error as NSError).code != NSURLErrorCancelled {
-                    recordFailure(code: (error as NSError).code)
-                    close()
-                    return
-                }
-                if let rem = remaining, rem != 0 {
-                    recordFailure(code: URLError.networkConnectionLost.rawValue)
+                do {
+                    if let terminal = try body.finish(error) { push(terminal, isBody: false) }
+                } catch {
+                    let code = (error as NSError).code
+                    if code != NSURLErrorCancelled { recordFailure(code: code) }
                     close()
                     return
                 }
@@ -539,9 +563,11 @@ final class TidalHlsServer {
         }
     }
 
-    private func responseHeader(status: String, type: String, length: Int64?, range: String? = nil) -> Data {
+    private func responseHeader(status: String, type: String, length: Int64?, range: String? = nil,
+                                chunked: Bool = false) -> Data {
         var fields = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\n"
         if let length { fields += "Content-Length: \(length)\r\n" }
+        else if chunked { fields += "Transfer-Encoding: chunked\r\n" }
         if let range { fields += "Content-Range: \(range)\r\n" }
         return Data((fields + "Connection: close\r\n\r\n").utf8)
     }

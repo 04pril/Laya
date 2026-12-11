@@ -21,7 +21,7 @@ import android.content.SharedPreferences
 class AuthStore(context: Context) {
 
     private val prefs: SharedPreferences =
-        EncryptedPrefs.open(context, "laya_auth", "laya_auth_plain")
+        EncryptedPrefs.open(context, "laya_auth", "laya_auth_plain", preferPlainOnRecovery = false)
 
     var cookie: String?
         get() = prefs.getString(KEY_COOKIE, null)

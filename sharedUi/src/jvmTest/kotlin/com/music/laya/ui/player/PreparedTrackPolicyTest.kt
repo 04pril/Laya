@@ -1,9 +1,13 @@
 package com.music.laya.ui.player
 
 import com.music.laya.data.settings.AudioQuality
+import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.data.sources.SourceConfig
 import com.music.laya.data.sources.SourceKind
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -14,6 +18,98 @@ class PreparedTrackPolicyTest {
     private val jiosaavn = SourceConfig(id = "jiosaavn", kind = SourceKind.JIOSAAVN, enabled = true)
     private val youtube = SourceConfig(id = "yt", kind = SourceKind.YOUTUBE, enabled = true)
     private val addon = SourceConfig(id = "addon", kind = SourceKind.ADDON, baseUrl = "https://a.example", enabled = true)
+
+    private fun nextPolicy(sources: List<SourceConfig> = listOf(qobuz, youtube)) = NextPolicy(
+        mode = IosPlaybackMode.YOUTUBE_MUSIC,
+        quality = AudioQuality.LOSSLESS,
+        premium = false,
+        sources = sources,
+        direct = false,
+        uploaded = false,
+        pinned = false,
+        download = null,
+        ruledOut = emptySet(),
+        sessionVersion = 0,
+        sessionEpoch = 0L,
+    )
+
+    @Test
+    fun completedDownloadReplacesPreparedStreamButDoesNotInterruptPlayingCopy() {
+        val saved = nextPolicy()
+        val now = saved.copy(download = "file:///track.flac")
+
+        assertFalse(saved.allowsPreparation(now, qobuz.id, null, isLocal = false, hasPending = false))
+        assertTrue(saved.allowsPlaying(now, qobuz.id, isLocal = false, kbps = null))
+    }
+
+    @Test
+    fun expiredSourceFailureReopensPreparationButDoesNotInterruptPlayingFallback() {
+        val saved = nextPolicy(listOf(tidal, qobuz, youtube)).copy(ruledOut = setOf(tidal.id))
+        val now = saved.copy(ruledOut = emptySet())
+
+        assertFalse(saved.allowsPreparation(now, qobuz.id, tidal.id, isLocal = false, hasPending = false))
+        assertTrue(saved.allowsPlaying(now, qobuz.id, isLocal = false, kbps = null))
+    }
+
+    @Test
+    fun higherRankedSourceReplacesPreparationButDoesNotInterruptPlayingCopy() {
+        val saved = nextPolicy(listOf(tidal.copy(enabled = false), qobuz, youtube))
+        val now = saved.copy(sources = listOf(tidal, qobuz, youtube))
+
+        assertFalse(saved.allowsPreparation(now, qobuz.id, null, isLocal = false, hasPending = false))
+        assertTrue(saved.allowsPlaying(now, qobuz.id, isLocal = false, kbps = null))
+    }
+
+    @Test
+    fun rejectsPlayingCopyWhenServingSourceIsDisabled() {
+        val saved = nextPolicy()
+        val qobuzOff = saved.copy(sources = listOf(qobuz.copy(enabled = false), youtube))
+        val youtubeOff = saved.copy(sources = listOf(youtube.copy(enabled = false)))
+
+        assertFalse(saved.allowsPlaying(qobuzOff, qobuz.id, isLocal = false, kbps = null))
+        assertFalse(saved.allowsPlaying(youtubeOff, servedConfigId = null, isLocal = false, kbps = null))
+    }
+
+    @Test
+    fun rejectsPlayingCopyOnlyWhenNewQualityCeilingDisallowsIt() {
+        val saved = nextPolicy()
+        val high = saved.copy(quality = AudioQuality.HIGH)
+        val low = saved.copy(quality = AudioQuality.LOW)
+
+        assertFalse(saved.allowsPlaying(high, qobuz.id, isLocal = false, kbps = null))
+        assertTrue(saved.allowsPlaying(high, servedConfigId = null, isLocal = false, kbps = 128))
+        assertFalse(saved.allowsPlaying(low, servedConfigId = null, isLocal = false, kbps = 128))
+        assertTrue(saved.allowsPlaying(low, servedConfigId = null, isLocal = false, kbps = 48))
+        assertFalse(saved.allowsPlaying(low, servedConfigId = null, isLocal = false, kbps = null))
+        assertTrue(low.allowsPlaying(low, servedConfigId = null, isLocal = false, kbps = null))
+        assertTrue(low.allowsPlaying(high, servedConfigId = null, isLocal = false, kbps = null))
+        assertTrue(saved.allowsPlaying(low, servedConfigId = null, isLocal = true, kbps = 1000))
+    }
+
+    @Test
+    fun discardingStalePreparationPreservesLookupForReplacement() = runBlocking {
+        val result = CompletableDeferred<String>()
+        val lookup = SharedPreparationLookup(result)
+        val stale = checkNotNull(lookup.join())
+        val replacement = checkNotNull(lookup.join())
+
+        stale.cancel()
+        assertTrue(result.complete("stream"))
+        assertTrue(replacement.isCompleted)
+        assertEquals("stream", replacement.await())
+    }
+
+    @Test
+    fun discardingLastPreparationCancelsUnfinishedLookup() {
+        val result = CompletableDeferred<String>()
+        val lookup = SharedPreparationLookup(result)
+        val first = checkNotNull(lookup.join())
+        val last = checkNotNull(lookup.join())
+
+        first.cancel()
+        last.cancel()
+        assertTrue(result.isCancelled)
+    }
 
     @Test
     fun keepsPreparedQobuzWhenHigherRankedTidalIsDisabled() {
@@ -133,6 +229,47 @@ class PreparedTrackPolicyTest {
                 newSources = listOf(tidal, qobuz.copy(enabled = false), youtube),
                 servedConfigId = null,
                 isLocal = true,
+            ),
+        )
+    }
+
+    @Test
+    fun rejectsPreparedYouTubeOrUploadAfterAccountSessionChange() {
+        val prepared = NextPolicy(
+            mode = com.music.laya.data.settings.IosPlaybackMode.YOUTUBE_MUSIC,
+            quality = AudioQuality.HIGH,
+            premium = true,
+            sources = listOf(youtube),
+            direct = false,
+            uploaded = true,
+            pinned = false,
+            download = null,
+            ruledOut = emptySet(),
+            sessionVersion = 1,
+            sessionEpoch = 10L,
+        )
+        assertFalse(
+            prepared.allowsPlaying(
+                now = prepared.copy(sessionVersion = 2),
+                servedConfigId = null,
+                isLocal = false,
+                kbps = 128,
+            ),
+        )
+        assertFalse(
+            prepared.allowsPlaying(
+                now = prepared.copy(sessionEpoch = 11L),
+                servedConfigId = null,
+                isLocal = false,
+                kbps = null,
+            ),
+        )
+        assertTrue(
+            prepared.allowsPlaying(
+                now = prepared.copy(sessionVersion = 2),
+                servedConfigId = null,
+                isLocal = true,
+                kbps = null,
             ),
         )
     }

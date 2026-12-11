@@ -21,13 +21,11 @@ import kotlin.test.assertNull
 
 class PlaybackResolutionTest {
     @Test
-    fun foregroundWaiterGetsTheGateBeforeQueuedWarmup() = runBlocking {
+    fun foregroundWaiterGetsTheGateBeforeExplicitAndUntaggedBackgroundWork() = runBlocking {
         withTimeout(5_000) {
             val gate = ExtractionGate()
             val entered = mutableListOf<String>()
             val releaseOwner = CompletableDeferred<Unit>()
-            val releaseForeground = CompletableDeferred<Unit>()
-            val foregroundEntered = CompletableDeferred<Unit>()
             val owner = launch(start = CoroutineStart.UNDISPATCHED) {
                 gate.withPermit {
                     entered += "owner"
@@ -37,20 +35,66 @@ class PlaybackResolutionTest {
             val background = launch(ExtractionPriority(false), start = CoroutineStart.UNDISPATCHED) {
                 gate.withPermit { entered += "warmup" }
             }
-            val foreground = launch(start = CoroutineStart.UNDISPATCHED) {
-                gate.withPermit {
-                    entered += "playback"
-                    foregroundEntered.complete(Unit)
-                    releaseForeground.await()
-                }
+            val video = launch(start = CoroutineStart.UNDISPATCHED) {
+                gate.withPermit { entered += "video" }
+            }
+            val foreground = launch(ExtractionPriority(true), start = CoroutineStart.UNDISPATCHED) {
+                gate.withPermit { entered += "playback" }
+            }
+            val download = launch(start = CoroutineStart.UNDISPATCHED) {
+                gate.withPermit { entered += "download" }
             }
             assertEquals(listOf("owner"), entered)
             releaseOwner.complete(Unit)
-            foregroundEntered.await()
-            assertEquals(listOf("owner", "playback"), entered)
-            releaseForeground.complete(Unit)
-            joinAll(owner, foreground, background)
-            assertEquals(listOf("owner", "playback", "warmup"), entered)
+            joinAll(owner, foreground, background, video, download)
+            assertEquals(listOf("owner", "playback", "warmup", "video", "download"), entered)
+        }
+    }
+
+    @Test
+    fun latestForegroundWaiterGoesBeforeAnOlderForegroundWaiter() = runBlocking {
+        withTimeout(5_000) {
+            val gate = ExtractionGate()
+            val releaseOwner = CompletableDeferred<Unit>()
+            val entered = mutableListOf<String>()
+            launch(start = CoroutineStart.UNDISPATCHED) { gate.withPermit { releaseOwner.await() } }
+            val older = launch(ExtractionPriority(true), start = CoroutineStart.UNDISPATCHED) {
+                gate.withPermit { entered += "older" }
+            }
+            val latest = launch(ExtractionPriority(true), start = CoroutineStart.UNDISPATCHED) {
+                gate.withPermit { entered += "latest" }
+            }
+            releaseOwner.complete(Unit)
+            joinAll(older, latest)
+            assertEquals(listOf("latest", "older"), entered)
+        }
+    }
+
+    @Test
+    fun joiningAQueuedWarmFlightMakesItTheNewestForegroundRequest() = runBlocking {
+        val session = PlaybackResolutionSession()
+        try {
+            withTimeout(5_000) {
+                val gate = ExtractionGate()
+                val flights = PlaybackResolutionFlights<String, Unit>(session, Dispatchers.Unconfined)
+                val releaseOwner = CompletableDeferred<Unit>()
+                val entered = mutableListOf<String>()
+                launch(start = CoroutineStart.UNDISPATCHED) { gate.withPermit { releaseOwner.await() } }
+                val warm = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("A", foreground = false) { gate.withPermit { entered += "A" } }
+                }
+                val other = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("B") { gate.withPermit { entered += "B" } }
+                }
+                val playback = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("A") { error("Playback must join the warm flight") }
+                }
+                releaseOwner.complete(Unit)
+                joinAll(warm, other, playback)
+                assertEquals(listOf("A", "B"), entered)
+            }
+        } finally {
+            session.reset()
         }
     }
 
@@ -84,6 +128,97 @@ class PlaybackResolutionTest {
                 assertEquals("original walk", playback.await())
                 background.join()
                 assertEquals(listOf("track", "other warmup"), entered)
+            }
+        } finally {
+            session.reset()
+        }
+    }
+
+    @Test
+    fun sharedWalkReturnsToBackgroundOrderWhenItsForegroundWaiterCancels() = runBlocking {
+        val session = PlaybackResolutionSession()
+        try {
+            withTimeout(5_000) {
+                val gate = ExtractionGate()
+                val flights = PlaybackResolutionFlights<String, Unit>(session, Dispatchers.Unconfined)
+                val releaseOwner = CompletableDeferred<Unit>()
+                val entered = mutableListOf<String>()
+                launch(start = CoroutineStart.UNDISPATCHED) { gate.withPermit { releaseOwner.await() } }
+                val background = launch(ExtractionPriority(false), start = CoroutineStart.UNDISPATCHED) {
+                    gate.withPermit { entered += "other warmup" }
+                }
+                val warm = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("skipped", foreground = false) {
+                        gate.withPermit { entered += "skipped" }
+                    }
+                }
+                val skipped = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("skipped") { error("Foreground must join the existing walk") }
+                }
+                skipped.cancelAndJoin()
+                val current = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("current") { gate.withPermit { entered += "current" } }
+                }
+
+                releaseOwner.complete(Unit)
+                joinAll(current, background, warm)
+                assertEquals(listOf("current", "other warmup", "skipped"), entered)
+            }
+        } finally {
+            session.reset()
+        }
+    }
+
+    @Test
+    fun cancellingNewestForegroundWaiterRestoresPreviousRecencyOrder() = runBlocking {
+        val session = PlaybackResolutionSession()
+        try {
+            withTimeout(5_000) {
+                val gate = ExtractionGate()
+                val flights = PlaybackResolutionFlights<String, Unit>(session, Dispatchers.Unconfined)
+                val releaseOwner = CompletableDeferred<Unit>()
+                val entered = mutableListOf<String>()
+                launch(start = CoroutineStart.UNDISPATCHED) { gate.withPermit { releaseOwner.await() } }
+                val firstA = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("A") { gate.withPermit { entered += "A" } }
+                }
+                val b = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("B") { gate.withPermit { entered += "B" } }
+                }
+                val newerA = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("A") { error("Must join existing flight A") }
+                }
+                newerA.cancelAndJoin()
+
+                releaseOwner.complete(Unit)
+                joinAll(firstA, b)
+                assertEquals(listOf("B", "A"), entered)
+            }
+        } finally {
+            session.reset()
+        }
+    }
+
+    @Test
+    fun backgroundCoroutineContextKeepsDefaultResolveInBackground() = runBlocking {
+        val session = PlaybackResolutionSession()
+        try {
+            withTimeout(5_000) {
+                val gate = ExtractionGate()
+                val flights = PlaybackResolutionFlights<String, Unit>(session, Dispatchers.Unconfined)
+                val releaseOwner = CompletableDeferred<Unit>()
+                val entered = mutableListOf<String>()
+                launch(start = CoroutineStart.UNDISPATCHED) { gate.withPermit { releaseOwner.await() } }
+                val foreground = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("playing") { gate.withPermit { entered += "playing" } }
+                }
+                val fallbackPrefetch = launch(ExtractionPriority(false), start = CoroutineStart.UNDISPATCHED) {
+                    flights.resolve("prefetch") { gate.withPermit { entered += "prefetch" } }
+                }
+
+                releaseOwner.complete(Unit)
+                joinAll(foreground, fallbackPrefetch)
+                assertEquals(listOf("playing", "prefetch"), entered)
             }
         } finally {
             session.reset()

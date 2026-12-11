@@ -29,6 +29,7 @@ import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
+import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.sources.SourceKind
 import com.music.laya.data.sources.SourceRegistry
 import com.music.laya.data.sources.SourceResolver
@@ -908,7 +909,8 @@ suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int, tap: P
     }
 }
 
-internal class FullQueuePlan(songs: List<Song>, index: Int, shuffled: Boolean) {
+internal class FullQueuePlan(songs: List<Song>, index: Int, private val shuffled: Boolean) {
+    private val selected = index.coerceIn(songs.indices)
     private val records = songs.map { song ->
         if (song.queueEntryId == null) song.copy(queueEntryId = java.util.UUID.randomUUID().toString()) else song
     }
@@ -916,7 +918,6 @@ internal class FullQueuePlan(songs: List<Song>, index: Int, shuffled: Boolean) {
     private val canonicalIndex = context.withIndex().associate { (canonical, index) -> index to canonical }
     val start = queueStartIndex(index, records.size, shuffled)
     private val order = if (shuffled) {
-        val selected = index.coerceIn(records.indices)
         val rest = records.indices.filter { it != selected }
         val contextRemaining = rest.filter { records[it].queueTier == QueueTier.CONTEXT }
         listOf(selected) + rest.filter { records[it].queueTier == QueueTier.USER_QUEUE } +
@@ -932,7 +933,78 @@ internal class FullQueuePlan(songs: List<Song>, index: Int, shuffled: Boolean) {
     }.also { items[index] = it }
 
     fun items(from: Int, to: Int): List<MediaItem> = (from until to).map { materialize(order[it]) }
-    fun canonicalItems(): List<MediaItem> = context.map(::materialize)
+
+    fun orderedSongs(): List<Song> = order.map(records::get)
+
+    class Order(val canonical: List<MediaItem>, val original: List<String>?)
+
+    fun prepareOrder() = Order(
+        context.map(::materialize),
+        if (shuffled) records.indices.map { QueueShuffle.run { materialize(it).key() } } else null,
+    )
+
+    class Remainder(val history: List<MediaItem>, val tail: List<MediaItem>, val order: Order)
+
+    fun remainder(windowEnd: Int) = Remainder(items(0, start), items(windowEnd, size), prepareOrder())
+
+    fun appendRemainder(player: Player, window: List<MediaItem>, remainder: Remainder) {
+        val windowIds = window.mapTo(HashSet()) { it.queueEntryId }
+        val anchors = (0 until player.mediaItemCount).filter { player.getMediaItemAt(it).queueEntryId in windowIds }
+        val keepHistory = (MAX_QUEUE_HISTORY - player.currentMediaItemIndex.coerceAtLeast(0)).coerceAtLeast(0)
+        val retained = remainder.history.takeLast(keepHistory)
+        val wrapped = if (player.repeatMode == Player.REPEAT_MODE_ALL) {
+            remainder.history.dropLast(retained.size)
+        } else {
+            emptyList()
+        }
+        val tail = remainder.tail + wrapped
+        if (tail.isNotEmpty()) {
+            val afterWindow = anchors.lastOrNull()?.plus(1) ?: player.mediaItemCount
+            player.addMediaItems(maxOf(afterWindow, player.currentMediaItemIndex + 1).coerceAtMost(player.mediaItemCount), tail)
+        }
+        if (retained.isNotEmpty()) player.addMediaItems(anchors.firstOrNull() ?: 0, retained)
+    }
+}
+
+internal class FullQueueShuffle {
+    private var initialOrder: List<String>? = null
+
+    fun install(order: FullQueuePlan.Order) {
+        QueueShuffle.canonicalContext = order.canonical
+        initialOrder = order.original
+    }
+
+    fun invalidate() {
+        initialOrder = null
+    }
+
+    suspend fun toggle(player: Player, inParty: Boolean, completeFill: suspend () -> Boolean) {
+        if (!completeFill()) return
+        if (inParty) QueueShuffle.clearCanonicalContext()
+        val original = initialOrder
+        initialOrder = null
+        if (original != null && QueueShuffle.enabled.value && !QueueShuffle.isCanonicalContextValid(player)) {
+            val current = player.currentMediaItemIndex
+            val from = current + if (QueueShuffle.isNextItemImminent(player)) 2 else 1
+            if (current >= 0 && from < player.mediaItemCount) {
+                val upcoming = (from until player.mediaItemCount).map(player::getMediaItemAt)
+                val anchorKey = QueueShuffle.run { player.getMediaItemAt(from - 1).key() }
+                val anchorIdx = original.indexOf(anchorKey)
+                val rotated = if (anchorIdx in original.indices) {
+                    original.subList(anchorIdx + 1, original.size) + original.subList(0, anchorIdx)
+                } else {
+                    original
+                }
+                val order = QueueShuffle.run { restoreOrder(upcoming.map { it.key() }, rotated) }
+                val byTier = order.sortedBy { upcoming[it].queueTier.ordinal }
+                QueueShuffle.reorder(player, from, byTier.toIntArray())
+            }
+            QueueShuffle.setEnabled(false)
+            AppSettings.setShuffleEnabled(false)
+        } else {
+            QueueShuffle.toggle(player)
+        }
+    }
 }
 
 /**

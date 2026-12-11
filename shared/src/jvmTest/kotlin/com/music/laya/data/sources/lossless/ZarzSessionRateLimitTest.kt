@@ -1,14 +1,20 @@
 package com.music.laya.data.sources.lossless
 
+import com.music.laya.data.innertube.ExtractionPriority
+import com.music.laya.data.sources.SourceResolver
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.HttpResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -21,11 +27,18 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TestTimeSource
 
 class ZarzSessionRateLimitTest {
     private suspend fun withSession(
         appName: String,
         sleeps: MutableList<Long> = mutableListOf(),
+        clock: TestTimeSource = TestTimeSource(),
+        sleep: suspend (Long) -> Unit = { ms ->
+            sleeps += ms
+            clock += ms.milliseconds
+        },
         execute: suspend (HttpRequest) -> HttpResponse,
         block: suspend (ZarzSession) -> Unit,
     ) {
@@ -43,7 +56,8 @@ class ZarzSessionRateLimitTest {
                 appVersion = "$appName@1",
                 userAgent = { "test" },
                 execute = execute,
-                sleep = { ms -> sleeps += ms },
+                sleep = sleep,
+                retryClock = clock,
             )
             block(session)
         } finally {
@@ -86,6 +100,117 @@ class ZarzSessionRateLimitTest {
             assertTrue(failure.message.orEmpty().contains("Server busy, retry shortly"))
             assertEquals(3, attempts)
             assertEquals(listOf(1_200L, 2_400L), sleeps)
+        }
+    }
+
+    @Test
+    fun foregroundArrivingDuring429CooldownRunsBeforeThePrefetchRetry() = runBlocking {
+        withTimeout(5_000) {
+            val paths = mutableListOf<String>()
+            val clock = TestTimeSource()
+            val sleeping = CompletableDeferred<Long>()
+            val expire = CompletableDeferred<Unit>()
+            withSession("rl-foreground", clock = clock, sleep = { ms ->
+                sleeping.complete(ms)
+                expire.await()
+            }, execute = { req ->
+                paths += req.url.substringAfterLast('/')
+                if (paths.size == 1) {
+                    HttpResponse(429, mapOf("Retry-After" to listOf("2")), "{}".encodeToByteArray(), req.url)
+                } else {
+                    HttpResponse(200, emptyMap(), "{}".encodeToByteArray(), req.url)
+                }
+            }) { session ->
+                val prefetch = launch { SourceResolver.withBackgroundPriority { session.get("/prefetch") } }
+                assertEquals(2_000L, sleeping.await())
+                val current = launch(start = CoroutineStart.UNDISPATCHED) { session.get("/current") }
+                assertEquals(listOf("prefetch"), paths)
+                clock += 2_000.milliseconds
+                expire.complete(Unit)
+                current.join()
+                prefetch.join()
+                assertEquals(listOf("prefetch", "current", "prefetch"), paths)
+            }
+        }
+    }
+
+    @Test
+    fun retryAfterStillAppliesToAnotherCallWhenTheRateLimitedCallerCancels() = runBlocking {
+        withTimeout(5_000) {
+            val paths = mutableListOf<String>()
+            val clock = TestTimeSource()
+            val originalSleep = CompletableDeferred<Long>()
+            val followingSleep = CompletableDeferred<Long>()
+            val resume = CompletableDeferred<Unit>()
+            withSession("rl-cooldown", clock = clock, sleep = { ms ->
+                if (!originalSleep.complete(ms)) followingSleep.complete(ms)
+                resume.await()
+            }, execute = { req ->
+                val path = req.url.substringAfterLast('/')
+                paths += path
+                if (path == "prefetch") {
+                    HttpResponse(429, mapOf("Retry-After" to listOf("7")), "{}".encodeToByteArray(), req.url)
+                } else {
+                    HttpResponse(200, emptyMap(), """{"ok":"current"}""".encodeToByteArray(), req.url)
+                }
+            }) { session ->
+                val prefetch = launch(ExtractionPriority(false)) { session.get("/prefetch") }
+                assertEquals(7_000L, originalSleep.await())
+                clock += 2_000.milliseconds
+                val current = async(start = CoroutineStart.UNDISPATCHED) { session.get("/current") }
+                prefetch.cancelAndJoin()
+                val remaining = select {
+                    followingSleep.onAwait { it }
+                    current.onAwait { error("Request sent during the shared Retry-After window") }
+                }
+                assertEquals(5_000L, remaining)
+                assertEquals(listOf("prefetch"), paths)
+
+                clock += 5_000.milliseconds
+                resume.complete(Unit)
+                assertEquals("current", current.await()["ok"]?.jsonPrimitive?.content)
+                assertEquals(listOf("prefetch", "current"), paths)
+            }
+        }
+    }
+
+    @Test
+    fun foregroundGoesBeforeQueuedBackgroundWhileA503RetrySleeps() = runBlocking {
+        withTimeout(5_000) {
+            val paths = mutableListOf<String>()
+            val prefetchEntered = CompletableDeferred<Unit>()
+            val returnUnavailable = CompletableDeferred<Unit>()
+            val retrySleeping = CompletableDeferred<Unit>()
+            val resumeRetry = CompletableDeferred<Unit>()
+            withSession("rl-provider-backoff", sleep = {
+                retrySleeping.complete(Unit)
+                resumeRetry.await()
+            }, execute = { req ->
+                val path = req.url.substringAfterLast('/')
+                paths += path
+                if (path == "prefetch" && prefetchEntered.complete(Unit)) {
+                    returnUnavailable.await()
+                    HttpResponse(503, emptyMap(), """{"origin":"provider","code":"PROVIDER_UNAVAILABLE"}""".encodeToByteArray(), req.url)
+                } else {
+                    HttpResponse(200, emptyMap(), """{"ok":"$path"}""".encodeToByteArray(), req.url)
+                }
+            }) { session ->
+                val prefetch = async(ExtractionPriority(false)) { session.get("/prefetch") }
+                prefetchEntered.await()
+                val background = async(ExtractionPriority(false), start = CoroutineStart.UNDISPATCHED) {
+                    session.get("/background")
+                }
+                val current = async(start = CoroutineStart.UNDISPATCHED) { session.get("/current") }
+
+                returnUnavailable.complete(Unit)
+                retrySleeping.await()
+                assertEquals("current", current.await()["ok"]?.jsonPrimitive?.content)
+                assertEquals("background", background.await()["ok"]?.jsonPrimitive?.content)
+                assertEquals(listOf("prefetch", "current", "background"), paths)
+
+                resumeRetry.complete(Unit)
+                assertEquals("prefetch", prefetch.await()["ok"]?.jsonPrimitive?.content)
+            }
         }
     }
 

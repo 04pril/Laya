@@ -565,7 +565,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             activateSession()
             beginPlaybackTiming(PlaybackTiming(request: request, path: "promoted-next"))
             go()
-            reportProgress()
             updateNowPlayingTiming()
             return true
         }

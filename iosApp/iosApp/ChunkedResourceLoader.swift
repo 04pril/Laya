@@ -50,7 +50,7 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private var cancelled: Set<ObjectIdentifier> = []
     private var invalidated = false
 
-    private struct RangeMemoryCache {
+    struct RangeMemoryCache {
         private struct Segment {
             var start: Int64
             var data: Data
@@ -104,7 +104,14 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             }
 
             let insertedIndex: Int
-            if let first = firstMatch, let last = lastMatch {
+            if let first = firstMatch, let last = lastMatch, first == last,
+               newStart == segments[first].start + Int64(segments[first].data.count),
+               segments[first].data.count <= limitBytes - data.count {
+                segments[first].data.append(data)
+                segments[first].lastUsed = tick
+                totalBytes += data.count
+                insertedIndex = first
+            } else if let first = firstMatch, let last = lastMatch {
                 let mergedStart = min(newStart, segments[first].start)
                 let mergedEnd = max(newEnd, segments[last].start + Int64(segments[last].data.count))
                 let mergedLen = Int(mergedEnd - mergedStart)
@@ -866,6 +873,7 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             s.request.dataRequest?.respond(with: chunk)
             self.noteDelivered(start: s.next, bytes: chunk.count, tookSec: ProcessInfo.processInfo.systemUptime - began, rangeSeek: true)
             s.next += Int64(chunk.count)
+            if let length = self.knownLength, s.next >= length { self.deliveredEnd = true }
         }, complete: { [weak self, weak s] error in
             guard let self, let s, self.rangeServe === s else { return }
             self.rangeServe = nil

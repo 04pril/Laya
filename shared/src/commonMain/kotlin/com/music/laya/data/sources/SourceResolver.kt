@@ -1,6 +1,7 @@
 package com.music.laya.data.sources
 
 import com.music.laya.data.TrackLog
+import com.music.laya.data.innertube.ExtractionPriority
 import com.music.laya.data.model.Song
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.AudioQuality
@@ -21,6 +22,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * Turns a queued track into an openable stream, using whichever source can
@@ -49,6 +51,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 object SourceResolver {
 
     private const val TAG = "Laya"
+
+    suspend fun <T> withBackgroundPriority(block: suspend () -> T): T =
+        withContext(ExtractionPriority(foreground = false)) { block() }
 
     /**
      * What to ask a source for, right now.
@@ -228,7 +233,7 @@ object SourceResolver {
         request: StreamRequest,
         late: CompletableDeferred<SourceStream?>,
     ) {
-        val job = CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+        val job = CoroutineScope(SupervisorJob() + ioDispatcher).launch(ExtractionPriority(false)) {
             val found = runCatching {
                 bestAcross(sources, target, request) { _, stream ->
                     stream.format.isLossless == true || stream.format.isDolbyAtmos
@@ -488,10 +493,10 @@ object SourceResolver {
         target: TrackMatcher.Target,
         patient: Boolean = false,
         respectSourceOrder: Boolean = false,
-    ): SourceStream? {
-        if (target.title.isBlank() || target.isVideo) return null
+    ): SourceStream? = withContext(ExtractionPriority(false)) {
+        if (target.title.isBlank() || target.isVideo) return@withContext null
         val active = SourceRegistry.activeForPlayback()
-        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
+        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return@withContext null
         val ranked = rankedAbove(youtube.configId, active)
         val request = requestForNow()
         val losslessRanked = request is StreamRequest.Lossless && ranked.any { it.kind.canServeLossless }
@@ -511,22 +516,22 @@ object SourceResolver {
                 waitForAll = true,
                 respectSourceOrder = respectSourceOrder,
                 satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
-            ) ?: return null
+            )
         } else {
             val quick = ranked.filter { it.kind.worthPrefetching }
-            if (quick.isEmpty()) return null
-            bestAcross(quick, target, request, respectSourceOrder = respectSourceOrder) ?: return null
-        }
+            if (quick.isEmpty()) return@withContext null
+            bestAcross(quick, target, request, respectSourceOrder = respectSourceOrder)
+        } ?: return@withContext null
         // Pinning a lossy settle-for locks the track to it before the lossless
         // sources ranked alongside ever get asked — playback then opened
         // JioSaavn's 320 and only reached the FLAC via the slow second look.
         // Left unpinned, playback races every source instead.
-        if (!patient && stream.belowRequest && losslessRanked) return null
+        if (!patient && stream.belowRequest && losslessRanked) return@withContext null
         TrackLog.d(
             TAG,
             "warmed: '${target.title}' from ${source.displayName} at ${stream.format.summary}",
         )
-        return stream
+        stream
     }
 
     /**
@@ -590,11 +595,11 @@ object SourceResolver {
         byHand: Boolean = false,
         respectSourceOrder: Boolean = false,
         losslessSourcesOnly: Boolean = false,
-    ): SourceStream? {
-        if (target.title.isBlank() || target.durationSec == null || target.isVideo) return null
+    ): SourceStream? = withContext(ExtractionPriority(byHand)) {
+        if (target.title.isBlank() || target.durationSec == null || target.isVideo) return@withContext null
         val request = requestForNow()
         val active = SourceRegistry.activeForPlayback()
-        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
+        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return@withContext null
         // Every source gets asked, whether or not it can serve lossless, and
         // they are asked at once.
         //
@@ -664,9 +669,9 @@ object SourceResolver {
                     )
                 }
             }
-        } ?: return null
+        } ?: return@withContext null
         TrackLog.d(TAG, "upgrade found: '${target.title}' at ${chosen.format.summary} from ${source.displayName}")
-        return chosen
+        chosen
     }
 
     /**
@@ -751,8 +756,8 @@ object SourceResolver {
         target: TrackMatcher.Target,
         request: StreamRequest = requestForDownload(),
         acceptSource: (SourceKind) -> Boolean = { true },
-    ): SourceStream? = coroutineScope {
-        if (target.title.isBlank()) return@coroutineScope null
+    ): SourceStream? = withContext(ExtractionPriority(false)) {
+        if (target.title.isBlank()) return@withContext null
         val wantsLossless = when (request) {
             is StreamRequest.Lossless -> true
             is StreamRequest.Best -> false
@@ -761,7 +766,7 @@ object SourceResolver {
             // has no way to be asked for *that* rung rather than for the best it
             // has. JioSaavn's 320 is not a better answer to it, it is the wrong
             // answer to it. YouTube's ladder is the only one that can be capped.
-            is StreamRequest.Capped -> return@coroutineScope null
+            is StreamRequest.Capped -> return@withContext null
         }
         // [SourceRegistry.active] rather than the playback list: a download is
         // not budgeted by the connection's streaming ceiling. What it keeps is
@@ -852,7 +857,7 @@ object SourceResolver {
                 // would hold this whole call open on a source whose answer has
                 // just been beaten by the requested premium rendition.
                 elsewhereBest.cancel()
-                return@coroutineScope stream
+                return@withContext stream
             }
             TrackLog.d(
                 TAG,
@@ -866,14 +871,14 @@ object SourceResolver {
         elsewhereBest.await()?.let { (source, stream) ->
             if (isBetter(stream.format, best?.second?.format)) best = source to stream
         }
-        val (winner, chosen) = best ?: return@coroutineScope null
+        val (winner, chosen) = best ?: return@withContext null
         if (!beatsYouTubeAac(chosen.format)) {
             TrackLog.d(
                 TAG,
                 "best offered for '${target.title}' is ${winner.displayName}'s " +
                     "${chosen.format.summary}; taking YouTube's AAC over that",
             )
-            return@coroutineScope null
+            return@withContext null
         }
         TrackLog.d(
             TAG,
@@ -1044,7 +1049,13 @@ object SourceResolver {
         // (the resolving data source) takes its event loop with it when it
         // returns, and anything still running on it would never run again.
         // Otherwise the caller's own dispatcher, as before.
-        val context = currentCoroutineContext().minusKey(Job) + searches
+        val callerContext = currentCoroutineContext()
+        val latePriority = if (late != null && callerContext[ExtractionPriority]?.isForeground != false) {
+            ExtractionPriority(true)
+        } else {
+            null
+        }
+        val context = callerContext.minusKey(Job) + searches + (latePriority ?: EmptyCoroutineContext)
         val scope = CoroutineScope(if (late != null) context + ioDispatcher else context)
         val searchesByRank = sources
             .map { source ->
@@ -1158,6 +1169,7 @@ object SourceResolver {
             // much slower second look in [upgradeFor]. They carry on, and the
             // first lossless answer completes [late] for the caller to swap in.
             if (late != null && best?.second?.belowRequest == true && running.isNotEmpty()) {
+                latePriority?.demote()
                 handedOff = true
                 late.invokeOnCompletion { searches.cancel() }
                 // runCatching: [late] must complete whatever happens, or a caller

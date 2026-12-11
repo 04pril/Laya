@@ -9,10 +9,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.Executor
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class BoundedContextPersistenceTest {
 
@@ -299,7 +303,30 @@ class BoundedContextPersistenceTest {
     }
 
     @Test
-    fun `a queued save cannot restore a snapshot superseded by a newer clear and save`() {
+    fun `synchronous clear removes the stored album and a queued save cannot bring it back`() {
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val canonical = listOf(song("track-0"))
+        val initial = state(
+            canonical, source, QueueWindow(1).startAt(0).snapshot(),
+            entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+            currentIndex = 0, positionMs = 1_000L, sourceSnapshot = context(canonical, source),
+        )
+        BoundedContextPersistence.save(initial)
+        val operations = ArrayDeque<Runnable>()
+        BoundedContextPersistence.initForTesting(prefs, Executor { operations.addLast(it) })
+        BoundedContextPersistence.save(initial.copy(positionMs = 5_000L))
+        BoundedContextPersistence.savePlaybackState("current", 7_000L)
+
+        BoundedContextPersistence.clear(sync = true)
+
+        assertNull(BoundedContextPersistence.load())
+        operations.removeFirst().run()
+        BoundedContextPersistence.initForTesting(prefs.reopened())
+        assertNull(BoundedContextPersistence.load())
+    }
+
+    @Test
+    fun `load restores the newest queued snapshot and playhead before the writer runs`() {
         val operations = ArrayDeque<Runnable>()
         BoundedContextPersistence.initForTesting(prefs, Executor { operations.addLast(it) })
         val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
@@ -311,14 +338,62 @@ class BoundedContextPersistenceTest {
         )
         BoundedContextPersistence.save(initial)
         BoundedContextPersistence.clear()
-        BoundedContextPersistence.save(initial.copy(positionMs = 5_000L))
+        val newest = initial.copy(positionMs = 5_000L)
+        BoundedContextPersistence.save(newest)
+        assertSame(newest, BoundedContextPersistence.load())
+        BoundedContextPersistence.savePlaybackState("current", 7_000L)
 
-        operations.removeFirst().run()
-        assertNull(BoundedContextPersistence.load())
-        operations.removeFirst().run()
-        assertNull(BoundedContextPersistence.load())
-        operations.removeFirst().run()
-        assertEquals(5_000L, BoundedContextPersistence.load()?.positionMs)
+        assertEquals(7_000L, BoundedContextPersistence.load()?.positionMs)
+        assertTrue(prefs.getAll().isEmpty())
+        while (operations.isNotEmpty()) operations.removeFirst().run()
+        BoundedContextPersistence.initForTesting(prefs.reopened())
+        assertEquals(7_000L, BoundedContextPersistence.load()?.positionMs)
+    }
+
+    @Test
+    fun `in-flight disk write does not block saves and cannot undo a durable clear`() {
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val canonical = listOf(song("track-0"))
+        val initial = state(
+            canonical, source, QueueWindow(1).startAt(0).snapshot(),
+            entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+            currentIndex = 0, sourceSnapshot = context(canonical, source),
+        )
+        val queued = ArrayDeque<Runnable>()
+        BoundedContextPersistence.initForTesting(prefs, Executor { queued.addLast(it) })
+        val committing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val clearing = CountDownLatch(1)
+        val threads = Executors.newFixedThreadPool(2)
+        try {
+            prefs.beforeCommit = {
+                committing.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+            }
+            BoundedContextPersistence.save(initial)
+            val inFlight = threads.submit(queued.removeFirst())
+            assertTrue(committing.await(5, TimeUnit.SECONDS))
+            val newest = initial.copy(positionMs = 7_000L)
+            threads.submit {
+                BoundedContextPersistence.save(newest)
+                assertSame(newest, BoundedContextPersistence.load())
+            }.get(5, TimeUnit.SECONDS)
+            val clear = threads.submit {
+                clearing.countDown()
+                BoundedContextPersistence.clear(sync = true)
+            }
+            assertTrue(clearing.await(5, TimeUnit.SECONDS))
+            release.countDown()
+            clear.get(5, TimeUnit.SECONDS)
+            inFlight.get(5, TimeUnit.SECONDS)
+            queued.removeFirst().run()
+            BoundedContextPersistence.initForTesting(prefs.reopened())
+            assertNull(BoundedContextPersistence.load())
+        } finally {
+            release.countDown()
+            threads.shutdownNow()
+            assertTrue(threads.awaitTermination(5, TimeUnit.SECONDS))
+        }
     }
 
     @Test
@@ -409,6 +484,13 @@ class BoundedContextPersistenceTest {
 
     private class FakeSharedPreferences : SharedPreferences {
         private val data = mutableMapOf<String, Any?>()
+        private var committed: Map<String, Any?> = emptyMap()
+        var beforeCommit: () -> Unit = {}
+
+        fun reopened() = FakeSharedPreferences().also {
+            it.data.putAll(committed)
+            it.committed = committed
+        }
 
         override fun getAll(): Map<String, *> = HashMap(data)
         override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
@@ -442,7 +524,12 @@ class BoundedContextPersistenceTest {
             override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor { if (key != null) pending[key] = value; return this }
             override fun remove(key: String?): SharedPreferences.Editor { if (key != null) removed += key; return this }
             override fun clear(): SharedPreferences.Editor { clearAll = true; return this }
-            override fun commit(): Boolean { apply(); return true }
+            override fun commit(): Boolean {
+                prefs.beforeCommit()
+                apply()
+                prefs.committed = prefs.data.toMap()
+                return true
+            }
             override fun apply() {
                 if (clearAll) prefs.data.clear()
                 removed.forEach(prefs.data::remove)

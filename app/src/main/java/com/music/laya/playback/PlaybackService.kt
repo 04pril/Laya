@@ -158,6 +158,7 @@ import com.music.laya.widget.MediaWidgetSnapshot
 import com.music.laya.wear.WearBridge
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -906,9 +907,18 @@ class PlaybackService : MediaLibraryService() {
     private val boundedContextCommand = SessionCommand(ACTION_START_BOUNDED_CONTEXT, Bundle.EMPTY)
     private val startFullQueueCommand = SessionCommand(ACTION_START_FULL_QUEUE, Bundle.EMPTY)
     private var queueStartGeneration = 0L
-    private var shuffleToggleGeneration = 0L
     private var latestQueueTapId = 0L
-    private var fullQueueFillGeneration: Long? = null
+    private class PendingFullQueueFill(
+        val generation: Long,
+        val tapId: Long,
+        val plan: FullQueuePlan,
+        val window: List<MediaItem>,
+        val remainder: Deferred<FullQueuePlan.Remainder>,
+    ) {
+        var stashedForParty: Boolean = false
+    }
+    private var pendingFullQueueFill: PendingFullQueueFill? = null
+    private val fullQueueShuffle = FullQueueShuffle()
     private val favoriteCommand = SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY)
     private val autoplayCommand = SessionCommand(ACTION_TOGGLE_AUTOPLAY, Bundle.EMPTY)
     private val shuffleCommand = SessionCommand(ACTION_TOGGLE_SHUFFLE, Bundle.EMPTY)
@@ -2050,7 +2060,27 @@ class PlaybackService : MediaLibraryService() {
         exoPlayer.addListener(playbackListener)
         // After the player exists and before the session is built: the
         // session's wrapper reports the user's actions to it.
-        partySync = PartySync(scope) { player }.also { it.start() }
+        partySync = PartySync(scope) {
+            val code = ListenTogether.state.value.code
+            val pending = pendingFullQueueFill
+            if (code != null && pending != null) {
+                // Stash the full personal queue off-main from the in-memory plan so starting a party
+                // queue immediately cannot discard it and the main thread never commits JSON to disk.
+                if (!pending.stashedForParty) {
+                    pending.stashedForParty = true
+                    val active = player
+                    val currentEntryId = active?.currentMediaItem?.queueEntryId
+                    val positionMs = active?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                    val wasPlaying = active?.playWhenReady == true
+                    val allSongs = pending.plan.orderedSongs()
+                    val fallbackIndex = pending.plan.start
+                    scope.launch(Dispatchers.IO) {
+                        PartyPersonalQueueStash.stashSongs(allSongs, currentEntryId, fallbackIndex, positionMs, wasPlaying)
+                    }
+                }
+                null
+            } else player
+        }.also { it.start() }
         // AutoPlay has one shared supplier in a party. The host supplies it
         // while connected; if they disappear, the lowest stable connected member
         // ID takes over. That election is deterministic on every phone, so two
@@ -2132,6 +2162,7 @@ class PlaybackService : MediaLibraryService() {
         player,
         crossfade,
         onUserIntent = { partySync?.onLocalIntent() },
+        onQueueReplacement = { if (!installingQueue) invalidateQueueStart() },
         deferPlayToParty = { partySync?.shouldDeferPlay() == true },
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
         cast = speakers,
@@ -2866,10 +2897,11 @@ class PlaybackService : MediaLibraryService() {
         refreshCustomLayouts()
     }
 
-    private fun toggleShuffleFromSession() {
-        shuffleToggleGeneration++
+    private suspend fun toggleShuffleFromSession() {
+        val party = ListenTogether.state.value
+        if (party.controlsLocked) return
         val window = boundedContextWindow
-        if (window != null && !ListenTogether.state.value.inParty) {
+        if (window != null && !party.inParty) {
             val target = !(boundedEditState.desiredShuffle ?: window.isShuffleEnabled)
             boundedEditState = BoundedQueueEdits.requestShuffle(
                 boundedEditState,
@@ -2878,11 +2910,15 @@ class PlaybackService : MediaLibraryService() {
             if (crossfade?.isTransitioning() != true) applyDeferredBoundedQueueEdit()
             return
         }
-        // A party's queue is the server's, not the album last played here.
-        // A stale canonical order would let turning shuffle off splice that
-        // album back in whenever the party plays one of its tracks.
-        if (ListenTogether.state.value.inParty) QueueShuffle.clearCanonicalContext()
-        player?.let(QueueShuffle::toggle)
+        player?.let { active ->
+            fullQueueShuffle.toggle(active, party.inParty) {
+                if (!finishFullQueueFill()) return@toggle false
+                val latest = ListenTogether.state.value
+                if (latest.code != party.code || latest.controlsLocked || active !== player) return@toggle false
+                if (latest.inParty) partySync?.onLocalIntent()
+                true
+            }
+        }
         refreshCustomLayouts()
     }
 
@@ -2962,7 +2998,7 @@ class PlaybackService : MediaLibraryService() {
         val tap = PlaybackTap.from(args)
         if (tap != null && !acceptQueueTap(tap)) return
         BoundedContextPersistence.clear()
-        queueStartGeneration++
+        invalidateQueueStart()
         boundedEditState = BoundedQueueEdits.invalidateContext(boundedEditState)
         QueueShuffle.clearCanonicalContext()
 
@@ -3052,55 +3088,67 @@ class PlaybackService : MediaLibraryService() {
         if (request.tap.id != latestQueueTapId) return
         clearBoundedContext()
         val generation = queueStartGeneration
-        val shuffleGen = shuffleToggleGeneration
         fun stillRequested() = generation == queueStartGeneration && request.tap.id == latestQueueTapId
-        val shuffled = QueueShuffle.enabled.value
-        val plan = withContext(Dispatchers.Default) { FullQueuePlan(request.songs, request.index, shuffled) }
-        if (!stillRequested()) return
-        val end = minOf(plan.size, plan.start + 1 + AudioCache.QUEUE_DEPTH)
         fun requiresFullQueue() = ListenTogether.state.value.inParty || castPlayback.active || CastController.state.value.casting
-        val window = if (requiresFullQueue()) null else withContext(Dispatchers.IO) { plan.items(plan.start, end) }
-        if (!stillRequested()) return
-        if (window == null || requiresFullQueue()) {
-            val (items, canonical) = withContext(Dispatchers.IO) {
-                plan.items(0, plan.size) to plan.canonicalItems()
-            }
+        while (stillRequested()) {
+            val shuffled = QueueShuffle.enabled.value
+            val plan = withContext(Dispatchers.Default) { FullQueuePlan(request.songs, request.index, shuffled) }
             if (!stillRequested()) return
-            QueueShuffle.setCanonicalContext(canonical)
-            installQueue(mediaSession?.player ?: sessionPlayer, items, plan.start, request.tap)
-            return
-        }
-        val live = player ?: return
-        fullQueueFillGeneration = generation
-        installQueue(live, window, 0, request.tap)
-        scope.launch {
-            try {
-                val (history, tail, canonical) = withContext(Dispatchers.IO) {
-                    Triple(plan.items(0, plan.start), plan.items(end, plan.size), plan.canonicalItems())
-                }
-                if (!stillRequested() || requiresFullQueue() ||
-                    shuffleGen != shuffleToggleGeneration || QueueShuffle.enabled.value != shuffled
-                ) return@launch
-                val active = player ?: return@launch
-                val windowIds = window.mapTo(HashSet()) { it.queueEntryId }
-                val anchors = (0 until active.mediaItemCount).filter { active.getMediaItemAt(it).queueEntryId in windowIds }
-                if (anchors.isEmpty()) return@launch
-                val keepHistory = (MAX_QUEUE_HISTORY - active.currentMediaItemIndex).coerceAtLeast(0)
-                val retained = history.takeLast(keepHistory)
-                val wrapped = if (active.repeatMode == Player.REPEAT_MODE_ALL) history.dropLast(retained.size) else emptyList()
-                if (tail.isNotEmpty() || wrapped.isNotEmpty()) active.addMediaItems(anchors.last() + 1, tail + wrapped)
-                if (retained.isNotEmpty()) active.addMediaItems(anchors.first(), retained)
-                QueueShuffle.setCanonicalContext(canonical)
-            } finally {
-                if (fullQueueFillGeneration == generation) fullQueueFillGeneration = null
-                if (stillRequested() && !requiresFullQueue()) loadAutoplayForCurrentTrack()
+            val end = minOf(plan.size, plan.start + 1 + AudioCache.QUEUE_DEPTH)
+            val window = if (requiresFullQueue()) null else withContext(Dispatchers.IO) { plan.items(plan.start, end) }
+            if (!stillRequested()) return
+            if (QueueShuffle.enabled.value != shuffled) continue
+            if (window == null || requiresFullQueue()) {
+                val (items, order) = withContext(Dispatchers.IO) { plan.items(0, plan.size) to plan.prepareOrder() }
+                if (!stillRequested()) return
+                if (QueueShuffle.enabled.value != shuffled) continue
+                fullQueueShuffle.install(order)
+                installQueue(mediaSession?.player ?: sessionPlayer, items, plan.start, request.tap)
+            } else {
+                val live = player ?: return
+                val remainder = scope.async(Dispatchers.IO) { plan.remainder(end) }
+                val pending = PendingFullQueueFill(generation, request.tap.id, plan, window, remainder)
+                pendingFullQueueFill = pending
+                installQueue(live, window, 0, request.tap)
+                scope.launch { finishFullQueueFill(pending) }
             }
+            return
         }
     }
 
-    /** Clears local bounded state before a non-context queue replaces the player. */
-    private fun clearBoundedContext() {
+    private suspend fun finishFullQueueFill(
+        pending: PendingFullQueueFill? = pendingFullQueueFill,
+    ): Boolean {
+        if (pending == null) return true
+        val remainder = pending.remainder.await()
+        if (pending.generation != queueStartGeneration || pending.tapId != latestQueueTapId) return false
+        if (pendingFullQueueFill !== pending) return true
+        val active = player ?: return false
+        val wasInstalling = installingQueue
+        installingQueue = true
+        try {
+            pending.plan.appendRemainder(active, pending.window, remainder)
+            fullQueueShuffle.install(remainder.order)
+        } finally {
+            installingQueue = wasInstalling
+            pendingFullQueueFill = null
+        }
+        playbackListener.onTimelineChanged(active.currentTimeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
+        if (!ListenTogether.state.value.inParty && !castPlayback.active && !CastController.state.value.casting) {
+            loadAutoplayForCurrentTrack()
+        }
+        return true
+    }
+
+    private fun invalidateQueueStart() {
         queueStartGeneration++
+        fullQueueShuffle.invalidate()
+        pendingFullQueueFill = null
+    }
+
+    /** Clears local bounded state before a non-context queue replaces the player. */
+    private fun clearBoundedContext(syncPersistence: Boolean = false) {
+        invalidateQueueStart()
         boundedEditState = BoundedQueueEdits.invalidateContext(boundedEditState)
         boundedContextRequest?.handoffToken?.let(BoundedContextRequests::discard)
         boundedContinuationJob?.cancel()
@@ -3114,7 +3162,7 @@ class PlaybackService : MediaLibraryService() {
             songs = emptyList(),
             continuationToken = null,
         )
-        BoundedContextPersistence.clear()
+        BoundedContextPersistence.clear(sync = syncPersistence)
         boundedContextWindow = null
         boundedContextToken = null
         boundedContextSource = null
@@ -3329,7 +3377,7 @@ class PlaybackService : MediaLibraryService() {
      * everything arriving in one burst at the end of the queue.
      */
     private fun loadAutoplayForCurrentTrack() {
-        if (fullQueueFillGeneration == queueStartGeneration) return
+        if (pendingFullQueueFill != null) return
         val exoPlayer = player ?: return
         val party = ListenTogether.state.value
         if (!autoplayEnabled(party) ||
@@ -6354,9 +6402,7 @@ class PlaybackService : MediaLibraryService() {
     private fun saveQueueSnapshot(player: ExoPlayer) {
         if (ListenTogether.state.value.inParty) return
         if (player.mediaItemCount == 0) {
-            persistedQueueStart = 0
-            LastPlayed.clear()
-            BoundedContextPersistence.clear()
+            clearQueueSnapshotsImmediately()
             return
         }
         val range = LastPlayed.window(player.mediaItemCount, player.currentMediaItemIndex)
@@ -6374,9 +6420,7 @@ class PlaybackService : MediaLibraryService() {
     private fun saveQueueSnapshotImmediately(player: ExoPlayer) {
         if (ListenTogether.state.value.inParty) return
         if (player.mediaItemCount == 0) {
-            persistedQueueStart = 0
-            LastPlayed.clearImmediately()
-            BoundedContextPersistence.clear()
+            clearQueueSnapshotsImmediately()
             return
         }
         val range = LastPlayed.window(player.mediaItemCount, player.currentMediaItemIndex)
@@ -6387,6 +6431,12 @@ class PlaybackService : MediaLibraryService() {
             positionMs = player.currentPosition,
         )
         saveBoundedContextSnapshot(player)
+    }
+
+    private fun clearQueueSnapshotsImmediately() {
+        persistedQueueStart = 0
+        BoundedContextPersistence.clear(sync = false)
+        LastPlayed.clearImmediately()
     }
 
     /** Capture logical state and only the materialized bounded projection. */
@@ -6421,7 +6471,7 @@ class PlaybackService : MediaLibraryService() {
     /** Drop every service-side reference that could resurrect the former queue. */
     private fun beginRadioQueue() {
         crossfade?.onSkipRequested()
-        clearBoundedContext()
+        clearBoundedContext(syncPersistence = false)
         autoplayLoadJob?.cancel()
         autoplayLoadJob = null
         autoplaySeed = null
@@ -8306,6 +8356,7 @@ class PlaybackService : MediaLibraryService() {
          * a listener's action from its own corrections. See [PartySync].
          */
         private val onUserIntent: () -> Unit,
+        private val onQueueReplacement: () -> Unit,
         /** @see PartySync.shouldDeferPlay */
         private val deferPlayToParty: () -> Boolean,
         /** @see PartySync.onLockedTransport */
@@ -8613,6 +8664,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun setMediaItems(mediaItems: List<MediaItem>, resetPosition: Boolean) {
             if (locked()) return
+            onQueueReplacement()
             onUserIntent()
             super.setMediaItems(mediaItems, resetPosition)
         }
@@ -8623,6 +8675,7 @@ class PlaybackService : MediaLibraryService() {
             startPositionMs: Long,
         ) {
             if (locked()) return
+            onQueueReplacement()
             onUserIntent()
             super.setMediaItems(mediaItems, startIndex, startPositionMs)
         }
@@ -8682,6 +8735,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun clearMediaItems() {
             if (locked()) return
+            onQueueReplacement()
             onUserIntent()
             super.clearMediaItems()
         }
@@ -8828,12 +8882,25 @@ class PlaybackService : MediaLibraryService() {
                 }
                 ACTION_START_BOUNDED_CONTEXT -> startBoundedContext(args)
                 ACTION_TOGGLE_AUTOPLAY -> toggleAutoplayFromNotification()
-                ACTION_TOGGLE_SHUFFLE -> toggleShuffleFromSession()
+                ACTION_TOGGLE_SHUFFLE -> return scope.future(start = CoroutineStart.UNDISPATCHED) {
+                    toggleShuffleFromSession()
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
                 ACTION_START_STATION -> startStationFromSession()
                 ACTION_REVERT_TO_ORIGINAL -> revertCurrentToOriginal()
                 ACTION_SWAP_TO_VERSION -> swapCurrentToVersion(args)
-                ACTION_BEGIN_RADIO_QUEUE -> beginRadioQueue()
-                ACTION_COMMIT_RADIO_QUEUE -> player?.let(::saveQueueSnapshotImmediately)
+                ACTION_BEGIN_RADIO_QUEUE -> return scope.future(start = CoroutineStart.UNDISPATCHED) {
+                    beginRadioQueue()
+                    withContext(Dispatchers.IO) { BoundedContextPersistence.flushClear() }
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+                ACTION_COMMIT_RADIO_QUEUE -> return scope.future(start = CoroutineStart.UNDISPATCHED) {
+                    if (finishFullQueueFill()) {
+                        withContext(Dispatchers.IO) { BoundedContextPersistence.flushClear() }
+                        player?.let(::saveQueueSnapshotImmediately)
+                    }
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
                 ACTION_UPGRADE_QUALITY -> upgradeQualityNow()
                 ACTION_SWAP_VERSION -> {
                     val bundle = args.getBundle(EXTRA_SWAP_MEDIA_ITEM)

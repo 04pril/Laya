@@ -65,6 +65,21 @@ object PartyPersonalQueueStash {
         return true
     }
 
+    fun stashSongs(
+        allSongs: List<Song>,
+        currentEntryId: String?,
+        fallbackIndex: Int,
+        positionMs: Long,
+        wasPlaying: Boolean,
+    ) {
+        val songs = allSongs.filterNot { it.isDeviceFile() }
+        if (songs.isEmpty()) return
+        val idx = currentEntryId?.let { id -> songs.indexOfFirst { it.queueEntryId == id } }
+            ?.takeIf { it >= 0 }
+            ?: fallbackIndex.coerceIn(songs.indices)
+        stash(songs, idx, positionMs, wasPlaying)
+    }
+
     fun stash(songs: List<Song>, index: Int, positionMs: Long, wasPlaying: Boolean) {
         if (!::prefs.isInitialized || songs.isEmpty()) return
         val safeIndex = index.coerceIn(songs.indices)

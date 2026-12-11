@@ -1,9 +1,37 @@
 package com.music.laya.ui.player
 
 import com.music.laya.data.settings.AudioQuality
+import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.data.settings.permits
 import com.music.laya.data.sources.SourceConfig
 import com.music.laya.data.sources.SourceKind
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.updateAndGet
+
+internal class SharedPreparationLookup<T>(val result: Deferred<T>) {
+    private val owners = MutableStateFlow(0)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun join(): Deferred<T>? {
+        // A negative count closes admission before the last owner cancels the lookup.
+        do {
+            val count = owners.value
+            if (count < 0) return null
+        } while (!owners.compareAndSet(count, count + 1))
+        val consumer = CompletableDeferred<T>()
+        val completion = result.invokeOnCompletion { failure ->
+            if (failure == null) consumer.complete(result.getCompleted()) else consumer.completeExceptionally(failure)
+        }
+        consumer.invokeOnCompletion {
+            completion.dispose()
+            if (owners.updateAndGet { if (it == 1 && !result.isCompleted) -1 else it - 1 } < 0) result.cancel()
+        }
+        return consumer
+    }
+}
 
 private data class ActiveSourceIdentity(
     val id: String,
@@ -16,10 +44,65 @@ private data class ActiveSourceIdentity(
 private fun SourceConfig.activeIdentity(): ActiveSourceIdentity =
     ActiveSourceIdentity(id, kind, baseUrl, userAgent, checkValidLossless)
 
+internal fun SourceConfig.isAllowedForPlayback(quality: AudioQuality): Boolean =
+    enabled && isComplete && !awaitsLosslessOutput && quality.permits(kind)
+
 private fun effectivePlaybackOrder(sources: List<SourceConfig>, quality: AudioQuality): List<SourceConfig> =
     sources
-        .filter { it.enabled && it.isComplete && !it.awaitsLosslessOutput && quality.permits(it.kind) }
+        .filter { it.isAllowedForPlayback(quality) }
         .sortedBy { if (it.kind.isOrderable) SourceKind.USER_ADDED else it.kind.rank }
+
+internal data class NextPolicy(
+    val mode: IosPlaybackMode,
+    val quality: AudioQuality,
+    val premium: Boolean,
+    val sources: List<SourceConfig>,
+    val direct: Boolean,
+    val uploaded: Boolean,
+    val pinned: Boolean,
+    val download: String?,
+    val ruledOut: Set<String>,
+    val sessionVersion: Int,
+    val sessionEpoch: Long,
+) {
+    fun allowsPreparation(
+        now: NextPolicy,
+        servedConfigId: String?,
+        explicitConfigId: String?,
+        isLocal: Boolean,
+        hasPending: Boolean,
+    ): Boolean =
+        mode == now.mode &&
+            quality == now.quality &&
+            premium == now.premium &&
+            direct == now.direct &&
+            uploaded == now.uploaded &&
+            pinned == now.pinned &&
+            download == now.download &&
+            ruledOut == now.ruledOut &&
+            sessionVersion == now.sessionVersion &&
+            sessionEpoch == now.sessionEpoch &&
+            (!hasPending || sources == now.sources) &&
+            preparedSourcesStillValid(sources, now.sources, servedConfigId, now.quality, explicitConfigId, isLocal)
+
+    fun allowsPlaying(now: NextPolicy, servedConfigId: String?, isLocal: Boolean, kbps: Int?): Boolean {
+        if (isLocal) return true
+        if (servedConfigId != null) {
+            return now.mode != IosPlaybackMode.REGULAR_YOUTUBE &&
+                now.sources.firstOrNull { it.id == servedConfigId }?.isAllowedForPlayback(now.quality) == true
+        }
+        // YouTube can be opened as a fallback even if its source was already off at preparation time.
+        if (mode != now.mode || sessionVersion != now.sessionVersion || sessionEpoch != now.sessionEpoch) {
+            return false
+        }
+        if (sources.any { it.kind == SourceKind.YOUTUBE && it.isAllowedForPlayback(quality) } &&
+            now.sources.none { it.kind == SourceKind.YOUTUBE && it.isAllowedForPlayback(now.quality) }
+        ) {
+            return false
+        }
+        return now.quality.maxKbps >= quality.maxKbps || (kbps != null && kbps <= now.quality.maxKbps)
+    }
+}
 
 /**
  * Returns whether a track prepared under [oldSources] may still be promoted under [newSources].

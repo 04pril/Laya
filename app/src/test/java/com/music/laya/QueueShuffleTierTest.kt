@@ -5,11 +5,20 @@ import androidx.media3.common.Player
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.playback.FullQueuePlan
+import com.music.laya.playback.FullQueueShuffle
 import com.music.laya.playback.QueueShuffle
 import com.music.laya.playback.canonicalIndex
 import com.music.laya.playback.queueEntryId
 import com.music.laya.playback.queueTier
 import com.music.laya.playback.toMediaItem
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -55,9 +64,18 @@ class QueueShuffleTierTest {
                 "getCurrentMediaItem" -> items.getOrNull(currentIndex)
                 "getCurrentPosition" -> currentPosition
                 "getDuration" -> duration
+                "getRepeatMode" -> Player.REPEAT_MODE_OFF
                 "isPlaying" -> isPlaying
                 "getPlayWhenReady" -> playWhenReady
                 "getPlaybackState" -> Player.STATE_READY
+                "addMediaItems" -> {
+                    val at = args[0] as Int
+                    @Suppress("UNCHECKED_CAST")
+                    val added = args[1] as List<MediaItem>
+                    if (at <= currentIndex) currentIndex += added.size
+                    items.addAll(at, added)
+                    null
+                }
                 "replaceMediaItems" -> {
                     val from = args[0] as Int
                     val to = args[1] as Int
@@ -117,6 +135,86 @@ class QueueShuffleTierTest {
         QueueShuffle.setEnabled(false)
         QueueShuffle.clearCanonicalContext()
         QueueShuffle.isCrossfadeTransitioning = null
+    }
+
+    @Test
+    fun `turning shuffle off during a full queue fill restores all tracks around the playing item`() = runBlocking {
+        val songs = ('a'..'f').map { testSong(it.toString()) }
+        val plan = FullQueuePlan(songs, index = 1, shuffled = true)
+        val window = withContext(Dispatchers.IO) { plan.items(0, 3) }
+        val state = MockPlayerState(window.toMutableList(), currentPosition = 20_000L)
+        QueueShuffle.setEnabled(true)
+
+        val shuffle = FullQueueShuffle()
+        val release = CompletableDeferred<Unit>()
+        val fill = async(Dispatchers.IO) {
+            release.await()
+            plan.remainder(3)
+        }
+        val toggle = launch(start = CoroutineStart.UNDISPATCHED) {
+            shuffle.toggle(state.player, inParty = false) {
+                val prepared = fill.await()
+                plan.appendRemainder(state.player, window, prepared)
+                shuffle.install(prepared.order)
+                true
+            }
+        }
+        try {
+            assertTrue(QueueShuffle.enabled.value)
+            assertEquals(window, state.items)
+        } finally {
+            release.complete(Unit)
+        }
+        toggle.join()
+
+        assertEquals(listOf("a", "b", "c", "d", "e", "f"), state.items.map { it.mediaId })
+        assertEquals("b", state.player.currentMediaItem?.mediaId)
+        assertEquals(20_000L, state.player.currentPosition)
+        assertFalse(QueueShuffle.enabled.value)
+    }
+
+    @Test
+    fun `a full queue fill preserves the tail when the initial window is removed`() = runBlocking {
+        val plan = FullQueuePlan(('a'..'f').map { testSong(it.toString()) }, index = 0, shuffled = false)
+        val (window, remainder) = withContext(Dispatchers.IO) { plan.items(0, 3) to plan.remainder(3) }
+        val state = MockPlayerState(mutableListOf(testSong("manual", QueueTier.USER_QUEUE).toMediaItem()))
+
+        plan.appendRemainder(state.player, window, remainder)
+
+        assertEquals(listOf("manual", "d", "e", "f"), state.items.map { it.mediaId })
+        assertEquals("manual", state.player.currentMediaItem?.mediaId)
+    }
+
+    @Test
+    fun `a party queue started shuffled can restore its original running order`() = runBlocking {
+        val songs = ('a'..'e').map { testSong(it.toString()) }
+        val plan = FullQueuePlan(songs, index = 0, shuffled = true)
+        val (items, order) = withContext(Dispatchers.IO) { plan.items(0, plan.size) to plan.prepareOrder() }
+        val state = MockPlayerState(items.toMutableList())
+        QueueShuffle.setEnabled(true)
+        val shuffle = FullQueueShuffle()
+        shuffle.install(order)
+
+        shuffle.toggle(state.player, inParty = true) { true }
+
+        assertEquals(listOf("a", "b", "c", "d", "e"), state.items.map { it.mediaId })
+        assertFalse(QueueShuffle.enabled.value)
+    }
+
+    @Test
+    fun `a party queue started shuffled on the last original track restores original order`() = runBlocking {
+        val songs = ('a'..'e').map { testSong(it.toString()) }
+        val plan = FullQueuePlan(songs, index = 4, shuffled = true)
+        val (items, order) = withContext(Dispatchers.IO) { plan.items(0, plan.size) to plan.prepareOrder() }
+        val state = MockPlayerState(items.toMutableList())
+        QueueShuffle.setEnabled(true)
+        val shuffle = FullQueueShuffle()
+        shuffle.install(order)
+
+        shuffle.toggle(state.player, inParty = true) { true }
+
+        assertEquals(listOf("e", "a", "b", "c", "d"), state.items.map { it.mediaId })
+        assertFalse(QueueShuffle.enabled.value)
     }
 
     @Test

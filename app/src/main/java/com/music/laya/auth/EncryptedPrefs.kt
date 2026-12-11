@@ -34,12 +34,16 @@ internal object EncryptedPrefs {
     private val transientFallbacks = HashSet<String>()
 
     @Synchronized
-    fun open(context: Context, name: String, plainName: String? = null): SharedPreferences =
-        opened.getOrPut(name) { resolve(context.applicationContext, name, plainName) }
+    fun open(
+        context: Context,
+        name: String,
+        plainName: String? = null,
+        preferPlainOnRecovery: Boolean = false,
+    ): SharedPreferences =
+        opened.getOrPut(name) { resolve(context.applicationContext, name, plainName, preferPlainOnRecovery) }
 
     /**
-     * True when [name] already had a Keystore-wrapped file on disk but transiently failed to open
-     * this launch and fell back to its plain sibling.
+     * True when the plain fallback cannot represent the complete encrypted store this launch.
      */
     @Synchronized
     fun isTransientFallback(name: String): Boolean = name in transientFallbacks
@@ -50,7 +54,7 @@ internal object EncryptedPrefs {
         prefs.edit().commit()
     }
 
-    private fun resolve(context: Context, name: String, plainName: String?): SharedPreferences {
+    private fun resolve(context: Context, name: String, plainName: String?, preferPlainOnRecovery: Boolean): SharedPreferences {
         var recreated = false
         val encrypted = try {
             create(context, name)
@@ -66,9 +70,8 @@ internal object EncryptedPrefs {
             }
             Log.w(TAG, "$name's keyset no longer matches this device's Keystore (${describe(e)}); recreating it")
             context.deleteSharedPreferences(name)
-            recreated = true
             try {
-                create(context, name)
+                create(context, name).also { recreated = true }
             } catch (retry: Throwable) {
                 if (plainName == null) throw retry
                 Log.w(TAG, "$name could not be recreated, falling back: ${describe(retry)}")
@@ -76,8 +79,16 @@ internal object EncryptedPrefs {
             }
         }
         transientFallbacks.remove(name)
-        if (plainName != null) moveIn(context, plainName, encrypted, name, overwriteExisting = recreated)
-        return encrypted
+        if (plainName == null) return encrypted
+        val plain = context.getSharedPreferences(plainName, Context.MODE_PRIVATE)
+        return recover(plain, encrypted, overwriteExisting = recreated || preferPlainOnRecovery) {
+            context.deleteSharedPreferences(plainName)
+        }.also {
+            if (it === plain) {
+                transientFallbacks += name
+                Log.w(TAG, "could not migrate $plainName into $name; continuing to use the plain copy")
+            }
+        }
     }
 
     private fun create(context: Context, name: String): SharedPreferences =
@@ -89,67 +100,57 @@ internal object EncryptedPrefs {
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
 
-    /**
-     * Moves what an earlier fallback wrote into the encrypted store, then
-     * deletes the plain file.
-     *
-     * When [overwriteExisting] is false (the encrypted file already existed and
-     * was not recreated), keys already present in [encrypted] are preserved so a
-     * single transient Keystore outage cannot overwrite real saved data with
-     * degraded fallback defaults.
-     */
-    private fun moveIn(
-        context: Context,
-        plainName: String,
-        encrypted: SharedPreferences,
-        name: String,
-        overwriteExisting: Boolean,
-    ) {
-        val plain = context.getSharedPreferences(plainName, Context.MODE_PRIVATE)
-        val merged = mergePlainEntries(plain, encrypted, overwriteExisting)
-        if (!merged.committed) {
-            Log.w(TAG, "could not write $plainName into $name; keeping the plain copy")
-            return
-        }
-        if (merged.unmatched > 0) {
-            Log.w(TAG, "${merged.unmatched} of ${merged.copied} entries from $plainName did not read back; keeping the plain copy")
-            return
-        }
-        if (merged.totalPlain > 0) {
-            context.deleteSharedPreferences(plainName)
-            Log.d(TAG, "moved ${merged.copied}/${merged.totalPlain} entries from $plainName into $name")
-        }
-    }
-
-    internal data class MergeResult(val totalPlain: Int, val copied: Int, val unmatched: Int, val committed: Boolean)
-
-    internal fun mergePlainEntries(
+    internal fun recover(
         plain: SharedPreferences,
         encrypted: SharedPreferences,
         overwriteExisting: Boolean,
-    ): MergeResult {
+        retirePlain: () -> Boolean,
+    ): SharedPreferences = if (moveIn(plain, encrypted, overwriteExisting, retirePlain)) encrypted else plain
+
+    private fun moveIn(
+        plain: SharedPreferences,
+        encrypted: SharedPreferences,
+        overwriteExisting: Boolean,
+        retirePlain: () -> Boolean,
+    ): Boolean = try {
         val entries = plain.all
-        if (entries.isEmpty()) return MergeResult(totalPlain = 0, copied = 0, unmatched = 0, committed = true)
-        val toCopy = LinkedHashMap<String, Any?>()
-        val edit = encrypted.edit()
-        for ((key, value) in entries) {
-            if (!overwriteExisting && encrypted.contains(key)) continue
-            when (value) {
-                is String -> edit.putString(key, value)
-                is Boolean -> edit.putBoolean(key, value)
-                is Int -> edit.putInt(key, value)
-                is Long -> edit.putLong(key, value)
-                is Float -> edit.putFloat(key, value)
-                is Set<*> -> edit.putStringSet(key, value.filterIsInstance<String>().toSet())
-                else -> continue
+        if (entries.isEmpty()) {
+            true
+        } else {
+            val toCopy = LinkedHashMap<String, Any?>()
+            val edit = encrypted.edit()
+            for ((key, value) in entries) {
+                if (!overwriteExisting && encrypted.contains(key)) continue
+                when (value) {
+                    is String -> edit.putString(key, value)
+                    is Boolean -> edit.putBoolean(key, value)
+                    is Int -> edit.putInt(key, value)
+                    is Long -> edit.putLong(key, value)
+                    is Float -> edit.putFloat(key, value)
+                    is Set<*> -> edit.putStringSet(key, value.filterIsInstance<String>().toSet())
+                    else -> continue
+                }
+                toCopy[key] = value
             }
-            toCopy[key] = value
+            if (toCopy.isNotEmpty()) {
+                if (!edit.commit()) return false
+                if (toCopy.any { (key, value) -> !readBackMatches(encrypted, key, value) }) return false
+            }
+            retirePlain()
         }
-        if (toCopy.isEmpty()) return MergeResult(totalPlain = entries.size, copied = 0, unmatched = 0, committed = true)
-        if (!edit.commit()) return MergeResult(totalPlain = entries.size, copied = toCopy.size, unmatched = 0, committed = false)
-        val stored = encrypted.all
-        val unmatched = toCopy.keys.count { stored[it] != toCopy[it] }
-        return MergeResult(totalPlain = entries.size, copied = toCopy.size, unmatched = unmatched, committed = true)
+    } catch (e: Throwable) {
+        Log.w(TAG, "failed migrating fallback prefs: ${describe(e)}")
+        false
+    }
+
+    private fun readBackMatches(encrypted: SharedPreferences, key: String, expected: Any?): Boolean = when (expected) {
+        is String -> encrypted.getString(key, null) == expected
+        is Boolean -> encrypted.contains(key) && encrypted.getBoolean(key, !expected) == expected
+        is Int -> encrypted.contains(key) && encrypted.getInt(key, expected xor 1) == expected
+        is Long -> encrypted.contains(key) && encrypted.getLong(key, expected xor 1L) == expected
+        is Float -> encrypted.contains(key) && encrypted.getFloat(key, expected + 1f) == expected
+        is Set<*> -> encrypted.getStringSet(key, null) == expected.filterIsInstance<String>().toSet()
+        else -> false
     }
 
     /**

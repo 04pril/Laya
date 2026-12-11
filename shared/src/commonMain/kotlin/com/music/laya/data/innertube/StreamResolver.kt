@@ -471,13 +471,13 @@ object StreamResolver {
         videoId: String,
         maxKbps: Int,
         requireM4a: Boolean = false,
-    ): Stream {
+    ): Stream = withContext(ExtractionPriority(false)) {
         val stream = external(videoId, maxKbps) ?: downloadStream(videoId, maxKbps, requireM4a)
         val allowed = if (requireM4a) setOf("m4a") else setOf("m4a", "webm")
         check(stream.downloadExtension in allowed) {
             "Can't save ${stream.mimeType} — try again"
         }
-        return stream
+        stream
     }
 
     private suspend fun downloadStream(videoId: String, maxKbps: Int, requireM4a: Boolean): Stream =
@@ -984,13 +984,16 @@ class PlaybackResolutionFlights<K, V : Any> internal constructor(
         cached: () -> V? = { null },
         load: suspend Epoch.() -> V,
     ): V {
-        currentCoroutineContext().ensureActive()
+        val callerContext = currentCoroutineContext()
+        callerContext.ensureActive()
+        val effectiveForeground = foreground && (callerContext[ExtractionPriority]?.isForeground != false)
+        var foregroundToken = 0L
         val (epoch, flight) = session.withEpoch { job ->
             refresh(job)
             cached()?.let { return it }
             val epoch = Epoch(session, job)
             val flight = inFlight[key] ?: run {
-                val priority = ExtractionPriority(foreground)
+                val priority = ExtractionPriority(false)
                 val result = CoroutineScope(job + dispatcher).async(
                     context + epoch + priority, start = CoroutineStart.LAZY,
                 ) { epoch.load() }
@@ -1001,55 +1004,81 @@ class PlaybackResolutionFlights<K, V : Any> internal constructor(
                 }
                 pending
             }
-            if (foreground) flight.priority.promote()
+            if (effectiveForeground) foregroundToken = flight.priority.addForegroundWaiter()
             epoch to flight
         }
-        val value = flight.result.await()
-        return epoch.commit { value }
+        try {
+            val value = flight.result.await()
+            return epoch.commit { value }
+        } finally {
+            if (foregroundToken > 0L) flight.priority.removeForegroundWaiter(foregroundToken)
+        }
     }
 }
 
 internal class ExtractionPriority(foreground: Boolean) : AbstractCoroutineContextElement(Key) {
-    companion object Key : CoroutineContext.Key<ExtractionPriority>
+    companion object Key : CoroutineContext.Key<ExtractionPriority> {
+        private val sequence = atomic(0L)
+    }
 
-    private val promoted = atomic(foreground)
-    val isForeground: Boolean get() = promoted.value
+    private val lock = SynchronizedObject()
+    private val foregroundTokens = ArrayList<Long>().apply {
+        if (foreground) add(sequence.incrementAndGet())
+    }
+    val foregroundRecency: Long get() = synchronized(lock) { foregroundTokens.lastOrNull() ?: 0L }
+    val isForeground: Boolean get() = foregroundRecency > 0L
 
-    fun promote() { promoted.value = true }
+    fun addForegroundWaiter(): Long = synchronized(lock) {
+        sequence.incrementAndGet().also(foregroundTokens::add)
+    }
+    fun removeForegroundWaiter(token: Long) {
+        synchronized(lock) {
+            val idx = foregroundTokens.lastIndexOf(token)
+            if (idx >= 0) foregroundTokens.removeAt(idx)
+        }
+    }
+    fun demote() { synchronized(lock) { foregroundTokens.clear() } }
 }
 
-internal class ExtractionGate {
-    private class Waiter(val priority: ExtractionPriority?) {
+internal class ExtractionGate(private val foregroundByDefault: Boolean = false) {
+    private class Waiter(val priority: ExtractionPriority) {
         val ready = CompletableDeferred<Unit>()
-        val foreground: Boolean get() = priority?.isForeground != false
     }
 
     private val lock = SynchronizedObject()
     private var holder: Waiter? = null
     private val queue = ArrayList<Waiter>()
 
-    suspend fun <T> withPermit(block: suspend () -> T): T {
+    fun requestPriority(context: CoroutineContext): ExtractionPriority =
+        context[ExtractionPriority] ?: ExtractionPriority(foregroundByDefault)
+
+    fun hasHigherPriorityWaiter(): Boolean = synchronized(lock) {
+        val current = holder?.priority?.foregroundRecency ?: return@synchronized false
+        queue.any { it.priority.foregroundRecency > current }
+    }
+
+    suspend fun <T> withPermit(priority: ExtractionPriority? = null, block: suspend () -> T): T {
         val context = currentCoroutineContext()
         context.ensureActive()
-        val waiter = Waiter(context[ExtractionPriority])
-        val acquired = synchronized(lock) {
+        val waiter = synchronized(lock) {
+            val entry = Waiter(priority ?: requestPriority(context))
             if (holder == null) {
-                holder = waiter
-                true
+                holder = entry
+                entry.ready.complete(Unit)
             } else {
-                queue.add(waiter)
-                false
+                queue.add(entry)
             }
+            entry
         }
         try {
-            if (!acquired) waiter.ready.await()
+            waiter.ready.await()
             context.ensureActive()
             return block()
         } finally {
             val next = synchronized(lock) {
                 if (holder === waiter) {
-                    val index = queue.indexOfFirst { it.foreground }.takeIf { it >= 0 } ?: 0
-                    (if (queue.isEmpty()) null else queue.removeAt(index)).also { holder = it }
+                    val index = queue.indices.maxByOrNull { queue[it].priority.foregroundRecency }
+                    index?.let(queue::removeAt).also { holder = it }
                 } else {
                     queue.remove(waiter)
                     null

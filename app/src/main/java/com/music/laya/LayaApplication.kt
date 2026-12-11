@@ -137,7 +137,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         val backgroundInit = thread(name = "startup-init") {
             // Tidal/Qobuz broker sessions are secrets, so the encrypted store; wired before the
             // registry builds those sources, which read it.
-            com.music.laya.auth.EncryptedPrefs.open(this, "laya_lossless", "laya_lossless_plain").let { prefs ->
+            com.music.laya.auth.EncryptedPrefs.open(this, "laya_lossless", "laya_lossless_plain", preferPlainOnRecovery = true).let { prefs ->
                 com.music.laya.data.sources.lossless.LosslessStore.read = { prefs.getString(it, null) }
                 com.music.laya.data.sources.lossless.LosslessStore.write = { key, value -> prefs.edit().putString(key, value).apply() }
             }

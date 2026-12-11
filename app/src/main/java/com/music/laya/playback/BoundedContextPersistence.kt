@@ -46,18 +46,19 @@ object BoundedContextPersistence {
         explicitNulls = false
     }
 
-    @Synchronized
     fun init(context: Context) {
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
     /** Test-only dependency injection; production uses [init]. */
-    @Synchronized
     internal fun initForTesting(testPrefs: SharedPreferences, executor: Executor = Executor { it.run() }) {
-        prefs = testPrefs
-        writer = executor
-        generation++
-        revision++
+        synchronized(stateLock) {
+            prefs = testPrefs
+            writer = executor
+            generation++
+            cleared = false
+            pendingSnapshot = null
+        }
     }
 
     /**
@@ -70,28 +71,52 @@ object BoundedContextPersistence {
     private var writer: Executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "bounded-context-save").apply { isDaemon = true }
     }
-    private var generation = 0L
-    private var revision = 0L
-
-    @Synchronized
-    fun save(state: State) {
-        val version = ++revision
-        val target = prefs
-        writer.execute {
-            if (!isCurrent(version)) return@execute
-            val encoded = encode(state) ?: return@execute
-            if (isCurrent(version)) write(target, state, encoded).commit()
-        }
+    private class PendingSave(val state: State) {
+        val entryId = state.entries.getOrNull(state.currentIndex)?.song?.queueEntryId
+        var positionMs = state.positionMs
     }
 
-    @Synchronized
-    private fun isCurrent(version: Long) = version == revision
+    private val stateLock = Any()
+    private val diskLock = Any()
+    private var generation = 0L
+    private var diskGeneration = 0L
+    private var cleared = false
+    private var pendingSnapshot: PendingSave? = null
 
-    private fun write(target: SharedPreferences, state: State, encoded: String): SharedPreferences.Editor =
-        target.edit()
-            .putString(KEY_STATE, encoded)
-            .putString(KEY_CURRENT_ENTRY_ID, state.entries.getOrNull(state.currentIndex)?.song?.queueEntryId)
-            .putLong(KEY_POSITION, state.positionMs.coerceAtLeast(0L))
+    fun save(state: State) {
+        val gen = synchronized(stateLock) {
+            pendingSnapshot = PendingSave(state)
+            cleared = false
+            ++generation
+        }
+        writer.execute {
+            val pending = synchronized(stateLock) { pendingSnapshot.takeIf { gen == generation } } ?: return@execute
+            val encoded = encode(pending.state)
+            synchronized(diskLock) {
+                val position = synchronized(stateLock) {
+                    if (gen != generation || cleared) return@execute
+                    pending.positionMs.coerceAtLeast(0L)
+                }
+                if (encoded != null) {
+                    prefs.edit()
+                        .putString(KEY_STATE, encoded)
+                        .putString(KEY_CURRENT_ENTRY_ID, pending.entryId)
+                        .putLong(KEY_POSITION, position)
+                        .commit()
+                    diskGeneration = gen
+                }
+                synchronized(stateLock) {
+                    if (gen == generation) {
+                        val latestPosition = pending.positionMs.coerceAtLeast(0L)
+                        if (encoded != null && latestPosition != position) {
+                            prefs.edit().putLong(KEY_POSITION, latestPosition).apply()
+                        }
+                        pendingSnapshot = null
+                    }
+                }
+            }
+        }
+    }
 
     /**
      * Update only the cheap progress scalars for the entry that was persisted.
@@ -101,21 +126,26 @@ object BoundedContextPersistence {
      * from moving the new queue's position.  Deliberately no state decoding or JSON
      * encoding happens here.
      */
-    @Synchronized
-    fun savePlaybackState(currentEntryId: String?, positionMs: Long) {
-        if (currentEntryId.isNullOrBlank()) return
-        val target = prefs
-        val queue = generation
-        writer.execute {
-            if (synchronized(this) { queue != generation } || !target.contains(KEY_STATE)) return@execute
-            if (runCatching { target.getString(KEY_CURRENT_ENTRY_ID, null) }.getOrNull() != currentEntryId) return@execute
-            target.edit().putLong(KEY_POSITION, positionMs.coerceAtLeast(0L)).apply()
+    fun savePlaybackState(currentEntryId: String?, positionMs: Long) = synchronized(stateLock) {
+        if (cleared || currentEntryId.isNullOrBlank()) return@synchronized
+        val pending = pendingSnapshot
+        if (pending != null) {
+            if (pending.entryId == currentEntryId) pending.positionMs = positionMs
+            return@synchronized
         }
+        if (!prefs.contains(KEY_STATE)) return@synchronized
+        if (runCatching { prefs.getString(KEY_CURRENT_ENTRY_ID, null) }.getOrNull() != currentEntryId) return@synchronized
+        prefs.edit().putLong(KEY_POSITION, positionMs.coerceAtLeast(0L)).apply()
     }
 
     /** A malformed snapshot is treated as absent by design. */
-    @Synchronized
     fun load(): State? {
+        synchronized(stateLock) {
+            pendingSnapshot?.let {
+                return if (it.positionMs == it.state.positionMs) it.state else it.state.copy(positionMs = it.positionMs.coerceAtLeast(0L))
+            }
+            if (cleared) return null
+        }
         val raw = runCatching { prefs.getString(KEY_STATE, null) }.getOrNull() ?: return null
         val state = decode(raw) ?: return null
         val currentEntryId = state.entries[state.currentIndex].song.queueEntryId
@@ -126,12 +156,35 @@ object BoundedContextPersistence {
         return state.copy(positionMs = positionMs.coerceAtLeast(0L))
     }
 
-    @Synchronized
-    fun clear() {
-        generation++
-        revision++
-        val target = prefs
-        writer.execute { target.edit().clear().commit() }
+    fun clear(sync: Boolean = false) {
+        val gen = synchronized(stateLock) {
+            pendingSnapshot = null
+            cleared = true
+            ++generation
+        }
+        val remove = Runnable {
+            synchronized(diskLock) {
+                if (gen >= diskGeneration) {
+                    prefs.edit().clear().commit()
+                    diskGeneration = gen
+                }
+            }
+        }
+        if (sync) remove.run() else writer.execute(remove)
+    }
+
+    /** Call off the main thread to ensure a pending [clear] has reached disk. */
+    fun flushClear() {
+        val gen = synchronized(stateLock) {
+            if (!cleared) return
+            generation
+        }
+        synchronized(diskLock) {
+            if (gen >= diskGeneration && synchronized(stateLock) { cleared && generation == gen }) {
+                prefs.edit().clear().commit()
+                diskGeneration = gen
+            }
+        }
     }
 
     /** Visible to JVM tests; the Android wrapper above remains the only writer. */

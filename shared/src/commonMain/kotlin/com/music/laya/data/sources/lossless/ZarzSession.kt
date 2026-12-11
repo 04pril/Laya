@@ -1,6 +1,7 @@
 package com.music.laya.data.sources.lossless
 
 import com.music.laya.data.TrackLog
+import com.music.laya.data.innertube.ExtractionGate
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.HttpResponse
 import com.music.laya.platform.NetHttp
@@ -36,8 +37,13 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okio.ByteString.Companion.encodeUtf8
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 /**
@@ -79,6 +85,7 @@ class ZarzSession internal constructor(
     private val userAgent: () -> String,
     private val execute: suspend (HttpRequest) -> HttpResponse,
     private val sleep: suspend (Long) -> Unit,
+    private val retryClock: TimeSource = TimeSource.Monotonic,
 ) {
     internal constructor(
         appVersion: String,
@@ -102,7 +109,8 @@ class ZarzSession internal constructor(
 
     private val key = "zarz_session_" + appVersion.substringBefore('@')
     private val mutex = Mutex()
-    private val requestGate = Mutex()
+    private val requestGate = ExtractionGate(foregroundByDefault = true)
+    private var rateLimitedUntil: TimeMark? = null
     private val stateLock = SynchronizedObject()
     private var record: Record = LosslessStore.read(key)
         ?.let { runCatching { json.decodeFromString(Record.serializer(), it) }.getOrNull() }
@@ -309,11 +317,26 @@ class ZarzSession internal constructor(
     suspend fun get(path: String): JsonObject = call("GET", path, null, emptyMap())
 
     private suspend fun call(method: String, path: String, text: String?, headers: Map<String, String>): JsonObject {
-        requestGate.withLock {
-            refresh(onlyIfDue = true)
-            var providerRetries = 0
-            var rateLimitRetries = 0
-            while (true) {
+        val priority = requestGate.requestPriority(coroutineContext)
+        var providerRetries = 0
+        var rateLimitRetries = 0
+        var needsRefresh = true
+        while (true) {
+            var retryProvider = false
+            val result = requestGate.withPermit(priority) {
+                val remaining = rateLimitedUntil?.let { -it.elapsedNow() }
+                if (remaining != null) {
+                    if (remaining.isPositive()) {
+                        val ms = remaining.inWholeMilliseconds
+                        sleep(if (ms.milliseconds < remaining) ms + 1 else ms)
+                    }
+                    rateLimitedUntil = null
+                    if (requestGate.hasHigherPriorityWaiter()) return@withPermit null
+                }
+                if (needsRefresh) {
+                    refresh(onlyIfDue = true)
+                    needsRefresh = false
+                }
                 val current = currentRecord()
                 if (!current.usable(Clock.System.now())) {
                     mutex.withLock { lose(current) }
@@ -331,37 +354,38 @@ class ZarzSession internal constructor(
                 val rejected = (origin.isEmpty() || origin == "gateway") &&
                     ((response.code == 401 && code == "SESSION_INVALID") || (response.code == 428 && code == "VERIFY_REQUIRED"))
                 when {
-                    response.code in 200..299 -> return parse(response)
-                    response.code == 429 && rateLimitRetries < MAX_RATE_LIMIT_RETRIES -> {
-                        rateLimitRetries++
-                        sleep(rateLimitDelayMs(response, error, rateLimitRetries))
+                    response.code in 200..299 -> return@withPermit parse(response)
+                    response.code == 429 -> {
+                        val delay = rateLimitDelay(response, error, ++rateLimitRetries)
+                        rateLimitedUntil = retryClock.markNow() + delay
+                        if (rateLimitRetries <= MAX_RATE_LIMIT_RETRIES) return@withPermit null
                     }
                     response.code == 503 && origin == "provider" && code == "PROVIDER_UNAVAILABLE" && providerRetries < 2 -> {
                         providerRetries++
-                        sleep(PROVIDER_RETRY_MS)
+                        retryProvider = true
+                        return@withPermit null
                     }
                     rejected -> {
                         mutex.withLock { lose(current, VerificationLoss.Rejected) }
                         throw VerificationRequired()
                     }
-                    else -> throw ZarzException(
-                        "HTTP ${response.code} for $path" + (error?.str("error")?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()),
-                    )
                 }
+                throw ZarzException(
+                    "HTTP ${response.code} for $path" + (error?.str("error")?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()),
+                )
             }
+            if (result != null) return result
+            if (retryProvider) sleep(PROVIDER_RETRY_MS)
         }
     }
 
-    private fun rateLimitDelayMs(response: HttpResponse, error: JsonObject?, attempt: Int): Long {
+    private fun rateLimitDelay(response: HttpResponse, error: JsonObject?, attempt: Int): Duration {
         val headerSec = response.headers.entries
             .firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
             ?.value?.firstOrNull()?.trim()?.toLongOrNull()
         val bodySec = error?.get("retry_after")
             ?.let { runCatching { it.jsonPrimitive.contentOrNull?.toLongOrNull() }.getOrNull() }
-        val advisedMs = (headerSec ?: bodySec)?.takeIf { it > 0 }
-            ?.coerceAtMost(RATE_LIMIT_MAX_MS / 1_000L)?.times(1_000L)
-        val fallbackMs = RATE_LIMIT_BASE_MS * attempt
-        return (advisedMs ?: fallbackMs).coerceIn(RATE_LIMIT_MIN_MS, RATE_LIMIT_MAX_MS)
+        return (headerSec ?: bodySec)?.takeIf { it > 0 }?.seconds ?: (RATE_LIMIT_BASE_MS * attempt).milliseconds
     }
 
     private val refreshScope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -474,8 +498,6 @@ class ZarzSession internal constructor(
         private const val PROVIDER_RETRY_MS = 1_500L
         private const val MAX_RATE_LIMIT_RETRIES = 2
         private const val RATE_LIMIT_BASE_MS = 1_200L
-        private const val RATE_LIMIT_MIN_MS = 500L
-        private const val RATE_LIMIT_MAX_MS = 5_000L
         private const val TAG = "Laya"
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
