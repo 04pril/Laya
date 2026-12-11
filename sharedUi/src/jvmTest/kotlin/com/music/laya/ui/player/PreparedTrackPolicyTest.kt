@@ -105,6 +105,27 @@ class PreparedTrackPolicyTest {
     }
 
     @Test
+    fun rejectsFallbackWhenExplicitSourceIsReEnabledBelowFallbackRank() {
+        val reEnabled = preparedSourcesStillValid(
+            oldSources = listOf(tidal, addon.copy(enabled = false), youtube),
+            newSources = listOf(tidal, addon, youtube),
+            servedConfigId = tidal.id,
+            quality = AudioQuality.LOSSLESS,
+            explicitConfigId = addon.id,
+        )
+        assertFalse(reEnabled)
+
+        val stillDisabled = preparedSourcesStillValid(
+            oldSources = listOf(qobuz, tidal, addon.copy(enabled = false), youtube),
+            newSources = listOf(qobuz.copy(enabled = false), tidal, addon.copy(enabled = false), youtube),
+            servedConfigId = tidal.id,
+            quality = AudioQuality.LOSSLESS,
+            explicitConfigId = addon.id,
+        )
+        assertTrue(stillDisabled)
+    }
+
+    @Test
     fun keepsLocalCopyRegardlessOfSourceChanges() {
         assertTrue(
             preparedSourcesStillValid(

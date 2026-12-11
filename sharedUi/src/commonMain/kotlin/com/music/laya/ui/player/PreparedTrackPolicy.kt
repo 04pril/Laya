@@ -31,11 +31,17 @@ internal fun preparedSourcesStillValid(
     newSources: List<SourceConfig>,
     servedConfigId: String?,
     quality: AudioQuality = AudioQuality.LOSSLESS,
+    explicitConfigId: String? = null,
     isLocal: Boolean = false,
 ): Boolean {
     if (oldSources == newSources || isLocal) return true
     val oldActive = effectivePlaybackOrder(oldSources, quality)
     val newActive = effectivePlaybackOrder(newSources, quality)
+    if (explicitConfigId != null && explicitConfigId != servedConfigId) {
+        val oldExplicit = oldActive.firstOrNull { it.id == explicitConfigId }?.activeIdentity()
+        val newExplicit = newActive.firstOrNull { it.id == explicitConfigId }?.activeIdentity()
+        if (newExplicit != null && newExplicit != oldExplicit) return false
+    }
     if (servedConfigId != null) {
         val oldIndex = oldActive.indexOfFirst { it.id == servedConfigId }
         val newIndex = newActive.indexOfFirst { it.id == servedConfigId }

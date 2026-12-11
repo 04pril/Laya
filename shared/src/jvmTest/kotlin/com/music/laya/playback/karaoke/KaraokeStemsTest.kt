@@ -238,4 +238,23 @@ class KaraokeStemsTest {
         val residual = 10 * log10(outputEnergy / inputEnergy)
         assertTrue(residual < -45, "residual only $residual dB below the input across decodes")
     }
+
+    @Test
+    fun `retainRendition retires superseded renditions of the same track`() {
+        val trackId = "retain-rendition-test"
+        val first = KaraokeStems.forTrack("$trackId#1", trackId) { null }
+        val second = KaraokeStems.forTrack("$trackId#2", trackId) { null }
+        val other = KaraokeStems.forTrack("other-track#1", "other-track") { null }
+        try {
+            KaraokeStems.retainRendition(trackId, "$trackId#2")
+            val reacquiredFirst = KaraokeStems.forTrack("$trackId#1", trackId) { null }
+            val reacquiredSecond = KaraokeStems.forTrack("$trackId#2", trackId) { null }
+            val reacquiredOther = KaraokeStems.forTrack("other-track#1", "other-track") { null }
+            assertTrue(reacquiredFirst !== first, "superseded rendition should have been retired from live cache")
+            assertTrue(reacquiredSecond === second, "active rendition should remain in live cache")
+            assertTrue(reacquiredOther === other, "other track rendition should remain untouched")
+        } finally {
+            KaraokeStems.retainOnly(null)
+        }
+    }
 }

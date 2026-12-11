@@ -1382,6 +1382,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                              playing ? "true" : "false", player.reasonForWaitingToPlay?.rawValue ?? "none"))
             IosDsp.shared.reset()
             setSkipping(false)
+            let prep = nextPreparation ?? 0
             nextItem = nil
             nextPreparation = nil
             endRebuffer("advanced")
@@ -1390,7 +1391,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             settledSeek = nil
             becomeCurrent(now)
             currentItemSounded = playing
-            listener?.onAdvancedToNext()
+            listener?.onAdvancedToNext(preparation: prep)
             reportProgress()
         }
     }
@@ -1443,6 +1444,14 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Gives up quietly (the old copy plays on) if anything gets in the way: a seek, a pause, a blend, a stop.
     func swapCurrent(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64, minRemainingMs: Int64) {
         onMain { self.swapOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes, minRemainingMs: minRemainingMs) }
+    }
+
+    func cancelPendingSwap() {
+        onMain {
+            if self.cancelSwap(resume: true) {
+                self.swapRefused("canceled by caller")
+            }
+        }
     }
 
     private func isCurrentItemUnheard(_ item: AVPlayerItem) -> Bool {
@@ -1583,6 +1592,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             cancelSwap()
             return swapRefused("too close to track end; staying on the playing copy")
         }
+        if listener?.canCommitSourceSwap() == false {
+            cancelSwap()
+            return swapRefused("no longer eligible; staying on the playing copy")
+        }
         if soughtMs != nil, pendingSeekMs == soughtMs {
             pendingSeekMs = nil
         }
@@ -1663,6 +1676,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         if let oldItem = currentItem, !hasRemainingForSwap(oldItem) {
             cancelSwap()
             return swapRefused("too close to track end; staying on the playing copy")
+        }
+        if listener?.canCommitSourceSwap() == false {
+            cancelSwap()
+            return swapRefused("no longer eligible; staying on the playing copy")
         }
         swapItem = nil
         swapObservation = nil
@@ -1751,11 +1768,12 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private final class Fade {
         let out: AVQueuePlayer, inn: AVQueuePlayer, item: AVPlayerItem, oldItem: AVPlayerItem?
         let start: Double, length: Double
+        let preparation: Int64
         var swapped = false
         /// The incoming deck's speed now (the listener's, times the beatmatch stretch, times any phase-lock nudge).
         var inSpeed: Float
-        init(out: AVQueuePlayer, inn: AVQueuePlayer, item: AVPlayerItem, oldItem: AVPlayerItem?, start: Double, length: Double, inSpeed: Float) {
-            self.out = out; self.inn = inn; self.item = item; self.oldItem = oldItem; self.start = start; self.length = length; self.inSpeed = inSpeed
+        init(out: AVQueuePlayer, inn: AVQueuePlayer, item: AVPlayerItem, oldItem: AVPlayerItem?, start: Double, length: Double, inSpeed: Float, preparation: Int64) {
+            self.out = out; self.inn = inn; self.item = item; self.oldItem = oldItem; self.start = start; self.length = length; self.inSpeed = inSpeed; self.preparation = preparation
         }
     }
 
@@ -1844,7 +1862,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             guard let self, self.joinScheduled === item, self.fade == nil, self.parked, self.nextItem === item else { return }
             self.joinScheduled = nil
             deck.automaticallyWaitsToMinimizeStalling = true
-            let f = Fade(out: self.player, inn: deck, item: item, oldItem: self.currentItem, start: 0, length: 0, inSpeed: self.speed)
+            let f = Fade(out: self.player, inn: deck, item: item, oldItem: self.currentItem, start: 0, length: 0, inSpeed: self.speed, preparation: self.nextPreparation ?? 0)
             self.fade = f
             self.finishFade(f)
         }
@@ -1968,7 +1986,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
         if transition.outRate != 1 { player.rate = outSpeed }
         rampedSpeed = nil
-        fade = Fade(out: player, inn: deck, item: item, oldItem: current, start: position, length: length, inSpeed: inSpeed)
+        fade = Fade(out: player, inn: deck, item: item, oldItem: current, start: position, length: length, inSpeed: inSpeed, preparation: nextPreparation ?? 0)
         nativeLog("Crossfade: begin out=\(position)s len=\(length)s cue=\(transition.cueMs)ms rate=\(transition.rate)/\(transition.outRate)")
     }
 
@@ -2006,18 +2024,23 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         IosDsp.shared.reset()
         setSkipping(false)
         becomeCurrent(f.item)
-        listener?.onAdvancedToNext()
+        listener?.onAdvancedToNext(preparation: f.preparation)
     }
 
     private func finishFade(_ f: Fade) {
-        if !f.swapped { swapDecks(f) }
+        if !f.swapped {
+            swapDecks(f)
+            guard fade === f else { return }
+        }
         IosTransition.shared.end()
         f.out.pause()
         f.out.removeAllItems()
         if let old = f.oldItem { dropItem(old) }
         fade = nil
         // The blend's tempo match ends with it, as Android's finish() puts the incoming player back on the listener's speed.
-        player.rate = skipping ? speed * 4 : speed
+        if player.timeControlStatus != .paused {
+            player.rate = skipping ? speed * 4 : speed
+        }
         placeNext()
         reportProgress()
         updateNowPlayingTiming()
@@ -2031,7 +2054,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         let deck = idle
         deck.automaticallyWaitsToMinimizeStalling = true
         if deck.rate == 0 { deck.rate = speed }
-        let f = Fade(out: player, inn: deck, item: item, oldItem: nil, start: 0, length: 0, inSpeed: speed)
+        let f = Fade(out: player, inn: deck, item: item, oldItem: nil, start: 0, length: 0, inSpeed: speed, preparation: nextPreparation ?? 0)
         fade = f
         finishFade(f)
     }

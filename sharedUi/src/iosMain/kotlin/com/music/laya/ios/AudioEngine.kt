@@ -31,6 +31,9 @@ interface AudioEngine {
         minRemainingMs: Long,
     )
 
+    /** Cancels an in-flight source/version swap, keeping the current deck's play/pause state unchanged. */
+    fun cancelPendingSwap()
+
     /**
      * How the queued next track follows the playing one: a crossfade of [fadeMs] (0 = plain gapless), starting when the
      * playing track reaches [startMs] (-1 = so that it ends with the track; [fadeMs] is then kept to a third of it),
@@ -84,7 +87,13 @@ interface AudioEngineListener {
     /** Main thread, a few times a second while something is loaded. */
     fun onProgress(positionMs: Long, durationMs: Long, isPlaying: Boolean, isBuffering: Boolean)
     fun onEnded()
-    fun onAdvancedToNext()
+    fun onAdvancedToNext(preparation: Long)
+
+    /**
+     * Main thread. Checked immediately before native takeover; returning false refuses the swap so a source disabled
+     * or disallowed mid-load never takes over.
+     */
+    fun canCommitSourceSwap(): Boolean = true
 
     /**
      * Main thread. A [AudioEngine.swapCurrent] ended: [applied] when the copy took over, false when the engine stayed
