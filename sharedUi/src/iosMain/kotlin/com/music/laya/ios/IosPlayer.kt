@@ -70,6 +70,7 @@ import com.music.laya.ui.player.QualitySwapDecision
 import com.music.laya.ui.player.RepeatModes
 import com.music.laya.ui.player.evaluateQualitySwap
 import com.music.laya.ui.player.handoffPlayerVersion
+import com.music.laya.ui.player.preparedSourcesStillValid
 import com.music.laya.ui.player.VersionPlaybackMode
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.ensureActive
@@ -165,6 +166,8 @@ private class Opened(
     val sourceConfigId: String? = null,
     /** Direct Source Stream's answer: plays to the end, no second look. */
     val direct: Boolean = false,
+    /** True only for local downloaded or imported device files, never remote sources. */
+    val localFile: Boolean = false,
 )
 
 private class KaraokeSource(val url: String, val headers: Map<String, String>, val mime: String, val length: Long)
@@ -606,7 +609,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         startJob?.cancel(); nextJob?.cancel(); upgradeJob?.cancel(); autoplayJob?.cancel()
         cancelAutoplayWait()
         resetMix()
-        playingOpened = null; pendingSwap = null; pendingVersionRevert = null
+        playingOpened = null; pendingSwap = null; pendingVersionRevert = null; refusedAutoVersionEntries.clear()
         queuedOpened = null; versionOpened.clear(); offSite.clear(); streams.clear()
         failedSources.clear()
         unproven = null
@@ -793,6 +796,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         playingOpened = null
         pendingSwap = null
         pendingVersionRevert = null
+        refusedAutoVersionEntries.clear()
         queuedOpened = null
         versionOpened.clear()
         streams.clear()
@@ -1142,7 +1146,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         if (IosDeviceAudio.isImported(song.videoId)) {
             val url = IosNative.host?.deviceAudioFileUrl(song.videoId.removePrefix(DEVICE_AUDIO_TRACK_PREFIX))
                 ?: error("Imported audio file is unavailable")
-            return Opened(url, emptyMap(), "audio/*", -1L, "On device", fileDurationMs = song.durationMillis())
+            return Opened(url, emptyMap(), "audio/*", -1L, "On device", fileDurationMs = song.durationMillis(), localFile = true)
         }
         val direct = usesRegularYouTube(song)
         // A downloaded copy always wins, in every playback mode: no lookup, no network (a bad file falls back to
@@ -1153,7 +1157,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 "mp4" -> "video/mp4"
                 else -> "audio/mp4"
             }
-            return Opened(url, emptyMap(), mime, -1L, "Downloaded", fileDurationMs = IosDownloads.streamDurationMs(song.videoId))
+            return Opened(url, emptyMap(), mime, -1L, "Downloaded", fileDurationMs = IosDownloads.streamDurationMs(song.videoId), localFile = true)
         }
         if (UploadedTracks.contains(song.videoId)) {
             TrackLog.d("Laya", "YouTube Music: resolving the account's upload", about = song.videoId)
@@ -1315,7 +1319,27 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val ruledOut: Set<String>,
         val sessionVersion: Int,
         val sessionEpoch: Long,
-    )
+    ) {
+        fun allows(now: NextPolicy, opened: Opened): Boolean =
+            mode == now.mode &&
+                quality == now.quality &&
+                premium == now.premium &&
+                direct == now.direct &&
+                uploaded == now.uploaded &&
+                pinned == now.pinned &&
+                download == now.download &&
+                route == now.route &&
+                ruledOut == now.ruledOut &&
+                sessionVersion == now.sessionVersion &&
+                sessionEpoch == now.sessionEpoch &&
+                preparedSourcesStillValid(
+                    oldSources = sources,
+                    newSources = now.sources,
+                    servedConfigId = opened.sourceConfigId,
+                    quality = now.quality,
+                    isLocal = opened.localFile,
+                )
+    }
 
     private fun nextPolicy(song: Song) = NextPolicy(
         IosCustomization.playbackMode.value, AppSettings.effectiveAudioQuality, StreamResolver.premiumAudio(),
@@ -1409,15 +1433,21 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * The replacement copy requested via [AudioEngine.swapCurrent], promoted into [playingOpened] only once
      * [onSourceSwap] confirms native takeover so a failure on the opening copy never penalises the replacement.
      */
+    private data class PendingVersionSwap(
+        val previous: Song,
+        val swapped: Song,
+        val automatic: Boolean,
+    )
+
     private var pendingSwap: Pair<String, Opened>? = null
-    /** Previous queue row for an in-flight version swap, restored if native refuses the swap. */
-    private var pendingVersionRevert: Triple<Int, Song, Song>? = null
+    /** Previous queue row for an in-flight version swap, restored by queueEntryId if native refuses the swap. */
+    private var pendingVersionRevert: PendingVersionSwap? = null
+    /** Queue entries whose automatic version switch failed/was refused, so Prefer music-only does not retry in a loop. */
+    private val refusedAutoVersionEntries = mutableSetOf<String>()
+
+    private fun versionEntryKey(song: Song): String = song.queueEntryId ?: song.videoId
 
     override fun onSourceSwap(applied: Boolean) {
-        // The engine drops the queued next track when it lines a swap up (insertSwap), on the understanding that it
-        // is queued again once the swap settles; nothing did, so the track after a mid-song upgrade (YouTube → Tidal)
-        // was never queued and the end became a fresh start with a gap. Resolving it is cheap: the copy is reused.
-        if (!IosCast.active && !handing) preResolveNext()
         val pending = pendingSwap ?: return
         val versionRevert = pendingVersionRevert
         pendingSwap = null
@@ -1425,17 +1455,43 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val now = song ?: return
         if (now.videoId != pending.first) return
         if (applied) {
-            if (pending.second.sourceName == "YouTube") NerdStats.clearDeclared(now.videoId)
             note(now, pending.second, next = false, why = "swapped")
+            bindKaraoke()
+            if (versionRevert != null &&
+                now.queueEntryId == versionRevert.swapped.queueEntryId &&
+                now.videoId == versionRevert.swapped.videoId
+            ) {
+                PlaybackTracker.onVersionSwapped(versionRevert.previous, versionRevert.swapped)
+            }
         } else {
-            if (versionRevert != null && queue.getOrNull(versionRevert.first)?.videoId == versionRevert.third.videoId) {
-                queue = queue.toMutableList().also { it[versionRevert.first] = versionRevert.second }
-                announce()
-                IosPlayerStore.saveQueue(queue, index)
+            if (versionRevert != null) {
+                if (versionRevert.automatic) refusedAutoVersionEntries.add(versionEntryKey(versionRevert.previous))
+                val targetEntryId = versionRevert.swapped.queueEntryId
+                val revertIdx = if (targetEntryId != null) {
+                    queue.indexOfFirst { it.queueEntryId == targetEntryId && it.videoId == versionRevert.swapped.videoId }
+                } else {
+                    index.takeIf { queue.getOrNull(it)?.videoId == versionRevert.swapped.videoId } ?: -1
+                }
+                if (revertIdx >= 0) {
+                    queue = queue.toMutableList().also { it[revertIdx] = versionRevert.previous }
+                    if (revertIdx == index) announce()
+                    IosPlayerStore.saveQueue(queue, index)
+                }
             } else if (pending.second.sourceName == "YouTube" && playingFromSource) {
                 IosOriginalVersion.unpin(now.videoId)
             }
             TrackLog.d("Laya", "iOS player swap refused, staying on ${playingOpened?.second?.sourceName ?: "current"}", about = now.videoId)
+        }
+        // The engine drops the queued next track when it lines a swap up (insertSwap), so re-queue once settled.
+        if (!IosCast.active && !handing) preResolveNext()
+    }
+
+    private fun recordNerdStats(song: Song, o: Opened) {
+        if (o.sourceName == "YouTube" || o.format == null) NerdStats.clearDeclared(song.videoId)
+        NerdStats.recordSource(song.videoId, o.sourceName)
+        o.format?.let {
+            if (o.sourceName == "YouTube") NerdStats.onStreamPicked(song.videoId, it.kbps ?: 0, "YouTube")
+            else NerdStats.onSourceStream(song.videoId, it, o.sourceName)
         }
     }
 
@@ -1455,11 +1511,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 "mime=${o.mime} declared=${o.format?.summary ?: "nothing"} ua=${if (o.headers.containsKey("User-Agent")) "custom" else "default"}",
             about = song.videoId,
         )
-        NerdStats.recordSource(song.videoId, o.sourceName)
-        o.format?.let {
-            if (o.sourceName == "YouTube") NerdStats.onStreamPicked(song.videoId, it.kbps ?: 0, "YouTube")
-            else NerdStats.onSourceStream(song.videoId, it, o.sourceName)
-        }
+        if (!next || song.videoId != this.song?.videoId) recordNerdStats(song, o)
         if (!next) playingOpened = song.videoId to o else queuedOpened = song.videoId to o
     }
 
@@ -1600,7 +1652,6 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         if (handing || this.song?.videoId != song.videoId || playingOpened?.first != song.videoId) return null
         if (qualitySwapDecision(song, better.durationSec) != QualitySwapDecision.ALLOW) return null
         hand(song, opened, next = false, swap = true, minSwapRemainingMs = UPGRADE_MIN_REMAINING_MS)
-        preResolveNext() // the swap dropped the engine's queued item
         return opened
     }
 
@@ -1623,10 +1674,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * copy in without a break ([AudioEngine.swapCurrent]). The same queue entry, so the queue and a
      * party still see one item, and the same listen in history ([PlaybackTracker.onVersionSwapped]).
      */
-    fun swapVersion(target: Song, onDone: (Boolean) -> Unit = {}) {
+    fun swapVersion(target: Song, automatic: Boolean = false, onDone: (Boolean) -> Unit = {}) {
         val s = song ?: return onDone(false)
         if (usesRegularYouTube(s)) return onDone(false)
         if (versionSwitching || target.videoId == s.videoId) return onDone(false)
+        val entryKey = versionEntryKey(s)
+        if (automatic && entryKey in refusedAutoVersionEntries) return onDone(false)
+        if (!automatic) refusedAutoVersionEntries.remove(entryKey)
         versionSwitching = true
         val generation = dismissalGeneration
         val at = index
@@ -1644,24 +1698,27 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 val o = versionOpened[swapped.videoId] ?: withContext(ioDispatcher) { youtube(swapped.videoId) }
                 if (dismissalGeneration != generation || song?.videoId != s.videoId || index != at) return@launch onDone(false)
                 val resumeAt = position.positionMs
+                var handoffMode: VersionPlaybackMode? = null
                 handoffPlayerVersion(s.videoId, playingOpened?.first, isLoading,
                     cancelPendingStart = { startJob?.cancel() },
                 ) { mode ->
+                    handoffMode = mode
                     TrackLog.d("Laya", "iOS version handoff $mode at $resumeAt ms", about = s.videoId)
-                    PlaybackTracker.onVersionSwapped(s, swapped)
+                    if (mode == VersionPlaybackMode.START) PlaybackTracker.onVersionSwapped(s, swapped)
                     queue = queue.toMutableList().also { it[at] = swapped }
                     if (mode == VersionPlaybackMode.START) currentTrackSounded = false
-                    pendingVersionRevert = if (mode == VersionPlaybackMode.SWAP) Triple(at, s, swapped) else null
+                    pendingVersionRevert = if (mode == VersionPlaybackMode.SWAP) PendingVersionSwap(s, swapped, automatic) else null
                     hand(swapped, o, next = false, swap = mode == VersionPlaybackMode.SWAP)
                     if (mode == VersionPlaybackMode.START && resumeAt > 0) engine.seekTo(resumeAt)
                 }
                 announce()
-                preResolveNext() // the swap dropped the engine's queued item
+                if (handoffMode == VersionPlaybackMode.START) preResolveNext()
                 IosPlayerStore.saveQueue(queue, index)
                 true
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (automatic) refusedAutoVersionEntries.add(entryKey)
                 TrackLog.w("Laya", "iOS version switch failed for ${s.title}: ${e.message}", about = s.videoId)
                 false
             } finally {
@@ -1692,7 +1749,6 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     return@launch
                 }
                 hand(s, o, next = false, swap = true)
-                preResolveNext()
             }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) return@onFailure
                 IosOriginalVersion.unpin(s.videoId)
@@ -1746,7 +1802,6 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 if (handing || song?.videoId != s.videoId || playingOpened?.first != s.videoId) return@launch
                 if (qualitySwapDecision(s, better.durationSec) != QualitySwapDecision.ALLOW) return@launch
                 hand(s, o, next = false, swap = true, minSwapRemainingMs = UPGRADE_MIN_REMAINING_MS)
-                preResolveNext()
             } finally { upgrading = false; NerdStats.onLosslessRaceEnd(s.videoId) }
         }
     }
@@ -1771,7 +1826,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 AppSettings.repeatMode.value == RepeatModes.ONE -> { promoteSkip = "repeatOne"; null }
                 candidate.generation != nextGeneration -> { promoteSkip = "generation"; null }
                 i != preloaded || candidate.song != song -> { promoteSkip = "track"; null }
-                candidate.policy != policyNow -> { promoteSkip = "policy"; null }
+                !candidate.policy.allows(policyNow, candidate.opened) -> { promoteSkip = "policy"; null }
                 !engine.promoteNext(candidate.generation, request) -> { promoteSkip = "engine"; null }
                 else -> candidate
             }
@@ -1789,6 +1844,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             autoplayJob?.cancel()
             failedSources.clear()
             unproven = null
+            refusedAutoVersionEntries.clear()
         }
         ListeningRecorder.onStopped() // as PlaybackService on a transition: repeat-one's second pass must not continue the first
         // YouTube history: close the outgoing play. A retry of the same track mid-way (recover) is not a new play.
@@ -2108,11 +2164,15 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
         if (now - lastListenTickAt < LISTEN_SAMPLE_MS) return
         lastListenTickAt = now
-        song?.let { ListeningRecorder.onSample(it, durationMs) }
+        val audible = pendingVersionRevert
+            ?.takeIf { song?.queueEntryId == it.swapped.queueEntryId && song?.videoId == it.swapped.videoId }
+            ?.previous
+            ?: song
+        audible?.let { ListeningRecorder.onSample(it, durationMs) }
         // The account's history (PlaybackService's sampler): registers the play once audible, then reports watch time.
         // YouTube mode too: the tracking request goes by YouTube Music's (lists) route, so with the proxy on it is
         // answered even where the music itself is blocked; without one it is declined and nothing is recorded.
-        song?.let { s ->
+        audible?.let { s ->
             trackedSec = position.positionMs / 1000
             PlaybackTracker.onPlaying(s)
             PlaybackTracker.onProgress(s.videoId, trackedSec)
@@ -2178,6 +2238,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         unproven = null
         pendingSwap = null
         pendingVersionRevert = null
+        refusedAutoVersionEntries.clear()
         ListeningRecorder.onStopped()
         PlaybackTracker.onTrackChanged(trackedSec)
         trackedSec = 0
@@ -2191,7 +2252,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         playingFromSource = queued != null && queued.sourceName != "YouTube" && !queued.url.startsWith("file:")
         val now = song
         now?.let { playbackLog.start(it.videoId, 0, "queue advanced") }
-        if (now != null && queued != null) watchUpgrade(now, queued) // a gapless start gets the second look a tapped one does
+        if (now != null && queued != null) {
+            recordNerdStats(now, queued)
+            watchUpgrade(now, queued) // a gapless start gets the second look a tapped one does
+        }
         position.report(0)
         advanced = true
         transitionAtMs = -1 // the last track's fade; this one's is planned on its ticks

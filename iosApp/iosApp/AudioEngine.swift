@@ -653,9 +653,9 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
     }
 
-    private func seekOnMain(positionMs: Int64) {
+    private func seekOnMain(positionMs: Int64, cancelActiveSwap: Bool = true) {
         endRebuffer("seek")
-        if cancelSwap() { swapRefused("canceled by seek") }
+        if cancelActiveSwap && cancelSwap() { swapRefused("canceled by seek") }
         cancelFade()
         guard let item = player.currentItem, item.status == .readyToPlay else {
             pendingSeekMs = positionMs
@@ -1286,7 +1286,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                     self.configurePlaybackEnd(for: item)
                     if let ms = self.pendingSeekMs {
                         self.pendingSeekMs = nil
-                        self.seekOnMain(positionMs: ms)
+                        self.seekOnMain(positionMs: ms, cancelActiveSwap: false)
                     }
                     self.updateNowPlayingTiming()
                     self.reportAudioFormat(item)
@@ -1589,7 +1589,9 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         swapItem = nil
         swapObservation = nil
         let out = player
-        let paused = out.timeControlStatus == .paused
+        let wasPausedForReopen = resumeAfterSeek
+        resumeAfterSeek = false
+        let paused = out.timeControlStatus == .paused && !wasPausedForReopen
         player = deck
         idle = out
         deck.volume = appGain
@@ -1690,7 +1692,9 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             out.volume = self.appGain
             deck.volume = self.appGain
         }
-        if out.timeControlStatus == .paused { // paused (or interrupted) while the copy was lining up
+        let wasPausedForReopen = resumeAfterSeek
+        resumeAfterSeek = false
+        if out.timeControlStatus == .paused && !wasPausedForReopen { // paused (or interrupted) while the copy was lining up
             deck.pause()
             retire()
         } else {

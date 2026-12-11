@@ -913,7 +913,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             // video the listener switched to earlier goes back to music when it comes round again.
             val toMusic = AppSettings.preferMusicOnly.value || song.videoId in switchedToVideo
             if (song.isVideo && !other.isVideo && toMusic && MusicVideoChoice.watching.value != song.videoId) {
-                player.swapVersion(other) { swapped ->
+                player.swapVersion(other, automatic = true) { swapped ->
                     if (swapped) {
                         versionPairs[other.videoId] = song
                         versionPairs[song.videoId] = other
