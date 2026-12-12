@@ -1,6 +1,7 @@
 package com.music.laya
 
 import android.content.SharedPreferences
+import com.music.laya.auth.AuthStore
 import com.music.laya.auth.EncryptedPrefs
 import com.music.laya.data.sources.LosslessReminderAlarms
 import com.music.laya.data.sources.SourceKind
@@ -106,6 +107,38 @@ class LosslessPersistenceAndAlarmsTest {
 
         assertEquals("renewed", reopened.getString(key, null))
         assertFalse(plain.contains(key))
+    }
+
+    @Test
+    fun `auth store secret updates and clears survive transient fallback recovery`() {
+        val encrypted = InMemoryPrefs(
+            mutableMapOf(
+                "settings_secret_lastfm_session_key" to "old-lastfm",
+                "settings_secret_spotify_spdc_token" to "old-spdc",
+                "gemini_api_key" to "old-gemini",
+                "google_account_sessions_v2" to """[{"accountId":"keep"}]""",
+            ),
+        )
+        val plain = InMemoryPrefs(
+            mutableMapOf(
+                "settings_secret_lastfm_session_key" to "new-lastfm",
+                "settings_secret_spotify_spdc_token" to "",
+                "gemini_api_key" to "",
+                "google_account_sessions_v2" to """[{"accountId":"degraded"}]""",
+            ),
+        )
+
+        EncryptedPrefs.recover(
+            plain,
+            encrypted,
+            overwriteExisting = false,
+            overwriteKey = AuthStore::isOverwritableSecretKey,
+        ) { plain.edit().clear().commit() }
+
+        assertEquals("new-lastfm", encrypted.getString("settings_secret_lastfm_session_key", null))
+        assertEquals("", encrypted.getString("settings_secret_spotify_spdc_token", null))
+        assertEquals("", encrypted.getString("gemini_api_key", null))
+        assertEquals("""[{"accountId":"keep"}]""", encrypted.getString("google_account_sessions_v2", null))
     }
 
     @Test

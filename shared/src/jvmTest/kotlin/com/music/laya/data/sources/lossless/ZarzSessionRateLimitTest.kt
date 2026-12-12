@@ -14,6 +14,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -466,8 +467,9 @@ class ZarzSessionRateLimitTest {
     @Test
     fun honorsRetryAfterSecondsAndCaps429DelayAt120Seconds() = runBlocking {
         val sleeps = mutableListOf<Long>()
+        val clock = TestTimeSource()
         var attempts = 0
-        withSession("rl-cap", sleeps, execute = { req ->
+        withSession("rl-cap", sleeps, clock, execute = { req ->
             attempts++
             when (attempts) {
                 1 -> HttpResponse(429, emptyMap(), """{"retry_after_seconds":4}""".encodeToByteArray(), req.url)
@@ -475,10 +477,132 @@ class ZarzSessionRateLimitTest {
                 else -> HttpResponse(200, emptyMap(), """{"ok":"capped"}""".encodeToByteArray(), req.url)
             }
         }) { session ->
+            assertFailsWith<ZarzException> { session.post("/dl/tid", buildJsonObject { put("id", "123") }) }
+            assertEquals(2, attempts)
+            assertEquals(listOf(4_000L), sleeps)
+
+            clock += 110_000.milliseconds
             val result = session.post("/dl/tid", buildJsonObject { put("id", "123") })
             assertEquals("capped", result["ok"]?.jsonPrimitive?.content)
             assertEquals(3, attempts)
-            assertEquals(listOf(4_000L, 120_000L), sleeps)
+            assertEquals(listOf(4_000L, 10_000L), sleeps)
+        }
+    }
+
+    @Test
+    fun long429CooldownFailsFastInsteadOfSleeping() = runBlocking {
+        val sleeps = mutableListOf<Long>()
+        val clock = TestTimeSource()
+        var attempts = 0
+        withSession("rl-long", sleeps, clock, execute = { req ->
+            attempts++
+            HttpResponse(429, mapOf("Retry-After" to listOf("120")), "{}".encodeToByteArray(), req.url)
+        }) { session ->
+            val failure = assertFailsWith<ZarzException> { session.post("/tickets", buildJsonObject { put("id", "1") }) }
+            assertTrue(failure.message.orEmpty().contains("429"))
+            assertEquals(1, attempts)
+            assertEquals(emptyList(), sleeps)
+
+            clock += 100_000.milliseconds
+            assertFailsWith<ZarzException> { session.post("/tickets", buildJsonObject { put("id", "2") }) }
+            assertEquals(1, attempts, "No request may be sent while more than 10s of the cooldown remain")
+            assertEquals(emptyList(), sleeps)
+        }
+    }
+
+    @Test
+    fun backgroundSkipsTheTailOfALong429CooldownWhileForegroundWaitsItOut() = runBlocking {
+        val sleeps = mutableListOf<Long>()
+        val clock = TestTimeSource()
+        val paths = mutableListOf<String>()
+        withSession("rl-long-tail", sleeps, clock, execute = { req ->
+            paths += req.url.substringAfterLast('/')
+            if (paths.size == 1) {
+                HttpResponse(429, mapOf("Retry-After" to listOf("120")), "{}".encodeToByteArray(), req.url)
+            } else {
+                HttpResponse(200, emptyMap(), """{"ok":"yes"}""".encodeToByteArray(), req.url)
+            }
+        }) { session ->
+            assertFailsWith<ZarzException> { session.post("/tickets", buildJsonObject { put("id", "1") }) }
+            clock += 115_000.milliseconds
+
+            assertFailsWith<ZarzException> {
+                withContext(ExtractionPriority(false)) { session.get("/prefetch") }
+            }
+            assertEquals(listOf("tickets"), paths)
+            assertEquals(emptyList(), sleeps)
+
+            assertEquals("yes", session.get("/current")["ok"]?.jsonPrimitive?.content)
+            assertEquals(listOf(5_000L), sleeps)
+            assertEquals(listOf("tickets", "current"), paths)
+
+            assertEquals("yes", withContext(ExtractionPriority(false)) { session.get("/prefetch") }["ok"]?.jsonPrimitive?.content)
+            assertEquals(listOf(5_000L), sleeps)
+            assertEquals(listOf("tickets", "current", "prefetch"), paths)
+        }
+    }
+
+    @Test
+    fun backgroundFailsFastImmediatelyWhileForegroundWaitsOutLongCooldownTail() = runBlocking {
+        val clock = TestTimeSource()
+        val paths = mutableListOf<String>()
+        val foregroundEnteredSleep = CompletableDeferred<Unit>()
+        val releaseForegroundSleep = CompletableDeferred<Unit>()
+        val throttle = BrokerThrottle(clock)
+        val session = ZarzSession(
+            appVersion = "rl-bg-during-fg-tail",
+            userAgent = { "Laya/test" },
+            execute = { req ->
+                paths += req.url.substringAfterLast('/')
+                if (paths.size == 1) {
+                    HttpResponse(429, mapOf("Retry-After" to listOf("120")), "{}".encodeToByteArray(), req.url)
+                } else {
+                    HttpResponse(200, emptyMap(), """{"ok":"yes"}""".encodeToByteArray(), req.url)
+                }
+            },
+            sleep = { ms ->
+                foregroundEnteredSleep.complete(Unit)
+                releaseForegroundSleep.await()
+                clock += ms.milliseconds
+            },
+            retryClock = clock,
+            throttle = throttle,
+        )
+        val prevRead = LosslessStore.read
+        val prevWrite = LosslessStore.write
+        val store = mutableMapOf<String, String>()
+        LosslessStore.read = { store[it] }
+        LosslessStore.write = { k, v -> if (v == null) store.remove(k) else store[k] = v }
+        try {
+            val future = (Clock.System.now() + 24.hours).toString()
+            store["zarz_session_rl-bg-during-fg-tail"] =
+                """{"install_id":"inst","session_id":"sid","session_secret":"sec","expires_at":"$future"}"""
+            session.reload()
+
+            assertFailsWith<ZarzException> { session.post("/tickets", buildJsonObject { put("id", "1") }) }
+            clock += 115_000.milliseconds
+
+            val foreground = async { session.get("/current") }
+            foregroundEnteredSleep.await()
+
+            // Background prefetch arrives while foreground holds the permit sleeping through the tail:
+            // must fail fast immediately instead of queueing until expiry and firing afterward.
+            try {
+                withTimeout(1_000) {
+                    assertFailsWith<ZarzException> {
+                        withContext(ExtractionPriority(false)) { session.get("/prefetch") }
+                    }
+                }
+            } finally {
+                releaseForegroundSleep.complete(Unit)
+            }
+            assertEquals(listOf("tickets"), paths)
+
+            assertEquals("yes", foreground.await()["ok"]?.jsonPrimitive?.content)
+            assertEquals(listOf("tickets", "current"), paths)
+        } finally {
+            LosslessStore.read = prevRead
+            LosslessStore.write = prevWrite
         }
     }
 

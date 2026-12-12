@@ -2740,87 +2740,95 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         // The key a page keeps its scroll and other saved state under, so the page under the top one,
                         // and a page Back returns to, come back where they were left.
                         fun stateKey(page: IosPage?, pageTab: IosTab, index: Int) = "${pageTab.ordinal}/$index/${page?.hashCode() ?: 0}"
-                        @Composable
-                        fun Page(page: IosPage?, pageTab: IosTab, index: Int, settled: Boolean = false) {
-                            key(stateKey(page, pageTab, index)) {
-                                pageStates.SaveableStateProvider(stateKey(page, pageTab, index)) { renderPage(page, pageTab, settled) }
+                        val moving by remember { derivedStateOf { pageShift.value > 0.5f || pageShift.value < -0.5f } }
+                        // The pages drawn, bottom to top.
+                        val layers = buildList<PageLayer> {
+                            when {
+                                // A tab switch: the two tabs side by side, the new one coming in from its side of the bar.
+                                tabChange || outgoingIsTab -> {
+                                    val out = if (tabChange) Triple(shownTop, shownTab, shownDepth - 1) else outgoing
+                                    // On the first frame the effect has not run yet: which motion it will be is read here.
+                                    val motion = if (tabChange) tabMotion(from = shownTab, to = tab) else runningTabMotion
+                                    val incomingKey = stateKey(stack.lastOrNull(), tab, stack.size - 1)
+                                    val distinctOut = out?.takeIf { stateKey(it.first, it.second, it.third) != incomingKey }
+                                    fun incoming(modifier: Modifier, dim: (() -> Float)? = null) =
+                                        add(PageLayer(stack.lastOrNull(), tab, stack.size - 1, modifier, dim))
+                                    fun leavingTab(modifier: Modifier, dim: (() -> Float)? = null) {
+                                        if (distinctOut != null) add(PageLayer(distinctOut.first, distinctOut.second, distinctOut.third, modifier, dim))
+                                    }
+                                    when (motion) {
+                                        TabMotion.Slide -> {
+                                            leavingTab(Modifier.graphicsLayer {
+                                                translationX = if (tabChange) 0f else pageShift.value - slideDir * pageWidth
+                                            })
+                                            incoming(Modifier.graphicsLayer {
+                                                translationX = if (tabChange) tabDirection * pageWidth else pageShift.value
+                                            }.background(windowBackground))
+                                        }
+                                        // Search comes up over the screen it was opened from, which stays put and dims.
+                                        TabMotion.Rise -> {
+                                            leavingTab(Modifier) {
+                                                val y = if (tabChange) pageHeight else pageShift.value
+                                                0.3f * (1f - y / pageHeight)
+                                            }
+                                            incoming(Modifier.graphicsLayer {
+                                                translationY = if (tabChange) pageHeight else pageShift.value
+                                            }.background(windowBackground))
+                                        }
+                                        // And goes back down, uncovering the tab chosen.
+                                        TabMotion.Drop -> {
+                                            incoming(Modifier) {
+                                                val y = if (tabChange) 0f else pageShift.value
+                                                0.3f * (1f - y / pageHeight)
+                                            }
+                                            leavingTab(Modifier.graphicsLayer {
+                                                translationY = if (tabChange) 0f else pageShift.value
+                                            }.background(windowBackground))
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    val leavingEntry = if (pendingPush) null else outgoing ?: if (pendingPop) Triple(shownTop, tab, shownDepth - 1) else null
+                                    val leaving = leavingEntry?.first
+                                    val front = leaving ?: stack.lastOrNull()
+                                    val frontIndex = leavingEntry?.third ?: (stack.size - 1)
+                                    val frontKey = stateKey(front, tab, frontIndex)
+                                    val atRest = !moving && !pendingPush && leaving == null
+                                    if (!atRest) {
+                                        val under = if (leaving != null) stack.lastOrNull() else stack.getOrNull(stack.size - 2)
+                                        val underIndex = if (leaving != null) stack.size - 1 else stack.size - 2
+                                        if (stateKey(under, tab, underIndex) != frontKey) add(PageLayer(under, tab, underIndex,
+                                            Modifier.graphicsLayer {
+                                                val shift = if (pendingPush) pageWidth else pageShift.value
+                                                translationX = (shift - pageWidth) * 0.3f
+                                            },
+                                            dim = {
+                                                val shift = if (pendingPush) pageWidth else pageShift.value
+                                                0.25f * (1f - shift / pageWidth)
+                                            },
+                                        ))
+                                    }
+                                    add(PageLayer(front, tab, frontIndex,
+                                        Modifier.graphicsLayer {
+                                            translationX = if (pendingPush) pageWidth else pageShift.value
+                                        }.then(if (atRest) Modifier else Modifier.background(windowBackground)),
+                                        settled = atRest,
+                                    ))
+                                }
                             }
                         }
-                        val moving by remember { derivedStateOf { pageShift.value > 0.5f || pageShift.value < -0.5f } }
-                        when {
-                            // A tab switch: the two tabs side by side, the new one coming in from its side of the bar.
-                            tabChange || outgoingIsTab -> {
-                                val out = if (tabChange) Triple(shownTop, shownTab, shownDepth - 1) else outgoing
-                                // On the first frame the effect has not run yet: which motion it will be is read here.
-                                val motion = if (tabChange) tabMotion(from = shownTab, to = tab) else runningTabMotion
-                                val incomingKey = stateKey(stack.lastOrNull(), tab, stack.size - 1)
-                                val distinctOut = out?.takeIf { stateKey(it.first, it.second, it.third) != incomingKey }
-                                val incoming: @Composable () -> Unit = { Page(stack.lastOrNull(), tab, stack.size - 1) }
-                                val leavingTab: @Composable () -> Unit = { if (distinctOut != null) Page(distinctOut.first, distinctOut.second, distinctOut.third) }
-                                when (motion) {
-                                    TabMotion.Slide -> {
-                                        Box(Modifier.fillMaxSize().graphicsLayer {
-                                            translationX = if (tabChange) 0f else pageShift.value - slideDir * pageWidth
-                                        }) { leavingTab() }
-                                        Box(Modifier.fillMaxSize().graphicsLayer {
-                                            translationX = if (tabChange) tabDirection * pageWidth else pageShift.value
-                                        }.background(windowBackground)) { incoming() }
+                        // One keyed loop for every role a page takes (under, in front, at rest, either side of a tab
+                        // switch): a page that changes role keeps its composition. Recomposed at another call site,
+                        // it was disposed and restored in the same pass, before its saved state was written, and so
+                        // came back scrolled to the top.
+                        layers.forEach { layer ->
+                            val layerKey = stateKey(layer.page, layer.tab, layer.index)
+                            key(layerKey) {
+                                Box(Modifier.fillMaxSize().then(layer.modifier)) {
+                                    pageStates.SaveableStateProvider(layerKey) { renderPage(layer.page, layer.tab, layer.settled) }
+                                    layer.dim?.let { dim ->
+                                        Box(Modifier.fillMaxSize().graphicsLayer { alpha = dim() }.background(Color.Black))
                                     }
-                                    // Search comes up over the screen it was opened from, which stays put and dims.
-                                    TabMotion.Rise -> {
-                                        Box(Modifier.fillMaxSize()) {
-                                            leavingTab()
-                                            Box(Modifier.fillMaxSize().graphicsLayer {
-                                                val y = if (tabChange) pageHeight else pageShift.value
-                                                alpha = 0.3f * (1f - y / pageHeight)
-                                            }.background(Color.Black))
-                                        }
-                                        Box(Modifier.fillMaxSize().graphicsLayer {
-                                            translationY = if (tabChange) pageHeight else pageShift.value
-                                        }.background(windowBackground)) { incoming() }
-                                    }
-                                    // And goes back down, uncovering the tab chosen.
-                                    TabMotion.Drop -> {
-                                        Box(Modifier.fillMaxSize()) {
-                                            incoming()
-                                            Box(Modifier.fillMaxSize().graphicsLayer {
-                                                val y = if (tabChange) 0f else pageShift.value
-                                                alpha = 0.3f * (1f - y / pageHeight)
-                                            }.background(Color.Black))
-                                        }
-                                        Box(Modifier.fillMaxSize().graphicsLayer {
-                                            translationY = if (tabChange) 0f else pageShift.value
-                                        }.background(windowBackground)) { leavingTab() }
-                                    }
-                                }
-                            }
-                            else -> {
-                                val leavingEntry = if (pendingPush) null else outgoing ?: if (pendingPop) Triple(shownTop, tab, shownDepth - 1) else null
-                                val leaving = leavingEntry?.first
-                                val front = leaving ?: stack.lastOrNull()
-                                val frontIndex = leavingEntry?.third ?: (stack.size - 1)
-                                val frontKey = stateKey(front, tab, frontIndex)
-                                val atRest = !moving && !pendingPush && leaving == null
-                                if (!atRest) {
-                                    val under = if (leaving != null) stack.lastOrNull() else stack.getOrNull(stack.size - 2)
-                                    val underIndex = if (leaving != null) stack.size - 1 else stack.size - 2
-                                    if (stateKey(under, tab, underIndex) != frontKey) {
-                                        Box(Modifier.fillMaxSize().graphicsLayer {
-                                            val shift = if (pendingPush) pageWidth else pageShift.value
-                                            translationX = (shift - pageWidth) * 0.3f
-                                        }) {
-                                            Page(under, tab, underIndex)
-                                            Box(Modifier.fillMaxSize().graphicsLayer {
-                                                val shift = if (pendingPush) pageWidth else pageShift.value
-                                                alpha = 0.25f * (1f - shift / pageWidth)
-                                            }.background(Color.Black))
-                                        }
-                                    }
-                                }
-                                Box(Modifier.fillMaxSize().graphicsLayer {
-                                    translationX = if (pendingPush) pageWidth else pageShift.value
-                                }.then(if (atRest) Modifier else Modifier.background(windowBackground))) {
-                                    Page(front, tab, frontIndex, settled = atRest)
                                 }
                             }
                         }
@@ -3424,6 +3432,16 @@ private fun Song.withLinks(extra: Song?): Song =
 private typealias IosTab = DockTab
 
 private enum class TabMotion { Slide, Rise, Drop }
+
+/** A page in the page motion: where it is drawn, and the black over it ([dim], its alpha, read as it draws). */
+private class PageLayer(
+    val page: IosPage?,
+    val tab: IosTab,
+    val index: Int,
+    val modifier: Modifier,
+    val dim: (() -> Float)? = null,
+    val settled: Boolean = false,
+)
 
 private fun tabMotion(from: IosTab, to: IosTab): TabMotion = when {
     to == IosTab.Search -> TabMotion.Rise

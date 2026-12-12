@@ -30,14 +30,14 @@ internal object IosSourcesHost : SourcesHost {
 
     override var storedSources: String?
         get() = Keychain.get(KEY)
-        set(value) = Keychain.set(KEY, value)
+        set(value) { Keychain.set(KEY, value) }
 
     override var jioSaavnOptInDone = true
 
     // Beside the list itself in the Keychain, so a reinstall that keeps one keeps the other.
     override var sourceOrderUnified: Boolean
         get() = Keychain.get(ORDER_KEY) == "1"
-        set(value) = Keychain.set(ORDER_KEY, if (value) "1" else null)
+        set(value) { Keychain.set(ORDER_KEY, if (value) "1" else null) }
 
     private const val KEY = "sources"
     private const val ORDER_KEY = "sources_order_unified_v1"

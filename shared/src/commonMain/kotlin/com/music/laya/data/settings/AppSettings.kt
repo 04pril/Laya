@@ -155,6 +155,12 @@ open class AppSettingsHost {
     open var microsoftTranslatorKey: String? = null
     open var geminiApiKey: String? = null
     open var claudeApiKey: String? = null
+    open fun saveTranslationSecret(key: String, value: String?): Boolean = when (key) {
+        "microsoft_translator_key" -> { microsoftTranslatorKey = value; microsoftTranslatorKey == value }
+        "gemini_api_key" -> { geminiApiKey = value; geminiApiKey == value }
+        "claude_api_key" -> { claudeApiKey = value; claudeApiKey == value }
+        else -> false
+    }
     /**
      * True where the platform keeps the account tokens in [ACCOUNT_SECRETS]
      * (Last.fm, ListenBrainz, Spotify, PaxSenix) in its own encrypted store,
@@ -162,7 +168,7 @@ open class AppSettingsHost {
      */
     open val managesAccountSecrets: Boolean = false
     open fun accountSecret(key: String): String? = null
-    open fun setAccountSecret(key: String, value: String) {}
+    open fun setAccountSecret(key: String, value: String): Boolean = false
     open val lastfmApiKey: String = ""
     open val lastfmSecret: String = ""
     open val signatureApiUrl: String = ""
@@ -1129,24 +1135,18 @@ object AppSettings {
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
         translationProvider.value = com.music.laya.data.lyrics.TranslationProvider.named(prefs.getString(KEY_TRANSLATION_PROVIDER, null))
         if (host.managesTranslationSecrets) {
-            val legacyMs = prefs.getString(KEY_MICROSOFT_TRANSLATOR_KEY, "").orEmpty()
-            if (legacyMs.isNotEmpty()) {
-                if (host.microsoftTranslatorKey.isNullOrEmpty()) host.microsoftTranslatorKey = legacyMs
-                prefs.edit().remove(KEY_MICROSOFT_TRANSLATOR_KEY).apply()
-            }
-            val legacyGemini = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
-            if (legacyGemini.isNotEmpty()) {
-                if (host.geminiApiKey.isNullOrEmpty()) host.geminiApiKey = legacyGemini
-                prefs.edit().remove(KEY_GEMINI_API_KEY).apply()
-            }
-            val legacyClaude = prefs.getString(KEY_CLAUDE_API_KEY, "").orEmpty()
-            if (legacyClaude.isNotEmpty()) {
-                if (host.claudeApiKey.isNullOrEmpty()) host.claudeApiKey = legacyClaude
-                prefs.edit().remove(KEY_CLAUDE_API_KEY).apply()
-            }
-            microsoftTranslatorKey.value = host.microsoftTranslatorKey.orEmpty()
-            geminiApiKey.value = host.geminiApiKey.orEmpty()
-            claudeApiKey.value = host.claudeApiKey.orEmpty()
+            microsoftTranslatorKey.value = migrateTranslationSecret(
+                KEY_MICROSOFT_TRANSLATOR_KEY,
+                read = { host.microsoftTranslatorKey },
+            )
+            geminiApiKey.value = migrateTranslationSecret(
+                KEY_GEMINI_API_KEY,
+                read = { host.geminiApiKey },
+            )
+            claudeApiKey.value = migrateTranslationSecret(
+                KEY_CLAUDE_API_KEY,
+                read = { host.claudeApiKey },
+            )
         } else {
             microsoftTranslatorKey.value = prefs.getString(KEY_MICROSOFT_TRANSLATOR_KEY, "").orEmpty()
             geminiApiKey.value = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
@@ -1738,10 +1738,13 @@ object AppSettings {
         microsoftTranslatorKey.value = key.trim()
         microsoftTranslatorRegion.value = region.trim()
         if (host.managesTranslationSecrets) {
-            host.microsoftTranslatorKey = microsoftTranslatorKey.value.ifEmpty { null }
-            prefs.edit().remove(KEY_MICROSOFT_TRANSLATOR_KEY)
-                .putString(KEY_MICROSOFT_TRANSLATOR_REGION, microsoftTranslatorRegion.value)
-                .apply()
+            val next = microsoftTranslatorKey.value.ifEmpty { null }
+            val persisted = host.saveTranslationSecret(KEY_MICROSOFT_TRANSLATOR_KEY, next)
+            val editor = prefs.edit().putString(KEY_MICROSOFT_TRANSLATOR_REGION, microsoftTranslatorRegion.value)
+            if (persisted && host.microsoftTranslatorKey.orEmpty() == microsoftTranslatorKey.value) {
+                editor.remove(KEY_MICROSOFT_TRANSLATOR_KEY)
+            }
+            editor.apply()
         } else {
             prefs.edit()
                 .putString(KEY_MICROSOFT_TRANSLATOR_KEY, microsoftTranslatorKey.value)
@@ -1755,10 +1758,13 @@ object AppSettings {
         geminiApiKey.value = key.trim()
         geminiModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL }
         if (host.managesTranslationSecrets) {
-            host.geminiApiKey = geminiApiKey.value.ifEmpty { null }
-            prefs.edit().remove(KEY_GEMINI_API_KEY)
-                .putString(KEY_GEMINI_MODEL, geminiModel.value)
-                .apply()
+            val next = geminiApiKey.value.ifEmpty { null }
+            val persisted = host.saveTranslationSecret(KEY_GEMINI_API_KEY, next)
+            val editor = prefs.edit().putString(KEY_GEMINI_MODEL, geminiModel.value)
+            if (persisted && host.geminiApiKey.orEmpty() == geminiApiKey.value) {
+                editor.remove(KEY_GEMINI_API_KEY)
+            }
+            editor.apply()
         } else {
             prefs.edit()
                 .putString(KEY_GEMINI_API_KEY, geminiApiKey.value)
@@ -1772,10 +1778,13 @@ object AppSettings {
         claudeApiKey.value = key.trim()
         claudeModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL }
         if (host.managesTranslationSecrets) {
-            host.claudeApiKey = claudeApiKey.value.ifEmpty { null }
-            prefs.edit().remove(KEY_CLAUDE_API_KEY)
-                .putString(KEY_CLAUDE_MODEL, claudeModel.value)
-                .apply()
+            val next = claudeApiKey.value.ifEmpty { null }
+            val persisted = host.saveTranslationSecret(KEY_CLAUDE_API_KEY, next)
+            val editor = prefs.edit().putString(KEY_CLAUDE_MODEL, claudeModel.value)
+            if (persisted && host.claudeApiKey.orEmpty() == claudeApiKey.value) {
+                editor.remove(KEY_CLAUDE_API_KEY)
+            }
+            editor.apply()
         } else {
             prefs.edit()
                 .putString(KEY_CLAUDE_API_KEY, claudeApiKey.value)
@@ -2510,25 +2519,58 @@ object AppSettings {
         KEY_PAXSENIX_API_KEY,
     )
 
+    private inline fun migrateTranslationSecret(
+        key: String,
+        read: () -> String?,
+    ): String {
+        val legacy = prefs.getString(key, "").orEmpty()
+        if (legacy.isNotEmpty()) {
+            val existing = read()
+            val target = existing?.takeIf { it.isNotEmpty() } ?: legacy
+            val persisted = host.saveTranslationSecret(key, target) && read() == target
+            if (persisted) {
+                prefs.edit().remove(key).apply()
+            } else {
+                return legacy
+            }
+        } else if (prefs.contains(key)) {
+            prefs.edit().remove(key).apply()
+        }
+        return read().orEmpty()
+    }
+
     /** Moves any value an older version left in plain prefs into the host's store. */
     private fun migrateAccountSecrets() {
         if (!host.managesAccountSecrets) return
         for (key in ACCOUNT_SECRETS) {
             val legacy = prefs.getString(key, "").orEmpty()
             if (legacy.isNotEmpty()) {
-                if (host.accountSecret(key).isNullOrEmpty()) host.setAccountSecret(key, legacy)
+                val existing = host.accountSecret(key)
+                val target = existing?.takeIf { it.isNotEmpty() } ?: legacy
+                val persisted = host.setAccountSecret(key, target) && host.accountSecret(key) == target
+                if (persisted) prefs.edit().remove(key).apply()
+            } else if (prefs.contains(key)) {
+                prefs.edit().remove(key).apply()
             }
-            if (prefs.contains(key)) prefs.edit().remove(key).apply()
         }
     }
 
     private fun readAccountSecret(key: String): String =
-        if (host.managesAccountSecrets) host.accountSecret(key).orEmpty()
-        else prefs.getString(key, "").orEmpty()
+        if (host.managesAccountSecrets) {
+            host.accountSecret(key).orEmpty().ifEmpty { prefs.getString(key, "").orEmpty() }
+        } else {
+            prefs.getString(key, "").orEmpty()
+        }
 
     private fun writeAccountSecret(key: String, value: String) {
-        if (host.managesAccountSecrets) host.setAccountSecret(key, value)
-        else prefs.edit().putString(key, value).apply()
+        if (host.managesAccountSecrets) {
+            val persisted = host.setAccountSecret(key, value)
+            if (persisted && prefs.contains(key) && host.accountSecret(key).orEmpty() == value) {
+                prefs.edit().remove(key).apply()
+            }
+        } else {
+            prefs.edit().putString(key, value).apply()
+        }
     }
 
     /**

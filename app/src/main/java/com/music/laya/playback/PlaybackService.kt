@@ -9109,6 +9109,14 @@ class PlaybackService : MediaLibraryService() {
                     ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                 }.getOrDefault(false)
 
+        private val untrustedPlayerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
+            .buildUpon()
+            .remove(Player.COMMAND_GET_TIMELINE)
+            .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
+            .remove(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
+            .remove(Player.COMMAND_SET_PLAYLIST_METADATA)
+            .build()
+
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
@@ -9116,7 +9124,7 @@ class PlaybackService : MediaLibraryService() {
             if (!hasFullAccess(session, controller)) {
                 TrackLog.d("Laya", "media controller ${controller.packageName} connected with transport controls only")
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
-                    .setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
+                    .setAvailablePlayerCommands(untrustedPlayerCommands)
                     .setAvailableSessionCommands(SessionCommands.EMPTY)
                     .build()
             }
@@ -9632,8 +9640,11 @@ class PlaybackService : MediaLibraryService() {
             startIndex: Int,
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future(Dispatchers.IO) {
-            val resolved = resolveMediaItems(mediaItems, hasFullAccess(mediaSession, controller))
-            val validIndex = startIndex.coerceIn(0, (resolved.size - 1).coerceAtLeast(0))
+            val (resolved, validIndex) = resolveMediaItemsWithStartIndex(
+                mediaItems,
+                startIndex,
+                hasFullAccess(mediaSession, controller),
+            )
             MediaSession.MediaItemsWithStartPosition(
                 ImmutableList.copyOf(resolved),
                 validIndex,
@@ -9646,25 +9657,32 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             mediaItems: List<MediaItem>,
         ): ListenableFuture<List<MediaItem>> = scope.future(Dispatchers.IO) {
-            resolveMediaItems(mediaItems, hasFullAccess(mediaSession, controller))
+            resolveMediaItemsWithStartIndex(mediaItems, 0, hasFullAccess(mediaSession, controller)).first
         }
 
         /**
          * [trusted] is [hasFullAccess] for the asking controller. Another app
          * may still search or name a track, but the library's own rows and any
-         * item it hands over with a non-web address (file://, content://) are
-         * dropped: those would let it read the listener's library through the
-         * queue, or play files of this app's choosing.
+         * item that resolves to a local/non-web address (file://, content://)
+         * are dropped: those would let it read the listener's library through
+         * the queue, or play files of this app's choosing.
          */
-        private suspend fun resolveMediaItems(mediaItems: List<MediaItem>, trusted: Boolean): List<MediaItem> {
+        private suspend fun resolveMediaItemsWithStartIndex(
+            mediaItems: List<MediaItem>,
+            startIndex: Int,
+            trusted: Boolean,
+        ): Pair<List<MediaItem>, Int> {
             val resolved = mutableListOf<MediaItem>()
-            for (item in mediaItems) {
+            var mappedStartIndex: Int? = null
+            for ((index, item) in mediaItems.withIndex()) {
                 val id = item.mediaId
                 val searchQuery = item.requestMetadata.searchQuery
                 if (!trusted && !untrustedItemAllowed(item)) {
                     TrackLog.w("Laya", "dropped a media item from an outside controller")
                     continue
                 }
+                val before = resolved.size
+                val produced = mutableListOf<MediaItem>()
                 when {
                     !searchQuery.isNullOrBlank() -> {
                         val cached = searchResults[searchQuery]
@@ -9682,7 +9700,7 @@ class PlaybackService : MediaLibraryService() {
                         }
                         songs.forEach { songCache[it.videoId] = it }
                         if (songs.isNotEmpty()) {
-                            resolved.addAll(songs.map { it.toMediaItem() })
+                            produced.addAll(songs.map { it.toMediaItem() })
                         }
                     }
                     id.startsWith("playlist:") -> {
@@ -9696,7 +9714,7 @@ class PlaybackService : MediaLibraryService() {
                             emptyList()
                         }
                         songs.forEach { songCache[it.videoId] = it }
-                        resolved.addAll(songs.map { it.toMediaItem() })
+                        produced.addAll(songs.map { it.toMediaItem() })
                     }
                     id.startsWith("browse:") -> {
                         val browseId = id.removePrefix("browse:")
@@ -9708,26 +9726,26 @@ class PlaybackService : MediaLibraryService() {
                             emptyList()
                         }
                         songs.forEach { songCache[it.videoId] = it }
-                        resolved.addAll(songs.map { it.toMediaItem() })
+                        produced.addAll(songs.map { it.toMediaItem() })
                     }
                     id == MEDIA_ROOT_ID || id == MEDIA_RECENTS_ID -> {
                         val songs = cachedRecentsSongs()
-                        resolved.addAll(songs.map { it.toMediaItem() })
+                        produced.addAll(songs.map { it.toMediaItem() })
                     }
                     id == MEDIA_QUICK_PICKS_ID -> {
                         val songs = cachedQuickPicksSongs()
-                        resolved.addAll(songs.map { it.toMediaItem() })
+                        produced.addAll(songs.map { it.toMediaItem() })
                     }
                     id == MEDIA_LIKED_ID -> {
                         val songs = cachedLikedSongs()
                         if (songs.isNotEmpty()) {
-                            resolved.addAll(songs.map { it.toMediaItem() })
+                            produced.addAll(songs.map { it.toMediaItem() })
                         }
                     }
                     id == MEDIA_DOWNLOADS_ID -> {
                         val downloaded = Downloads.getDownloadedSongs(this@PlaybackService)
                         downloaded.forEach { songCache[it.videoId] = it }
-                        resolved.addAll(downloaded.map { it.toMediaItem() })
+                        produced.addAll(downloaded.map { it.toMediaItem() })
                     }
                     id == MEDIA_PLAYLISTS_ID -> {
                         val songs = try {
@@ -9743,53 +9761,132 @@ class PlaybackService : MediaLibraryService() {
                             emptyList()
                         }
                         songs.forEach { songCache[it.videoId] = it }
-                        resolved.addAll(songs.map { it.toMediaItem() })
+                        produced.addAll(songs.map { it.toMediaItem() })
                     }
                     id == MEDIA_LOCAL_MUSIC_ID -> {
                         val local = LocalMediaRepository.getLocalMusic(this@PlaybackService)
                         local.forEach { songCache[it.videoId] = it }
-                        resolved.addAll(local.map { it.toMediaItem() })
+                        produced.addAll(local.map { it.toMediaItem() })
                     }
                     songCache.containsKey(id) -> {
-                        resolved.add(songCache[id]!!.toMediaItem())
+                        val cached = songCache[id]!!
+                        if (trusted || (cached.localUri == null && cached.localPath == null && isSafeUntrustedId(cached.videoId))) {
+                            produced.add(cached.toMediaItem())
+                        }
                     }
                     item.localConfiguration != null -> {
-                        resolved.add(item)
+                        produced.add(
+                            if (trusted) item else sanitizeUntrustedWebItem(item, item.localConfiguration!!.uri),
+                        )
                     }
                     item.requestMetadata.mediaUri != null -> {
                         val uri = item.requestMetadata.mediaUri!!
                         val videoId = uri.getQueryParameter("v") ?: uri.lastPathSegment.orEmpty()
-                        if (videoId.isNotEmpty() && !videoId.startsWith("http")) {
+                        if (videoId.isNotEmpty() && !videoId.startsWith("http") && (trusted || isSafeUntrustedId(videoId))) {
                             val cached = songCache[videoId]
-                            if (cached != null) {
-                                resolved.add(cached.toMediaItem())
+                            if (cached != null && (trusted || (cached.localUri == null && cached.localPath == null && isSafeUntrustedId(cached.videoId)))) {
+                                produced.add(cached.toMediaItem())
                             } else {
-                                resolved.add(Song(videoId = videoId, title = item.mediaMetadata.title?.toString() ?: "Track", artist = item.mediaMetadata.artist?.toString() ?: "Artist", thumbnailUrl = null).toMediaItem())
+                                produced.add(Song(videoId = videoId, title = item.mediaMetadata.title?.toString() ?: "Track", artist = item.mediaMetadata.artist?.toString() ?: "Artist", thumbnailUrl = null).toMediaItem())
                             }
                         } else {
-                            resolved.add(item.buildUpon().setUri(uri).build())
+                            produced.add(
+                                if (trusted) item.buildUpon().setUri(uri).build() else sanitizeUntrustedWebItem(item, uri),
+                            )
                         }
                     }
                     else -> {
                         val cached = songCache[id]
-                        if (cached != null) {
-                            resolved.add(cached.toMediaItem())
+                        if (cached != null && (trusted || (cached.localUri == null && cached.localPath == null && isSafeUntrustedId(cached.videoId)))) {
+                            produced.add(cached.toMediaItem())
                         } else {
-                            val song = item.toSong()
-                            resolved.add(song.toMediaItem())
+                            val song = item.toSong().let { s ->
+                                if (trusted) s else s.copy(
+                                    localUri = null,
+                                    localPath = null,
+                                    thumbnailUrl = s.thumbnailUrl?.takeIf { url ->
+                                        val scheme = Uri.parse(url).scheme?.lowercase()
+                                        scheme == "http" || scheme == "https"
+                                    },
+                                )
+                            }
+                            if (trusted || (song.videoId.isNotBlank() && isSafeUntrustedId(song.videoId))) {
+                                produced.add(song.toMediaItem())
+                            }
                         }
                     }
                 }
+                val accepted = if (trusted) {
+                    produced
+                } else {
+                    produced.filter(::untrustedResolvedItemAllowed).also { kept ->
+                        if (kept.size < produced.size) {
+                            TrackLog.w("Laya", "dropped a local playback URI resolved for an outside controller")
+                        }
+                    }
+                }
+                resolved.addAll(accepted)
+                if (mappedStartIndex == null && index >= startIndex && resolved.size > before) {
+                    mappedStartIndex = before
+                }
             }
-            return if (resolved.isEmpty() && trusted) mediaItems else resolved
+            val finalItems = if (resolved.isEmpty() && trusted) mediaItems else resolved
+            val validIndex = when {
+                finalItems.isEmpty() -> 0
+                resolved.isEmpty() && trusted -> startIndex.coerceIn(0, finalItems.size - 1)
+                startIndex < 0 -> 0
+                else -> (mappedStartIndex ?: (finalItems.size - 1)).coerceIn(0, finalItems.size - 1)
+            }
+            return finalItems to validIndex
+        }
+
+        private fun isSafeUntrustedId(id: String): Boolean =
+            !id.contains(':') && !id.startsWith("/") && !id.contains('/') && !id.contains('\\')
+
+        private fun sanitizeUntrustedWebItem(item: MediaItem, uri: Uri): MediaItem {
+            val safeId = item.mediaId.takeIf { it.isNotBlank() && isSafeUntrustedId(it) }.orEmpty()
+            val artwork = item.mediaMetadata.artworkUri?.takeIf {
+                val scheme = it.scheme?.lowercase()
+                scheme == "http" || scheme == "https"
+            }
+            return MediaItem.Builder()
+                .setMediaId(safeId)
+                .setUri(uri)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(item.mediaMetadata.title)
+                        .setArtist(item.mediaMetadata.artist)
+                        .setAlbumTitle(item.mediaMetadata.albumTitle)
+                        .setArtworkUri(artwork)
+                        .build(),
+                )
+                .build()
         }
 
         private fun untrustedItemAllowed(item: MediaItem): Boolean {
             if (!item.requestMetadata.searchQuery.isNullOrBlank()) return true
             val id = item.mediaId
             if (id in LIBRARY_ROW_IDS || id.startsWith("playlist:") || id.startsWith("browse:")) return false
-            val scheme = (item.localConfiguration?.uri ?: item.requestMetadata.mediaUri)?.scheme?.lowercase()
-            return scheme == null || scheme == "http" || scheme == "https"
+            if (!isSafeUntrustedId(id)) return false
+            val localScheme = item.localConfiguration?.uri?.scheme?.lowercase()
+            if (localScheme != null && localScheme != "http" && localScheme != "https") return false
+            val requestScheme = item.requestMetadata.mediaUri?.scheme?.lowercase()
+            if (requestScheme != null && requestScheme != "http" && requestScheme != "https") return false
+            return true
+        }
+
+        private fun untrustedResolvedItemAllowed(item: MediaItem): Boolean {
+            if (item.mediaId.isNotEmpty() && !isSafeUntrustedId(item.mediaId)) return false
+            val scheme = item.localConfiguration?.uri?.scheme?.lowercase() ?: return false
+            if (scheme != "http" && scheme != "https" && scheme != "laya") return false
+            val requestScheme = item.requestMetadata.mediaUri?.scheme?.lowercase()
+            if (requestScheme != null && requestScheme != "http" && requestScheme != "https") return false
+            val artworkScheme = item.mediaMetadata.artworkUri?.scheme?.lowercase()
+            if (artworkScheme != null && artworkScheme != "http" && artworkScheme != "https") return false
+            val extras = item.mediaMetadata.extras
+            if (!extras?.getString(EXTRA_LOCAL_URI).isNullOrBlank()) return false
+            if (!extras?.getString(EXTRA_LOCAL_PATH).isNullOrBlank()) return false
+            return true
         }
     }
 

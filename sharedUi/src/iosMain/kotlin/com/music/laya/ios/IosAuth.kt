@@ -41,6 +41,9 @@ import platform.Foundation.dataUsingEncoding
 import platform.Security.SecItemAdd
 import platform.Security.SecItemCopyMatching
 import platform.Security.SecItemDelete
+import platform.Security.SecItemUpdate
+import platform.Security.errSecDuplicateItem
+import platform.Security.errSecItemNotFound
 import platform.Security.errSecSuccess
 import platform.Security.kSecAttrAccessible
 import platform.Security.kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -96,14 +99,16 @@ internal object Keychain {
         NSString.create(data = data, encoding = NSUTF8StringEncoding)?.toString()
     }
 
-    fun set(key: String, value: String?) {
-        withQuery(key, fill = {}, use = { dict -> SecItemDelete(dict) })
-        if (value == null) return
+    fun set(key: String, value: String?): Boolean {
+        if (value == null) {
+            val status = withQuery(key, fill = {}, use = { dict -> SecItemDelete(dict) })
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
         @Suppress("CAST_NEVER_SUCCEEDS")
-        val data = (value as NSString).dataUsingEncoding(NSUTF8StringEncoding) ?: return
+        val data = (value as NSString).dataUsingEncoding(NSUTF8StringEncoding) ?: return false
         val bridged: CFTypeRef? = CFBridgingRetain(data)
         try {
-            withQuery(
+            val addStatus = withQuery(
                 key,
                 fill = { dict ->
                     CFDictionaryAddValue(dict, kSecValueData, bridged)
@@ -111,6 +116,17 @@ internal object Keychain {
                 },
                 use = { dict -> SecItemAdd(dict, null) },
             )
+            if (addStatus == errSecSuccess) return true
+            if (addStatus != errSecDuplicateItem) return false
+            val updates = CFDictionaryCreateMutable(null, 0, kCFTypeDictionaryKeyCallBacks.ptr, kCFTypeDictionaryValueCallBacks.ptr)
+            try {
+                CFDictionaryAddValue(updates, kSecValueData, bridged)
+                CFDictionaryAddValue(updates, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+                val updateStatus = withQuery(key, fill = {}, use = { query -> SecItemUpdate(query, updates) })
+                return updateStatus == errSecSuccess
+            } finally {
+                CFRelease(updates)
+            }
         } finally {
             CFRelease(bridged)
         }

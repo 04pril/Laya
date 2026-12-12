@@ -113,6 +113,7 @@ interface AudioEngineListener {
     fun onVolumeChanged(level: Float)
     /** Lock screen, Control Center, headphones, or the system handing the audio back after a call. */
     fun onRemotePlayPause(play: Boolean)
+    fun onRemoteTogglePlayPause()
     fun onRemoteSeek(positionMs: Long)
     /** The system paused the audio without the listener asking: a call, Siri, the headphones coming out. */
     fun onSystemPause()

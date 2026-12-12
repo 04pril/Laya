@@ -20,8 +20,13 @@ import android.content.SharedPreferences
  */
 class AuthStore(context: Context) {
 
-    private val prefs: SharedPreferences =
-        EncryptedPrefs.open(context, "laya_auth", "laya_auth_plain", preferPlainOnRecovery = false)
+    private val prefs: SharedPreferences = EncryptedPrefs.open(
+        context,
+        STORE_NAME,
+        "laya_auth_plain",
+        preferPlainOnRecovery = false,
+        overwriteKey = ::isOverwritableSecretKey,
+    )
 
     var cookie: String?
         get() = prefs.getString(KEY_COOKIE, null)
@@ -99,9 +104,23 @@ class AuthStore(context: Context) {
         get() = activeSession?.cookie?.let { hasApiSid(it) } == true
 
     /** The Discord account's bearer token. See DiscordRPC for why a user token. */
+    private fun getSingleSecret(key: String): String? =
+        prefs.getString(key, null)?.takeIf { it.isNotEmpty() }
+
+    private fun setSingleSecret(key: String, value: String?): Boolean {
+        val normalized = value?.takeIf { it.isNotEmpty() }
+        val editor = if (normalized == null && EncryptedPrefs.isTransientFallback(STORE_NAME)) {
+            // Keep an empty tombstone in plain fallback so Keystore recovery overwrites any older encrypted token.
+            prefs.edit().putString(key, "")
+        } else {
+            prefs.edit().putString(key, normalized)
+        }
+        return editor.commit()
+    }
+
     var discordToken: String?
-        get() = prefs.getString(KEY_DISCORD_TOKEN, null)
-        set(value) = prefs.edit().putString(KEY_DISCORD_TOKEN, value).apply()
+        get() = getSingleSecret(KEY_DISCORD_TOKEN)
+        set(value) { setSingleSecret(KEY_DISCORD_TOKEN, value) }
 
     /**
      * The WebDAV server password. Encrypted like every other credential here:
@@ -109,8 +128,8 @@ class AuthStore(context: Context) {
      * never this.
      */
     var webdavPassword: String?
-        get() = prefs.getString(KEY_WEBDAV_PASSWORD, null)
-        set(value) = prefs.edit().putString(KEY_WEBDAV_PASSWORD, value).apply()
+        get() = getSingleSecret(KEY_WEBDAV_PASSWORD)
+        set(value) { setSingleSecret(KEY_WEBDAV_PASSWORD, value) }
 
     /**
      * The SMB share password. Encrypted like every other credential here:
@@ -118,31 +137,34 @@ class AuthStore(context: Context) {
      * this.
      */
     var smbPassword: String?
-        get() = prefs.getString(KEY_SMB_PASSWORD, null)
-        set(value) = prefs.edit().putString(KEY_SMB_PASSWORD, value).apply()
+        get() = getSingleSecret(KEY_SMB_PASSWORD)
+        set(value) { setSingleSecret(KEY_SMB_PASSWORD, value) }
 
     var microsoftTranslatorKey: String?
-        get() = prefs.getString(KEY_MICROSOFT_TRANSLATOR_KEY, null)
-        set(value) = prefs.edit().putString(KEY_MICROSOFT_TRANSLATOR_KEY, value).apply()
+        get() = getSingleSecret(KEY_MICROSOFT_TRANSLATOR_KEY)
+        set(value) { setSingleSecret(KEY_MICROSOFT_TRANSLATOR_KEY, value) }
 
     var geminiApiKey: String?
-        get() = prefs.getString(KEY_GEMINI_API_KEY, null)
-        set(value) = prefs.edit().putString(KEY_GEMINI_API_KEY, value).apply()
+        get() = getSingleSecret(KEY_GEMINI_API_KEY)
+        set(value) { setSingleSecret(KEY_GEMINI_API_KEY, value) }
 
     var claudeApiKey: String?
-        get() = prefs.getString(KEY_CLAUDE_API_KEY, null)
-        set(value) = prefs.edit().putString(KEY_CLAUDE_API_KEY, value).apply()
+        get() = getSingleSecret(KEY_CLAUDE_API_KEY)
+        set(value) { setSingleSecret(KEY_CLAUDE_API_KEY, value) }
+
+    fun saveTranslationSecret(key: String, value: String?): Boolean = when (key) {
+        KEY_MICROSOFT_TRANSLATOR_KEY, KEY_GEMINI_API_KEY, KEY_CLAUDE_API_KEY -> setSingleSecret(key, value)
+        else -> false
+    }
 
     /**
      * Scrobbler and lyrics account tokens that used to sit in the backed-up
      * `laya_settings` file, kept here by their old preference key under a
      * prefix so they can never collide with a key above.
      */
-    fun accountSecret(key: String): String? = prefs.getString(ACCOUNT_SECRET_PREFIX + key, null)
+    fun accountSecret(key: String): String? = getSingleSecret(ACCOUNT_SECRET_PREFIX + key)
 
-    fun setAccountSecret(key: String, value: String) {
-        prefs.edit().putString(ACCOUNT_SECRET_PREFIX + key, value).apply()
-    }
+    fun setAccountSecret(key: String, value: String): Boolean = setSingleSecret(ACCOUNT_SECRET_PREFIX + key, value)
 
     /**
      * The channel the listener chose to act as, if they chose one.
@@ -242,6 +264,7 @@ class AuthStore(context: Context) {
         private val API_SID_NAMES =
             setOf("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID")
 
+        private const val STORE_NAME = "laya_auth"
         private const val KEY_COOKIE = "cookie"
         private const val KEY_SESSIONS = "google_account_sessions_v2"
         private const val KEY_ACTIVE_ACCOUNT = "active_google_account_id_v2"
@@ -257,5 +280,16 @@ class AuthStore(context: Context) {
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_CLAUDE_API_KEY = "claude_api_key"
         private const val ACCOUNT_SECRET_PREFIX = "settings_secret_"
+        private val OVERWRITABLE_SINGLE_KEYS = setOf(
+            KEY_DISCORD_TOKEN,
+            KEY_WEBDAV_PASSWORD,
+            KEY_SMB_PASSWORD,
+            KEY_MICROSOFT_TRANSLATOR_KEY,
+            KEY_GEMINI_API_KEY,
+            KEY_CLAUDE_API_KEY,
+        )
+
+        internal fun isOverwritableSecretKey(key: String): Boolean =
+            key.startsWith(ACCOUNT_SECRET_PREFIX) || key in OVERWRITABLE_SINGLE_KEYS
     }
 }

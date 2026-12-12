@@ -39,8 +39,11 @@ internal object EncryptedPrefs {
         name: String,
         plainName: String? = null,
         preferPlainOnRecovery: Boolean = false,
+        overwriteKey: (String) -> Boolean = { preferPlainOnRecovery },
     ): SharedPreferences =
-        opened.getOrPut(name) { resolve(context.applicationContext, name, plainName, preferPlainOnRecovery) }
+        opened.getOrPut(name) {
+            resolve(context.applicationContext, name, plainName, preferPlainOnRecovery, overwriteKey)
+        }
 
     /**
      * True when the plain fallback cannot represent the complete encrypted store this launch.
@@ -54,7 +57,13 @@ internal object EncryptedPrefs {
         prefs.edit().commit()
     }
 
-    private fun resolve(context: Context, name: String, plainName: String?, preferPlainOnRecovery: Boolean): SharedPreferences {
+    private fun resolve(
+        context: Context,
+        name: String,
+        plainName: String?,
+        preferPlainOnRecovery: Boolean,
+        overwriteKey: (String) -> Boolean,
+    ): SharedPreferences {
         var recreated = false
         val encrypted = try {
             create(context, name)
@@ -81,7 +90,13 @@ internal object EncryptedPrefs {
         transientFallbacks.remove(name)
         if (plainName == null) return encrypted
         val plain = context.getSharedPreferences(plainName, Context.MODE_PRIVATE)
-        return recover(plain, encrypted, overwriteExisting = recreated || preferPlainOnRecovery) {
+        val overwriteAll = recreated || preferPlainOnRecovery
+        return recover(
+            plain,
+            encrypted,
+            overwriteExisting = overwriteAll,
+            overwriteKey = if (overwriteAll) { _ -> true } else overwriteKey,
+        ) {
             context.deleteSharedPreferences(plainName)
         }.also {
             if (it === plain) {
@@ -104,13 +119,15 @@ internal object EncryptedPrefs {
         plain: SharedPreferences,
         encrypted: SharedPreferences,
         overwriteExisting: Boolean,
+        overwriteKey: (String) -> Boolean = { overwriteExisting },
         retirePlain: () -> Boolean,
-    ): SharedPreferences = if (moveIn(plain, encrypted, overwriteExisting, retirePlain)) encrypted else plain
+    ): SharedPreferences = if (moveIn(plain, encrypted, overwriteExisting, overwriteKey, retirePlain)) encrypted else plain
 
     private fun moveIn(
         plain: SharedPreferences,
         encrypted: SharedPreferences,
         overwriteExisting: Boolean,
+        overwriteKey: (String) -> Boolean,
         retirePlain: () -> Boolean,
     ): Boolean {
         return try {
@@ -119,7 +136,7 @@ internal object EncryptedPrefs {
             val toCopy = LinkedHashMap<String, Any?>()
             val edit = encrypted.edit()
             for ((key, value) in entries) {
-                if (!overwriteExisting && encrypted.contains(key)) continue
+                if (!overwriteExisting && !overwriteKey(key) && encrypted.contains(key)) continue
                 when (value) {
                     is String -> edit.putString(key, value)
                     is Boolean -> edit.putBoolean(key, value)

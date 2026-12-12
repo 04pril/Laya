@@ -2913,6 +2913,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     // The lock screen, Control Center and headphones are the listener's own buttons: they go where the app's do, so
     // a party hears them. Straight to the engine, a pause was undone by the next reconcile within a second.
     override fun onRemotePlayPause(play: Boolean) = setPlaying(play)
+    override fun onRemoteTogglePlayPause() = togglePlayPause()
     override fun onRemoteSeek(positionMs: Long) = seekTo(positionMs)
     override fun onSystemPause() {
         song?.let { playbackLog.event(it.videoId, "system pause positionMs=${position.positionMs}") }

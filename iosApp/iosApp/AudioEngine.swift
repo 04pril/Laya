@@ -2290,7 +2290,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self, self.remotePlayActionable else { return .noActionableNowPlayingItem }
-            self.requestPlaying(self.player.timeControlStatus == .paused)
+            if let listener = self.listener {
+                listener.onRemoteTogglePlayPause()
+            } else {
+                self.requestPlaying(self.player.timeControlStatus == .paused)
+            }
             return .success
         }
         center.nextTrackCommand.addTarget { [weak self] _ in

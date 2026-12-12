@@ -75,6 +75,7 @@ internal class BrokerThrottle(private val retryClock: TimeSource = TimeSource.Mo
     val requestGate = ExtractionGate(foregroundByDefault = true)
     private val lock = SynchronizedObject()
     private var rateLimitedUntil: TimeMark? = null
+    private var longCooldown = false
 
     fun cooldownRemaining(): Duration = synchronized(lock) {
         rateLimitedUntil?.let { -it.elapsedNow() } ?: Duration.ZERO
@@ -84,7 +85,42 @@ internal class BrokerThrottle(private val retryClock: TimeSource = TimeSource.Mo
         val now = retryClock.markNow()
         if ((rateLimitedUntil?.let { -it.elapsedNow() } ?: Duration.ZERO) < delay) {
             rateLimitedUntil = now + delay
+            longCooldown = delay > SHORT_WAIT_CEILING
         }
+    }
+
+    sealed interface CooldownAction {
+        data object Proceed : CooldownAction
+        data class Wait(val duration: Duration) : CooldownAction
+        data class FailFast(val remaining: Duration) : CooldownAction
+    }
+
+    /**
+     * Single synchronized decision for cooldown handling so a concurrent 429
+     * cannot turn a short wait into a long sleep between checking and sleeping.
+     * Background callers skip the whole of a long cooldown: waiting out its
+     * tail and firing on expiry is what earns the broker's next long cooldown.
+     */
+    fun cooldownAction(foreground: Boolean): CooldownAction = synchronized(lock) {
+        val remaining = rateLimitedUntil?.let { -it.elapsedNow() } ?: Duration.ZERO
+        if (!remaining.isPositive()) {
+            longCooldown = false
+            return CooldownAction.Proceed
+        }
+        if (remaining > SHORT_WAIT_CEILING || (!foreground && longCooldown)) {
+            CooldownAction.FailFast(remaining)
+        } else {
+            CooldownAction.Wait(remaining)
+        }
+    }
+
+    fun failFastRemaining(foreground: Boolean): Duration? =
+        (cooldownAction(foreground) as? CooldownAction.FailFast)?.remaining
+
+    fun shouldFailFast(foreground: Boolean): Boolean = failFastRemaining(foreground) != null
+
+    companion object {
+        val SHORT_WAIT_CEILING = 10.seconds
     }
 }
 
@@ -365,15 +401,27 @@ class ZarzSession internal constructor(
         while (true) {
             var providerRetryDelay: Long? = null
             var rejectedSession: Record? = null
+            throttle.failFastRemaining(priority.isForeground)?.let { left ->
+                val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
+                TrackLog.d(TAG, "$appVersion: broker cooldown ${leftMs}ms; skipping")
+                throw ZarzException("Broker HTTP 429 cooldown (${leftMs}ms left)")
+            }
             val result = requestGate.withPermit(priority) {
                 if (recordAt(expectedGeneration) == null) throw VerificationRequired()
-                val remaining = cooldownRemaining()
-                if (remaining.isPositive()) {
-                    val ms = remaining.inWholeMilliseconds
-                    val sleepMs = if (ms.milliseconds < remaining) ms + 1 else ms
-                    TrackLog.d(TAG, "$appVersion: broker cooldown ${sleepMs}ms")
-                    sleep(sleepMs)
-                    if (requestGate.hasHigherPriorityWaiter()) return@withPermit null
+                when (val action = throttle.cooldownAction(priority.isForeground)) {
+                    is BrokerThrottle.CooldownAction.FailFast -> {
+                        val leftMs = action.remaining.inWholeMilliseconds.coerceAtLeast(1L)
+                        TrackLog.d(TAG, "$appVersion: broker cooldown ${leftMs}ms; skipping")
+                        throw ZarzException("Broker HTTP 429 cooldown (${leftMs}ms left)")
+                    }
+                    is BrokerThrottle.CooldownAction.Wait -> {
+                        val ms = action.duration.inWholeMilliseconds
+                        val sleepMs = if (ms.milliseconds < action.duration) ms + 1 else ms
+                        TrackLog.d(TAG, "$appVersion: broker cooldown ${sleepMs}ms")
+                        sleep(sleepMs)
+                        if (requestGate.hasHigherPriorityWaiter()) return@withPermit null
+                    }
+                    BrokerThrottle.CooldownAction.Proceed -> Unit
                 }
                 if (needsRefresh) {
                     refresh(onlyIfDue = true, expectedGeneration = expectedGeneration, reportChallenge = true)
@@ -397,7 +445,9 @@ class ZarzSession internal constructor(
                 when {
                     response.code in 200..299 -> return@withPermit error ?: invalidResponse(response)
                     response.code == 429 -> {
-                        if (++rateLimitRetries <= MAX_RATE_LIMIT_RETRIES) return@withPermit null
+                        if (++rateLimitRetries <= MAX_RATE_LIMIT_RETRIES && !throttle.shouldFailFast(priority.isForeground)) {
+                            return@withPermit null
+                        }
                     }
                     broker.canRetryProvider(response.code) && providerRetries < 2 -> {
                         val delayMs = providerRetryDelayMs(response, error)

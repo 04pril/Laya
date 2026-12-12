@@ -110,13 +110,19 @@ fun MainViewController(
             override val managesTranslationSecrets = true
             override var microsoftTranslatorKey: String?
                 get() = Keychain.get(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY)
-                set(value) = Keychain.set(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY, value)
+                set(value) { Keychain.set(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY, value) }
             override var geminiApiKey: String?
                 get() = Keychain.get(KEYCHAIN_GEMINI_API_KEY)
-                set(value) = Keychain.set(KEYCHAIN_GEMINI_API_KEY, value)
+                set(value) { Keychain.set(KEYCHAIN_GEMINI_API_KEY, value) }
             override var claudeApiKey: String?
                 get() = Keychain.get(KEYCHAIN_CLAUDE_API_KEY)
-                set(value) = Keychain.set(KEYCHAIN_CLAUDE_API_KEY, value)
+                set(value) { Keychain.set(KEYCHAIN_CLAUDE_API_KEY, value) }
+            override fun saveTranslationSecret(key: String, value: String?): Boolean = when (key) {
+                "microsoft_translator_key" -> Keychain.set(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY, value)
+                "gemini_api_key" -> Keychain.set(KEYCHAIN_GEMINI_API_KEY, value)
+                "claude_api_key" -> Keychain.set(KEYCHAIN_CLAUDE_API_KEY, value)
+                else -> false
+            }
         },
     )
     com.music.laya.data.settings.IosCustomization.install(NSUserDefaultsSettings(NSUserDefaults.standardUserDefaults),
