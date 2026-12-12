@@ -540,4 +540,213 @@ class DirectAnswerTest {
             }
         }
     }
+
+    @Test
+    fun backgroundPrefetchWaitsForAutomaticSecondLookUpgradeAndUsesForegroundPriority() = runBlocking {
+        withTimeout(5_000) {
+            val fgTidalStarted = CompletableDeferred<Unit>()
+            val releaseFgTidal = CompletableDeferred<Unit>()
+            val fgQobuzStarted = CompletableDeferred<Unit>()
+            val releaseFgQobuz = CompletableDeferred<Unit>()
+            val observedForeground = mutableListOf<Boolean>()
+            val events = mutableListOf<String>()
+
+            val fgTidal = Fake(
+                "tidal",
+                null,
+                fails = true,
+                kind = SourceKind.TIDAL,
+                beforeSearch = {
+                    observedForeground += (kotlin.coroutines.coroutineContext[com.music.laya.data.innertube.ExtractionPriority]?.isForeground == true)
+                    events += "upgrade-tidal-start"
+                    fgTidalStarted.complete(Unit)
+                    releaseFgTidal.await()
+                },
+            )
+            val fgQobuz = Fake(
+                "qobuz",
+                "https://qobuz.example/upgraded.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.QOBUZ,
+                beforeSearch = {
+                    observedForeground += (kotlin.coroutines.coroutineContext[com.music.laya.data.innertube.ExtractionPriority]?.isForeground == true)
+                    events += "upgrade-qobuz-start"
+                    fgQobuzStarted.complete(Unit)
+                    releaseFgQobuz.await()
+                    events += "upgrade-qobuz-end"
+                },
+            )
+            val bgTidal = Fake(
+                "tidal",
+                "https://tidal.example/next.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                beforeSearch = { events += "bg-prefetch-start" },
+            )
+
+            val upgrade = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.upgradeFor(
+                    target = target,
+                    ranked = listOf(fgTidal, fgQobuz),
+                    request = StreamRequest.Lossless,
+                    playing = StreamFormat(codec = "aac", kbps = 131),
+                    byHand = false,
+                    respectSourceOrder = true,
+                )
+            }
+            fgTidalStarted.await()
+
+            val background = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.prefetchSubstituteAnswer(
+                    target,
+                    listOf(bgTidal),
+                    StreamRequest.Lossless,
+                    patient = true,
+                    respectSourceOrder = true,
+                )
+            }
+
+            releaseFgTidal.complete(Unit)
+            fgQobuzStarted.await()
+            assertFalse(events.contains("bg-prefetch-start"), "background prefetch ran during second-look upgrade: $events")
+
+            releaseFgQobuz.complete(Unit)
+            assertEquals("https://qobuz.example/upgraded.flac", upgrade.await()?.url)
+            assertEquals("https://tidal.example/next.flac", background.await().stream?.url)
+            assertEquals(listOf(true, true), observedForeground)
+            assertTrue(
+                events.indexOf("bg-prefetch-start") > events.indexOf("upgrade-qobuz-end"),
+                "expected background prefetch after second-look upgrade finished, got $events",
+            )
+
+            // Cancelled upgrade must release the deferral gate without leaking.
+            val stalledStarted = CompletableDeferred<Unit>()
+            val stalled = Fake(
+                "tidal",
+                null,
+                kind = SourceKind.TIDAL,
+                beforeSearch = {
+                    stalledStarted.complete(Unit)
+                    awaitCancellation()
+                },
+            )
+            val cancelledUpgrade = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.upgradeFor(
+                    target = target,
+                    ranked = listOf(stalled),
+                    request = StreamRequest.Lossless,
+                    playing = StreamFormat(codec = "aac", kbps = 131),
+                    byHand = false,
+                    respectSourceOrder = true,
+                )
+            }
+            stalledStarted.await()
+            val waitingBg = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.prefetchSubstituteAnswer(
+                    target,
+                    listOf(bgTidal),
+                    StreamRequest.Lossless,
+                    patient = true,
+                    respectSourceOrder = true,
+                )
+            }
+            cancelledUpgrade.cancelAndJoin()
+            assertEquals("https://tidal.example/next.flac", waitingBg.await().stream?.url)
+        }
+    }
+
+    @Test
+    fun withForegroundLookupBridgesAlreadyRunningFirstLookupToSecondLookWithoutReleasingPrefetch() = runBlocking {
+        withTimeout(5_000) {
+            val firstStarted = CompletableDeferred<Unit>()
+            val releaseFirst = CompletableDeferred<Unit>()
+            val firstReturned = CompletableDeferred<Unit>()
+            val proceedToSecond = CompletableDeferred<Unit>()
+            val secondStarted = CompletableDeferred<Unit>()
+            val releaseSecond = CompletableDeferred<Unit>()
+            val events = mutableListOf<String>()
+
+            val firstMiss = Fake(
+                "tidal",
+                null,
+                fails = true,
+                kind = SourceKind.TIDAL,
+                beforeSearch = {
+                    events += "first-start"
+                    firstStarted.complete(Unit)
+                    releaseFirst.await()
+                    events += "first-end"
+                },
+            )
+            val secondHit = Fake(
+                "tidal",
+                "https://tidal.example/second.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                beforeSearch = {
+                    events += "second-start"
+                    secondStarted.complete(Unit)
+                    releaseSecond.await()
+                    events += "second-end"
+                },
+            )
+            val bgTidal = Fake(
+                "tidal",
+                "https://tidal.example/next.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                beforeSearch = { events += "bg-prefetch-start" },
+            )
+
+            // First lookup starts before the watcher adopts it, matching IosPlayer.open -> watchUpgrade.
+            val firstLookup = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.substituteForYouTubeAnswer(target, listOf(firstMiss), StreamRequest.Lossless, respectSourceOrder = true)
+            }
+            firstStarted.await()
+
+            val watcher = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.withForegroundLookup {
+                    firstLookup.await()
+                    firstReturned.complete(Unit)
+                    proceedToSecond.await()
+                    SourceResolver.upgradeFor(
+                        target = target,
+                        ranked = listOf(secondHit),
+                        request = StreamRequest.Lossless,
+                        playing = StreamFormat(codec = "aac", kbps = 131),
+                        byHand = false,
+                        respectSourceOrder = true,
+                    )
+                }
+            }
+
+            val background = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.prefetchSubstituteAnswer(
+                    target,
+                    listOf(bgTidal),
+                    StreamRequest.Lossless,
+                    patient = true,
+                    respectSourceOrder = true,
+                )
+            }
+
+            // Finish first lookup and wait until the watcher has explicitly entered the handoff gap.
+            releaseFirst.complete(Unit)
+            firstReturned.await()
+            kotlinx.coroutines.yield()
+            assertFalse(events.contains("bg-prefetch-start"), "prefetch slipped through handoff gap: $events")
+
+            proceedToSecond.complete(Unit)
+            secondStarted.await()
+            assertFalse(events.contains("bg-prefetch-start"), "prefetch ran during bridged second look: $events")
+
+            releaseSecond.complete(Unit)
+            assertEquals("https://tidal.example/second.flac", watcher.await()?.url)
+            assertEquals("https://tidal.example/next.flac", background.await().stream?.url)
+            assertTrue(
+                events.indexOf("bg-prefetch-start") > events.indexOf("second-end"),
+                "expected prefetch only after bridged second look finished, got $events",
+            )
+        }
+    }
 }

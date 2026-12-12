@@ -87,6 +87,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -110,6 +111,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import platform.Foundation.NSDate
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSOperationQueue
@@ -138,6 +140,8 @@ private const val AUTOPLAY_RETRY_DELAY_MS = 2_000L
 
 /** How long a source ranked above YouTube gets before a track starts on YouTube regardless (Android's SUBSTITUTE_TIMEOUT_MS). */
 private const val SUBSTITUTE_TIMEOUT_MS = 20_000L
+/** How long the first background lossless lookup in [open] may continue after YouTube starts, avoiding mid-flight abort and duplicate second-look retries. */
+private const val FIRST_SUBSTITUTE_TIMEOUT_MS = 35_000L
 /** How long a failed track waits for another source to find it before YouTube is asked instead. */
 private const val OTHER_SOURCE_TIMEOUT_MS = 8_000L
 /** Android's UPGRADE_MIN_REMAINING_MS: an upgrade this close to the end is not worth the swap. */
@@ -1344,12 +1348,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val qualitySnapshot = AppSettings.effectiveAudioQuality
         val ruledOutSnapshot = PlaybackFailures.ruledOut(target)
         val late = CompletableDeferred<SourceStream?>()
+        val lookupStartedAt = NSProcessInfo.processInfo.systemUptime
         val lookup = scope.async(ioDispatcher) {
-            val answer = withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) {
+            val answer = withTimeoutOrNull(FIRST_SUBSTITUTE_TIMEOUT_MS) {
                 SourceResolver.substituteForYouTubeAnswer(target, late, respectSourceOrder = true)
             }
             if (answer == null) {
-                TrackLog.d("Laya", "Lossless lookup timed out after ${SUBSTITUTE_TIMEOUT_MS}ms", about = song.videoId)
+                TrackLog.d("Laya", "Lossless lookup timed out after ${FIRST_SUBSTITUTE_TIMEOUT_MS}ms", about = song.videoId)
             }
             val exhausted = target.durationSec?.takeIf { answer?.exhausted == true }?.let {
                 ExhaustedLookup(sourcesSnapshot, qualitySnapshot, ruledOutSnapshot, it)
@@ -1360,10 +1365,19 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         try {
             return coroutineScope {
                 val fallback = async { runCatching { youtube(song.videoId) } }
-                // First past the post. A YouTube answer that failed has not won anything.
+                // First past the post. A YouTube answer that failed has not won anything,
+                // and when YouTube fails we keep the original startup deadline instead of waiting in silence.
                 val quick: SourceStream? = select {
                     lookup.onAwait { it.stream }
-                    fallback.onAwait { r -> if (r.isSuccess) null else lookup.await().stream }
+                    fallback.onAwait { r ->
+                        if (r.isSuccess) {
+                            null
+                        } else {
+                            val elapsedMs = ((NSProcessInfo.processInfo.systemUptime - lookupStartedAt) * 1000).toLong()
+                            val remainingMs = (SUBSTITUTE_TIMEOUT_MS - elapsedMs).coerceAtLeast(0L)
+                            if (remainingMs == 0L) null else withTimeoutOrNull(remainingMs) { lookup.await().stream }
+                        }
+                    }
                 }
                 if (quick != null) {
                     fallback.cancel()
@@ -1899,39 +1913,50 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private fun watchUpgrade(song: Song, o: Opened) {
         upgradeJob?.cancel()
         val pending = o.pending
-        val job = scope.launch {
-            var playing = o
-            if (pending != null) {
-                NerdStats.onLosslessRaceStart(song.videoId) // the player's "Upgrading quality" label, as on Android
-                val answer = try {
-                    pending.await()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    TrackLog.w("Laya", "Lossless pending lookup failed (${failure::class.simpleName})", about = song.videoId)
-                    null
-                } finally {
-                    NerdStats.onLosslessRaceEnd(song.videoId)
-                }
-                val better = answer?.stream
-                answer?.exhaustedLookup?.let { playing = playing.withExhaustedLookup(it) }
-                val pendingStillValid = better != null && (
-                    o.pendingSources == null || o.pendingQuality == null || (
-                        o.pendingQuality == AppSettings.effectiveAudioQuality &&
-                            preparedSourcesStillValid(
-                                oldSources = o.pendingSources,
-                                newSources = SourceRegistry.configs.value,
-                                servedConfigId = better.sourceConfigId,
-                                quality = AppSettings.effectiveAudioQuality,
-                                explicitConfigId = SourceRegistry.parseTrackKey(song.videoId)?.first,
+        if (pending == null && !wantsSecondLook(song, o)) {
+            upgradeJob = null
+            return
+        }
+        val holdForeground = !directActive()
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            suspend fun runUpgrade() {
+                // Hold the foreground deferral scope inline, then yield so callers like onAdvancedToNext
+                // finish updating incoming track clock/duration before upgrade checks run.
+                yield()
+                var playing = o
+                if (pending != null) {
+                    NerdStats.onLosslessRaceStart(song.videoId) // the player's "Upgrading quality" label, as on Android
+                    val answer = try {
+                        pending.await()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        TrackLog.w("Laya", "Lossless pending lookup failed (${failure::class.simpleName})", about = song.videoId)
+                        null
+                    } finally {
+                        NerdStats.onLosslessRaceEnd(song.videoId)
+                    }
+                    val better = answer?.stream
+                    answer?.exhaustedLookup?.let { playing = playing.withExhaustedLookup(it) }
+                    val pendingStillValid = better != null && (
+                        o.pendingSources == null || o.pendingQuality == null || (
+                            o.pendingQuality == AppSettings.effectiveAudioQuality &&
+                                preparedSourcesStillValid(
+                                    oldSources = o.pendingSources,
+                                    newSources = SourceRegistry.configs.value,
+                                    servedConfigId = better.sourceConfigId,
+                                    quality = AppSettings.effectiveAudioQuality,
+                                    explicitConfigId = SourceRegistry.parseTrackKey(song.videoId)?.first,
+                                )
                             )
                         )
-                    )
-                if (better != null && pendingStillValid) swapIn(song, better, o.format)?.let { playing = it }
+                    if (better != null && pendingStillValid) swapIn(song, better, o.format)?.let { playing = it }
+                }
+                if (this@IosPlayer.song?.videoId != song.videoId || !wantsSecondLook(song, playing)) return
+                val found = lookAgain(song, playing, byHand = false) ?: return
+                swapIn(song, found, playing.format)
             }
-            if (this@IosPlayer.song?.videoId != song.videoId || !wantsSecondLook(song, playing)) return@launch
-            val found = lookAgain(song, playing, byHand = false) ?: return@launch
-            swapIn(song, found, playing.format)
+            if (holdForeground) SourceResolver.withForegroundLookup { runUpgrade() } else runUpgrade()
         }
         if (pending != null) job.invokeOnCompletion { pending.job.cancel() }
         upgradeJob = job
@@ -2165,21 +2190,24 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         upgradeJob?.cancel()
         upgrading = true
         NerdStats.onLosslessRaceStart(s.videoId) // the player's "Upgrading quality" label, as on Android
-        upgradeJob = scope.launch {
+        upgradeJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                val late = CompletableDeferred<SourceStream?>()
-                val quick = withContext(ioDispatcher) {
-                    withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) {
-                        if (usesRegularYouTube(s)) tryDirectAddonMatch(s, patient = true)
-                        else SourceResolver.substituteForYouTube(TrackMatcher.targetOf(s), late, respectSourceOrder = true) ?: late.await()
+                val (quick, patient) = SourceResolver.withForegroundLookup {
+                    val late = CompletableDeferred<SourceStream?>()
+                    val first = withContext(ioDispatcher) {
+                        withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) {
+                            if (usesRegularYouTube(s)) tryDirectAddonMatch(s, patient = true)
+                            else SourceResolver.substituteForYouTube(TrackMatcher.targetOf(s), late, respectSourceOrder = true) ?: late.await()
+                        }
                     }
+                    // Short of lossless: look again using the playing copy's measured runtime.
+                    val current = playingOpened?.takeIf { it.first == s.videoId }?.second
+                    val second = if (first == null || (SourceResolver.requestForNow() is StreamRequest.Lossless &&
+                            first.format.isLossless != true && !first.format.isDolbyAtmos)) {
+                        current?.let { lookAgain(s, it, byHand = true) }
+                    } else null
+                    first to second
                 }
-                // Short of lossless: look again using the playing copy's measured runtime.
-                val current = playingOpened?.takeIf { it.first == s.videoId }?.second
-                val patient = if (quick == null || (SourceResolver.requestForNow() is StreamRequest.Lossless &&
-                        quick.format.isLossless != true && !quick.format.isDolbyAtmos)) {
-                    current?.let { lookAgain(s, it, byHand = true) }
-                } else null
                 val better = patient ?: quick
                 NerdStats.onLosslessRaceEnd(s.videoId)
                 if (song?.videoId != s.videoId) return@launch

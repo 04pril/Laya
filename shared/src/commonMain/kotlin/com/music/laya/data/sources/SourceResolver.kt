@@ -300,6 +300,19 @@ object SourceResolver {
 
     private val foregroundSubstitutes = MutableStateFlow(0)
 
+    /**
+     * Marks a foreground lookup scope (such as a track's first lookup -> second-look upgrade handoff)
+     * so background next-track prefetches stay deferred until the current track finishes asking brokers.
+     */
+    suspend fun <T> withForegroundLookup(block: suspend () -> T): T {
+        foregroundSubstitutes.update { it + 1 }
+        return try {
+            block()
+        } finally {
+            foregroundSubstitutes.update { (it - 1).coerceAtLeast(0) }
+        }
+    }
+
     private suspend fun awaitForegroundSubstitutes(target: TrackMatcher.Target) {
         if (foregroundSubstitutes.value > 0) {
             TrackLog.d(TAG, "deferring prefetch for '${target.title}' while foreground lookup is active")
@@ -703,11 +716,35 @@ object SourceResolver {
         byHand: Boolean = false,
         respectSourceOrder: Boolean = false,
         losslessSourcesOnly: Boolean = false,
-    ): SourceStream? = withContext(ExtractionPriority(byHand)) {
+    ): SourceStream? = withContext(ExtractionPriority(true)) {
         if (target.title.isBlank() || target.durationSec == null || target.isVideo) return@withContext null
         val request = requestForNow()
         val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return@withContext null
+        val ranked = rankedAbove(youtube.configId, active).filter {
+            it.configId != servedBy && (!losslessSourcesOnly || it.kind.canServeLossless)
+        }
+        upgradeFor(
+            target = target,
+            ranked = ranked,
+            request = request,
+            playing = playing,
+            byHand = byHand,
+            respectSourceOrder = respectSourceOrder,
+        )
+    }
+
+    internal suspend fun upgradeFor(
+        target: TrackMatcher.Target,
+        ranked: List<MusicSource>,
+        request: StreamRequest,
+        playing: StreamFormat? = null,
+        byHand: Boolean = false,
+        respectSourceOrder: Boolean = false,
+    ): SourceStream? = withContext(ExtractionPriority(true)) {
+        if (target.title.isBlank() || target.durationSec == null || target.isVideo || ranked.isEmpty()) {
+            return@withContext null
+        }
         // Every source gets asked, whether or not it can serve lossless, and
         // they are asked at once.
         //
@@ -736,45 +773,45 @@ object SourceResolver {
         // Thirteen seconds of a 143-second track played at the wrong bitrate,
         // and the seam then landed mid-song rather than near its start. Raced,
         // the same swap happens inside a second.
-        val (source, chosen) = bestAcross(
-            rankedAbove(youtube.configId, active).filter {
-                it.configId != servedBy && (!losslessSourcesOnly || it.kind.canServeLossless)
-            },
-            target,
-            request,
-            waitForAll = true,
-            respectSourceOrder = respectSourceOrder,
-            satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
-            strictLength = !byHand,
-            // A manual upgrade uses the same artist requirements as first play.
-            requireSharedArtist = !byHand,
-        ) { candidate, stream ->
-            val better = if (byHand) {
-                // Spelled out rather than [isBetter]: what is playing is often
-                // only a bitrate measured off the cache, codec unknown, and
-                // isBetter reads lossy-vs-unknown as a lossless difference —
-                // which refused JioSaavn's 320 over a 147 kbps Opus.
-                val candidate = stream.format
-                playing?.isDolbyAtmos != true && (
-                    candidate.isLossless == true || candidate.isDolbyAtmos ||
-                        (candidate.kbps ?: 0) > (playing?.kbps ?: 0)
-                    )
-            } else {
-                worthSwapping(stream.format, playing)
-            }
-            better.also { worth ->
-                // Named rather than skipped silently. This is the one refusal
-                // in the upgrade path that discards a stream already found,
-                // matched and length-checked, and a silent skip reads in the log
-                // exactly like a source having nothing — which is how a null
-                // [playing] came to quietly turn the whole cached-track path
-                // lossless-only for a while without leaving a trace.
-                if (!worth) {
-                    TrackLog.d(
-                        TAG,
-                        "${candidate.displayName}'s ${stream.format.summary} isn't worth swapping " +
-                            "'${target.title}' off ${playing?.summary ?: "an unmeasured stream"}",
-                    )
+        val (source, chosen) = withForegroundLookup {
+            bestAcross(
+                ranked,
+                target,
+                request,
+                waitForAll = true,
+                respectSourceOrder = respectSourceOrder,
+                satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
+                strictLength = !byHand,
+                // A manual upgrade uses the same artist requirements as first play.
+                requireSharedArtist = !byHand,
+            ) { candidate, stream ->
+                val better = if (byHand) {
+                    // Spelled out rather than [isBetter]: what is playing is often
+                    // only a bitrate measured off the cache, codec unknown, and
+                    // isBetter reads lossy-vs-unknown as a lossless difference —
+                    // which refused JioSaavn's 320 over a 147 kbps Opus.
+                    val candidate = stream.format
+                    playing?.isDolbyAtmos != true && (
+                        candidate.isLossless == true || candidate.isDolbyAtmos ||
+                            (candidate.kbps ?: 0) > (playing?.kbps ?: 0)
+                        )
+                } else {
+                    worthSwapping(stream.format, playing)
+                }
+                better.also { worth ->
+                    // Named rather than skipped silently. This is the one refusal
+                    // in the upgrade path that discards a stream already found,
+                    // matched and length-checked, and a silent skip reads in the log
+                    // exactly like a source having nothing — which is how a null
+                    // [playing] came to quietly turn the whole cached-track path
+                    // lossless-only for a while without leaving a trace.
+                    if (!worth) {
+                        TrackLog.d(
+                            TAG,
+                            "${candidate.displayName}'s ${stream.format.summary} isn't worth swapping " +
+                                "'${target.title}' off ${playing?.summary ?: "an unmeasured stream"}",
+                        )
+                    }
                 }
             }
         } ?: return@withContext null
