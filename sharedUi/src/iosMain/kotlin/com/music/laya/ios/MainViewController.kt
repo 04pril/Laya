@@ -48,6 +48,12 @@ import kotlinx.coroutines.launch
 
 private const val IMAGE_CACHE_BYTES = 100L * 1024 * 1024
 
+// Keychain accounts for the listener's translation keys; the names match the
+// preference keys the defaults used before, so a log line reads the same.
+private const val KEYCHAIN_MICROSOFT_TRANSLATOR_KEY = "microsoft_translator_key"
+private const val KEYCHAIN_GEMINI_API_KEY = "gemini_api_key"
+private const val KEYCHAIN_CLAUDE_API_KEY = "claude_api_key"
+
 /** Entry point called from Swift: hosts the UI with the Swift-side AVFoundation [engine]; [onStatusBarLight] tells the host VC which status bar icon colour the screen needs. */
 @OptIn(ExperimentalComposeUiApi::class)
 fun MainViewController(
@@ -96,6 +102,21 @@ fun MainViewController(
             override val signatureApiUrl = SIGNATURE_API_URL
             override val lastfmApiKey = LASTFM_API_KEY
             override val lastfmSecret = LASTFM_SECRET
+
+            // The listener's own translation keys go in the Keychain, as
+            // Android keeps them in its encrypted store, not in
+            // NSUserDefaults (plain text in device backups). AppSettings moves
+            // any key an earlier build left in the defaults over on launch.
+            override val managesTranslationSecrets = true
+            override var microsoftTranslatorKey: String?
+                get() = Keychain.get(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY)
+                set(value) = Keychain.set(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY, value)
+            override var geminiApiKey: String?
+                get() = Keychain.get(KEYCHAIN_GEMINI_API_KEY)
+                set(value) = Keychain.set(KEYCHAIN_GEMINI_API_KEY, value)
+            override var claudeApiKey: String?
+                get() = Keychain.get(KEYCHAIN_CLAUDE_API_KEY)
+                set(value) = Keychain.set(KEYCHAIN_CLAUDE_API_KEY, value)
         },
     )
     com.music.laya.data.settings.IosCustomization.install(NSUserDefaultsSettings(NSUserDefaults.standardUserDefaults),

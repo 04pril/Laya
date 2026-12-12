@@ -23,6 +23,9 @@ private class AndroidAppSettingsHost(
     override var microsoftTranslatorKey: String? by authStore::microsoftTranslatorKey
     override var geminiApiKey: String? by authStore::geminiApiKey
     override var claudeApiKey: String? by authStore::claudeApiKey
+    override val managesAccountSecrets: Boolean = true
+    override fun accountSecret(key: String): String? = authStore.accountSecret(key)
+    override fun setAccountSecret(key: String, value: String) = authStore.setAccountSecret(key, value)
     override val lastfmApiKey: String = BuildConfig.LASTFM_API_KEY
     override val lastfmSecret: String = BuildConfig.LASTFM_SECRET
     override val signatureApiUrl: String = BuildConfig.SIGNATURE_API_URL

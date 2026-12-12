@@ -134,6 +134,17 @@ class AuthStore(context: Context) {
         set(value) = prefs.edit().putString(KEY_CLAUDE_API_KEY, value).apply()
 
     /**
+     * Scrobbler and lyrics account tokens that used to sit in the backed-up
+     * `laya_settings` file, kept here by their old preference key under a
+     * prefix so they can never collide with a key above.
+     */
+    fun accountSecret(key: String): String? = prefs.getString(ACCOUNT_SECRET_PREFIX + key, null)
+
+    fun setAccountSecret(key: String, value: String) {
+        prefs.edit().putString(ACCOUNT_SECRET_PREFIX + key, value).apply()
+    }
+
+    /**
      * The channel the listener chose to act as, if they chose one.
      *
      * Stored beside the cookie rather than in the plain settings because it is
@@ -245,5 +256,6 @@ class AuthStore(context: Context) {
         private const val KEY_MICROSOFT_TRANSLATOR_KEY = "microsoft_translator_key"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_CLAUDE_API_KEY = "claude_api_key"
+        private const val ACCOUNT_SECRET_PREFIX = "settings_secret_"
     }
 }

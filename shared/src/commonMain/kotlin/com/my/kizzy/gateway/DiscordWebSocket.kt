@@ -477,8 +477,10 @@ open class DiscordWebSocket(
                 d = json.encodeToJsonElement(d),
             ),
         )
-        if (op == IDENTIFY) {
-            logger.info("Gateway sending payload: [REDACTED IDENTIFY PAYLOAD]")
+        // IDENTIFY and RESUME both carry the account token, so neither is
+        // written out; the op code is enough to follow the handshake.
+        if (op == IDENTIFY || op == RESUME) {
+            logger.info("Gateway sending payload: [REDACTED $op PAYLOAD]")
         } else {
             logger.info("Gateway sending payload: $payload")
         }

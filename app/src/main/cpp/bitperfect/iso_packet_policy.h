@@ -17,6 +17,20 @@ inline bool packetCompleted(const IsoPacketView &packet) {
     return packet.completed && packet.actual <= packet.length;
 }
 
+// A packet the host controller reported as failed (a missed microframe on a
+// busy bus, say) carried nothing. Read it as a zero-length completion, so its
+// music counts as dropped and its bytes are zeroed exactly like a short
+// packet's, and one bad packet is a dropout rather than a lost route.
+inline IsoPacketView packetAsSent(const IsoPacketView &packet) {
+    if (packetCompleted(packet)) return packet;
+    return {true, packet.outbound, packet.length, 0};
+}
+
+// Transfers in a row that may carry a failed packet before the output gives
+// up: 16 is between 16 ms (high speed) and 64 ms (full speed) of nothing but
+// failures, well past a glitch and short enough to fall back without a hang.
+constexpr int kMaxConsecutiveFailedTransfers = 16;
+
 inline bool packetShort(const IsoPacketView &packet) {
     return packet.outbound && packet.actual < packet.length;
 }

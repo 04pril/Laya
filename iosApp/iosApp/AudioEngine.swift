@@ -2280,7 +2280,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         // Through Kotlin, like the app's own button: a Listen Together party has to hear these, or its next
         // reconcile puts the music straight back on.
         center.playCommand.addTarget { [weak self] _ in
-            guard let self, self.player.currentItem != nil else { return .noActionableNowPlayingItem }
+            guard let self, self.remotePlayActionable else { return .noActionableNowPlayingItem }
             self.requestPlaying(true)
             return .success
         }
@@ -2289,7 +2289,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            guard let self, self.player.currentItem != nil else { return .noActionableNowPlayingItem }
+            guard let self, self.remotePlayActionable else { return .noActionableNowPlayingItem }
             self.requestPlaying(self.player.timeControlStatus == .paused)
             return .success
         }
@@ -2323,6 +2323,15 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         center.skipForwardCommand.isEnabled = false
         center.skipBackwardCommand.isEnabled = false
         UIApplication.shared.beginReceivingRemoteControlEvents()
+    }
+
+    /// Whether a lock-screen or headphone Play has something to start. Not only a loaded item: a queue restored at
+    /// launch, a stopped track and a cast session all show a song on the lock screen with no `currentItem` here, and
+    /// Kotlin knows how to start each of them. So with a listener, anything the lock screen is showing counts; the
+    /// command is refused only when nothing is shown (see `dismissNowPlaying`).
+    private var remotePlayActionable: Bool {
+        if player.currentItem != nil { return true }
+        return listener != nil && nowPlaying[MPMediaItemPropertyTitle] != nil
     }
 
     private func requestPlaying(_ play: Bool) {

@@ -155,6 +155,14 @@ open class AppSettingsHost {
     open var microsoftTranslatorKey: String? = null
     open var geminiApiKey: String? = null
     open var claudeApiKey: String? = null
+    /**
+     * True where the platform keeps the account tokens in [ACCOUNT_SECRETS]
+     * (Last.fm, ListenBrainz, Spotify, PaxSenix) in its own encrypted store,
+     * out of the backed-up settings file. Read and written by preference key.
+     */
+    open val managesAccountSecrets: Boolean = false
+    open fun accountSecret(key: String): String? = null
+    open fun setAccountSecret(key: String, value: String) {}
     open val lastfmApiKey: String = ""
     open val lastfmSecret: String = ""
     open val signatureApiUrl: String = ""
@@ -1181,15 +1189,16 @@ object AppSettings {
         lyricsSources.value = readLyricsSources()
         lyricsSourceOrder.value = readLyricsSourceOrder()
         prioritizeSyllableSync.value = prefs.getBoolean(KEY_PRIORITIZE_SYLLABLE_SYNC, false)
-        paxSenixApiKey.value = prefs.getString(KEY_PAXSENIX_API_KEY, "").orEmpty()
+        migrateAccountSecrets()
+        paxSenixApiKey.value = readAccountSecret(KEY_PAXSENIX_API_KEY)
         com.music.laya.data.lyrics.PaxSenix.setApiKey(paxSenixApiKey.value)
         audioCacheLimitBytes.value = clampCacheLimit(prefs.getLong(KEY_CACHE_LIMIT, DEFAULT_CACHE_LIMIT_BYTES))
         showCacheFolder.value = prefs.getBoolean(KEY_SHOW_CACHE_FOLDER, false)
         lastfmEnabled.value = prefs.getBoolean(KEY_LASTFM_ENABLED, false)
         lastfmUsername.value = prefs.getString(KEY_LASTFM_USERNAME, "").orEmpty()
-        lastfmSessionKey.value = prefs.getString(KEY_LASTFM_SESSION_KEY, "").orEmpty()
-        lastfmApiKey.value = prefs.getString(KEY_LASTFM_API_KEY, "").orEmpty().ifBlank { host.lastfmApiKey }
-        lastfmSecret.value = prefs.getString(KEY_LASTFM_SECRET, "").orEmpty().ifBlank { host.lastfmSecret }
+        lastfmSessionKey.value = readAccountSecret(KEY_LASTFM_SESSION_KEY)
+        lastfmApiKey.value = readAccountSecret(KEY_LASTFM_API_KEY).ifBlank { host.lastfmApiKey }
+        lastfmSecret.value = readAccountSecret(KEY_LASTFM_SECRET).ifBlank { host.lastfmSecret }
         lastfmEndpoint.value = prefs.getString(KEY_LASTFM_ENDPOINT, "").orEmpty()
         lastfmScrobbleEnabled.value = prefs.getBoolean(KEY_LASTFM_SCROBBLE_ENABLED, false)
         lastfmNowPlaying.value = prefs.getBoolean(KEY_LASTFM_NOW_PLAYING, false) && lastfmScrobbleEnabled.value
@@ -1198,9 +1207,9 @@ object AppSettings {
         scrobbleDelayPercent.value = prefs.getFloat(KEY_SCROBBLE_DELAY_PERCENT, 0.5f)
         scrobbleDelaySeconds.value = prefs.getInt(KEY_SCROBBLE_DELAY_SECONDS, 180)
         listenBrainzEnabled.value = prefs.getBoolean(KEY_LISTENBRAINZ_ENABLED, false)
-        listenBrainzToken.value = prefs.getString(KEY_LISTENBRAINZ_TOKEN, "").orEmpty()
+        listenBrainzToken.value = readAccountSecret(KEY_LISTENBRAINZ_TOKEN)
         listenBrainzPrimaryArtistOnly.value = prefs.getBoolean(KEY_LISTENBRAINZ_PRIMARY_ARTIST_ONLY, false)
-        spotifySpdcToken.value = prefs.getString(KEY_SPOTIFY_SPDC_TOKEN, "").orEmpty()
+        spotifySpdcToken.value = readAccountSecret(KEY_SPOTIFY_SPDC_TOKEN)
         spotifyLikeSync.value = prefs.getBoolean(KEY_SPOTIFY_LIKE_SYNC, false)
         replayGenres.value = prefs.getBoolean(KEY_REPLAY_GENRES, true)
         filterNonMusicAudio.value = prefs.getBoolean(KEY_FILTER_NON_MUSIC_AUDIO, true)
@@ -1923,7 +1932,7 @@ object AppSettings {
     fun setPaxSenixApiKey(value: String) {
         val normalized = com.music.laya.data.lyrics.normalizePaxSenixApiKey(value)
         paxSenixApiKey.value = normalized
-        prefs.edit().putString(KEY_PAXSENIX_API_KEY, normalized).apply()
+        writeAccountSecret(KEY_PAXSENIX_API_KEY, normalized)
         com.music.laya.data.lyrics.PaxSenix.setApiKey(normalized)
     }
 
@@ -2019,17 +2028,17 @@ object AppSettings {
 
     fun setLastfmSessionKey(value: String) {
         lastfmSessionKey.value = value
-        prefs.edit().putString(KEY_LASTFM_SESSION_KEY, value).apply()
+        writeAccountSecret(KEY_LASTFM_SESSION_KEY, value)
     }
 
     fun setLastfmApiKey(value: String) {
         lastfmApiKey.value = value
-        prefs.edit().putString(KEY_LASTFM_API_KEY, value).apply()
+        writeAccountSecret(KEY_LASTFM_API_KEY, value)
     }
 
     fun setLastfmSecret(value: String) {
         lastfmSecret.value = value
-        prefs.edit().putString(KEY_LASTFM_SECRET, value).apply()
+        writeAccountSecret(KEY_LASTFM_SECRET, value)
     }
 
     fun setLastfmEndpoint(value: String) {
@@ -2039,7 +2048,7 @@ object AppSettings {
 
     fun setSpotifySpdcToken(value: String) {
         spotifySpdcToken.value = value
-        prefs.edit().putString(KEY_SPOTIFY_SPDC_TOKEN, value).apply()
+        writeAccountSecret(KEY_SPOTIFY_SPDC_TOKEN, value)
         host.spotifyTokenChanged()
     }
 
@@ -2130,7 +2139,7 @@ object AppSettings {
 
     fun setListenBrainzToken(value: String) {
         listenBrainzToken.value = value
-        prefs.edit().putString(KEY_LISTENBRAINZ_TOKEN, value).apply()
+        writeAccountSecret(KEY_LISTENBRAINZ_TOKEN, value)
     }
 
     fun setListenBrainzPrimaryArtistOnly(value: Boolean) {
@@ -2484,6 +2493,42 @@ object AppSettings {
         val kept = host.dumpPrefs().filterKeys { it in SECRETS || it in DEVICE_LOCAL }
         host.replacePrefs(kept + values.filterKeys { it !in SECRETS && it !in DEVICE_LOCAL })
         reload()
+    }
+
+    /**
+     * Account tokens that [AppSettingsHost.managesAccountSecrets] moves out of
+     * the plain settings file. That file is in Android's cloud backup and
+     * device-to-device transfer, and these grant access to the user's
+     * accounts, so they live in the encrypted store, which is excluded.
+     */
+    private val ACCOUNT_SECRETS = setOf(
+        KEY_LASTFM_SESSION_KEY,
+        KEY_LASTFM_API_KEY,
+        KEY_LASTFM_SECRET,
+        KEY_LISTENBRAINZ_TOKEN,
+        KEY_SPOTIFY_SPDC_TOKEN,
+        KEY_PAXSENIX_API_KEY,
+    )
+
+    /** Moves any value an older version left in plain prefs into the host's store. */
+    private fun migrateAccountSecrets() {
+        if (!host.managesAccountSecrets) return
+        for (key in ACCOUNT_SECRETS) {
+            val legacy = prefs.getString(key, "").orEmpty()
+            if (legacy.isNotEmpty()) {
+                if (host.accountSecret(key).isNullOrEmpty()) host.setAccountSecret(key, legacy)
+            }
+            if (prefs.contains(key)) prefs.edit().remove(key).apply()
+        }
+    }
+
+    private fun readAccountSecret(key: String): String =
+        if (host.managesAccountSecrets) host.accountSecret(key).orEmpty()
+        else prefs.getString(key, "").orEmpty()
+
+    private fun writeAccountSecret(key: String, value: String) {
+        if (host.managesAccountSecrets) host.setAccountSecret(key, value)
+        else prefs.edit().putString(key, value).apply()
     }
 
     /**
