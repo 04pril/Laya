@@ -1,5 +1,6 @@
 package com.music.laya.data.settings
 
+import com.music.laya.data.TrackLog
 import com.music.laya.data.lyrics.LyricsSource
 import com.music.laya.playback.AutoMixArtworkPreferences
 import com.music.laya.playback.EqLayout
@@ -22,6 +23,33 @@ import kotlinx.coroutines.flow.update
 enum class OutputPcmMode(val label: String) {
     PCM_16("16-bit PCM"),
     FLOAT_32("32-bit float"),
+}
+
+/**
+ * Which exclusive output, if any, a track is sent to unchanged. Declared in
+ * the order the settings picker lists them; persisted by name, so the order
+ * can change freely.
+ *
+ * Bit-perfect output bypasses the equalizer, loudness normalization,
+ * crossfade, Automix, playback speed and software volume: any of them would
+ * change the samples. Volume belongs to the DAC.
+ *
+ * Android only; see com.music.laya.playback.audio.bitperfect.BitPerfectOutput.
+ */
+enum class BitPerfectMode {
+    OFF,
+
+    /**
+     * Laya's own USB Audio Class driver on libusb: any Android version,
+     * volume set on the DAC itself. Requires USB permission.
+     */
+    USB_DIRECT,
+
+    /** An AAudio exclusive stream to a built-in DAC, for digital audio players. */
+    DAP_EXCLUSIVE,
+
+    /** Android 14's bit-perfect mixer for a USB DAC. */
+    USB_ANDROID,
 }
 
 /**
@@ -123,6 +151,10 @@ open class AppSettingsHost {
     open var webdavPassword: String? = null
     open var smbPassword: String? = null
     open var discordToken: String? = null
+    open val managesTranslationSecrets: Boolean = false
+    open var microsoftTranslatorKey: String? = null
+    open var geminiApiKey: String? = null
+    open var claudeApiKey: String? = null
     open val lastfmApiKey: String = ""
     open val lastfmSecret: String = ""
     open val signatureApiUrl: String = ""
@@ -265,6 +297,23 @@ object AppSettings {
     /** Prefer an attached USB audio output over the system's normal route. */
     val preferUsbDac = MutableStateFlow(false)
 
+    /** Unprocessed output to a DAC; see [BitPerfectMode]. */
+    val bitPerfectMode = MutableStateFlow(BitPerfectMode.OFF)
+
+    /**
+     * Lets direct USB play to a DAC with no volume control Laya can set:
+     * full scale, with the DAC's own knob (if any) the only volume. Off unless
+     * the listener accepts a second warning.
+     */
+    val usbAllowFixedVolume = MutableStateFlow(false)
+
+    /**
+     * Lets the exclusive output convert a track its DAC can't take as it is, to
+     * the DAC's highest format. Off, such a track goes to normal output and no
+     * sample on the exclusive path is ever changed.
+     */
+    val convertForLimitedDac = MutableStateFlow(false)
+
     /**
      * Level every track to the same loudness, using YouTube's own
      * normalization figure for it — see
@@ -386,6 +435,9 @@ object AppSettings {
     /** Put the playing track's codec, bitrate and sample rate on the player. */
     val showNerdStats = MutableStateFlow(false)
 
+    /** Keep recording playback and auth logs across tracks for the whole app session. Off by default. */
+    val continuousSessionLog = MutableStateFlow(false)
+
     /**
      * The "Best Part" button on the player's artwork, which skips to the part of
      * the song listeners replay most. Off until turned on.
@@ -466,6 +518,21 @@ object AppSettings {
 
     /** Plays a music video's picture, at its lowest height, in the mini player's cover slot. */
     val miniPlayerVideo = MutableStateFlow(false)
+
+    /**
+     * Which engine the translate button asks — see [TranslationEngines][com.music.laya.data.lyrics.TranslationEngines].
+     * Google needs nothing; the rest use the listener's own key below, and
+     * fall back to Google whenever they can't answer.
+     */
+    val translationProvider = MutableStateFlow(com.music.laya.data.lyrics.TranslationProvider.GOOGLE)
+    val microsoftTranslatorKey = MutableStateFlow("")
+    val microsoftTranslatorRegion = MutableStateFlow("")
+    val geminiApiKey = MutableStateFlow("")
+    val geminiModel = MutableStateFlow(com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL)
+    val claudeApiKey = MutableStateFlow("")
+    val claudeModel = MutableStateFlow(com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL)
+    /** Extra instructions the AI translation engines (Gemini, Claude) follow; blank for none. */
+    val translationPrompt = MutableStateFlow("")
 
     /**
      * The volume bar sets the app's own level instead of the device's media volume, which the
@@ -790,6 +857,12 @@ object AppSettings {
     val listenBrainzPrimaryArtistOnly = MutableStateFlow(false)
     val spotifySpdcToken = MutableStateFlow("")
 
+    /**
+     * Keep the heart in step with Spotify: a playing song shows liked if Spotify's Liked Songs has it, and liking
+     * or un-liking it in Laya does the same on Spotify as on YouTube Music. New likes only; nothing is bulk-copied.
+     */
+    val spotifyLikeSync = MutableStateFlow(false)
+
     // ── Discord Rich Presence ───────────────────────────────────────────
 
     /**
@@ -980,6 +1053,11 @@ object AppSettings {
             )
         }.getOrDefault(OutputPcmMode.PCM_16)
         preferUsbDac.value = prefs.getBoolean(KEY_PREFER_USB_DAC, false)
+        bitPerfectMode.value = runCatching {
+            BitPerfectMode.valueOf(prefs.getString(KEY_BIT_PERFECT_MODE, null) ?: BitPerfectMode.OFF.name)
+        }.getOrDefault(BitPerfectMode.OFF)
+        usbAllowFixedVolume.value = prefs.getBoolean(KEY_USB_ALLOW_FIXED_VOLUME, false)
+        convertForLimitedDac.value = prefs.getBoolean(KEY_CONVERT_FOR_LIMITED_DAC, false)
         loudnessNormalization.value = prefs.getBoolean(KEY_LOUDNESS_NORMALIZATION, true)
         loudnessOffOnSpeaker.value = prefs.getBoolean(KEY_LOUDNESS_OFF_ON_SPEAKER, true)
         dolbyAtmos.value = prefs.getBoolean(KEY_DOLBY_ATMOS, true)
@@ -1004,6 +1082,8 @@ object AppSettings {
         shuffleEnabled.value = prefs.getBoolean(KEY_SHUFFLE_ENABLED, false)
         repeatMode.value = prefs.getInt(KEY_REPEAT_MODE, REPEAT_MODE_OFF)
         showNerdStats.value = prefs.getBoolean(KEY_NERD_STATS, false)
+        continuousSessionLog.value = prefs.getBoolean(KEY_CONTINUOUS_SESSION_LOG, false)
+        TrackLog.setSessionRecording(continuousSessionLog.value)
         showBestPart.value = prefs.getBoolean(KEY_BEST_PART, false)
         lockScreenPlayer.value = prefs.getBoolean(KEY_LOCK_SCREEN_PLAYER, false)
         lockScreenLyricsInteractive.value = prefs.getBoolean(KEY_LOCK_SCREEN_LYRICS_INTERACTIVE, false)
@@ -1036,9 +1116,43 @@ object AppSettings {
         liquidGlass.value = prefs.getBoolean(KEY_LIQUID_GLASS, true)
         lyricsBlur.value = prefs.getBoolean(KEY_LYRICS_BLUR, true)
         lyricsOffsetMs.value = prefs.getInt(KEY_LYRICS_OFFSET_MS, 0)
-        trackLyricsOffsetRevision.value++
             .coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+        trackLyricsOffsetRevision.value++
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
+        translationProvider.value = com.music.laya.data.lyrics.TranslationProvider.named(prefs.getString(KEY_TRANSLATION_PROVIDER, null))
+        if (host.managesTranslationSecrets) {
+            val legacyMs = prefs.getString(KEY_MICROSOFT_TRANSLATOR_KEY, "").orEmpty()
+            if (legacyMs.isNotEmpty()) {
+                if (host.microsoftTranslatorKey.isNullOrEmpty()) host.microsoftTranslatorKey = legacyMs
+                prefs.edit().remove(KEY_MICROSOFT_TRANSLATOR_KEY).apply()
+            }
+            val legacyGemini = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
+            if (legacyGemini.isNotEmpty()) {
+                if (host.geminiApiKey.isNullOrEmpty()) host.geminiApiKey = legacyGemini
+                prefs.edit().remove(KEY_GEMINI_API_KEY).apply()
+            }
+            val legacyClaude = prefs.getString(KEY_CLAUDE_API_KEY, "").orEmpty()
+            if (legacyClaude.isNotEmpty()) {
+                if (host.claudeApiKey.isNullOrEmpty()) host.claudeApiKey = legacyClaude
+                prefs.edit().remove(KEY_CLAUDE_API_KEY).apply()
+            }
+            microsoftTranslatorKey.value = host.microsoftTranslatorKey.orEmpty()
+            geminiApiKey.value = host.geminiApiKey.orEmpty()
+            claudeApiKey.value = host.claudeApiKey.orEmpty()
+        } else {
+            microsoftTranslatorKey.value = prefs.getString(KEY_MICROSOFT_TRANSLATOR_KEY, "").orEmpty()
+            geminiApiKey.value = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
+            claudeApiKey.value = prefs.getString(KEY_CLAUDE_API_KEY, "").orEmpty()
+        }
+        microsoftTranslatorRegion.value = prefs.getString(KEY_MICROSOFT_TRANSLATOR_REGION, "").orEmpty()
+        geminiModel.value = prefs.getString(KEY_GEMINI_MODEL, "").orEmpty().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL }
+        claudeModel.value = prefs.getString(KEY_CLAUDE_MODEL, "").orEmpty().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL }
+        translationPrompt.value = prefs.getString(KEY_TRANSLATION_PROMPT, "").orEmpty()
+        applyTranslationEngines()
+        kotlinx.atomicfu.locks.synchronized(alsongPinsLock) {
+            alsongPins.clear()
+            alsongPinsLoaded = false
+        }
         _retainedLyricsMode.value = if (prefs.getBoolean(KEY_RETAIN_LYRICS_MODE, false)) {
             _retainedLyricsMode.value ?: LyricsDisplayMode.Original
         } else null
@@ -1087,6 +1201,7 @@ object AppSettings {
         listenBrainzToken.value = prefs.getString(KEY_LISTENBRAINZ_TOKEN, "").orEmpty()
         listenBrainzPrimaryArtistOnly.value = prefs.getBoolean(KEY_LISTENBRAINZ_PRIMARY_ARTIST_ONLY, false)
         spotifySpdcToken.value = prefs.getString(KEY_SPOTIFY_SPDC_TOKEN, "").orEmpty()
+        spotifyLikeSync.value = prefs.getBoolean(KEY_SPOTIFY_LIKE_SYNC, false)
         replayGenres.value = prefs.getBoolean(KEY_REPLAY_GENRES, true)
         filterNonMusicAudio.value = prefs.getBoolean(KEY_FILTER_NON_MUSIC_AUDIO, true)
         localMusicSort.value = readLocalMusicSort(KEY_LOCAL_MUSIC_SORT)
@@ -1394,6 +1509,12 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_NERD_STATS, value).apply()
     }
 
+    fun setContinuousSessionLog(value: Boolean) {
+        continuousSessionLog.value = value
+        prefs.edit().putBoolean(KEY_CONTINUOUS_SESSION_LOG, value).apply()
+        TrackLog.setSessionRecording(value)
+    }
+
     fun setShowBestPart(value: Boolean) {
         showBestPart.value = value
         prefs.edit().putBoolean(KEY_BEST_PART, value).apply()
@@ -1596,6 +1717,122 @@ object AppSettings {
 
     fun retainLyricsMode(mode: LyricsDisplayMode) {
         _retainedLyricsMode.update { if (it != null) mode else null }
+    }
+
+    fun setTranslationProvider(value: com.music.laya.data.lyrics.TranslationProvider) {
+        translationProvider.value = value
+        prefs.edit().putString(KEY_TRANSLATION_PROVIDER, value.name).apply()
+        applyTranslationEngines()
+    }
+
+    fun setMicrosoftTranslator(key: String, region: String) {
+        microsoftTranslatorKey.value = key.trim()
+        microsoftTranslatorRegion.value = region.trim()
+        if (host.managesTranslationSecrets) {
+            host.microsoftTranslatorKey = microsoftTranslatorKey.value.ifEmpty { null }
+            prefs.edit().remove(KEY_MICROSOFT_TRANSLATOR_KEY)
+                .putString(KEY_MICROSOFT_TRANSLATOR_REGION, microsoftTranslatorRegion.value)
+                .apply()
+        } else {
+            prefs.edit()
+                .putString(KEY_MICROSOFT_TRANSLATOR_KEY, microsoftTranslatorKey.value)
+                .putString(KEY_MICROSOFT_TRANSLATOR_REGION, microsoftTranslatorRegion.value)
+                .apply()
+        }
+        applyTranslationEngines()
+    }
+
+    fun setGemini(key: String, model: String) {
+        geminiApiKey.value = key.trim()
+        geminiModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL }
+        if (host.managesTranslationSecrets) {
+            host.geminiApiKey = geminiApiKey.value.ifEmpty { null }
+            prefs.edit().remove(KEY_GEMINI_API_KEY)
+                .putString(KEY_GEMINI_MODEL, geminiModel.value)
+                .apply()
+        } else {
+            prefs.edit()
+                .putString(KEY_GEMINI_API_KEY, geminiApiKey.value)
+                .putString(KEY_GEMINI_MODEL, geminiModel.value)
+                .apply()
+        }
+        applyTranslationEngines()
+    }
+
+    fun setClaude(key: String, model: String) {
+        claudeApiKey.value = key.trim()
+        claudeModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL }
+        if (host.managesTranslationSecrets) {
+            host.claudeApiKey = claudeApiKey.value.ifEmpty { null }
+            prefs.edit().remove(KEY_CLAUDE_API_KEY)
+                .putString(KEY_CLAUDE_MODEL, claudeModel.value)
+                .apply()
+        } else {
+            prefs.edit()
+                .putString(KEY_CLAUDE_API_KEY, claudeApiKey.value)
+                .putString(KEY_CLAUDE_MODEL, claudeModel.value)
+                .apply()
+        }
+        applyTranslationEngines()
+    }
+
+    /**
+     * The ALSong lyric picked by hand for a track, by its video id, so the track
+     * opens on it again next time. Newest last; at most [MAX_ALSONG_PINS].
+     */
+    private val alsongPins = LinkedHashMap<String, String>()
+    private var alsongPinsLoaded = false
+    private val alsongPinsLock = kotlinx.atomicfu.locks.SynchronizedObject()
+
+    private fun ensureAlsongPinsLoadedLocked() {
+        if (alsongPinsLoaded) return
+        alsongPinsLoaded = true
+        alsongPins.clear()
+        prefs.getString(KEY_ALSONG_PINS, "").orEmpty().lineSequence().forEach { line ->
+            val at = line.indexOf('=')
+            if (at > 0 && at < line.length - 1) alsongPins[line.substring(0, at)] = line.substring(at + 1)
+        }
+    }
+
+    fun alsongPin(videoId: String): String? = kotlinx.atomicfu.locks.synchronized(alsongPinsLock) {
+        ensureAlsongPinsLoadedLocked()
+        alsongPins[videoId]
+    }
+
+    /** Null forgets the track's pick, so its lyrics are looked up automatically again. */
+    fun setAlsongPin(videoId: String, lyricId: String?) {
+        val saved = kotlinx.atomicfu.locks.synchronized(alsongPinsLock) {
+            ensureAlsongPinsLoadedLocked()
+            if (lyricId == null) {
+                if (alsongPins.remove(videoId) == null) return
+            } else {
+                alsongPins.remove(videoId)
+                alsongPins[videoId] = lyricId
+                while (alsongPins.size > MAX_ALSONG_PINS) alsongPins.remove(alsongPins.keys.first())
+            }
+            alsongPins.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        }
+        prefs.edit().putString(KEY_ALSONG_PINS, saved).apply()
+        com.music.laya.data.lyrics.LyricsPicks.notifyChanged()
+    }
+
+    fun setTranslationPrompt(prompt: String) {
+        translationPrompt.value = prompt.trim()
+        prefs.edit().putString(KEY_TRANSLATION_PROMPT, translationPrompt.value).apply()
+        applyTranslationEngines()
+    }
+
+    /** Hands the saved choice to the shared translation code, which keeps no settings of its own. */
+    private fun applyTranslationEngines() {
+        val engines = com.music.laya.data.lyrics.TranslationEngines
+        engines.provider = translationProvider.value
+        engines.microsoftKey = microsoftTranslatorKey.value
+        engines.microsoftRegion = microsoftTranslatorRegion.value
+        engines.geminiApiKey = geminiApiKey.value
+        engines.geminiModel = geminiModel.value
+        engines.claudeApiKey = claudeApiKey.value
+        engines.claudeModel = claudeModel.value
+        engines.customPrompt = translationPrompt.value
     }
 
     fun setSyncedLyrics(value: Boolean) {
@@ -1806,6 +2043,11 @@ object AppSettings {
         host.spotifyTokenChanged()
     }
 
+    fun setSpotifyLikeSync(value: Boolean) {
+        spotifyLikeSync.value = value
+        prefs.edit().putBoolean(KEY_SPOTIFY_LIKE_SYNC, value).apply()
+    }
+
     fun setLastfmScrobbleEnabled(value: Boolean) {
         lastfmScrobbleEnabled.value = value
         if (!value) lastfmNowPlaying.value = false
@@ -1824,6 +2066,21 @@ object AppSettings {
     fun setOutputPcmMode(value: OutputPcmMode) {
         outputPcmMode.value = value
         prefs.edit().putString(KEY_OUTPUT_PCM_MODE, value.name).apply()
+    }
+
+    fun setBitPerfectMode(value: BitPerfectMode) {
+        bitPerfectMode.value = value
+        prefs.edit().putString(KEY_BIT_PERFECT_MODE, value.name).apply()
+    }
+
+    fun setUsbAllowFixedVolume(value: Boolean) {
+        usbAllowFixedVolume.value = value
+        prefs.edit().putBoolean(KEY_USB_ALLOW_FIXED_VOLUME, value).apply()
+    }
+
+    fun setConvertForLimitedDac(value: Boolean) {
+        convertForLimitedDac.value = value
+        prefs.edit().putBoolean(KEY_CONVERT_FOR_LIMITED_DAC, value).apply()
     }
 
     fun setPreferUsbDac(value: Boolean) {
@@ -1982,6 +2239,7 @@ object AppSettings {
         librarySort.value = value
         prefs.edit().putString(KEY_LIBRARY_SORT, value.name).apply()
     }
+
 
     fun setDetailSongSort(browseId: String, value: SongSort) {
         detailSongSorts.value = detailSongSorts.value + (browseId to value)
@@ -2239,6 +2497,9 @@ object AppSettings {
         KEY_LISTENBRAINZ_TOKEN,
         KEY_SPOTIFY_SPDC_TOKEN,
         KEY_PAXSENIX_API_KEY,
+        KEY_MICROSOFT_TRANSLATOR_KEY,
+        KEY_GEMINI_API_KEY,
+        KEY_CLAUDE_API_KEY,
     )
 
     /**
@@ -2306,6 +2567,9 @@ object AppSettings {
     private const val KEY_SKIP_SILENCE = "skip_silence"
     private const val KEY_OUTPUT_PCM_MODE = "output_pcm_mode"
     private const val KEY_PREFER_USB_DAC = "prefer_usb_dac"
+    private const val KEY_BIT_PERFECT_MODE = "bit_perfect_mode"
+    private const val KEY_USB_ALLOW_FIXED_VOLUME = "usb_allow_fixed_volume"
+    private const val KEY_CONVERT_FOR_LIMITED_DAC = "convert_for_limited_dac"
     private const val KEY_LOUDNESS_NORMALIZATION = "loudness_normalization"
     private const val KEY_LOUDNESS_OFF_ON_SPEAKER = "loudness_off_on_speaker"
     private const val KEY_DOLBY_ATMOS = "dolby_atmos"
@@ -2325,6 +2589,7 @@ object AppSettings {
     private const val KEY_SHUFFLE_ENABLED = "shuffle_enabled"
     private const val KEY_REPEAT_MODE = "repeat_mode"
     private const val KEY_NERD_STATS = "show_nerd_stats"
+    private const val KEY_CONTINUOUS_SESSION_LOG = "continuous_session_log"
     private const val KEY_BEST_PART = "show_best_part"
     private const val KEY_LOCK_SCREEN_PLAYER = "lock_screen_player"
     private const val KEY_LOCK_SCREEN_LYRICS_INTERACTIVE = "lock_screen_lyrics_interactive"
@@ -2357,6 +2622,16 @@ object AppSettings {
     private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
     private const val KEY_TRACK_LYRICS_OFFSET_PREFIX = "track_lyrics_offset_"
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
+    private const val KEY_TRANSLATION_PROVIDER = "translation_provider"
+    private const val KEY_MICROSOFT_TRANSLATOR_KEY = "microsoft_translator_key"
+    private const val KEY_MICROSOFT_TRANSLATOR_REGION = "microsoft_translator_region"
+    private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+    private const val KEY_GEMINI_MODEL = "gemini_model"
+    private const val KEY_CLAUDE_API_KEY = "claude_api_key"
+    private const val KEY_CLAUDE_MODEL = "claude_model"
+    private const val KEY_TRANSLATION_PROMPT = "translation_prompt"
+    private const val KEY_ALSONG_PINS = "alsong_pins"
+    private const val MAX_ALSONG_PINS = 1000
     private const val KEY_RETAIN_LYRICS_MODE = "retain_lyrics_mode"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
     private const val KEY_CANVAS_OVER_CELLULAR = "canvas_over_cellular"
@@ -2427,6 +2702,7 @@ object AppSettings {
     private const val KEY_LISTENBRAINZ_TOKEN = "listenbrainz_token"
     private const val KEY_LISTENBRAINZ_PRIMARY_ARTIST_ONLY = "listenbrainz_primary_artist_only"
     private const val KEY_SPOTIFY_SPDC_TOKEN = "spotify_spdc_token"
+    private const val KEY_SPOTIFY_LIKE_SYNC = "spotify_like_sync"
 
     private const val KEY_DISCORD_USERNAME = "discord_username"
     private const val KEY_DISCORD_NAME = "discord_name"

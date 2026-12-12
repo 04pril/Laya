@@ -962,4 +962,12 @@
     <string name="pipeline_dsp">DSP</string>
     <string name="pipeline_eq_preset">Preset EQ</string>
     <string name="pipeline_stereo_expand">Espansione stereo</string>
+    <string name="lyrics_sources_order">Le sorgenti vengono provate in quest\'ordine. Trascina per riordinarle. Vince la prima sorgente con testi disponibili, a meno che i testi sillabici non siano prioritari.</string>
+    <string name="prioritize_syllable_lyrics">Dai priorità ai testi sillabici</string>
+    <string name="prioritize_syllable_lyrics_subtitle">Continua a cercare oltre una corrispondenza sincronizzata per riga per trovare testi parola per parola</string>
+    <string name="reset_to_default">Ripristina predefiniti</string>
+    <string name="paxsenix_api_key">Chiave API di PaxSenix</string>
+    <string name="paxsenix_api_key_missing">Chiave API di PaxSenix — facoltativa, non configurata</string>
+    <string name="paxsenix_api_key_configured">Chiave API di PaxSenix — configurata</string>
+    <string name="enabled">Attivato</string>
 </resources>

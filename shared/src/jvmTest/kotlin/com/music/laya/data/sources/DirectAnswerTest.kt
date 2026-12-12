@@ -31,6 +31,8 @@ class DirectAnswerTest {
         override val kind: SourceKind = SourceKind.ADDON,
         val hasMatch: Boolean = url != null,
         val unverified: Boolean = false,
+        val songTitle: String = "Song",
+        val durationText: String = "3:20",
         val beforeSearch: suspend () -> Unit = {},
     ) : MusicSource {
         override val displayName = configId
@@ -43,7 +45,7 @@ class DirectAnswerTest {
                 currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
                 return emptyList()
             }
-            return if (hasMatch) listOf(Song("$configId-1", "Song", "Artist", null, durationText = "3:20")) else emptyList()
+            return if (hasMatch) listOf(Song("$configId-1", songTitle, "Artist", null, durationText = durationText)) else emptyList()
         }
         override suspend fun stream(trackId: String, request: StreamRequest) = url?.let { SourceStream(it, format = format) }
     }
@@ -747,6 +749,93 @@ class DirectAnswerTest {
                 events.indexOf("bg-prefetch-start") > events.indexOf("second-end"),
                 "expected prefetch only after bridged second look finished, got $events",
             )
+        }
+    }
+
+    @Test
+    fun emptyRankedSubstituteCompletesLateDeferredImmediately() {
+        runBlocking {
+            val late = CompletableDeferred<SourceStream?>()
+            val answer = SourceResolver.substituteForYouTubeAnswer(
+                target = TrackMatcher.Target(title = "Song", artist = "Artist", durationSec = 200),
+                ranked = emptyList(),
+                request = StreamRequest.Lossless,
+                late = late,
+            )
+            assertNull(answer.stream)
+            assertTrue(late.isCompleted, "empty ranked list left late upgrade deferred uncompleted")
+            assertNull(late.await())
+        }
+    }
+
+    @Test
+    fun tracksOverFifteenMinutesSkipAutomaticLosslessSubstitutionButAllowManualUpgrade() {
+        runBlocking {
+            var searches = 0
+            val overLimitSource = Fake(
+                "tidal",
+                "https://tidal.example/long.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                songTitle = "Long Mix",
+                durationText = "15:01",
+                beforeSearch = { searches++ },
+            )
+            val atLimitSource = Fake(
+                "tidal",
+                "https://tidal.example/at-limit.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                songTitle = "Song",
+                durationText = "15:00",
+            )
+            val atLimit = TrackMatcher.Target(title = "Song", artist = "Artist", durationSec = 900)
+            val overLimit = TrackMatcher.Target(title = "Long Mix", artist = "Artist", durationSec = 901)
+            val unknownDuration = TrackMatcher.Target(title = "Unknown", artist = "Artist", durationSec = null)
+
+            assertFalse(SourceResolver.skipsLongTrackSubstitution(unknownDuration))
+            assertFalse(SourceResolver.skipsLongTrackSubstitution(atLimit))
+            assertTrue(SourceResolver.skipsLongTrackSubstitution(overLimit))
+
+            val late = CompletableDeferred<SourceStream?>()
+            val sub = SourceResolver.substituteForYouTubeAnswer(overLimit, listOf(overLimitSource), StreamRequest.Lossless, late = late)
+            assertNull(sub.stream)
+            assertTrue(sub.exhausted)
+            assertTrue(late.isCompleted)
+            assertNull(late.await())
+
+            val direct = SourceResolver.directStream(overLimit, listOf(overLimitSource), StreamRequest.Lossless)
+            assertNull(direct.stream)
+            assertFalse(direct.errored)
+
+            val prefetch = SourceResolver.prefetchSubstituteAnswer(overLimit, listOf(overLimitSource), StreamRequest.Lossless, patient = true)
+            assertNull(prefetch.stream)
+            assertTrue(prefetch.exhausted)
+
+            val autoUpgrade = SourceResolver.upgradeFor(
+                target = overLimit,
+                ranked = listOf(overLimitSource),
+                request = StreamRequest.Lossless,
+                playing = StreamFormat(codec = "aac", kbps = 131),
+                byHand = false,
+            )
+            assertNull(autoUpgrade)
+            assertEquals(0, searches, "tracks over 15 minutes must not invoke lossless sources automatically")
+
+            // Exact 15:00 boundary is still eligible for automatic lookup.
+            val atLimitHit = SourceResolver.substituteForYouTubeAnswer(atLimit, listOf(atLimitSource), StreamRequest.Lossless)
+            assertEquals("https://tidal.example/at-limit.flac", atLimitHit.stream?.url)
+
+            // Explicit manual upgrade remains allowed above 15 minutes.
+            val manual = SourceResolver.upgradeFor(
+                target = overLimit,
+                ranked = listOf(overLimitSource),
+                request = StreamRequest.Lossless,
+                playing = StreamFormat(codec = "aac", kbps = 131),
+                byHand = true,
+            )
+            assertEquals("https://tidal.example/long.flac", manual?.url)
+            assertEquals(1, searches)
         }
     }
 }

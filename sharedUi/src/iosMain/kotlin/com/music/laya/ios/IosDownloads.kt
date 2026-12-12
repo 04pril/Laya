@@ -47,6 +47,25 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import platform.Foundation.CFBridgingRelease
+import platform.Foundation.CFBridgingRetain
+import platform.CoreFoundation.CFURLRef
+import platform.AudioToolbox.kAudioFilePropertyEstimatedDuration
+import platform.AudioToolbox.kAudioFileReadPermission
+import platform.AudioToolbox.AudioFileClose
+import platform.AudioToolbox.AudioFileGetProperty
+import platform.AudioToolbox.AudioFileOpenURL
+import platform.AudioToolbox.AudioFileIDVar
+import kotlinx.cinterop.UIntVar
+import kotlinx.cinterop.DoubleVar
+import kotlinx.cinterop.sizeOf
+import kotlinx.cinterop.value
+import kotlinx.cinterop.ptr
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.alloc
+import kotlin.math.roundToLong
+import platform.CoreMedia.CMTimeGetSeconds
+import platform.AVFoundation.AVURLAsset
 import com.music.laya.download.FlacFromMp4
 import okio.BufferedSink
 import okio.FileSystem
@@ -103,7 +122,7 @@ internal object IosDownloads {
     private const val DASH_PLAN_LIMIT = 64
 
     @Serializable
-    private class Entry(
+    private data class Entry(
         val id: String, val title: String, val artist: String, val file: String,
         val artwork: String? = null, val thumb: String? = null, val duration: String? = null,
         val album: String? = null, val albumId: String? = null, val artistId: String? = null,
@@ -165,6 +184,10 @@ internal object IosDownloads {
     val savedIds: StateFlow<Set<String>> get() = savedIdsFlow
     private val savedIdsFlow = MutableStateFlow(saved.value.keys)
 
+    /** Bumped by every index write, including the length repairs that leave [savedIds] the same. */
+    val indexVersion: StateFlow<Int> get() = indexVersionFlow
+    private val indexVersionFlow = MutableStateFlow(0)
+
     private fun readIndex(): Map<String, Entry> {
         val files = fs.list(dir)
         val entries = if (indexFile in files) {
@@ -191,10 +214,16 @@ internal object IosDownloads {
 
     private fun writeIndex(entries: Map<String, Entry>) {
         val tmp = dir / "index.json.tmp"
-        fs.write(tmp) { writeUtf8(json.encodeToString(ListSerializer(Entry.serializer()), entries.values.toList())) }
-        fs.atomicMove(tmp, indexFile)
+        try {
+            fs.write(tmp) { writeUtf8(json.encodeToString(ListSerializer(Entry.serializer()), entries.values.toList())) }
+            fs.atomicMove(tmp, indexFile)
+        } catch (error: Throwable) {
+            runCatching { fs.delete(tmp, mustExist = false) }
+            throw error
+        }
         saved.value = entries
         savedIdsFlow.value = entries.keys
+        indexVersionFlow.update { it + 1 }
     }
 
     // ---- Reading ------------------------------------------------------------
@@ -220,10 +249,84 @@ internal object IosDownloads {
         localUri = "file://${fileOf(e)}", localPath = fileOf(e).toString(), downloadFormat = e.badge,
     )
 
-    /** The Downloads page, newest first. */
+    /** The Downloads page, newest first. Missing lengths are filled in the background and announced by [indexVersion]. */
     fun page(): DetailPage {
+        scope.launch(ioDispatcher) {
+            runCatching { fillDurations() }.onFailure {
+                TrackLog.w("Laya", "download duration repair failed: ${it.message}")
+            }
+        }
         val songs = saved.value.values.filter(::onDisk).sortedByDescending { it.added }.map(::localSong)
         return DetailPage(DOWNLOADS_BROWSE_ID, blocking { getString(Res.string.downloads) }, blocking { getPluralString(Res.plurals.song_count_plural, songs.size, songs.size) }, songs.firstOrNull()?.thumbnailUrl, UiState.Success(songs))
+    }
+
+    /** Ids whose length has been checked already this session, so each file is opened for it once. Guarded by [indexLock]. */
+    private val durationTried = mutableSetOf<String>()
+
+    /**
+     * A song saved from a row that carried no length (the player, the queue, some search rows) was stored
+     * without one: filled in from the stream's stated length or the file, and kept in the index. Also repairs
+     * what an earlier build stored for YouTube's AAC, AVFoundation's doubled reading (see [fileDuration]).
+     */
+    private fun fillDurations() {
+        val candidates = withIndexLock { saved.value.values.filter { e -> durationTried.add(e.id) } }
+        val filled = candidates
+            .filter { e ->
+                onDisk(e) && (e.duration == null || (e.file.endsWith(".m4a") && e.duration == format(avFoundationSeconds(fileOf(e)))))
+            }
+            .mapNotNull { e ->
+                val duration = e.streamDurationMs?.let { format(it / 1000.0) } ?: fileDuration(fileOf(e))
+                duration?.takeIf { it != e.duration }?.let { e.id to (e.duration to it) }
+            }
+        if (filled.isEmpty()) return
+        withIndexLock {
+            val current = saved.value
+            val merged = filled.mapNotNull { (id, change) ->
+                current[id]?.takeIf { it.duration == change.first }?.let { id to it.copy(duration = change.second) }
+            }
+            if (merged.isNotEmpty()) {
+                runCatching { writeIndex(current + merged) }.onFailure {
+                    TrackLog.w("Laya", "download duration repair write failed: ${it.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * The length of the audio file at [path] as "m:ss" (or "h:mm:ss"), or null when nothing can tell. Offline.
+     *
+     * AudioToolbox first, as the player does for a downloaded file: AVFoundation reads YouTube's fragmented MP4
+     * as about twice the track. AVFoundation only for what AudioToolbox can't open, a Dolby Atmos .m4a say.
+     */
+    private fun fileDuration(path: Path): String? =
+        format(audioToolboxSeconds(path)) ?: format(avFoundationSeconds(path))
+
+    private fun avFoundationSeconds(path: Path): Double =
+        CMTimeGetSeconds(AVURLAsset.URLAssetWithURL(NSURL.fileURLWithPath(path.toString()), null).duration)
+
+    private fun audioToolboxSeconds(path: Path): Double = memScoped {
+        val url = CFBridgingRetain(NSURL.fileURLWithPath(path.toString())) as CFURLRef? ?: return 0.0
+        try {
+            val file = alloc<AudioFileIDVar>()
+            if (AudioFileOpenURL(url, kAudioFileReadPermission.toByte(), 0u, file.ptr) != 0) return 0.0
+            try {
+                val seconds = alloc<DoubleVar>()
+                val size = alloc<UIntVar>().apply { value = sizeOf<DoubleVar>().toUInt() }
+                if (AudioFileGetProperty(file.value, kAudioFilePropertyEstimatedDuration, size.ptr, seconds.ptr) != 0) 0.0
+                else seconds.value
+            } finally {
+                AudioFileClose(file.value)
+            }
+        } finally {
+            CFBridgingRelease(url)
+        }
+    }
+
+    private fun format(seconds: Double): String? {
+        if (!seconds.isFinite() || seconds <= 0.0) return null
+        val total = seconds.roundToLong()
+        fun two(n: Long) = n.toString().padStart(2, '0')
+        return if (total >= 3600) "${total / 3600}:${two(total % 3600 / 60)}:${two(total % 60)}" else "${total / 60}:${two(total % 60)}"
     }
 
     // ponytail: page() is called from composition and click handlers alike, so it reads its two labels synchronously.
@@ -234,6 +337,7 @@ internal object IosDownloads {
     fun enqueue(song: Song) {
         val id = song.videoId
         if (id in jobs || fileUrl(id) != null) return
+        IosDownloadSession.ask(song)
         if (!AppSettings.downloadsAllowedNow) { scope.launch { fail(id, getString(Res.string.download_waiting_wifi)) }; return }
         set(id, IosDownloadState.Queued)
         jobs[id] = scope.launch {
@@ -270,7 +374,10 @@ internal object IosDownloads {
         )
     }
 
-    fun cancel(videoId: String) { jobs[videoId]?.cancel() }
+    fun cancel(videoId: String) {
+        jobs[videoId]?.cancel()
+        IosDownloadSession.forget(videoId)
+    }
 
     fun dismissFailure(videoId: String) { if (_active.value[videoId] is IosDownloadState.Failed) clear(videoId) }
 
@@ -319,15 +426,17 @@ internal object IosDownloads {
             fs.delete(tmp, mustExist = false)
         }
         val artwork = track.thumbnailUrl?.takeIf { it.startsWith("http") }?.let { saveArtwork(it, dir / "$name.jpg") }
+        val duration = track.durationText ?: route.streamDurationMs?.let { format(it / 1000.0) } ?: fileDuration(target)
         withIndexLock {
             writeIndex(
                 saved.value + (savedId to Entry(
-                    savedId, track.title, track.artist, target.name, artwork?.name, track.thumbnailUrl, track.durationText,
+                    savedId, track.title, track.artist, target.name, artwork?.name, track.thumbnailUrl, duration,
                     track.albumName ?: song.albumName, track.albumId ?: song.albumId, track.artistId ?: song.artistId,
                     track.isExplicit, track.isVideo, route.badge, NSDate().timeIntervalSince1970, route.streamDurationMs,
                 )),
             )
         }
+        IosDownloadSession.noteSaved(id, savedId)
         TrackLog.d("Laya", "downloaded $id as $savedId, ${target.name} (${route.badge ?: route.ext})", about = id)
     }
 

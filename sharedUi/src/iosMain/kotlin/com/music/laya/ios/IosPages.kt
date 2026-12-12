@@ -1,7 +1,7 @@
 package com.music.laya.ios
 
 import androidx.compose.runtime.LaunchedEffect
-import com.music.laya.ui.components.ExplicitSongTitle
+import com.music.laya.data.spotify.rowId
 import com.music.laya.data.aifilter.AiSongs
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,8 +22,6 @@ import com.music.laya.sharedui.resources.listening_history
 import com.music.laya.sharedui.resources.settings
 import com.music.laya.ui.components.thumbnailBorder
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -36,7 +34,6 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Downloading
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.ThumbDown
@@ -48,8 +45,6 @@ import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,17 +55,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.unit.dp
 import com.music.laya.data.model.Account
-import com.music.laya.data.model.SPOTIFY_MISSING_PREFIX
 import com.music.laya.data.model.SPOTIFY_PENDING_PREFIX
 import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
-import com.music.laya.data.spotify.SpotifyImporter
 import com.music.laya.data.spotify.SpotifyLibrary
-import com.music.laya.data.spotify.SpotifyTrack
-import com.music.laya.sharedui.resources.spotify_empty_tracks
+import com.music.laya.data.spotify.SpotifyProfile
+import com.music.laya.data.spotify.asPendingSong
+import com.music.laya.data.spotify.matchSpotifyRows
+import com.music.laya.sharedui.resources.spotify_like_sync
+import com.music.laya.sharedui.resources.spotify_like_sync_summary
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import org.jetbrains.compose.resources.getString
 import com.music.laya.sharedui.resources.no_internet_connection
 import com.music.laya.sharedui.resources.network_blocked_by_google
@@ -152,7 +146,10 @@ import com.music.laya.data.model.HomeShelf
 import com.music.laya.data.model.MoodGenre
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.UiState
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import com.music.laya.ui.utils.ScrollableSheetGuard
 import com.music.laya.ui.utils.guardSheetFromContentTouches
+import com.music.laya.ui.utils.observeOpeningUpwardGesture
 import platform.UIKit.UIActivityViewController
 import platform.UIKit.popoverPresentationController
 import platform.UIKit.UIApplication
@@ -190,6 +187,7 @@ internal sealed interface IosPage {
     data object DeviceAudio : IosPage
     data object Equalizer : IosPage
     data object Sources : IosPage
+    data object LyricsSources : IosPage
     data object ListenTogether : IosPage
     data object Replay : IosPage
     data object Recognize : IosPage
@@ -201,7 +199,7 @@ internal sealed interface IosPage {
 private fun browseTypeOf(id: String, fallback: BrowseType) = when {
     id.startsWith("UC") -> BrowseType.ARTIST
     id.startsWith("MPREb") || id.startsWith("VLOLAK") || id.startsWith("OLAK") -> BrowseType.ALBUM
-    id.startsWith("VL") || id.startsWith("PL") || YtMusicRepository.isRadioMix(id) -> BrowseType.PLAYLIST
+    id.startsWith("VL") || id.startsWith("PL") || id.startsWith(SPOTIFY_PAGE_PREFIX) || YtMusicRepository.isRadioMix(id) -> BrowseType.PLAYLIST
     else -> fallback
 }
 
@@ -258,7 +256,8 @@ internal suspend fun loadDetail(base: DetailPage, onPlaylistOwnership: (Boolean)
             p.owned?.let(onPlaylistOwnership)
             val header = p.header
             base.copy(
-                songs = if (p.songs.isEmpty()) UiState.Error(getString(Res.string.no_tracks_here)) else UiState.Success(p.songs.withArt(fallback ?: header?.thumbnailUrl)),
+                // An empty playlist is a page too, one Add songs can fill; elsewhere no tracks means nothing to show.
+                songs = if (p.songs.isEmpty() && base.type != BrowseType.PLAYLIST) UiState.Error(getString(Res.string.no_tracks_here)) else UiState.Success(p.songs.withArt(fallback ?: header?.thumbnailUrl)),
                 suggestedSongs = p.suggested.withArt(fallback ?: header?.thumbnailUrl),
                 albumVersions = p.albumVersions,
                 continuation = p.continuation,
@@ -283,32 +282,23 @@ internal suspend fun loadSpotifyPage(browseId: String, update: ((DetailPage) -> 
     val playlistId = browseId.removePrefix(SPOTIFY_PAGE_PREFIX)
     fun setSongs(songs: UiState<List<Song>>) = update { it.copy(songs = songs) }
     launch { runCatching { SpotifyLibrary.cover(playlistId) }.getOrNull()?.let { cover -> update { it.copy(thumbnailUrl = cover) } } }
-    fun SpotifyTrack.pending() = Song(
-        videoId = SPOTIFY_PENDING_PREFIX + id,
-        title = title,
-        artist = artist,
-        thumbnailUrl = imageUrl,
-        durationText = durationMs.takeIf { it > 0 }?.let { "${it / 60000}:${(it / 1000 % 60).toString().padStart(2, '0')}" },
-        albumName = album,
-    )
-    val tracks = runCatching { SpotifyLibrary.playableTracks(playlistId) { soFar -> setSongs(UiState.Success(soFar.map { it.pending() })) } }
+    val tracks = runCatching { SpotifyLibrary.playableTracks(playlistId) { soFar -> setSongs(UiState.Success(soFar.map { it.asPendingSong() })) } }
         .getOrElse { setSongs(UiState.Error(friendly(it))); return@coroutineScope }
     if (tracks.isEmpty()) {
-        setSongs(UiState.Error(getString(Res.string.spotify_empty_tracks)))
+        // A new playlist is empty: an empty page, whose menu can still rename or delete it.
+        setSongs(UiState.Success(emptyList()))
         return@coroutineScope
     }
-    val gate = Semaphore(6)
-    tracks.forEachIndexed { index, track ->
-        launch {
-            gate.withPermit {
-                val match = runCatching { SpotifyImporter.matchTrack(track) }.getOrNull()
-                val found = match?.copy(thumbnailUrl = match.thumbnailUrl ?: track.imageUrl)
-                    ?: track.pending().let { it.copy(videoId = SPOTIFY_MISSING_PREFIX + track.id) }
-                update { page ->
-                    val list = (page.songs as? UiState.Success<List<Song>>)?.data
-                    if (list != null && index < list.size) page.copy(songs = UiState.Success(list.toMutableList().also { it[index] = found })) else page
-                }
-            }
+    val order = tracks.indices.toList()
+    matchSpotifyRows(tracks, 6, order = { order }) { track, found ->
+        // By the pending row's own entry rather than position: a row removed meanwhile shifts the
+        // rest, and copies of one track share the pending id.
+        update { page ->
+            val list = (page.songs as? UiState.Success<List<Song>>)?.data
+            val pending = SPOTIFY_PENDING_PREFIX + track.id
+            val rowId = track.rowId
+            val at = list?.indexOfFirst { it.videoId == pending && (rowId == null || it.setVideoId == rowId) } ?: -1
+            if (list != null && at >= 0) page.copy(songs = UiState.Success(list.toMutableList().also { it[at] = found })) else page
         }
     }
 }
@@ -338,15 +328,14 @@ internal fun IosSongMenu(
     disliked: Boolean? = null,
     onToggleDislike: () -> Unit = {},
     onAddToPlaylist: (() -> Unit)? = null,
-    onSongInfo: (() -> Unit)? = null,
-    /** Player-only rows, like Android's showSleepTimer / onCopyLog; null hides them. */
-    sleepStatus: String? = null,
-    onSleepTimer: (() -> Unit)? = null,
+    /** The player menu's own: its Sleep timer row and page (Android's showSleepTimer). Null hides the row. */
+    sleepPlayer: IosPlayer? = null,
     onLyricsOffset: (() -> Unit)? = null,
     pictureVisible: Boolean = false,
     onTogglePicture: (() -> Unit)? = null,
     onCopyLog: (() -> Unit)? = null,
     onSharePlaybackLog: (() -> Unit)? = null,
+    onShareSessionLog: (() -> Unit)? = null,
     /** Player-only, one at a time like Android: back to YouTube's audio, or the way out of that. Null hides the row. */
     onRevertToOriginal: (() -> Unit)? = null,
     onUpgradeQuality: (() -> Unit)? = null,
@@ -357,103 +346,174 @@ internal fun IosSongMenu(
     playlistOwned: Boolean? = null,
     /** History page only, as Android's: take the track off the account's history. */
     onRemoveFromHistory: (() -> Unit)? = null,
+    /** The row held to open this, which then lifts into Android's floating menu; null (⋮, player) keeps the sheet. */
+    held: com.music.laya.ui.components.HeldItem? = null,
+    /** The held popup has been let go of and is sinking back into its row. */
+    closing: Boolean = false,
 ) {
     @Composable
-    fun ActionRow(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) = ListItem(
-        headlineContent = { Text(label) },
-        leadingContent = { Icon(icon, null) },
-        colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
-        modifier = Modifier.clickable(enabled = enabled, onClick = onClick),
-    )
+    fun ActionRow(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) =
+        IosMenuRow(icon, label, enabled = enabled, onClick = onClick)
     @Composable
     fun Action(icon: ImageVector, label: String, onClick: () -> Unit) =
         ActionRow(icon, label) { onDismiss(); onClick() }
-    val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    // No sheet insets (the Column pads the home indicator itself). Material3 1.10 pads by the top safe area less the
+
+    var showingSongInfo by remember(song.videoId) { mutableStateOf(false) }
+    var pickingSleepTimer by remember { mutableStateOf(false) }
+    val menu = held != null
+    // The popup has no pages to swap, so there Song info opens as a dialog over it (Android's SongInfoDialog).
+    if (menu && showingSongInfo) IosSongInfoDialog(song) { showingSongInfo = false }
+    val rows: @Composable () -> Unit = {
+        LaunchedEffect(song.videoId) { AiSongs.request(listOf(song.videoId)) }
+        onRevertToOriginal?.let { Action(Icons.AutoMirrored.Rounded.Undo, iosText("원본 음원으로 되돌리기", "Revert to original"), it) }
+        onUpgradeQuality?.let {
+            ActionRow(Icons.Rounded.HighQuality, iosText("음질 업그레이드", "Upgrade quality"), enabled = !upgradeInProgress) { onDismiss(); it() }
+        }
+        liked?.let { Action(if (it) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, if (it) iosText("좋아요 취소", "Remove from liked") else iosText("좋아요", "Like"), onToggleLike) }
+        disliked?.let { Action(if (it) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt, if (it) iosText("싫어요 취소", "Undo dislike") else iosText("싫어요", "Dislike"), onToggleDislike) }
+        onAddToPlaylist?.let { Action(Icons.AutoMirrored.Rounded.PlaylistAdd, iosText("플레이리스트에 추가", "Add to playlist"), it) }
+        onRemoveFromHistory?.let { Action(Icons.Rounded.History, iosText("기록에서 삭제", "Remove from history"), it) }
+        IosRemovalActions(song, playlistOwned, onCollectionChanged, onDismiss) { icon, label, enabled, onClick ->
+            ActionRow(icon, label, enabled, onClick)
+        }
+        DownloadRow(song)
+        Action(Icons.AutoMirrored.Rounded.PlaylistPlay, iosText("다음에 재생", "Play next"), onPlayNext)
+        Action(Icons.AutoMirrored.Rounded.QueueMusic, iosText("재생 대기 목록에 추가", "Add to queue"), onAddToQueue)
+        onStartRadio?.let { Action(Icons.Rounded.Radio, iosText("라디오 시작", "Start radio"), it) }
+        song.albumId?.let { id -> Action(Icons.Rounded.Album, iosText("앨범 보기", "Open album")) { onOpenAlbum(id) } }
+        song.artistId?.let { id -> Action(Icons.Rounded.Person, iosText("아티스트 보기", "Open artist")) { onOpenArtist(id) } }
+        IosMenuRow(Icons.Rounded.Info, iosText("곡 정보", "Song info")) { showingSongInfo = true }
+        sleepPlayer?.let { p ->
+            IosMenuRow(Icons.Rounded.Bedtime, iosText("취침 타이머", "Sleep timer"), value = sleepStatus(p)) { pickingSleepTimer = true }
+        }
+        Action(Icons.Rounded.Share, iosText("공유", "Share")) {
+            val host = if (song.isRegularYouTube) "www.youtube.com" else "music.youtube.com"
+            shareText("https://$host/watch?v=${song.videoId}")
+        }
+        onTogglePicture?.let {
+            val label = if (pictureVisible) iosText("오디오로 전환", "Switch to audio")
+            else iosText("동영상으로 전환", "Switch to video")
+            Action(Icons.Rounded.Videocam, label, it)
+        }
+        onLyricsOffset?.let { Action(Icons.Rounded.Tune, iosText("가사 싱크", "Lyrics offset"), it) }
+        onCopyLog?.let { Action(Icons.Rounded.BugReport, iosText("로그 복사", "Copy log"), it) }
+        onSharePlaybackLog?.let { Action(Icons.Rounded.BugReport, iosText("곡 재생 로그 공유", "Share playback log"), it) }
+        onShareSessionLog?.let { Action(Icons.Rounded.BugReport, iosText("전체 세션 로그 공유", "Share session log"), it) }
+    }
+
+    if (menu) {
+        // Android's HeldContextMenu: the held row lifts out; tapping it opens its album, as Apple Music's does.
+        IosHeldContextMenu(
+            item = song.takeIf { !closing },
+            held = held.takeIf { !closing },
+            onDismiss = onDismiss,
+            onPreviewClick = song.albumId?.let { id -> { _: Song -> onDismiss(); onOpenAlbum(id) } },
+        ) { IosHeldMenuColumn(rows) }
+        return
+    }
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
+    val dismissGuard = remember { ScrollableSheetGuard() }
+    val sheetStateRef = remember { arrayOfNulls<androidx.compose.material3.SheetState>(1) }
+    var expandJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val sheetState = androidx.compose.material3.rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target ->
+            dismissGuard.shouldConfirmValueChange(target, sheetStateRef[0]?.isVisible == true)
+        },
+    )
+    sheetStateRef[0] = sheetState
+    LaunchedEffect(sheetState.currentValue) {
+        if (sheetState.currentValue == androidx.compose.material3.SheetValue.Expanded) {
+            dismissGuard.onSheetExpanded()
+        }
+    }
+    val scheduleSuppressionClear: (Long) -> Unit = { token ->
+        scope.launch {
+            androidx.compose.runtime.withFrameNanos { }
+            androidx.compose.runtime.withFrameNanos { }
+            dismissGuard.endOpeningUpwardSuppression(token)
+        }
+    }
+    val nestedScroll = remember(dismissGuard, scrollState, sheetState) {
+        dismissGuard.nestedScrollConnection(
+            canScrollBackward = { scrollState.canScrollBackward },
+            sheetVisible = { sheetState.isVisible },
+            onScheduleSuppressionClear = scheduleSuppressionClear,
+        )
+    }
+    // Android's sheet: tinted from the row's own thumbnail, so it opens already coloured.
+    val palette = com.music.laya.ui.theme.rememberArtworkPalette(song.thumbnailUrl, artPx = com.music.laya.data.model.ROW_ART_PX)
+    // No sheet insets (IosTintedSheet pads the home indicator itself). Material3 1.10 pads by the top safe area less the
     // sheet's offset, so a tall menu reaching the status bar grew, rose, grew again up to the top, and jumped under a drag.
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            val (action, recoveryToken) = dismissGuard.onDismissRequest(sheetState.isVisible)
+            when (action) {
+                ScrollableSheetGuard.DismissAction.RECOVER_EXPAND -> {
+                    recoveryToken?.let(scheduleSuppressionClear)
+                    if (expandJob?.isActive != true) {
+                        expandJob = scope.launch {
+                            try {
+                                sheetState.expand()
+                            } finally {
+                                if (sheetState.isVisible) dismissGuard.onSheetExpanded()
+                            }
+                        }
+                    }
+                }
+                ScrollableSheetGuard.DismissAction.IGNORE_RECOVERY_CANCEL -> Unit
+                ScrollableSheetGuard.DismissAction.ALLOW -> onDismiss()
+            }
+        },
         sheetState = sheetState,
+        containerColor = androidx.compose.ui.graphics.Color.Transparent,
+        dragHandle = null,
         contentWindowInsets = { androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0) },
     ) {
         // The sheet grabs a touch landing right after a scroll ends (see guardSheetFromContentTouches): the menu jumped.
-        // Capped like Android's TintedSheet: a full-height sheet fights its own scrolling list and jumps up and down.
-        val maxHeight = with(androidx.compose.ui.platform.LocalDensity.current) {
-            androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.height.toDp() * 0.85f
-        }
-        Column(
-            Modifier.guardSheetFromContentTouches(sheetState, partialHeight = true).heightIn(max = maxHeight)
-                .navigationBarsPadding().verticalScroll(rememberScrollState()),
-        ) {
-            LaunchedEffect(song.videoId) { AiSongs.request(listOf(song.videoId)) }
-            ListItem(
-                // The shared title, so an AI-generated song carries its badge here as in the queue.
-                headlineContent = {
-                    ExplicitSongTitle(song, MaterialTheme.typography.bodyLarge, androidx.compose.material3.LocalContentColor.current)
-                },
-                supportingContent = { Text(song.artist, maxLines = 1) },
-                colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
+        Box(
+            Modifier.observeOpeningUpwardGesture(
+                guard = dismissGuard,
+                sheetVisible = { sheetState.isVisible },
+                onScheduleSuppressionClear = scheduleSuppressionClear,
             )
-            onRevertToOriginal?.let { Action(Icons.AutoMirrored.Rounded.Undo, iosText("원본 음원으로 되돌리기", "Revert to original"), it) }
-            onUpgradeQuality?.let {
-                ListItem(
-                    headlineContent = { Text(iosText("음질 업그레이드", "Upgrade quality")) },
-                    leadingContent = { Icon(Icons.Rounded.HighQuality, null) },
-                    colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
-                    modifier = Modifier.clickable(enabled = !upgradeInProgress) { onDismiss(); it() },
-                )
+                .guardSheetFromContentTouches(sheetState, partialHeight = true),
+        ) {
+            androidx.compose.runtime.CompositionLocalProvider(LocalMenuPalette provides palette) {
+                IosTintedSheet(palette, song.thumbnailUrl, scrollState, Modifier.nestedScroll(nestedScroll)) {
+                    when {
+                        pickingSleepTimer && sleepPlayer != null -> IosSleepTimerPage(sleepPlayer, palette) { pickingSleepTimer = false }
+                        showingSongInfo -> IosSongInfoPage(song, palette) { showingSongInfo = false }
+                        else -> {
+                            IosSheetTrackHeader(song, palette.onBackgroundVariant)
+                            HorizontalDivider(thickness = 0.5.dp, color = palette.divider)
+                            rows()
+                            Spacer(Modifier.height(24.dp))
+                        }
+                    }
+                }
             }
-            liked?.let { Action(if (it) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, if (it) iosText("좋아요 취소", "Remove from liked") else iosText("좋아요", "Like"), onToggleLike) }
-            disliked?.let { Action(if (it) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt, if (it) iosText("싫어요 취소", "Undo dislike") else iosText("싫어요", "Dislike"), onToggleDislike) }
-            onAddToPlaylist?.let { Action(Icons.AutoMirrored.Rounded.PlaylistAdd, iosText("플레이리스트에 추가", "Add to playlist"), it) }
-            onRemoveFromHistory?.let { Action(Icons.Rounded.History, iosText("기록에서 삭제", "Remove from history"), it) }
-            IosRemovalActions(song, playlistOwned, onCollectionChanged, onDismiss) { icon, label, enabled, onClick ->
-                ActionRow(icon, label, enabled, onClick)
-            }
-            DownloadRow(song)
-            Action(Icons.AutoMirrored.Rounded.PlaylistPlay, iosText("다음에 재생", "Play next"), onPlayNext)
-            Action(Icons.AutoMirrored.Rounded.QueueMusic, iosText("재생 대기 목록에 추가", "Add to queue"), onAddToQueue)
-            onStartRadio?.let { Action(Icons.Rounded.Radio, iosText("라디오 시작", "Start radio"), it) }
-            song.albumId?.let { id -> Action(Icons.Rounded.Album, iosText("앨범 보기", "Open album")) { onOpenAlbum(id) } }
-            song.artistId?.let { id -> Action(Icons.Rounded.Person, iosText("아티스트 보기", "Open artist")) { onOpenArtist(id) } }
-            onSongInfo?.let { Action(Icons.Rounded.Info, iosText("곡 정보", "Song info"), it) }
-            onSleepTimer?.let { Action(Icons.Rounded.Bedtime, iosText("취침 타이머", "Sleep timer").let { label -> sleepStatus?.let { s -> "$label · $s" } ?: label }, it) }
-            Action(Icons.Rounded.Share, iosText("공유", "Share")) {
-                val host = if (song.isRegularYouTube) "www.youtube.com" else "music.youtube.com"
-                shareText("https://$host/watch?v=${song.videoId}")
-            }
-            onTogglePicture?.let {
-                val label = if (pictureVisible) iosText("오디오로 전환", "Switch to audio")
-                else iosText("동영상으로 전환", "Switch to video")
-                Action(Icons.Rounded.Videocam, label, it)
-            }
-            onLyricsOffset?.let { Action(Icons.Rounded.Tune, iosText("가사 싱크", "Lyrics offset"), it) }
-            onCopyLog?.let { Action(Icons.Rounded.BugReport, iosText("로그 복사", "Copy log"), it) }
-            onSharePlaybackLog?.let { Action(Icons.Rounded.BugReport, iosText("곡 재생 로그 공유", "Share playback log"), it) }
         }
     }
 }
 
-/** Start, watch, cancel, retry and delete one song's download in a single row that keeps the sheet open. */
+/** Android's DownloadRow: start, watch, cancel, retry and delete one song's download in a row that keeps the menu open. */
 @Composable
 private fun DownloadRow(song: Song) {
     val id = song.videoId
     val active by IosDownloads.active.collectAsState()
     val saved by IosDownloads.savedIds.collectAsState()
-    DisposableEffect(id) { onDispose { IosDownloads.dismissFailure(id) } }
+    val accent = LocalMenuPalette.current?.accent ?: MaterialTheme.colorScheme.primary
+    val error = MaterialTheme.colorScheme.error
     @Composable
-    fun Row(icon: ImageVector, label: String, value: String?, tint: androidx.compose.ui.graphics.Color? = null, onClick: () -> Unit) = ListItem(
-        headlineContent = { Text(label) },
-        leadingContent = { Icon(icon, null, tint = tint ?: androidx.compose.material3.LocalContentColor.current) },
-        trailingContent = value?.let { { Text(it) } },
-        colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
-        modifier = Modifier.clickable(onClick = onClick),
-    )
+    fun Row(icon: ImageVector, label: String, value: String?, tint: androidx.compose.ui.graphics.Color? = null, onClick: () -> Unit) =
+        IosMenuRow(icon, label, value, tint, accent = if (tint == error) error else accent, onClick = onClick)
     when (val state = active[id]) {
         IosDownloadState.Queued -> Row(Icons.Rounded.Downloading, iosText("대기 중", "Queued"), iosText("취소", "Cancel")) { IosDownloads.cancel(id) }
-        is IosDownloadState.Running -> Row(Icons.Rounded.Downloading, iosText("다운로드 중", "Downloading"), if (state.fraction > 0f) "${(state.fraction * 100).toInt()}%" else null) { IosDownloads.cancel(id) }
-        is IosDownloadState.Failed -> Row(Icons.Rounded.ErrorOutline, state.reason, iosText("다시 시도", "Retry"), MaterialTheme.colorScheme.error) { IosDownloads.enqueue(song) }
-        null -> if (id in saved) Row(Icons.Rounded.DownloadDone, iosText("다운로드됨", "Saved to Downloads"), iosText("삭제", "Delete")) { IosDownloads.delete(id) }
+        is IosDownloadState.Running -> Row(Icons.Rounded.Downloading, iosText("다운로드 중", "Downloading"), if (state.fraction > 0f) "${(state.fraction * 100).toInt()}%" else null, accent) { IosDownloads.cancel(id) }
+        is IosDownloadState.Failed -> Row(Icons.Rounded.ErrorOutline, state.reason, iosText("다시 시도", "Retry"), error) { IosDownloads.enqueue(song) }
+        null -> if (id in saved) Row(Icons.Rounded.DownloadDone, iosText("다운로드됨", "Saved to Downloads"), iosText("삭제", "Delete"), accent) { IosDownloads.delete(id) }
         else Row(Icons.Rounded.Download, iosText("다운로드", "Download"), null) { IosDownloads.enqueue(song) }
     }
 }
@@ -481,6 +541,7 @@ internal fun IosAccountPage(
     account: Account?,
     onSignIn: () -> Unit,
     onSignOut: () -> Unit,
+    spotifyProfile: SpotifyProfile?,
     onSpotify: () -> Unit,
     onSpotifyDisconnect: () -> Unit,
     contentPadding: PaddingValues,
@@ -506,8 +567,11 @@ internal fun IosAccountPage(
         SettingsGroup(header = stringResource(Res.string.spotify), footer = stringResource(Res.string.spotify_connect_subtitle)) {
             SettingsRow(
                 iconPainter = painterResource(Res.drawable.spotify_logo),
+                // The account's photo once signed in, the logo when it has none.
+                imageUrl = spotifyProfile?.imageUrl.takeIf { spotifyConnected },
                 title = stringResource(Res.string.spotify),
-                subtitle = stringResource(if (spotifyConnected) Res.string.connected else Res.string.tap_to_connect),
+                subtitle = spotifyProfile?.displayName?.takeIf { spotifyConnected }
+                    ?: stringResource(if (spotifyConnected) Res.string.connected else Res.string.tap_to_connect),
                 onClick = onSpotify,
             )
             if (spotifyConnected) {
@@ -515,6 +579,9 @@ internal fun IosAccountPage(
                 Toggle(stringResource(Res.string.spotify_canvas_auto_hide), stringResource(Res.string.spotify_canvas_auto_hide_subtitle), autoHide, AppSettings::setSpotifyCanvasAutoHide)
                 HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                 Toggle(stringResource(Res.string.prioritize_spotify_canvas), stringResource(Res.string.prioritize_spotify_canvas_subtitle), prioritize, AppSettings::setPrioritizeSpotifyCanvas)
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+                val likeSync by AppSettings.spotifyLikeSync.collectAsState()
+                Toggle(stringResource(Res.string.spotify_like_sync), stringResource(Res.string.spotify_like_sync_summary), likeSync, AppSettings::setSpotifyLikeSync)
                 HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                 DestructiveRow(label = stringResource(Res.string.spotify_disconnect), onClick = onSpotifyDisconnect)
             }
@@ -806,9 +873,19 @@ private fun IosProfileRow(profile: IosProfile, login: IosAccount, active: Boolea
     }
 }
 
-/** Android's top-right pill: the account photo (a person glyph when signed out), with History beside it on Library. */
+/**
+ * Android's top-right pill: the account photo (YouTube's, else Spotify's, else a person glyph), with History beside it on Library and
+ * the download indicator left of the photo while a batch is going or unseen.
+ */
 @Composable
-internal fun IosTopPill(account: Account?, onHistory: (() -> Unit)?, onAccount: () -> Unit, modifier: Modifier = Modifier) {
+internal fun IosTopPill(
+    account: Account?,
+    spotify: SpotifyProfile?,
+    onHistory: (() -> Unit)?,
+    onAccount: () -> Unit,
+    onOpenDownloads: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Row(
         modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f), CircleShape),
         verticalAlignment = Alignment.CenterVertically,
@@ -816,9 +893,10 @@ internal fun IosTopPill(account: Account?, onHistory: (() -> Unit)?, onAccount: 
         if (onHistory != null) IconButton(onClick = onHistory) {
             Icon(Icons.Rounded.History, stringResource(Res.string.listening_history))
         }
+        IosDownloadsButton(onClick = onOpenDownloads)
         IconButton(onClick = onAccount) {
             val avatar = Modifier.size(28.dp).clip(CircleShape).thumbnailBorder(CircleShape)
-            val photo = account?.thumbnailUrl
+            val photo = account?.thumbnailUrl ?: spotify?.imageUrl
             if (photo != null) {
                 AsyncImage(photo, stringResource(Res.string.settings), avatar, contentScale = ContentScale.Crop)
             } else {

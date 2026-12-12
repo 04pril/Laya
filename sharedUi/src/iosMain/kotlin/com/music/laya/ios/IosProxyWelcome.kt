@@ -195,7 +195,11 @@ private fun applyFirstRun(
             else "Import a WireGuard profile or set up a proxy server in More options (iOS 17 or later).",
         )
     }
-    if (mode == IosAppProxyMode.ListsOnly) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+    when (mode) {
+        IosAppProxyMode.ListsOnly -> IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+        IosAppProxyMode.AllTraffic -> IosCustomization.setPlaybackMode(IosPlaybackMode.YOUTUBE_MUSIC)
+        IosAppProxyMode.Off -> Unit
+    }
     if (change == IosCatalogProxyChange.RestartRequired) native.quitApp() else onDone()
 }
 
@@ -268,7 +272,11 @@ internal fun IosWireGuardImportSheet(onDismiss: () -> Unit) {
                         native?.pickWireGuardFile { error ->
                             if (error != null) { problem = error; return@pickWireGuardFile }
                             val mode = native.savedProxyMode().takeUnless { it == IosAppProxyMode.Off } ?: IosAppProxyMode.AllTraffic
-                            if (mode == IosAppProxyMode.ListsOnly) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+                            when (mode) {
+                                IosAppProxyMode.ListsOnly -> IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+                                IosAppProxyMode.AllTraffic -> IosCustomization.setPlaybackMode(IosPlaybackMode.YOUTUBE_MUSIC)
+                                IosAppProxyMode.Off -> Unit
+                            }
                             when (native.setYouTubeProxyMode(mode)) {
                                 IosCatalogProxyChange.NeedsSetup -> problem = cannotEnable
                                 else -> imported = native.wireGuardSummary()?.let { "$importedLabel · $it" } ?: importedLabel

@@ -35,6 +35,22 @@ internal fun lyricsGet(url: String): String? = runCatching {
     fetch(url, mapOf("User-Agent" to LYRICS_AGENT, "Accept" to "application/json"), 6_000, 3_000)
 }.getOrNull()
 
+internal suspend fun lyricsGetSuspend(url: String): String? = try {
+    val response = NetHttp.executeSuspend(
+        HttpRequest(
+            url,
+            headers = mapOf("User-Agent" to LYRICS_AGENT, "Accept" to "application/json"),
+            callTimeoutMs = 6_000,
+            connectTimeoutMs = 3_000,
+        ),
+    )
+    if (response.isSuccessful) response.text() else null
+} catch (e: kotlinx.coroutines.CancellationException) {
+    throw e
+} catch (_: Throwable) {
+    null
+}
+
 // PaxSenix's authenticated routes often have to query an upstream catalogue
 // before answering. Keep the fast deadline for the ordinary providers, but
 // match PaxSenix's own client timeout here (15s/10s) so valid requests are not

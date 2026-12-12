@@ -467,7 +467,7 @@ fun TvAddToPlaylistDialog(
                         title = playlist.title,
                         value = playlist.subtitle.takeIf { it.isNotBlank() },
                         onClick = {
-                            viewModel.addToPlaylists(listOf(playlist), song) { added, already, _ ->
+                            viewModel.addToPlaylists(listOf(playlist), song) { added, already, _, _ ->
                                 result = when {
                                     added > 0 -> context.getString(R.string.tv_added_to, playlist.title)
                                     already > 0 -> context.getString(R.string.tv_already_in, playlist.title)

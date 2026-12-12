@@ -211,6 +211,10 @@ object DirectSourceGate {
      * still running is handed over and swaps in when it lands.
      */
     fun startedOnYouTube(videoId: String, target: TrackMatcher.Target) {
+        if (SourceResolver.skipsLongTrackSubstitution(target)) {
+            NerdStats.onLosslessRaceEnd(videoId)
+            return
+        }
         val pending = QualityUpgrade.settledForLess(
             mediaId = videoId,
             target = target,

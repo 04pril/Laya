@@ -11,6 +11,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.SongMenu
+import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
+import com.music.laya.data.spotify.SpotifyAccount
 import kotlinx.coroutines.launch
 
 private enum class RemovalKind { Playlist, Library }
@@ -23,6 +25,10 @@ internal fun IosRemovalActions(
     onDismissMenu: () -> Unit,
     row: @Composable (ImageVector, String, Boolean, () -> Unit) -> Unit,
 ) {
+    song.playbackSourceId?.takeIf { it.startsWith(SPOTIFY_PAGE_PREFIX) }?.let { page ->
+        IosSpotifyRemoval(song, page, onChanged, onDismissMenu, row)
+        return
+    }
     val session by IosAuth.sessionVersion.collectAsState()
     val signedIn by IosAuth.signedIn.collectAsState()
     if (!signedIn || song.localUri != null || song.isRegularYouTube) return
@@ -107,4 +113,51 @@ internal fun IosRemovalActions(
             },
         )
     }
+}
+
+/** "Remove from playlist" on one of the Spotify account's own playlists: the row's track uri names the entry. */
+@Composable
+private fun IosSpotifyRemoval(
+    song: Song,
+    browseId: String,
+    onChanged: () -> Unit,
+    onDismissMenu: () -> Unit,
+    row: @Composable (ImageVector, String, Boolean, () -> Unit) -> Unit,
+) {
+    // Ownership is read off these, so the row appears once they arrive.
+    SpotifyAccount.playlists.collectAsState().value
+    SpotifyAccount.profile.collectAsState().value
+    val uri = song.setVideoId?.takeIf { it.startsWith("spotify:track:") }
+    if (uri == null || !SpotifyAccount.ownsPage(browseId)) return
+    val scope = rememberCoroutineScope()
+    var confirming by remember(browseId, uri) { mutableStateOf(false) }
+    var busy by remember(browseId, uri) { mutableStateOf(false) }
+    val label = iosText("플레이리스트에서 삭제", "Remove from playlist")
+    val failedMessage = iosText("삭제하지 못했습니다. 다시 시도해 주세요.", "Couldn't remove this track. Try again.")
+    row(Icons.Rounded.PlaylistRemove, label, !busy) { confirming = true }
+    if (!confirming) return
+    AlertDialog(
+        onDismissRequest = { if (!busy) confirming = false },
+        title = { Text(label) },
+        text = { Text(song.title) },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = {
+                busy = true
+                scope.launch {
+                    val result = runCatching { SpotifyAccount.remove(browseId.removePrefix(SPOTIFY_PAGE_PREFIX), listOf(uri)) }
+                    busy = false
+                    confirming = false
+                    if (result.isSuccess) {
+                        onChanged()
+                        onDismissMenu()
+                    } else {
+                        IosPlayerHost.showMessage(failedMessage)
+                    }
+                }
+            }) { Text(iosText("삭제", "Remove")) }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { confirming = false }) { Text(iosText("취소", "Cancel")) }
+        },
+    )
 }

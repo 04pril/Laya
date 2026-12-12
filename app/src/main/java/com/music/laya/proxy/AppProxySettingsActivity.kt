@@ -132,8 +132,10 @@ class AppProxySettingsActivity : AppCompatActivity() {
                                 activeProxyScope(requestedScope, AppProxyStore.scope(context))
                             AppProxyStore.save(context, route)
                             AppProxyStore.saveScope(context, scope)
-                            if (scope == AppProxyScope.LISTS_ONLY) {
-                                IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+                            when (scope) {
+                                AppProxyScope.LISTS_ONLY -> IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+                                AppProxyScope.ALL -> IosCustomization.setPlaybackMode(IosPlaybackMode.YOUTUBE_MUSIC)
+                                AppProxyScope.OFF -> Unit
                             }
                         }.onSuccess { restart = true }.onFailure { error = true }
                     }, modifier = Modifier.fillMaxWidth().padding(24.dp).height(56.dp)) { Text(androidText("저장하고 다시 열기", "Save and reopen")) }

@@ -451,6 +451,8 @@
     <string name="connect_account_first">Connect an account first</string>
     <string name="connected_presence_off">Connected, presence off</string>
     <string name="copy_log">Copy log</string>
+    <string name="share_session_log">Share session log</string>
+    <string name="session_log_share_failed">Could not share the session log</string>
     <string name="couldnt_find">Couldn\'t find %1$s</string>
     <string name="couldnt_open_link">Couldn\'t open that link</string>
     <string name="create_playlist">Create playlist</string>
@@ -869,8 +871,8 @@
     <string name="playlist_action">Playlist</string>
     <string name="open">Open</string>
     <string name="open_playlist">Open playlist</string>
-    <string name="pin">Pin</string>
-    <string name="unpin">Unpin</string>
+    <string name="pin">Pin to Library</string>
+    <string name="unpin">Unpin from Library</string>
     <string name="rename">Rename</string>
     <string name="downloading">Downloading</string>
     <string name="delete_playlist">Delete playlist</string>
@@ -1327,4 +1329,20 @@
     <string name="youtube_album_missing">Could not find this album on YouTube.</string>
     <string name="reset_replay">Reset Replay</string>
     <string name="reset_replay_confirmation">Delete all Replay listening statistics on this device?</string>
+    <string name="youtube_music">YouTube Music</string>
+    <string name="spotify_no_match">%1$d songs had no Spotify match</string>
+    <string name="spotify_like_sync">Sync likes with Spotify</string>
+    <string name="spotify_like_sync_summary">♡ also saves to and removes from Spotify Liked Songs</string>
+    <string name="spotify_like_no_match">Liked on YouTube Music only: no Spotify match</string>
+    <string name="spotify_like_failed">Could not update Spotify Liked Songs</string>
+    <string name="save_to">Save to</string>
+    <string name="saved_to_spotify_account">Saved to your Spotify account</string>
+    <string name="cover_photo">Cover photo</string>
+    <string name="add_photo">Add photo</string>
+    <string name="spotify_playlist_created">Created “%1$s” on Spotify</string>
+    <string name="spotify_playlist_failed">Couldn’t create the Spotify playlist</string>
+    <string name="spotify_cover_failed">Playlist created, but Spotify didn’t take the photo</string>
+    <string name="crop_photo">Crop photo</string>
+    <string name="add_songs">Add songs</string>
+    <string name="search_for_songs">Search for songs</string>
 </resources>

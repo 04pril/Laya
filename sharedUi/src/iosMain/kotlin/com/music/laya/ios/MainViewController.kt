@@ -140,6 +140,16 @@ fun MainViewController(
         "sources: " + SourceRegistry.active().joinToString(" > ") { it.displayName }.ifEmpty { "none" } +
             " substitution=$substitution mode=${com.music.laya.data.settings.IosCustomization.playbackMode.value.name}"
     }
+    TrackLog.headerLines = {
+        val bundle = NSBundle.mainBundle
+        val version = bundle.objectForInfoDictionaryKey("CFBundleShortVersionString") ?: "?"
+        val build = bundle.objectForInfoDictionaryKey("CFBundleVersion") ?: "?"
+        val device = platform.UIKit.UIDevice.currentDevice
+        listOf(
+            "build: $version ($build)",
+            "device: ${device.model}, iOS ${device.systemVersion}",
+        )
+    }
     DetailExtras.host = IosDetailHost
     IosSpotify.restore()
     com.music.laya.playback.smart.AnalysisLog.install { m, e -> println("Analysis: $m ${e ?: ""}") }

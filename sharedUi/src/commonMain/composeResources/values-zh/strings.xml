@@ -954,4 +954,12 @@
     <string name="pipeline_dsp">DSP</string>
     <string name="pipeline_eq_preset">均衡器预设</string>
     <string name="pipeline_stereo_expand">立体声扩展</string>
+    <string name="lyrics_sources_order">系统会按此顺序尝试各个来源。拖动即可调整顺序。除非优先使用逐字歌词，否则会采用第一个找到歌词的来源。</string>
+    <string name="prioritize_syllable_lyrics">优先使用逐字歌词</string>
+    <string name="prioritize_syllable_lyrics_subtitle">即使已找到逐行同步的歌词，也继续搜索逐字歌词</string>
+    <string name="reset_to_default">恢复默认设置</string>
+    <string name="paxsenix_api_key">PaxSenix API 密钥</string>
+    <string name="paxsenix_api_key_missing">PaxSenix API 密钥 — 可选，未配置</string>
+    <string name="paxsenix_api_key_configured">PaxSenix API 密钥 — 已配置</string>
+    <string name="enabled">已启用</string>
 </resources>

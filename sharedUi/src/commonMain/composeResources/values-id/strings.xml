@@ -954,4 +954,12 @@
     <string name="pipeline_dsp">DSP</string>
     <string name="pipeline_eq_preset">Preset EQ</string>
     <string name="pipeline_stereo_expand">Perluasan stereo</string>
+    <string name="lyrics_sources_order">Sumber dicoba dalam urutan ini. Seret untuk mengatur ulang urutannya. Sumber pertama yang memiliki lirik akan digunakan, kecuali lirik per suku kata diprioritaskan.</string>
+    <string name="prioritize_syllable_lyrics">Prioritaskan lirik per suku kata</string>
+    <string name="prioritize_syllable_lyrics_subtitle">Terus mencari melebihi kecocokan tersinkron per baris untuk mendapatkan lirik kata demi kata</string>
+    <string name="reset_to_default">Setel ulang ke default</string>
+    <string name="paxsenix_api_key">Kunci API PaxSenix</string>
+    <string name="paxsenix_api_key_missing">Kunci API PaxSenix — opsional, belum dikonfigurasi</string>
+    <string name="paxsenix_api_key_configured">Kunci API PaxSenix — sudah dikonfigurasi</string>
+    <string name="enabled">Aktif</string>
 </resources>

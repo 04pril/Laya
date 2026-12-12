@@ -193,6 +193,13 @@ interface PlayerHost {
      */
     val watchOutput: StateFlow<WatchOutputUi> get() = NoWatch
 
+    /**
+     * True while bit-perfect output is ready (a mode is on and its device is
+     * attached): the effects the player offers — reverb, karaoke — are
+     * bypassed then, so their controls lock rather than do nothing.
+     */
+    val bitPerfectReady: StateFlow<Boolean> get() = NoBitPerfect
+
     /** The output drawer opening: look for a watch in reach again. */
     fun refreshWatchOutput() = Unit
 
@@ -259,6 +266,8 @@ internal fun MusicVideoSurface(
 ) = PlayerPlatform.host.MusicVideo(videoId, scale, onRenderedChanged, modifier)
 
 private val NoWatch = MutableStateFlow(WatchOutputUi())
+
+private val NoBitPerfect = MutableStateFlow(false)
 
 /** What the output drawer needs to draw the watch's row. */
 data class WatchOutputUi(
@@ -391,7 +400,8 @@ data class PartyUi(
 )
 
 sealed interface LyricsTranslationResult {
-    data class Translated(val lines: List<LyricLine>) : LyricsTranslationResult
+    /** [engine]: the translator that answered, by name ("" when the host does not say). */
+    data class Translated(val lines: List<LyricLine>, val engine: String = "") : LyricsTranslationResult
     data class SameLanguage(val language: String) : LyricsTranslationResult
     data object Unavailable : LyricsTranslationResult
 }

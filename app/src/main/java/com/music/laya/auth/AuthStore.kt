@@ -121,6 +121,18 @@ class AuthStore(context: Context) {
         get() = prefs.getString(KEY_SMB_PASSWORD, null)
         set(value) = prefs.edit().putString(KEY_SMB_PASSWORD, value).apply()
 
+    var microsoftTranslatorKey: String?
+        get() = prefs.getString(KEY_MICROSOFT_TRANSLATOR_KEY, null)
+        set(value) = prefs.edit().putString(KEY_MICROSOFT_TRANSLATOR_KEY, value).apply()
+
+    var geminiApiKey: String?
+        get() = prefs.getString(KEY_GEMINI_API_KEY, null)
+        set(value) = prefs.edit().putString(KEY_GEMINI_API_KEY, value).apply()
+
+    var claudeApiKey: String?
+        get() = prefs.getString(KEY_CLAUDE_API_KEY, null)
+        set(value) = prefs.edit().putString(KEY_CLAUDE_API_KEY, value).apply()
+
     /**
      * The channel the listener chose to act as, if they chose one.
      *
@@ -230,5 +242,8 @@ class AuthStore(context: Context) {
         private const val KEY_DISCORD_TOKEN = "discord_token"
         private const val KEY_WEBDAV_PASSWORD = "webdav_password"
         private const val KEY_SMB_PASSWORD = "smb_password"
+        private const val KEY_MICROSOFT_TRANSLATOR_KEY = "microsoft_translator_key"
+        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+        private const val KEY_CLAUDE_API_KEY = "claude_api_key"
     }
 }

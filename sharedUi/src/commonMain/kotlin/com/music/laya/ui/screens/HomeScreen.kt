@@ -1173,6 +1173,7 @@ internal fun ShelfCard(
     isPinned: Boolean = false,
     isCurrent: Boolean = false,
     isPlaying: Boolean = false,
+    source: org.jetbrains.compose.resources.DrawableResource? = null,
 ) {
     Column(
         modifier = modifier
@@ -1264,6 +1265,10 @@ internal fun ShelfCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
+            source?.let {
+                Spacer(Modifier.width(6.dp))
+                com.music.laya.ui.components.SourceBadge(it)
+            }
         }
         val displaySubtitle = localizeCardSubtitle(item.subtitle)
         Text(

@@ -1,5 +1,6 @@
 package com.music.laya.ui.screens
 
+import com.music.laya.ui.keyboard.keyboardField
 import com.music.laya.sharedui.resources.*
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.pluralStringResource
@@ -306,6 +307,7 @@ fun DetailScreen(
      */
     searching: Boolean = false,
     onSearchingChange: (Boolean) -> Unit = {},
+    onAddSongs: (() -> Unit)? = null,
     /**
      * Saves this release to the account's library, or takes it out —
      * [DetailPage.library] says which way round. Null hides the control
@@ -591,6 +593,7 @@ fun DetailScreen(
                         onToggleLibrary = onToggleLibrary,
                         showLibraryPlaceholder = showLibraryPlaceholder,
                         onDownloadAll = (folder?.onDownload ?: onDownloadSongs)?.let { download -> { download(songs) } },
+                        onAddSongs = onAddSongs,
                     )
                 }
             }
@@ -930,6 +933,7 @@ private fun ReleaseHeader(
     showLibraryPlaceholder: Boolean,
     /** The Cached songs folder's: saves every track on it to Downloads. Null hides it. */
     onDownloadAll: (() -> Unit)? = null,
+    onAddSongs: (() -> Unit)? = null,
 ) {
     val (credit, meta) = page.headerLines(songs.size, songs.playtime())
     // Every row on a release carries the same credit — see [pageCredit] — so
@@ -1028,6 +1032,18 @@ private fun ReleaseHeader(
                 textAlign = TextAlign.Center,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = HEADER_GUTTER),
+            )
+        }
+
+        if (songs.isEmpty() && onAddSongs != null) {
+            Spacer(Modifier.height(18.dp))
+            ActionPill(
+                icon = LayaIcons.Plus,
+                label = stringResource(Res.string.add_songs),
+                onClick = onAddSongs,
+                filled = true,
+                size = RELEASE_SIDE_BUTTON,
                 modifier = Modifier.padding(horizontal = HEADER_GUTTER),
             )
         }
@@ -1199,6 +1215,7 @@ private fun DetailSearchField(
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.onBackground),
                 cursorBrush = SolidColor(palette.accent),
                 modifier = Modifier
+                    .keyboardField()
                     .fillMaxWidth()
                     .focusRequester(focus),
             )

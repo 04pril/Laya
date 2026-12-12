@@ -138,7 +138,11 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
             else -> AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 9)
         }
         AppProxyStore.saveScope(context, scope)
-        if (scope == AppProxyScope.LISTS_ONLY) IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+        when (scope) {
+            AppProxyScope.LISTS_ONLY -> IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+            AppProxyScope.ALL -> IosCustomization.setPlaybackMode(IosPlaybackMode.YOUTUBE_MUSIC)
+            AppProxyScope.OFF -> Unit
+        }
         if (route.kind == AppProxyKind.WIREGUARD_LOCAL || !AppProxyStore.configured(context)) {
             AppProxyStore.save(context, route)
         }

@@ -1,5 +1,7 @@
 package com.music.laya.ui
 
+import android.widget.Toast
+import com.music.laya.data.spotify.matchSpotifyRows
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,12 +17,14 @@ import com.music.laya.data.AppUpdateChecker
 import com.music.laya.data.LocalMediaRepository
 import com.music.laya.data.LikeState
 import com.music.laya.data.YtMusicRepository
-import com.music.laya.data.model.SPOTIFY_MISSING_PREFIX
 import com.music.laya.data.model.SPOTIFY_PENDING_PREFIX
 import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
 import com.music.laya.data.spotify.SpotifyImporter
 import com.music.laya.data.spotify.SpotifyLibrary
-import com.music.laya.data.spotify.SpotifyTrack
+import com.music.laya.data.spotify.SpotifyAccount
+import com.music.laya.data.spotify.SpotifyPlaylist
+import com.music.laya.data.spotify.asPendingSong
+import com.music.laya.data.spotify.rowId
 import com.music.laya.data.lyrics.EmbeddedLyrics
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsPicks
@@ -62,9 +66,11 @@ import com.music.laya.data.settings.SearchHistory
 import com.music.laya.download.Downloads
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -82,6 +88,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
@@ -105,6 +112,17 @@ import com.music.laya.widget.LikedWidgetSongs
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * A Spotify playlist as a picker row or rename target. Its [UserPlaylist.playlistId] carries the whole page id
+ * (`spotify:playlist:…`), which is how the writes below tell it from a YouTube one — see [pageId].
+ */
+fun SpotifyPlaylist.asUserPlaylist() = UserPlaylist(SPOTIFY_PAGE_PREFIX + id, name, owner ?: "Spotify", imageUrl)
+
+/** The page a playlist opens as: a Spotify one's own id, else YouTube's `VL…`. */
+val UserPlaylist.pageId: String get() = if (isSpotify) playlistId else browseId
+
+val UserPlaylist.isSpotify: Boolean get() = playlistId.startsWith(SPOTIFY_PAGE_PREFIX)
 
 /** What the Search tab searches: YouTube Music, or the Local Music folder on this device. */
 enum class SearchSource { YOUTUBE, LIBRARY, ADDONS, REGULAR_YOUTUBE }
@@ -407,6 +425,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var lyricsGeneration = 0L
     private var selectedLyricsSource: LyricsSource? = null
 
+    /** The ALSong lyric picked by hand from the provider drawer's result list, ticked there. */
+    private val _pickedAlsongId = MutableStateFlow<String?>(null)
+    val pickedAlsongId: StateFlow<String?> = _pickedAlsongId.asStateFlow()
+
     /**
      * What the loaded lyrics are for. Both the track *and* the settings that
      * chose them, so switching a source on or off re-runs the lookup rather
@@ -455,6 +477,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album, regularYouTube)
         // A provider picked by hand for this track earlier, kept across leaving it and coming back.
         selectedLyricsSource = LyricsPicks[videoId]?.takeIf { it in sources }
+        _pickedAlsongId.value = null
         manualLyricsJobs.values.forEach(Job::cancel)
         manualLyricsJobs.clear()
         lyricsProviderResults.clear()
@@ -491,6 +514,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 lyricsFor = null
                 return@launch
             }
+            // An ALSong lyric picked by hand earlier for this track: shown again, and the
+            // automatic lookup is skipped so a different edit can never replace it.
+            AppSettings.alsongPin(videoId)?.takeIf { LyricsSource.ALSONG in sources }?.let { pinned ->
+                val lines = com.music.laya.data.lyrics.Alsong.lyricsById(pinned)
+                if (generation != lyricsGeneration) return@launch
+                if (lines != null) {
+                    showPickedAlsong(pinned, LyricsRepository.Result(LyricsSource.ALSONG, lines))
+                    return@launch
+                }
+            }
             suspend fun ask(from: Set<LyricsSource>, order: List<LyricsSource>, syllables: Boolean) =
                 LyricsRepository.lyrics(
                     videoId, title, artist, durationMs, album, from, order, syllables,
@@ -512,6 +545,50 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Re-runs the lookup for the current track under a typed title and artist,
+     * from the provider drawer's search form. Every provider starts over from
+     * "not fetched", and a later pick in the drawer keeps asking under the
+     * typed words rather than the track's own credits, until the track changes.
+     */
+    fun searchLyrics(title: String, artist: String) {
+        val base = currentLyricsRequest ?: return
+        if (title.isBlank()) return
+        val request = base.copy(title = title.trim(), artist = artist.trim())
+        val sources = AppSettings.lyricsSources.value
+            .let { if (request.regularYouTube) it - LyricsSource.YOUTUBE_MUSIC else it }
+            .ifEmpty { return }
+        lyricsGeneration += 1
+        val generation = lyricsGeneration
+        currentLyricsRequest = request
+        selectedLyricsSource = null
+        _pickedAlsongId.value = null
+        AppSettings.setAlsongPin(request.videoId, null)
+        manualLyricsJobs.values.forEach(Job::cancel)
+        manualLyricsJobs.clear()
+        lyricsProviderResults.clear()
+        _lyricsProviderStates.value =
+            LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+        _lyrics.value = null
+        _lyricsSource.value = null
+        _lyricsChecked.value = false
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch {
+            val found = LyricsRepository.lyrics(
+                request.videoId, request.title, request.artist, request.durationMs, request.album, sources,
+                AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+                onSourceStarted = { source -> providerStarted(generation, source) },
+                onSourceResult = { source, result -> providerFinished(generation, source, result) },
+                onSourceCancelled = { source -> providerCancelled(generation, source) },
+            )
+            if (generation != lyricsGeneration) return@launch
+            val selected = selectedLyricsSource?.let(lyricsProviderResults::get) ?: found
+            _lyrics.value = selected?.lines
+            _lyricsSource.value = selected?.source
+            _lyricsChecked.value = true
+        }
+    }
+
+    /**
      * Selects a provider from the player drawer. Completed hits are applied
      * from memory; misses are inert; only an untouched provider goes online.
      */
@@ -519,6 +596,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val request = currentLyricsRequest ?: return
         if (request.regularYouTube && source == LyricsSource.YOUTUBE_MUSIC) return
         LyricsPicks[request.videoId] = source
+        if (source != LyricsSource.ALSONG) {
+            _pickedAlsongId.value = null
+            AppSettings.setAlsongPin(request.videoId, null)
+        }
         when (_lyricsProviderStates.value[source]) {
             LyricsProviderState.FOUND -> {
                 selectedLyricsSource = source
@@ -534,6 +615,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             LyricsProviderState.NOT_FOUND -> Unit
         }
+    }
+
+    /**
+     * Shows one ALSong lyric picked from the provider drawer's result list and
+     * remembers it for the track, so it opens on this lyric next time too.
+     */
+    fun pickAlsongLyrics(candidate: com.music.laya.data.lyrics.Alsong.Candidate) {
+        val request = currentLyricsRequest ?: return
+        if (LyricsSource.ALSONG !in AppSettings.lyricsSources.value) return
+        // Answers still coming from the automatic lookup must not replace the listener's pick.
+        lyricsGeneration += 1
+        val generation = lyricsGeneration
+        lyricsJob?.cancel()
+        manualLyricsJobs.values.forEach(Job::cancel)
+        manualLyricsJobs.clear()
+        _lyricsProviderStates.update { states ->
+            states.mapValues { (_, state) ->
+                if (state == LyricsProviderState.FETCHING) LyricsProviderState.NOT_FETCHED else state
+            } + (LyricsSource.ALSONG to LyricsProviderState.FETCHING)
+        }
+        selectedLyricsSource = LyricsSource.ALSONG
+        _pickedAlsongId.value = candidate.id
+        lyricsJob = viewModelScope.launch {
+            val lines = com.music.laya.data.lyrics.Alsong.lyricsById(candidate.id)
+            if (generation != lyricsGeneration) return@launch
+            if (lines == null) {
+                _lyricsProviderStates.update { it + (LyricsSource.ALSONG to LyricsProviderState.NOT_FETCHED) }
+                if (_pickedAlsongId.value == candidate.id) _pickedAlsongId.value = null
+                return@launch
+            }
+            showPickedAlsong(candidate.id, LyricsRepository.Result(LyricsSource.ALSONG, lines))
+            AppSettings.setAlsongPin(request.videoId, candidate.id)
+        }
+    }
+
+    private fun showPickedAlsong(id: String, result: LyricsRepository.Result) {
+        selectedLyricsSource = LyricsSource.ALSONG
+        _pickedAlsongId.value = id
+        lyricsProviderResults[LyricsSource.ALSONG] = result
+        _lyricsProviderStates.update { it + (LyricsSource.ALSONG to LyricsProviderState.FOUND) }
+        showLyricsResult(result)
     }
 
     private fun fetchLyricsProvider(
@@ -749,12 +871,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * registered, and people tap again.
      */
     fun setLike(videoId: String, status: LikeStatus) {
-        if (!requireSignIn()) return
+        // With Spotify like sync on, the heart works signed out of YouTube Music too: Spotify alone takes it.
+        val spotifyOnly = spotifyOnlyRating()
+        if (!spotifyOnly && !requireSignIn()) return
         val previous = likeStatusOf(videoId)
         if (previous == status) return
         LikeState.set(videoId, status)
+        val mirrorSpotify = status == LikeStatus.LIKE || (status == LikeStatus.INDIFFERENT && previous == LikeStatus.LIKE)
         viewModelScope.launch {
-            YtMusicRepository.rate(videoId, status).fold(
+            if (spotifyOnly) {
+                val sync = if (mirrorSpotify) SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE) else SpotifyAccount.LikeSync.OFF
+                if (sync != SpotifyAccount.LikeSync.SYNCED) {
+                    if (LikeState.overrides.value[videoId] == status) LikeState.set(videoId, previous)
+                    val notice = if (sync == SpotifyAccount.LikeSync.NO_MATCH) R.string.spotify_like_no_match else R.string.spotify_like_failed
+                    Toast.makeText(getApplication(), text(notice), Toast.LENGTH_SHORT).show()
+                }
+                return@launch
+            }
+            val ytDeferred = async { YtMusicRepository.rate(videoId, status) }
+            val spDeferred = if (mirrorSpotify) async { SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE) } else null
+            val ytResult = ytDeferred.await()
+            val spSync = spDeferred?.await()
+            ytResult.fold(
                 onSuccess = {
                     // Liked Music is now out of date either way.
                     libraryStale = true
@@ -762,12 +900,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         YtMusicRepository.trackLinks(videoId).getOrNull()?.let(likedDownloads::liked)
                     }
                     if (status != LikeStatus.LIKE) dropFromLikedLists(videoId)
-
                 },
                 onFailure = {
-                    LikeState.set(videoId, previous)
+                    // Keep the heart filled when Spotify accepted the like even though YouTube rejected it.
+                    val keptOnSpotify = status == LikeStatus.LIKE && spSync == SpotifyAccount.LikeSync.SYNCED
+                    if (!keptOnSpotify && LikeState.overrides.value[videoId] == status) {
+                        LikeState.set(videoId, previous)
+                    }
                 },
             )
+            val notice = when (spSync) {
+                SpotifyAccount.LikeSync.NO_MATCH -> R.string.spotify_like_no_match
+                SpotifyAccount.LikeSync.FAILED -> R.string.spotify_like_failed
+                else -> null
+            }
+            notice?.let { Toast.makeText(getApplication(), text(it), Toast.LENGTH_SHORT).show() }
         }
     }
 
@@ -819,11 +966,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Signed out of YouTube Music, but rating through Spotify like sync alone. */
+    private fun spotifyOnlyRating() = !_signedIn.value && AppSettings.spotifyLikeSync.value &&
+        (SpotifyAccount.connected.value || AppSettings.spotifySpdcToken.value.isNotBlank())
+
     /** The heart: liked becomes neutral, anything else becomes liked. */
     fun toggleLike(videoId: String) = setLike(
         videoId,
         if (likeStatusOf(videoId) == LikeStatus.LIKE) LikeStatus.INDIFFERENT else LikeStatus.LIKE,
     )
+
+    /** [toggleLike] for [song]; a Regular YouTube track can't be rated, on either service. */
+    fun toggleLike(song: Song) {
+        if (!song.isRegularYouTube) toggleLike(song.videoId)
+    }
+
+    /** [toggleDislike] for [song]; null, as for no change, for a Regular YouTube track. */
+    fun toggleDislike(song: Song): LikeStatus? = if (song.isRegularYouTube) null else toggleDislike(song.videoId)
 
     /** As [toggleLike], for the thumb-down. */
     fun toggleDislike(videoId: String): LikeStatus? {
@@ -1022,10 +1181,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (it.playlistId == playlist.playlistId) it.copy(title = title) else it
         }
         editPlaylistShelf { items ->
-            items.map { if (it.browseId == playlist.browseId) it.copy(title = title) else it }
+            items.map { if (it.browseId == playlist.pageId) it.copy(title = title) else it }
         }
         _detailStack.value = _detailStack.value.map {
-            if (it.browseId == playlist.browseId) it.copy(title = title) else it
+            if (it.browseId == playlist.pageId) it.copy(title = title) else it
         }
     }
 
@@ -1050,18 +1209,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun addToPlaylists(
         playlists: List<UserPlaylist>,
         song: Song,
-        onResult: (added: Int, alreadyThere: Int, failed: Int) -> Unit = { _, _, _ -> },
+        onResult: (added: Int, alreadyThere: Int, failed: Int, unmatched: Int) -> Unit = { _, _, _, _ -> },
     ) {
-        if (!requireSignIn() || playlists.isEmpty()) return
+        if (playlists.isEmpty() || !canWrite(playlists)) return
         viewModelScope.launch {
-            val outcomes = playlists.map { addOne(it, song) }
+            val outcomes = playlists.map { if (it.isSpotify) addSpotify(it, listOf(song)) else addOne(it, song) }
             onResult(
                 outcomes.count { it == AddOutcome.ADDED },
                 outcomes.count { it == AddOutcome.ALREADY_THERE },
                 outcomes.count { it == AddOutcome.FAILED },
+                outcomes.count { it == AddOutcome.UNMATCHED },
             )
         }
     }
+
+    /** YouTube's sign-in guards only YouTube's playlists; a Spotify-only pick goes through without it. */
+    private fun canWrite(playlists: List<UserPlaylist>) = playlists.all { it.isSpotify } || requireSignIn()
+
+    /**
+     * [songs] into a Spotify playlist, each matched to its Spotify track by [SpotifyAccount.add]. No duplicate
+     * check — Spotify keeps duplicates as YouTube does, and the playlist's tracks would cost a fetch to read.
+     */
+    private suspend fun addSpotify(playlist: UserPlaylist, songs: List<Song>): AddOutcome =
+        runCatching { SpotifyAccount.add(playlist.playlistId.removePrefix(SPOTIFY_PAGE_PREFIX), songs) }.fold(
+            onSuccess = { if (it.added > 0) AddOutcome.ADDED else AddOutcome.UNMATCHED },
+            onFailure = { AddOutcome.FAILED },
+        )
 
     /**
      * [addToPlaylists] for many tracks at once — the queue's selection, or a
@@ -1071,15 +1244,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun addSongsToPlaylists(
         playlists: List<UserPlaylist>,
         songs: List<Song>,
-        onResult: (added: Int, alreadyThere: Int, failed: Int) -> Unit = { _, _, _ -> },
+        onResult: (added: Int, alreadyThere: Int, failed: Int, unmatched: Int) -> Unit = { _, _, _, _ -> },
     ) {
-        if (!requireSignIn() || playlists.isEmpty() || songs.isEmpty()) return
+        if (playlists.isEmpty() || songs.isEmpty() || !canWrite(playlists)) return
         viewModelScope.launch {
             var added = 0
             var alreadyThere = 0
             var failed = 0
+            var unmatched = 0
             val unique = songs.distinctBy { it.videoId }
             playlists.forEach { playlist ->
+                if (playlist.isSpotify) {
+                    runCatching { SpotifyAccount.add(playlist.playlistId.removePrefix(SPOTIFY_PAGE_PREFIX), unique) }
+                        .onSuccess { added += it.added; unmatched += it.unmatched.size }
+                        .onFailure { failed += unique.size }
+                    return@forEach
+                }
                 val openSongs = (_detailStack.value.firstOrNull { it.browseId == playlist.browseId }
                     ?.songs as? UiState.Success)?.data
                 val known = (openSongs ?: YtMusicRepository.allSongs(playlist.browseId).getOrNull())
@@ -1097,11 +1277,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }
-            onResult(added, alreadyThere, failed)
+            onResult(added, alreadyThere, failed, unmatched)
         }
     }
 
-    private enum class AddOutcome { ADDED, ALREADY_THERE, FAILED }
+    private enum class AddOutcome { ADDED, ALREADY_THERE, FAILED, UNMATCHED }
 
     private suspend fun addOne(playlist: UserPlaylist, song: Song): AddOutcome {
         val openSongs = (_detailStack.value.firstOrNull { it.browseId == playlist.browseId }
@@ -1171,9 +1351,45 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             ),
                         ) + items.filterNot { it.browseId == created.browseId }
                     }
+                    // Lands on what was just made, as every platform does.
+                    openDetail(created.browseId, created.title, created.subtitle, created.thumbnailUrl, BrowseType.PLAYLIST)
                 },
                 onFailure = {},
             )
+        }
+    }
+
+    /**
+     * A playlist on the signed-in Spotify account, seeded with [songs] (matched to Spotify's tracks) and given
+     * [cover] as its photo. Says how it went, since nothing on screen changes until the Library shows it.
+     */
+    fun createSpotifyPlaylist(title: String, public: Boolean, cover: androidx.compose.ui.graphics.ImageBitmap?, songs: List<Song> = emptyList()) {
+        val app = getApplication<Application>()
+        val name = title.trim().ifBlank { text(R.string.new_playlist) }
+        viewModelScope.launch {
+            val jpeg = cover?.let { withContext(Dispatchers.Default) { com.music.laya.ui.components.spotifyCoverJpeg(it) } }
+            val made = runCatching { SpotifyAccount.create(name, public, songs = emptyList()) }.getOrElse {
+                Toast.makeText(app, text(R.string.spotify_playlist_failed), Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            // Seeded apart from create: the playlist exists now, so a failed or partial seed must not read as a
+            // failed create, which invites making it again.
+            val seeded = if (songs.isEmpty()) null else runCatching { SpotifyAccount.add(made.id, songs) }
+            // Separate from create, so a refused photo still leaves the playlist and says only what failed.
+            val coverOk = jpeg == null && cover == null ||
+                jpeg != null && runCatching { SpotifyAccount.setCover(made.id, jpeg) }.isSuccess
+            libraryStale = true
+            // Opened once the photo is on, so the page shows it.
+            openDetail(SPOTIFY_PAGE_PREFIX + made.id, made.name, made.owner.orEmpty(), type = BrowseType.PLAYLIST)
+            Toast.makeText(
+                app,
+                if (coverOk) app.getString(R.string.spotify_playlist_created, made.name) else text(R.string.spotify_cover_failed),
+                Toast.LENGTH_SHORT,
+            ).show()
+            seeded?.fold(
+                onSuccess = { it.unmatched.size.takeIf { n -> n > 0 }?.let { n -> app.getString(R.string.spotify_no_match, n) } },
+                onFailure = { text(R.string.failed) },
+            )?.let { Toast.makeText(app, it, Toast.LENGTH_SHORT).show() }
         }
     }
 
@@ -1186,6 +1402,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         onResult: ((browseId: String?, title: String, savedLocally: Boolean) -> Unit)? = null,
     ) {
         val name = title.trim().ifBlank { text(R.string.new_playlist) }
+        // With no caller of its own to say where to go, lands on what was just made, as every platform does.
+        val done = onResult ?: { browseId, made, _ -> if (browseId != null) openDetail(browseId, made, type = BrowseType.PLAYLIST) }
         viewModelScope.launch {
             if (authStore.isSignedIn) {
                 val initialBatch = videoIds.take(50)
@@ -1221,16 +1439,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 ),
                             ) + items.filterNot { it.browseId == created.browseId }
                         }
-                        onResult?.invoke(created.browseId, created.title, false)
+                        done(created.browseId, created.title, false)
                     },
                     onFailure = {
                         val local = com.music.laya.data.spotify.LocalPlaylistStore.savePlaylist(name, songs)
-                        onResult?.invoke(local.browseId, local.title, true)
+                        done(local.browseId, local.title, true)
                     },
                 )
             } else {
                 val local = com.music.laya.data.spotify.LocalPlaylistStore.savePlaylist(name, songs)
-                onResult?.invoke(local.browseId, local.title, true)
+                done(local.browseId, local.title, true)
             }
         }
     }
@@ -1241,25 +1459,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun removeFromPlaylist(browseId: String, song: Song) {
         val setVideoId = song.setVideoId ?: return
-        if (!requireSignIn()) return
+        val spotify = browseId.startsWith(SPOTIFY_PAGE_PREFIX)
+        if (!spotify && !requireSignIn()) return
         val playlistId = browseId.removePrefix("VL")
         viewModelScope.launch {
-            YtMusicRepository.removeFromPlaylist(
-                playlistId,
-                listOf(setVideoId to song.videoId),
-            ).fold(
+            // A Spotify row's per-entry id is its track uri and entry uid (see [openSpotifyPage]).
+            if (spotify) {
+                runCatching { SpotifyAccount.remove(browseId.removePrefix(SPOTIFY_PAGE_PREFIX), listOf(setVideoId)) }
+            } else {
+                YtMusicRepository.removeFromPlaylist(playlistId, listOf(setVideoId to song.videoId))
+            }.fold(
                 onSuccess = {
                     libraryStale = true
                     _detailStack.value = _detailStack.value.map { page ->
                         val songs = (page.songs as? UiState.Success)?.data
-                        if (page.browseId != browseId || songs == null) {
+                        // Only the row removed: other copies of the track keep their rows.
+                        val at = songs?.indexOfFirst { it === song }?.takeIf { it >= 0 }
+                            ?: songs?.indexOfFirst { it.setVideoId == setVideoId } ?: -1
+                        if (page.browseId != browseId || songs == null || at < 0) {
                             page
                         } else {
-                            page.copy(
-                                songs = UiState.Success(
-                                    songs.filterNot { it.setVideoId == setVideoId },
-                                ),
-                            )
+                            page.copy(songs = UiState.Success(songs.toMutableList().also { it.removeAt(at) }))
                         }
                     }
                 },
@@ -1322,6 +1542,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * a network failure. A page still loading is left alone too: the fetch in
      * flight is newer than this and will land with the addition already in it.
      */
+    /** A song Add songs put on [browseId]: shown on its open page at once, and the Library re-read later. */
+    fun songAddedToPage(browseId: String, song: Song, rowId: String?) {
+        libraryStale = true
+        appendToOpenPlaylist(browseId, song, rowId)
+    }
+
     private fun appendToOpenPlaylist(browseId: String, song: Song, setVideoId: String?) {
         val added = song.copy(setVideoId = setVideoId)
         _detailStack.value = _detailStack.value.map { page ->
@@ -1352,15 +1578,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * showing the old name.
      */
     fun renamePlaylist(playlist: UserPlaylist, title: String) {
-        if (!requireSignIn()) return
+        if (!canWrite(listOf(playlist))) return
         val name = title.trim()
         if (name.isBlank() || name == playlist.title) return
         viewModelScope.launch {
-            YtMusicRepository.renamePlaylist(playlist.playlistId, name).fold(
-                onSuccess = {
-                    setPlaylistTitle(playlist, name)
-                    libraryStale = true
-                },
+            if (playlist.isSpotify) {
+                runCatching { SpotifyAccount.rename(playlist.playlistId.removePrefix(SPOTIFY_PAGE_PREFIX), name) }
+            } else {
+                YtMusicRepository.renamePlaylist(playlist.playlistId, name)
+            }.fold(
+                // The new name is written into every list that shows it; nothing to re-fetch.
+                onSuccess = { setPlaylistTitle(playlist, name) },
                 onFailure = {},
             )
         }
@@ -1413,9 +1641,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deletePlaylist(playlist: UserPlaylist) {
-        if (!requireSignIn()) return
+        if (!canWrite(listOf(playlist))) return
         viewModelScope.launch {
-            YtMusicRepository.deletePlaylist(playlist.playlistId).fold(
+            if (playlist.isSpotify) {
+                runCatching { SpotifyAccount.delete(playlist.playlistId.removePrefix(SPOTIFY_PAGE_PREFIX)) }
+            } else {
+                YtMusicRepository.deletePlaylist(playlist.playlistId)
+            }.fold(
                 onSuccess = {
                     _playlists.value = _playlists.value
                         .filterNot { it.playlistId == playlist.playlistId }
@@ -1424,14 +1656,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // re-fetch that used to stand in for this left in place; see
                     // [editPlaylistShelf].
                     editPlaylistShelf { items ->
-                        items.filterNot { it.browseId == playlist.browseId }
+                        items.filterNot { it.browseId == playlist.pageId }
                     }
                     // Its page may be the one open; a deleted playlist has
                     // nothing left to show.
                     _detailStack.value = _detailStack.value
-                        .filterNot { it.browseId == playlist.browseId }
+                        .filterNot { it.browseId == playlist.pageId }
                     navigator.onDetailStackShrunk(_detailStack.value.size)
-                    libraryStale = true
+                    // Dropped from every list above; nothing to re-fetch.
                 },
                 onFailure = {},
             )
@@ -1456,6 +1688,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * changes its mind about what a playlist is depending on where it is held.
      */
     fun editablePlaylist(browseId: String?): UserPlaylist? {
+        // Spotify says who owns a playlist in its listing, so no lookup: the account's own, and Liked Songs.
+        if (browseId != null && SpotifyAccount.ownsPage(browseId)) {
+            return SpotifyAccount.playlists.value.firstOrNull { SPOTIFY_PAGE_PREFIX + it.id == browseId }?.asUserPlaylist()
+        }
         if (browseId == null || _playlistOwned.value[browseId] != true) return null
         return _playlists.value.firstOrNull { it.browseId == browseId }
     }
@@ -1554,6 +1790,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             combine(signedIn, library) { signedIn, library ->
                 if (!signedIn) emptyList() else (library as? UiState.Success)?.data?.likedSongs
             }.collect { liked -> liked?.let { LikedWidgetSongs.save(getApplication(), it) } }
+        }
+        // The Spotify account's profile and playlists follow its sign-in; a disconnect empties them.
+        viewModelScope.launch {
+            AppSettings.spotifySpdcToken.map { it.isNotBlank() }.distinctUntilChanged()
+                .collectLatest { SpotifyAccount.refresh(it) }
         }
         startSearchPipeline()
         startSuggestPipeline()
@@ -1684,6 +1925,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun refresh(feed: Feed) {
         if (feed in _refreshing.value) return
+        // The Spotify playlists share the Library tab, so its pull refreshes them too, signed in to YouTube or not.
+        if (feed == Feed.LIBRARY) {
+            viewModelScope.launch { SpotifyAccount.refresh(AppSettings.spotifySpdcToken.value.isNotBlank()) }
+        }
         if ((feed == Feed.LIBRARY || feed == Feed.MIXES) && !_signedIn.value) return
         val identity = listenerKey()
         _refreshing.value = _refreshing.value + feed
@@ -2698,7 +2943,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             browseId.startsWith(LocalGroups.PREFIX) -> LocalGroups.typeOf(browseId) ?: fallback
             browseId.startsWith("UC") -> BrowseType.ARTIST
             browseId.startsWith("MPREb") || browseId.startsWith("VLOLAK") || browseId.startsWith("OLAK") -> BrowseType.ALBUM
-            browseId.startsWith("VL") || browseId.startsWith("PL") || YtMusicRepository.isRadioMix(browseId) -> BrowseType.PLAYLIST
+            browseId.startsWith("VL") || browseId.startsWith("PL") || YtMusicRepository.isRadioMix(browseId) ||
+                browseId.startsWith(SPOTIFY_PAGE_PREFIX) -> BrowseType.PLAYLIST
             else -> fallback
         }
     }
@@ -3015,44 +3261,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 setSongs(UiState.Error(it.message ?: text(R.string.failed)))
                 return@launch
             }
+            // A new playlist is empty: an empty page, whose menu can still rename or delete it.
             if (tracks.isEmpty()) {
-                setSongs(UiState.Error(text(R.string.spotify_empty_tracks)))
+                setSongs(UiState.Success(emptyList()))
                 return@launch
             }
-            val gate = Semaphore(SPOTIFY_MATCH_PARALLELISM)
-            coroutineScope {
-                tracks.forEachIndexed { index, track ->
-                    launch {
-                        gate.withPermit {
-                            if (!open()) return@withPermit
-                            val match = runCatching { SpotifyImporter.matchTrack(track) }.getOrNull()
-                            val found = match?.copy(thumbnailUrl = match.thumbnailUrl ?: track.imageUrl)
-                                ?: track.asPendingSong().let {
-                                    it.copy(videoId = SPOTIFY_MISSING_PREFIX + track.id)
-                                }
-                            _detailStack.value = _detailStack.value.map { page ->
-                                val list = (page.songs as? UiState.Success<List<Song>>)?.data
-                                if (page.browseId == browseId && list != null && index < list.size) {
-                                    page.copy(songs = UiState.Success(list.toMutableList().also { it[index] = found }))
-                                } else page
-                            }
-                        }
-                    }
+            val order = tracks.indices.toList()
+            matchSpotifyRows(
+                tracks,
+                SPOTIFY_MATCH_PARALLELISM,
+                order = { order },
+                active = ::open,
+            ) { track, found ->
+                _detailStack.value = _detailStack.value.map { page ->
+                    val list = (page.songs as? UiState.Success<List<Song>>)?.data
+                    // By the pending row's own entry rather than position: a row removed meanwhile shifts the
+                    // rest, and copies of one track share the pending id.
+                    val pending = SPOTIFY_PENDING_PREFIX + track.id
+                    val rowId = track.rowId
+                    val at = list?.indexOfFirst { it.videoId == pending && (rowId == null || it.setVideoId == rowId) } ?: -1
+                    if (page.browseId == browseId && at >= 0) {
+                        page.copy(songs = UiState.Success(list!!.toMutableList().also { it[at] = found }))
+                    } else page
                 }
+                open()
             }
         }
     }
-
-    private fun SpotifyTrack.asPendingSong() = Song(
-        videoId = SPOTIFY_PENDING_PREFIX + id,
-        title = title,
-        artist = artist,
-        thumbnailUrl = imageUrl,
-        durationText = durationMs.takeIf { it > 0 }?.let { ms ->
-            "%d:%02d".format(ms / 60000, ms / 1000 % 60)
-        },
-        albumName = album,
-    )
 
     /**
      * Pushes one album, playlist or artist out of a device folder as a page of
@@ -3346,12 +3581,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 is UiState.Success -> Result.success(local.data)
                 is UiState.Error -> Result.failure(IllegalStateException(local.message))
                 UiState.Loading -> Result.failure(IllegalStateException(text(R.string.no_tracks_here)))
-                null -> if (RegularYouTube.isLibraryPlaylist(browseId) || RegularYouTube.isAlbumPlaylist(browseId)) {
-                    runCatching { com.music.laya.data.innertube.RegularYouTube.allLibrarySongs(browseId) }
-                } else YtMusicRepository.allSongs(browseId)
+                null -> when {
+                    browseId.startsWith(SPOTIFY_PAGE_PREFIX) -> runCatching { spotifySongs(browseId) }
+                    // An artist's channel isn't a track list; its page's top songs are what its card stands for.
+                    browseTypeOf(browseId) == BrowseType.ARTIST -> YtMusicRepository.artistPage(browseId)
+                        .mapCatching { page -> page.songs.ifEmpty { error(text(R.string.no_tracks_here)) } }
+                    RegularYouTube.isLibraryPlaylist(browseId) || RegularYouTube.isAlbumPlaylist(browseId) ->
+                        runCatching { com.music.laya.data.innertube.RegularYouTube.allLibrarySongs(browseId) }
+                    else -> YtMusicRepository.allSongs(browseId)
+                }
             }
             onResult(result.map { it.withArtwork(artworkFallback) })
         }
+    }
+
+    /** A Spotify card's tracks as their YouTube matches, the unmatched left out — what [openSpotifyPage] ends on. */
+    private suspend fun spotifySongs(browseId: String): List<Song> = coroutineScope {
+        val gate = Semaphore(SPOTIFY_MATCH_PARALLELISM)
+        SpotifyLibrary.tracks(browseId.removePrefix(SPOTIFY_PAGE_PREFIX)).map { track ->
+            async {
+                gate.withPermit {
+                    runCatching { SpotifyImporter.matchTrack(track) }.getOrNull()
+                        ?.let { it.copy(thumbnailUrl = it.thumbnailUrl ?: track.imageUrl, setVideoId = track.rowId) }
+                }
+            }
+        }.awaitAll().filterNotNull()
     }
 
     /** Pops one page; returns false when there was nothing to pop. */

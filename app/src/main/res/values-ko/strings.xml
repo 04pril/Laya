@@ -412,6 +412,8 @@
   <string name="connect_account_first">먼저 계정을 연결하세요</string>
   <string name="connected_presence_off">연결됨, 활동 공유 꺼짐</string>
   <string name="copy_log">로그 복사</string>
+  <string name="share_session_log">전체 세션 로그 공유</string>
+  <string name="session_log_share_failed">세션 로그를 공유할 수 없어요</string>
   <string name="couldnt_find">%1$s 찾을 수 없음</string>
   <string name="couldnt_open_link">링크를 열 수 없음</string>
   <string name="create_playlist">재생목록 생성</string>
@@ -821,8 +823,8 @@
   <string name="playlist_action">재생목록</string>
   <string name="open">열기</string>
   <string name="open_playlist">재생목록 열기</string>
-  <string name="pin">고정</string>
-  <string name="unpin">고정 해제</string>
+  <string name="pin">보관함에 고정</string>
+  <string name="unpin">보관함 고정 해제</string>
   <string name="rename">이름 변경</string>
   <string name="downloading">다운로드 중</string>
   <string name="delete_playlist">재생목록 삭제</string>
@@ -1245,4 +1247,20 @@
     <string name="youtube_album_missing">이 앨범을 YouTube에서 찾지 못했어요.</string>
     <string name="reset_replay">Replay 초기화</string>
     <string name="reset_replay_confirmation">이 기기의 Replay 청취 통계를 모두 삭제할까요?</string>
+    <string name="youtube_music">YouTube Music</string>
+    <string name="spotify_no_match">곡 %1$d개는 Spotify에서 찾지 못했습니다</string>
+    <string name="spotify_like_sync">Spotify와 좋아요 동기화</string>
+    <string name="spotify_like_sync_summary">♡를 누르면 Spotify 좋아요 표시한 곡에도 저장하거나 삭제합니다</string>
+    <string name="spotify_like_no_match">YouTube Music에만 좋아요 표시됨: Spotify에서 같은 곡을 찾지 못했습니다</string>
+    <string name="spotify_like_failed">Spotify 좋아요 표시한 곡을 업데이트하지 못했습니다</string>
+    <string name="save_to">저장 위치</string>
+    <string name="saved_to_spotify_account">Spotify 계정에 저장됩니다</string>
+    <string name="cover_photo">커버 사진</string>
+    <string name="add_photo">사진 추가</string>
+    <string name="spotify_playlist_created">Spotify에 “%1$s” 플레이리스트를 만들었습니다</string>
+    <string name="spotify_playlist_failed">Spotify 플레이리스트를 만들지 못했습니다</string>
+    <string name="spotify_cover_failed">플레이리스트는 만들었지만 Spotify가 사진을 받지 않았습니다</string>
+    <string name="crop_photo">사진 자르기</string>
+    <string name="add_songs">곡 추가</string>
+    <string name="search_for_songs">곡 검색</string>
 </resources>

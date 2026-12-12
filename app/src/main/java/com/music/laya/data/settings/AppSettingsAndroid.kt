@@ -19,6 +19,10 @@ private class AndroidAppSettingsHost(
     override var webdavPassword: String? by authStore::webdavPassword
     override var smbPassword: String? by authStore::smbPassword
     override var discordToken: String? by authStore::discordToken
+    override val managesTranslationSecrets: Boolean = true
+    override var microsoftTranslatorKey: String? by authStore::microsoftTranslatorKey
+    override var geminiApiKey: String? by authStore::geminiApiKey
+    override var claudeApiKey: String? by authStore::claudeApiKey
     override val lastfmApiKey: String = BuildConfig.LASTFM_API_KEY
     override val lastfmSecret: String = BuildConfig.LASTFM_SECRET
     override val signatureApiUrl: String = BuildConfig.SIGNATURE_API_URL

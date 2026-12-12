@@ -136,6 +136,12 @@ object SourceResolver {
     const val MIX_ATMOS = "atmos"
     const val MIX_ANY = "any"
 
+    /** Tracks longer than 15 minutes skip automatic lossless/addon substitution and play YouTube directly. */
+    const val MAX_SUBSTITUTE_DURATION_SEC = 15 * 60
+
+    fun skipsLongTrackSubstitution(target: TrackMatcher.Target): Boolean =
+        (target.durationSec ?: 0) > MAX_SUBSTITUTE_DURATION_SEC
+
     /**
      * @param target is what a cross-source match is made on. Without it the
      *   only possible behaviour is "the pinned source or nothing", which is
@@ -289,10 +295,20 @@ object SourceResolver {
         // Video rows always use YouTube's own stream unless the listener
         // explicitly converts the current item in the player. A module match
         // is another recording and can be a wrong song altogether.
-        if (target.title.isBlank() || target.isVideo) return PrefetchAnswer(null, exhausted = false)
+        if (target.title.isBlank() || target.isVideo) {
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = false)
+        }
+        if (skipsLongTrackSubstitution(target)) {
+            TrackLog.d(TAG, "skipping lossless lookup for '${target.title}' (${target.durationSec}s > ${MAX_SUBSTITUTE_DURATION_SEC}s)")
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = true)
+        }
         val active = SourceRegistry.activeForPlayback()
-        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE }
-            ?: return PrefetchAnswer(null, exhausted = false)
+        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: run {
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = false)
+        }
         val ranked = rankedAbove(youtube.configId, active)
         val skipped = PlaybackFailures.ruledOut(target)
         return substituteForYouTubeAnswer(target, ranked.filterNot { it.configId in skipped }, requestForNow(), late, respectSourceOrder)
@@ -327,9 +343,18 @@ object SourceResolver {
         late: CompletableDeferred<SourceStream?>? = null,
         respectSourceOrder: Boolean = false,
     ): PrefetchAnswer {
-        if (target.title.isBlank() || target.isVideo) return PrefetchAnswer(null, exhausted = false)
+        if (target.title.isBlank() || target.isVideo) {
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = false)
+        }
+        if (skipsLongTrackSubstitution(target)) {
+            TrackLog.d(TAG, "skipping lossless lookup for '${target.title}' (${target.durationSec}s > ${MAX_SUBSTITUTE_DURATION_SEC}s)")
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = true)
+        }
         val failures = currentCoroutineContext()[SourceFailures] ?: SourceFailures()
         val found = if (ranked.isEmpty()) {
+            late?.complete(null)
             null
         } else {
             foregroundSubstitutes.update { it + 1 }
@@ -423,7 +448,12 @@ object SourceResolver {
         target: TrackMatcher.Target,
         rejects: suspend (SourceStream) -> Boolean = { false },
     ): DirectAnswer {
-        if (target.title.isBlank() || target.isVideo) return DirectAnswer(null, errored = false)
+        if (target.title.isBlank() || target.isVideo || skipsLongTrackSubstitution(target)) {
+            if (skipsLongTrackSubstitution(target)) {
+                TrackLog.d(TAG, "skipping direct lossless lookup for '${target.title}' (${target.durationSec}s > ${MAX_SUBSTITUTE_DURATION_SEC}s)")
+            }
+            return DirectAnswer(null, errored = false)
+        }
         val sources = directSources()
         if (sources.isEmpty()) return DirectAnswer(null, errored = false)
         return directStream(target, sources, requestForNow(), rejects)
@@ -435,7 +465,9 @@ object SourceResolver {
         request: StreamRequest,
         rejects: suspend (SourceStream) -> Boolean = { false },
     ): DirectAnswer {
-        if (target.title.isBlank() || target.isVideo || sources.isEmpty()) return DirectAnswer(null, errored = false)
+        if (target.title.isBlank() || target.isVideo || sources.isEmpty() || skipsLongTrackSubstitution(target)) {
+            return DirectAnswer(null, errored = false)
+        }
         val failures = SourceFailures()
         val resolvedTarget = withContext(failures) { EnglishTrackAliases.enrich(target) }
         var everyoneAnswered = false
@@ -586,6 +618,7 @@ object SourceResolver {
         respectSourceOrder: Boolean = false,
     ): PrefetchAnswer = withContext(ExtractionPriority(false)) {
         if (target.title.isBlank() || target.isVideo) return@withContext PrefetchAnswer(null, exhausted = false)
+        if (skipsLongTrackSubstitution(target)) return@withContext PrefetchAnswer(null, exhausted = true)
         var ranked: List<MusicSource>
         var request: StreamRequest
         while (true) {
@@ -609,6 +642,7 @@ object SourceResolver {
         awaitForeground: Boolean = true,
     ): PrefetchAnswer = withContext(ExtractionPriority(false)) {
         if (target.title.isBlank() || target.isVideo) return@withContext PrefetchAnswer(null, exhausted = false)
+        if (skipsLongTrackSubstitution(target)) return@withContext PrefetchAnswer(null, exhausted = true)
         if (awaitForeground) awaitForegroundSubstitutes(target)
         val losslessRanked = request is StreamRequest.Lossless && ranked.any { it.kind.canServeLossless }
         val failures = SourceFailures()
@@ -718,6 +752,7 @@ object SourceResolver {
         losslessSourcesOnly: Boolean = false,
     ): SourceStream? = withContext(ExtractionPriority(true)) {
         if (target.title.isBlank() || target.durationSec == null || target.isVideo) return@withContext null
+        if (!byHand && skipsLongTrackSubstitution(target)) return@withContext null
         val request = requestForNow()
         val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return@withContext null
@@ -745,6 +780,7 @@ object SourceResolver {
         if (target.title.isBlank() || target.durationSec == null || target.isVideo || ranked.isEmpty()) {
             return@withContext null
         }
+        if (!byHand && skipsLongTrackSubstitution(target)) return@withContext null
         // Every source gets asked, whether or not it can serve lossless, and
         // they are asked at once.
         //

@@ -205,7 +205,8 @@ class ModuleManager {
             loadedModules.remove(module.id)
         }
 
-        TrackLog.d(TAG, "▶ loadModule(${module.id}) download=${module.download}")
+        val safeDownload = if (module.download.startsWith("http")) redactModuleUrl(module.download) else module.download
+        TrackLog.d(TAG, "▶ loadModule(${module.id}) download=$safeDownload")
         runCatching {
             val downloadUrl = if (module.download.startsWith("http")) {
                 module.download
@@ -314,7 +315,8 @@ class ModuleManager {
                 args = listOf(jsString(trackId), jsString(quality), contextArg),
             ).getOrThrow()
             json.decodeFromString<ModuleStreamResponse>(result).also {
-                TrackLog.d(TAG, "  ✓ streamUrl=${it.streamUrl?.take(100) ?: "<none>"} quality=${it.track?.audioQuality}")
+                val urlStatus = if (it.streamUrl.isNullOrBlank()) "<none>" else "<present>"
+                TrackLog.d(TAG, "  ✓ streamUrl=$urlStatus quality=${it.track?.audioQuality}")
             }
         }.onCancellation().onFailure {
             TrackLog.e(TAG, "  ✗ getStreamUrl FAILED for ${loaded.module.id} trackId=$trackId: ${it.message}", it)

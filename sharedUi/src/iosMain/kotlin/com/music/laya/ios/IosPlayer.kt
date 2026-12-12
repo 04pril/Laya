@@ -265,15 +265,18 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     /** Sleep timer, as Android's SleepTimer: a minutes preset (null = off) or "pause when this track ends". */
     var sleepMinutes by mutableStateOf<Int?>(null); private set
     var sleepAfterTrack by mutableStateOf(false); private set
+    /** When a minutes timer fires, in NSDate seconds (Android's SleepTimer.deadline), for the menu's m:ss countdown. */
+    var sleepDeadline by mutableStateOf<Double?>(null); private set
     private var sleepJob: Job? = null
 
     fun startSleep(minutes: Int) {
         cancelSleep()
         sleepMinutes = minutes
+        sleepDeadline = NSDate().timeIntervalSinceReferenceDate + minutes * 60.0
         sleepJob = scope.launch { delay(minutes * 60_000L); cancelSleep(); pauseOut() }
     }
     fun startSleepAfterTrack() { cancelSleep(); sleepAfterTrack = true; syncTransition() }
-    fun cancelSleep() { sleepJob?.cancel(); sleepJob = null; sleepMinutes = null; sleepAfterTrack = false; syncTransition() }
+    fun cancelSleep() { sleepJob?.cancel(); sleepJob = null; sleepMinutes = null; sleepDeadline = null; sleepAfterTrack = false; syncTransition() }
 
     private var startJob: Job? = null
     private var nextJob: Job? = null
@@ -630,13 +633,17 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         position.report(ms)
     }
 
-    fun playNext(song: Song) = enqueue(song, next = true)
-    fun addToQueue(song: Song) = enqueue(song, next = false)
+    fun playNext(song: Song) = enqueue(listOf(song), next = true)
+    fun addToQueue(song: Song) = enqueue(listOf(song), next = false)
+    /** A whole release, kept in its own order. */
+    fun playNext(songs: List<Song>) = enqueue(songs, next = true)
+    fun addToQueue(songs: List<Song>) = enqueue(songs, next = false)
 
-    private fun enqueue(song: Song, next: Boolean) = intent {
-        if (queue.isEmpty()) return@intent play(listOf(song), 0)
+    private fun enqueue(songs: List<Song>, next: Boolean) = intent {
+        if (songs.isEmpty()) return@intent
+        if (queue.isEmpty()) return@intent play(songs, 0)
         val at = QueueTimeline.findUserQueueInsertionIndex(queue, index, next)
-        queue = queue.toMutableList().apply { add(at, song.asQueueEntry(QueueTier.USER_QUEUE)) }
+        queue = queue.toMutableList().apply { addAll(at, songs.map { it.asQueueEntry(QueueTier.USER_QUEUE) }) }
         queueChanged()
     }
 
@@ -1317,6 +1324,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             }
         }
         if (!canSubstitute(song)) return if (direct) regularYouTube(song, foreground = !patient) else youtube(song.videoId, foreground = !patient)
+        if (SourceResolver.skipsLongTrackSubstitution(target)) {
+            TrackLog.d("Laya", "skipping lossless lookup for '${target.title}' (${target.durationSec}s > ${SourceResolver.MAX_SUBSTITUTE_DURATION_SEC}s)", about = song.videoId)
+            return if (direct) regularYouTube(song, foreground = !patient) else youtube(song.videoId, foreground = !patient)
+        }
         if (!direct && directActive()) {
             // Direct Source Stream (Android's DirectSourceGate): the sources are waited for and their answer plays
             // from the first note. YouTube only when nothing answered in time; a lookup still going swaps in later.
@@ -1445,7 +1456,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     private suspend fun openWithDirectAddons(song: Song, patient: Boolean): Opened {
-        if (!canSubstitute(song)) return regularYouTube(song, foreground = !patient)
+        if (!canSubstitute(song) || SourceResolver.skipsLongTrackSubstitution(playbackMatchTarget(song))) {
+            return regularYouTube(song, foreground = !patient)
+        }
         if (patient || IosCast.active) {
             val match = sourceRequest(patient) { tryDirectAddonMatch(song, patient = true) }
             val opened = match?.let { fromSource(it) }
@@ -1965,6 +1978,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     /** Whether [playing] is still short of what the connection asks for, and the sources may be asked again. */
     private fun wantsSecondLook(song: Song, playing: Opened): Boolean {
         if (!canSubstitute(song)) return false
+        if (SourceResolver.skipsLongTrackSubstitution(playbackMatchTarget(song))) return false
         if (playing.direct || playing.sourceName == "Downloaded" || IosOriginalVersion.isPinned(song.videoId)) return false
         if (SourceRegistry.parseTrackKey(song.videoId) != null) return false
         if (SourceResolver.requestForNow() !is StreamRequest.Lossless) return false
@@ -1984,6 +1998,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val target = playbackMatchTarget(song)
         val expected = target.durationSec
         val sec = if (expected != null && TrackMatcher.isSevereMismatch(expected, playingSec)) expected else playingSec
+        if (!byHand && SourceResolver.skipsLongTrackSubstitution(target.copy(durationSec = sec))) {
+            return null
+        }
         if (playing.exhaustedLookup?.stillExhausted(
                 nowSources = SourceRegistry.configs.value,
                 nowQuality = AppSettings.effectiveAudioQuality,
