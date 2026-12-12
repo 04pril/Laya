@@ -35,6 +35,48 @@ class PreparedTrackPolicyTest {
     )
 
     @Test
+    fun pendingSwapCanFinishWithoutASourceConfigId() {
+        assertTrue(pendingSwapStillAllowed(null, null, AudioQuality.HIGH, false, false))
+    }
+
+    @Test
+    fun pendingSwapCanFinishForAnEnabledSource() {
+        assertTrue(pendingSwapStillAllowed(qobuz.id, qobuz, AudioQuality.LOSSLESS, false, false))
+    }
+
+    @Test
+    fun pendingSwapCannotFinishAfterSourceDeletion() {
+        assertFalse(pendingSwapStillAllowed(qobuz.id, null, AudioQuality.LOSSLESS, true, true))
+    }
+
+    @Test
+    fun pendingSwapCannotFinishForADisabledSourceWithoutBothBrokerLossMarkers() {
+        val disabled = qobuz.copy(enabled = false)
+        assertFalse(pendingSwapStillAllowed(disabled.id, disabled, AudioQuality.LOSSLESS, false, true))
+        assertFalse(pendingSwapStillAllowed(disabled.id, disabled, AudioQuality.LOSSLESS, true, false))
+    }
+
+    @Test
+    fun pendingSwapCannotFinishForADisabledNonLosslessSource() {
+        val disabled = jiosaavn.copy(enabled = false)
+        assertFalse(pendingSwapStillAllowed(disabled.id, disabled, AudioQuality.LOSSLESS, true, true))
+    }
+
+    @Test
+    fun pendingLosslessSwapCanFinishAfterBrokerExpiry() {
+        val disabled = qobuz.copy(enabled = false)
+        assertTrue(pendingSwapStillAllowed(disabled.id, disabled, AudioQuality.LOSSLESS, true, true))
+    }
+
+    @Test
+    fun pendingLosslessSwapCannotFinishAfterQualityDropsEvenWhenBrokerExpired() {
+        val disabled = qobuz.copy(enabled = false)
+        for (quality in listOf(AudioQuality.HIGH, AudioQuality.MEDIUM, AudioQuality.LOW)) {
+            assertFalse(pendingSwapStillAllowed(disabled.id, disabled, quality, true, true), quality.name)
+        }
+    }
+
+    @Test
     fun completedDownloadReplacesPreparedStreamButDoesNotInterruptPlayingCopy() {
         val saved = nextPolicy()
         val now = saved.copy(download = "file:///track.flac")

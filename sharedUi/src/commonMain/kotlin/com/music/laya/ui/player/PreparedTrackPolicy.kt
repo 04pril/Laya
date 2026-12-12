@@ -50,6 +50,20 @@ private fun SourceConfig.activeIdentity(): ActiveSourceIdentity =
 internal fun SourceConfig.isAllowedForPlayback(quality: AudioQuality): Boolean =
     enabled && isComplete && !awaitsLosslessOutput && quality.permits(kind)
 
+internal fun pendingSwapStillAllowed(
+    configId: String?,
+    config: SourceConfig?,
+    quality: AudioQuality,
+    losslessSessionExpired: Boolean,
+    pendingReverify: Boolean,
+): Boolean {
+    if (configId == null) return true
+    if (config == null) return false
+    return config.isAllowedForPlayback(quality) ||
+        (config.kind.isLossless && !config.enabled && config.isComplete && !config.awaitsLosslessOutput &&
+            quality.permits(config.kind) && losslessSessionExpired && pendingReverify)
+}
+
 private fun effectivePlaybackOrder(sources: List<SourceConfig>, quality: AudioQuality): List<SourceConfig> =
     sources
         .filter { it.isAllowedForPlayback(quality) }

@@ -105,10 +105,14 @@ class ZarzSession internal constructor(
         fun expiry(): Instant? = expiresAt.takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it) }.getOrNull() }
         fun usable(now: Instant) = sessionId.isNotBlank() && sessionSecret.isNotBlank() && (expiry()?.let { now < it } ?: true)
         fun cleared() = copy(sessionId = "", sessionSecret = "", expiresAt = "")
+        fun sameCredentials(other: Record) = sessionId == other.sessionId && sessionSecret == other.sessionSecret
     }
+
+    private class BootstrapFailure(val session: Record, val until: TimeMark, val reason: String)
 
     private val key = "zarz_session_" + appVersion.substringBefore('@')
     private val mutex = Mutex()
+    private var recentBootstrapFailure: BootstrapFailure? = null
     private val requestGate = ExtractionGate(foregroundByDefault = true)
     private var rateLimitedUntil: TimeMark? = null
     private val stateLock = SynchronizedObject()
@@ -254,13 +258,7 @@ class ZarzSession internal constructor(
      */
     suspend fun verificationUrl(callback: String = CALLBACK): String = mutex.withLock {
         val current = currentRecord()
-        val response = send(
-            "GET",
-            "$BASE/bootstrap?app_version=${appVersion.encodeURLParameter()}&install_id=${current.installId}",
-            null,
-            emptyMap(),
-            useAppProxyWhenEnabled = true,
-        )
+        val response = bootstrap(current)
         if (response.code !in 200..299) throw ZarzException("Verification service returned HTTP ${response.code}")
         val body = parse(response)
         val session = body.str("session_id")
@@ -270,17 +268,27 @@ class ZarzSession internal constructor(
             }
             return ""
         }
-        val url = body.str("auth_url").ifBlank { body.str("challenge_url") }.ifBlank {
-            body.str("challenge_id").takeIf { it.isNotBlank() }?.let {
-                "$BASE/challenge?id=${it.encodeURLParameter()}&cb=${"$CALLBACK?cb_version=v2grant".encodeURLParameter()}"
-            }
-        } ?: throw ZarzException("Verification service returned neither a session nor a challenge")
+        val url = body.challengeUrl() ?: throw ZarzException("Verification service returned neither a session nor a challenge")
         if (callback == CALLBACK) return url
         // As Mornye-Python's desktop flow: the challenge page with `cb` replaced outright.
         val builder = URLBuilder(body.str("challenge_url").ifBlank { url })
         builder.parameters["cb"] = callback
         builder.buildString()
     }
+
+    private suspend fun bootstrap(current: Record): HttpResponse = send(
+        "GET",
+        "$BASE/bootstrap?app_version=${appVersion.encodeURLParameter()}&install_id=${current.installId}",
+        null,
+        emptyMap(),
+    )
+
+    private fun JsonObject.challengeUrl(): String? =
+        str("auth_url").ifBlank { str("challenge_url") }.ifBlank {
+            str("challenge_id").takeIf { it.isNotBlank() }?.let {
+                "$BASE/challenge?id=${it.encodeURLParameter()}&cb=${"$CALLBACK?cb_version=v2grant".encodeURLParameter()}"
+            }
+        }
 
     /** Trades the grant from the captcha callback for a session. */
     suspend fun completeGrant(grant: String) = mutex.withLock {
@@ -320,9 +328,11 @@ class ZarzSession internal constructor(
         val priority = requestGate.requestPriority(coroutineContext)
         var providerRetries = 0
         var rateLimitRetries = 0
+        var sessionRetries = 0
         var needsRefresh = true
         while (true) {
             var retryProvider = false
+            var rejectedSession: Record? = null
             val result = requestGate.withPermit(priority) {
                 val remaining = rateLimitedUntil?.let { -it.elapsedNow() }
                 if (remaining != null) {
@@ -351,8 +361,11 @@ class ZarzSession internal constructor(
                 val error = runCatching { parse(response) }.getOrNull()
                 val code = error?.str("code")?.uppercase().orEmpty()
                 val origin = error?.str("origin")?.lowercase().orEmpty()
+                val action = error?.str("action").orEmpty()
                 val rejected = (origin.isEmpty() || origin == "gateway") &&
                     ((response.code == 401 && code == "SESSION_INVALID") || (response.code == 428 && code == "VERIFY_REQUIRED"))
+                val authRejected = response.code == 403 && origin == "gateway" &&
+                    code == "REQUEST_AUTH_INVALID" && action.isEmpty()
                 when {
                     response.code in 200..299 -> return@withPermit parse(response)
                     response.code == 429 -> {
@@ -365,9 +378,26 @@ class ZarzSession internal constructor(
                         retryProvider = true
                         return@withPermit null
                     }
-                    rejected -> {
-                        mutex.withLock { lose(current, VerificationLoss.Rejected) }
-                        throw VerificationRequired()
+                    rejected || authRejected -> {
+                        // Broker free text and unknown actions may echo request credentials.
+                        val safeAction = when (action) {
+                            "", "bootstrap_session", "verify" -> action
+                            else -> "<unrecognized>"
+                        }
+                        TrackLog.w(
+                            TAG,
+                            "$appVersion: signed session rejected (HTTP ${response.code}, code=$code, " +
+                                "origin=$origin, action=$safeAction, path=${path.substringBefore('?').substringBefore('#')})",
+                        )
+                        val latest = currentRecord()
+                        if (sessionRetries < 1 && !latest.sameCredentials(current) && latest.usable(Clock.System.now())) {
+                            sessionRetries++
+                            return@withPermit null
+                        }
+                        if (rejected) {
+                            rejectedSession = current
+                            return@withPermit null
+                        }
                     }
                 }
                 throw ZarzException(
@@ -375,7 +405,96 @@ class ZarzSession internal constructor(
                 )
             }
             if (result != null) return result
+            rejectedSession?.let {
+                recoverRejectedSession(it, canRetry = sessionRetries < 1)
+                sessionRetries++
+            }
             if (retryProvider) sleep(PROVIDER_RETRY_MS)
+        }
+    }
+
+    private suspend fun recoverRejectedSession(current: Record, canRetry: Boolean) = mutex.withLock {
+        coroutineContext.ensureActive()
+        val latest = synchronized(stateLock) {
+            val sameCredentials = record.sameCredentials(current)
+            if (!canRetry || !sameCredentials) {
+                if (canRetry && record.usable(Clock.System.now())) return@withLock
+                if (sameCredentials) loseLocked(record, VerificationLoss.Rejected)
+                throw VerificationRequired()
+            }
+            record
+        }
+        recentBootstrapFailure?.let {
+            if (it.session.sameCredentials(current) && !it.until.hasPassedNow()) {
+                throw ZarzException("Silent bootstrap failed: ${it.reason}")
+            }
+        }
+        recentBootstrapFailure = null
+
+        var candidate: Record? = null
+        var challenge: String? = null
+        var transient: Boolean
+        val failure = try {
+            val response = bootstrap(latest)
+            val fields = try {
+                parse(response)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+            transient = response.code == 429 || response.code in 500..599 ||
+                (response.code in 200..299 && fields == null)
+            challenge = fields?.challengeUrl()
+            when {
+                response.code !in 200..299 -> "HTTP ${response.code}"
+                challenge != null -> "challenge required"
+                fields == null -> "invalid response"
+                else -> {
+                    val next = latest.copy(
+                        sessionId = fields.str("session_id"),
+                        sessionSecret = fields.str("session_secret"),
+                        expiresAt = fields.str("expires_at"),
+                    )
+                    if (next.sameCredentials(current)) {
+                        "returned the rejected session"
+                    } else {
+                        candidate = next
+                        "no usable session"
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            transient = true
+            "request failed"
+        }
+
+        val saved = synchronized(stateLock) {
+            coroutineContext.ensureActive()
+            val now = Clock.System.now()
+            val next = candidate
+            val sameCredentials = record.sameCredentials(current)
+            when {
+                !sameCredentials && record.usable(now) -> return@withLock
+                sameCredentials && next != null && next.usable(now) -> {
+                    saveLocked(next.copy(installId = record.installId))
+                    true
+                }
+                else -> {
+                    if (sameCredentials && !transient) loseLocked(record, VerificationLoss.Rejected)
+                    false
+                }
+            }
+        }
+        if (saved) {
+            TrackLog.d(TAG, "$appVersion: silent bootstrap recovered the session")
+        } else {
+            TrackLog.w(TAG, "$appVersion: silent bootstrap did not recover the session: $failure")
+            if (transient) {
+                recentBootstrapFailure = BootstrapFailure(current, retryClock.markNow() + 2.seconds, failure)
+                throw ZarzException("Silent bootstrap failed: $failure")
+            }
+            throw VerificationRequired(challenge.orEmpty())
         }
     }
 

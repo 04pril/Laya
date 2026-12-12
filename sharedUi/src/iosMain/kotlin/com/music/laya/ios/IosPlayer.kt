@@ -43,6 +43,7 @@ import com.music.laya.playback.smart.CrossfadeMode
 import com.music.laya.playback.smart.TrackAnalysis
 import com.music.laya.playback.smart.TransitionTrackInfo
 import com.music.laya.playback.smart.planTransition
+import com.music.laya.data.sources.LosslessSource
 import com.music.laya.data.sources.SourceKind
 import com.music.laya.data.sources.SourceRegistry
 import com.music.laya.data.sources.PlaybackFailures
@@ -75,6 +76,7 @@ import com.music.laya.ui.player.canReattachPreparedTrack
 import com.music.laya.ui.player.evaluateQualitySwap
 import com.music.laya.ui.player.handoffPlayerVersion
 import com.music.laya.ui.player.isAllowedForPlayback
+import com.music.laya.ui.player.pendingSwapStillAllowed
 import com.music.laya.ui.player.preparedSourcesStillValid
 import com.music.laya.ui.player.VersionPlaybackMode
 import kotlin.concurrent.Volatile
@@ -100,7 +102,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
@@ -353,7 +354,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             }
         }
         engine.setListener(this)
-        scope.launch(Dispatchers.Main.immediate) {
+        // Broker expiry disables the source before recording its reverification marker.
+        scope.launch(Dispatchers.Main) {
             combine(
                 SourceRegistry.configs,
                 AppSettings.audioQualityWifi,
@@ -361,7 +363,6 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 AppSettings.meteredConnection,
                 AppSettings.streamCeilingOverride,
             ) { configs, _, _, _, _ -> configs to AppSettings.effectiveAudioQuality }
-                .drop(1)
                 .distinctUntilChanged()
                 .collect { onSourcePolicyChanged() }
         }
@@ -823,7 +824,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         lastSourcePolicy = current
         directLookups.clear()
         directMissed.clear()
-        if (pendingSwap?.second?.sourceConfigId?.let { !isSourceStillAllowed(it) } == true) {
+        if (pendingSwap != null && !canCommitSourceSwap()) {
             engine.cancelPendingSwap()
         }
         if (song == null) return
@@ -1652,7 +1653,17 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     override fun canCommitSourceSwap(): Boolean {
         val pending = pendingSwap?.second ?: return false
-        return isSourceStillAllowed(pending.sourceConfigId)
+        val configId = pending.sourceConfigId
+        val config = configId?.let(SourceRegistry::config)
+        val losslessSessionExpired = config != null && config.kind.isLossless && !config.enabled &&
+            LosslessSource.providerFor(config.kind).session.expired.value
+        return pendingSwapStillAllowed(
+            configId,
+            config,
+            AppSettings.effectiveAudioQuality,
+            losslessSessionExpired,
+            pendingReverify = losslessSessionExpired && configId in LosslessSource.pendingReverify(),
+        )
     }
 
     override fun onSourceSwap(applied: Boolean) {
@@ -2576,7 +2587,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         song?.let { playbackLog.event(it.videoId, "track ended positionMs=${position.positionMs}") }
         if (sleepAfterTrack) { cancelSleep(); isPlaying = false; PlaybackTracker.onPlaybackFinished(trackedSec); IosScrobbler.onStopped(); return }
         fun advance() = autoNext().let {
-            if (it >= 0) start(it) else finishAtQueueEnd()
+            if (it >= 0) start(it, promote = true) else finishAtQueueEnd()
         }
         if (autoNext() >= 0 || (!continueMix(::advance) && !continueAutoplay(::advance))) advance()
         party.onLocalIntent()

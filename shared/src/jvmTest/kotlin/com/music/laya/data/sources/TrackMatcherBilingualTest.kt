@@ -87,34 +87,68 @@ class TrackMatcherBilingualTest {
     }
 
     @Test
+    fun bilingualTitleMatchesRomanizedFilingWithSameScriptBracket() {
+        val romanized = "Billyeoon Goyangi (Do the Dance)"
+        val release = TrackMatcher.Target(romanized, "ILLIT", 189, album = "bomb")
+        val audio = song(romanized, duration = "3:09").copy(albumName = "bomb")
+        assertEquals(listOf("billyeoon goyangi illit", "billyeoon goyangi"), TrackMatcher.queries(release))
+        for (bilingual in listOf("빌려온 고양이 (Do the Dance)", "Do the Dance (빌려온 고양이)")) {
+            assertEquals(audio, TrackMatcher.best(listOf(audio), release.copy(title = bilingual)))
+            val original = audio.copy(title = bilingual)
+            assertEquals(original, TrackMatcher.best(listOf(original), release))
+        }
+    }
+
+    @Test
+    fun sharedBracketDoesNotIdentifyTwoOrdinaryTitles() {
+        assertDifferentRecordings("Cherish (My Love)", "Something (My Love)")
+    }
+
+    @Test
+    fun sameScriptPackagingBracketsCannotSupplyAnotherTitle() {
+        for (label in listOf("Intro", "From \"Film\"", "Official Audio of Mars", "ILLIT")) {
+            assertDifferentRecordings("$label (별)", "Something ($label)")
+        }
+    }
+
+    @Test
     fun officialVideoUsesExactAlternateTitleDespiteVideoRuntimeDrift() {
         val target = TrackMatcher.Target("빌려온 고양이 (Do the Dance)", "ILLIT", 360, isVideo = true)
-        val audio = song("Do the Dance")
-        assertEquals(
-            audio,
-            TrackMatcher.bestOfficialAudioForVideo(
-                listOf(
-                    song("Do the Dance (Live)"),
-                    song("Do the Dance Again"),
-                    song("Do the Dance", artist = "Another Artist"),
-                    audio,
-                ),
-                target,
-            ),
-        )
+        val plain = song("Do the Dance")
+        val romanized = song("Billyeoon Goyangi (Do the Dance)")
+        for ((audio, nearTitle) in listOf(
+            plain to "Do the Dance Again",
+            romanized to "Billyeoon Goyangi (Do the Dance Again)",
+        )) {
+            val rejects = listOf(
+                audio.copy(title = "${audio.title} (Live)"),
+                audio.copy(title = nearTitle),
+                audio.copy(artist = "Another Artist"),
+                audio.copy(artist = ""),
+            )
+            assertNull(TrackMatcher.bestOfficialAudioForVideo(rejects, target), audio.title)
+            assertEquals(audio, TrackMatcher.bestOfficialAudioForVideo(listOf(audio), target))
+        }
     }
 
     @Test
     fun alternateDoesNotBypassRecordingChecks() {
         val target = TrackMatcher.Target("빌려온 고양이 (Do the Dance)", "ILLIT", 200, isExplicit = false)
+        val plain = song("Do the Dance")
+        val romanized = song("Billyeoon Goyangi (Do the Dance)")
         for (candidate in listOf(
             song("Do the Dance Again"),
             song("Dance"),
             song("Magnetic"),
-            song("Do the Dance", artist = "Another Artist"),
-            song("Do the Dance", duration = "10:00"),
-            song("Do the Dance").copy(albumName = "bomb (INSTRUMENTAL EDITION)"),
-            song("Do the Dance").copy(isExplicit = true),
+            plain.copy(artist = "Another Artist"),
+            plain.copy(durationText = "10:00"),
+            plain.copy(albumName = "bomb (INSTRUMENTAL EDITION)"),
+            plain.copy(isExplicit = true),
+            romanized.copy(artist = "Another Artist"),
+            romanized.copy(artist = ""),
+            romanized.copy(title = "${romanized.title} (Snail's House Remix)"),
+            romanized.copy(albumName = "bomb (INSTRUMENTAL EDITION)"),
+            romanized.copy(isExplicit = true),
         )) {
             assertNull(TrackMatcher.score(candidate, target), candidate.toString())
         }
@@ -123,9 +157,64 @@ class TrackMatcherBilingualTest {
     @Test
     fun alternateTitleUsesTheOrdinaryDurationWindowEvenForVideos() {
         val target = TrackMatcher.Target("빌려온 고양이 (Do the Dance)", "ILLIT", 200, isVideo = true)
-        assertNotNull(TrackMatcher.score(song("Do the Dance", duration = "3:50"), target))
-        assertNull(TrackMatcher.score(song("Do the Dance", duration = "3:51"), target))
+        for (filing in listOf("Do the Dance", "Billyeoon Goyangi (Do the Dance)")) {
+            assertNotNull(TrackMatcher.score(song(filing, duration = "3:50"), target), filing)
+            assertNull(TrackMatcher.score(song(filing, duration = "3:51"), target), filing)
+        }
         assertNotNull(TrackMatcher.score(song("빌려온 고양이", duration = "3:51"), target))
+    }
+
+    @Test
+    fun spacedTildesSeparateSubtitlesButKeepVersionMarkers() {
+        val album = "the Billage of perception: chapter three"
+        val audio = song("enchanted night ~ white night", artist = "Billlie", duration = "2:59").copy(albumName = album)
+        assertEquals("enchanted night", TrackMatcher.searchableTitle(audio.title, audio.artist))
+        for (separator in listOf("~", "〜")) {
+            val target = TrackMatcher.Target("enchanted night $separator 白夜", "Billlie", 180, album = album)
+            assertEquals(listOf("enchanted night billlie", "enchanted night"), TrackMatcher.queries(target))
+            assertEquals(audio, TrackMatcher.best(listOf(audio), target))
+            val studio = target.copy(title = audio.title)
+            for (marker in listOf("Remix", "Live")) {
+                val version = "enchanted night $separator $marker"
+                assertNull(TrackMatcher.score(audio, target.copy(title = version)), version)
+                assertNull(TrackMatcher.score(audio.copy(title = version), studio), version)
+            }
+        }
+    }
+
+    @Test
+    fun tvSizeTildeLabelsDoNotReplaceJapaneseTitles() {
+        val target = TrackMatcher.Target("残酷な天使のテーゼ ～ TV size ～", "Yoko Takahashi", 90)
+        assertEquals("残酷な天使のテーゼ", TrackMatcher.searchableTitle(target.title, target.artist))
+        val other = song("魂のルフラン ～ TV size ～", artist = target.artist, duration = "1:31")
+        val equivalent = song("残酷な天使のテーゼ (TV Size)", artist = target.artist, duration = "1:30")
+        assertNull(TrackMatcher.score(other, target))
+        assertNotNull(TrackMatcher.score(equivalent, target))
+    }
+
+    @Test
+    fun acousticTildeLabelsDistinguishTakesWithoutReplacingJapaneseTitles() {
+        val target = TrackMatcher.Target("マリーゴールド ~ Acoustic ver. ~", "Aimyon", 200)
+        assertEquals("マリーゴールド acoustic", TrackMatcher.searchableTitle(target.title, target.artist))
+        assertNull(TrackMatcher.score(song("ドライフラワー ~ Acoustic ver. ~", artist = target.artist), target))
+        assertNull(TrackMatcher.score(song("マリーゴールド", artist = target.artist), target))
+        assertNotNull(TrackMatcher.score(song("マリーゴールド (Acoustic)", artist = target.artist), target))
+    }
+
+    @Test
+    fun spacedWaveDashKeepsHeadEvenIfItLooksLikeAnArtistCredit() {
+        assertEquals("真夜中のドア", TrackMatcher.searchableTitle("真夜中のドア 〜 stay with me", "Miki Matsubara"))
+        assertEquals("miki matsubara", TrackMatcher.searchableTitle("Miki Matsubara ~ Stay With Me", "Miki Matsubara"))
+    }
+
+    @Test
+    fun unspacedJapaneseWaveDashKeepsTheJoinedTailSearchable() {
+        val target = TrackMatcher.Target("真夜中のドア〜stay with me", "Miki Matsubara", 200)
+        assertEquals(
+            listOf("真夜中のドア stay miki matsubara", "真夜中のドア stay"),
+            TrackMatcher.queries(target),
+        )
+        assertNotNull(TrackMatcher.score(song("真夜中のドア stay", artist = "Miki Matsubara"), target))
     }
 
     @Test

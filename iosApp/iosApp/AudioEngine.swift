@@ -1340,7 +1340,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         let now = player.currentItem
         if old !== now {
             let error = old?.error as NSError?
-            nativeLog("AudioEngine: item changed (old at \(old?.currentTime().seconds ?? -1)s status=\(old?.status.rawValue ?? -1) error=\(error?.domain ?? "-") \(error?.code ?? 0), next=\(now === nextItem), parked=\(parked))")
+            nativeLog("AudioEngine: item changed (old at \(old?.currentTime().seconds ?? -1)s status=\(old?.status.rawValue ?? -1) error=\(error?.domain ?? "-") \(error?.code ?? 0), next=\(now != nil && now === nextItem), parked=\(parked))")
         }
         if let fresh = reopening, now === fresh {
             // The same track reopened precisely (reopenPrecise), not the next one.
