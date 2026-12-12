@@ -1,11 +1,14 @@
 package com.music.laya.data.jiosaavn
 
 import com.music.laya.data.TrackLog
+import com.music.laya.data.sources.SourceResolver
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.NetHttp
 import com.music.laya.platform.desEcbDecrypt
 import com.music.laya.platform.ioDispatcher
 import io.ktor.http.URLBuilder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -172,9 +175,14 @@ object JioSaavnService {
 
     suspend fun searchSongs(query: String): List<RawSongItem> = runCatching {
         val body = call("search.getResults","q" to query, "p" to "1", "n" to "10")
-            ?: return@runCatching emptyList()
+            ?: run {
+                currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+                return@runCatching emptyList()
+            }
         json.decodeFromString<RawSearchResponse>(body).results
     }.getOrElse {
+        if (it is CancellationException) throw it
+        currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
         TrackLog.w(TAG, "Saavn search error: ${it.message}")
         emptyList()
     }

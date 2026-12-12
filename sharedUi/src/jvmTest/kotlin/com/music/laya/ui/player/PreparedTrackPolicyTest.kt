@@ -1,5 +1,6 @@
 package com.music.laya.ui.player
 
+import com.music.laya.data.model.Song
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.data.sources.SourceConfig
@@ -109,6 +110,26 @@ class PreparedTrackPolicyTest {
         first.cancel()
         last.cancel()
         assertTrue(result.isCancelled)
+    }
+
+    @Test
+    fun swapReusesAnUnchangedSuccessorWithAUsableUrlAndPendingLookup() {
+        val track = Song("next", "Next", "Artist", null, queueEntryId = "entry")
+        val url = "https://media.example/track?expire=200"
+        val pending = CompletableDeferred<Unit>()
+        fun canReuse(upcoming: Song = track, openedUrl: String = url, isLoopback: Boolean = false) =
+            canReattachPreparedTrack(track, upcoming, openedUrl, isLoopback, pending, nowEpochSeconds = 100)
+
+        assertTrue(canReuse())
+        assertTrue(pending.complete(Unit))
+        assertTrue(canReuse())
+        assertFalse(canReuse(upcoming = track.copy(queueEntryId = "different-entry")))
+        assertFalse(canReuse(openedUrl = "https://media.example/track?expire=99"))
+        assertFalse(canReuse(openedUrl = ""))
+        assertFalse(canReuse(openedUrl = "http://127.0.0.1:8080/tidal/old/playlist.m3u8", isLoopback = true))
+
+        val cancelled = CompletableDeferred<Unit>().also { it.cancel() }
+        assertFalse(canReattachPreparedTrack(track, track, url, false, cancelled, nowEpochSeconds = 100))
     }
 
     @Test
@@ -281,10 +302,11 @@ class PreparedTrackPolicyTest {
         val same = { a: Int, b: Int -> kotlin.math.abs(a - b) <= 2 }
 
         assertTrue(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, setOf(addon.id), 173, same))
-        assertTrue(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, setOf(addon.id, qobuz.id), 174, same))
+        assertFalse(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, setOf(addon.id, qobuz.id), 174, same))
         assertFalse(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, setOf(addon.id), 185, same))
         assertFalse(exhausted.stillExhausted(listOf(tidal, qobuz, addon, youtube), AudioQuality.LOSSLESS, setOf(addon.id), 174, same))
         assertFalse(exhausted.stillExhausted(sources, AudioQuality.HIGH, setOf(addon.id), 174, same))
         assertFalse(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, emptySet(), 174, same))
+        assertFalse(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, setOf(addon.id), 174, same, byHand = true))
     }
 }

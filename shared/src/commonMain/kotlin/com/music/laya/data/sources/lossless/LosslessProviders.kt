@@ -202,7 +202,7 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
                     explicit = track["parental_warning"]?.jsonPrimitive?.contentOrNull == "true",
                 )
             }
-            if (signedSearchFailed && tracks.isEmpty()) {
+            if (signedSearchFailed) {
                 currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
             }
             return tracks

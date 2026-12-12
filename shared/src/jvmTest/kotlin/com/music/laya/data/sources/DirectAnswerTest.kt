@@ -1,9 +1,13 @@
 package com.music.laya.data.sources
 
 import com.music.laya.data.model.Song
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -20,14 +24,22 @@ class DirectAnswerTest {
         val fails: Boolean = false,
         val delayMs: Long = 0,
         val format: StreamFormat = StreamFormat(),
+        override val kind: SourceKind = SourceKind.ADDON,
+        val hasMatch: Boolean = url != null,
+        val unverified: Boolean = false,
+        val beforeSearch: suspend () -> Unit = {},
     ) : MusicSource {
-        override val kind = SourceKind.ADDON
         override val displayName = configId
         override suspend fun health(): SourceHealth = SourceHealth.Ok()
         override suspend fun search(query: String, limit: Int, waitForAll: Boolean, request: StreamRequest?): List<Song> {
+            beforeSearch()
             delay(delayMs)
             if (fails) error("server down")
-            return if (url == null) emptyList() else listOf(Song("$configId-1", "Song", "Artist", null, durationText = "3:20"))
+            if (unverified) {
+                currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+                return emptyList()
+            }
+            return if (hasMatch) listOf(Song("$configId-1", "Song", "Artist", null, durationText = "3:20")) else emptyList()
         }
         override suspend fun stream(trackId: String, request: StreamRequest) = url?.let { SourceStream(it, format = format) }
     }
@@ -149,6 +161,74 @@ class DirectAnswerTest {
         val (stream, errored) = run(unplayable)
         assertNull(stream)
         assertTrue(errored)
+    }
+
+    @Test
+    fun substituteCleanLosslessMissExhaustsRankedSources() = runBlocking {
+        val tidalAsked = CompletableDeferred<Unit>()
+        val qobuzAsked = CompletableDeferred<Unit>()
+        val late = CompletableDeferred<SourceStream?>()
+        val tidal = Fake("tidal", null, kind = SourceKind.TIDAL, beforeSearch = { tidalAsked.complete(Unit) })
+        val qobuz = Fake("qobuz", null, kind = SourceKind.QOBUZ, beforeSearch = { qobuzAsked.complete(Unit) })
+        val answer = SourceResolver.substituteForYouTubeAnswer(target, listOf(tidal, qobuz), StreamRequest.Lossless, late)
+
+        assertTrue(tidalAsked.isCompleted && qobuzAsked.isCompleted)
+        assertNull(answer.stream)
+        assertTrue(answer.exhausted)
+        assertTrue(late.isCompleted)
+        assertNull(late.await())
+    }
+
+    @Test
+    fun substituteFailuresLeaveTheSecondLookAvailable() = runBlocking {
+        val miss = Fake("miss", null, kind = SourceKind.TIDAL)
+        val failures = listOf(
+            Fake("error", null, fails = true),
+            Fake("unverified", null, kind = SourceKind.QOBUZ, unverified = true),
+            Fake("unplayable", null, hasMatch = true),
+        )
+        for (failure in failures) {
+            val answer = SourceResolver.substituteForYouTubeAnswer(target, listOf(miss, failure), StreamRequest.Lossless)
+            assertNull(answer.stream, failure.configId)
+            assertFalse(answer.exhausted, failure.configId)
+        }
+    }
+
+    @Test
+    fun substituteTimeoutIsNotAnExhaustedMiss() = runBlocking {
+        val stalled = Fake("stalled", null, beforeSearch = { awaitCancellation() })
+        val answer = withTimeoutOrNull(100) {
+            SourceResolver.substituteForYouTubeAnswer(target, listOf(stalled), StreamRequest.Lossless)
+        }
+
+        assertNull(answer)
+    }
+
+    @Test
+    fun substituteIneligibleSearchesAreNotExhausted() = runBlocking {
+        val lossless = listOf(Fake("tidal", null, kind = SourceKind.TIDAL))
+        for (ineligible in listOf(target.copy(title = " "), target.copy(isVideo = true), target.copy(durationSec = null))) {
+            val answer = SourceResolver.substituteForYouTubeAnswer(ineligible, lossless, StreamRequest.Lossless)
+            assertNull(answer.stream)
+            assertFalse(answer.exhausted)
+        }
+        assertFalse(SourceResolver.substituteForYouTubeAnswer(target, lossless, StreamRequest.Best).exhausted)
+        assertFalse(SourceResolver.substituteForYouTubeAnswer(target, emptyList(), StreamRequest.Lossless).exhausted)
+        val lossy = listOf(Fake("jiosaavn", null, kind = SourceKind.JIOSAAVN))
+        assertFalse(SourceResolver.substituteForYouTubeAnswer(target, lossy, StreamRequest.Lossless).exhausted)
+        val module = Fake("module", null, kind = SourceKind.CUSTOM_MODULE)
+        assertFalse(SourceResolver.substituteForYouTubeAnswer(target, lossless + module, StreamRequest.Lossless).exhausted)
+    }
+
+    @Test
+    fun substituteFoundStreamIsNotAnExhaustedMiss() = runBlocking {
+        val flac = Fake("tidal", "https://tidal.example/song.flac", format = StreamFormat(codec = "flac"), kind = SourceKind.TIDAL)
+        val answer = SourceResolver.substituteForYouTubeAnswer(
+            target, listOf(flac), StreamRequest.Lossless, late = CompletableDeferred(),
+        )
+
+        assertEquals("https://tidal.example/song.flac", answer.stream?.url)
+        assertFalse(answer.exhausted)
     }
 
     @Test

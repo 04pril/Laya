@@ -275,18 +275,46 @@ object SourceResolver {
         target: TrackMatcher.Target,
         late: CompletableDeferred<SourceStream?>? = null,
         respectSourceOrder: Boolean = false,
-    ): SourceStream? {
+    ): SourceStream? = substituteForYouTubeAnswer(target, late, respectSourceOrder).stream
+
+    suspend fun substituteForYouTubeAnswer(
+        target: TrackMatcher.Target,
+        late: CompletableDeferred<SourceStream?>? = null,
+        respectSourceOrder: Boolean = false,
+    ): PrefetchAnswer {
         // Video rows always use YouTube's own stream unless the listener
         // explicitly converts the current item in the player. A module match
         // is another recording and can be a wrong song altogether.
-        if (target.title.isBlank() || target.isVideo) return null
+        if (target.title.isBlank() || target.isVideo) return PrefetchAnswer(null, exhausted = false)
         val active = SourceRegistry.activeForPlayback()
-        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
-        val request = requestForNow()
-        // A source that failed this track in the player lately is not offered it again (PlaybackFailures).
+        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE }
+            ?: return PrefetchAnswer(null, exhausted = false)
+        val ranked = rankedAbove(youtube.configId, active)
         val skipped = PlaybackFailures.ruledOut(target)
-        val (source, stream) = bestAcross(rankedAbove(youtube.configId, active).filter { it.configId !in skipped }, target, request, late = late, respectSourceOrder = respectSourceOrder)
-            ?: return null
+        return substituteForYouTubeAnswer(target, ranked.filterNot { it.configId in skipped }, requestForNow(), late, respectSourceOrder)
+    }
+
+    internal suspend fun substituteForYouTubeAnswer(
+        target: TrackMatcher.Target,
+        ranked: List<MusicSource>,
+        request: StreamRequest,
+        late: CompletableDeferred<SourceStream?>? = null,
+        respectSourceOrder: Boolean = false,
+    ): PrefetchAnswer {
+        if (target.title.isBlank() || target.isVideo) return PrefetchAnswer(null, exhausted = false)
+        val failures = currentCoroutineContext()[SourceFailures] ?: SourceFailures()
+        val found = withContext(failures) {
+            bestAcross(ranked, target, request, late = late, respectSourceOrder = respectSourceOrder)
+        }
+        // bestAcross can stop early or hand off to late only after finding a stream.
+        // Module quick searches can still truncate their own backend searches.
+        val (source, stream) = found ?: return PrefetchAnswer(
+            stream = null,
+            exhausted = target.durationSec != null && request is StreamRequest.Lossless &&
+                ranked.any { it.kind.canServeLossless } &&
+                ranked.none { it.kind == SourceKind.MODULE || it.kind == SourceKind.CUSTOM_MODULE } &&
+                !failures.any && late?.isCompleted != false,
+        )
         // Says what was found, not what the caller will do with it. This
         // line used to read "substituted" unconditionally, including for
         // streams the caller went on to refuse — which made a log of a
@@ -296,7 +324,7 @@ object SourceResolver {
             "substituted: '${target.title}' served by ${source.displayName} over YouTube" +
                 " at ${stream.format.summary}" + if (stream.belowRequest) " (below request)" else "",
         )
-        return stream
+        return PrefetchAnswer(stream, exhausted = false)
     }
 
     /**

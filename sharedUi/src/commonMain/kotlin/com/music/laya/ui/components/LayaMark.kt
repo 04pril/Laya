@@ -1,7 +1,7 @@
 package com.music.laya.ui.components
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -24,12 +24,13 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.util.lerp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.laya.data.settings.AppSettings
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlin.math.PI
-import kotlin.math.min
+import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 // ic_logo's two pieces, in its own viewport (219.55 x 281.52, drawn offset by ORIGIN).
@@ -48,7 +49,18 @@ private val ORIGIN = Offset(143.06f, 106.74f)
 /** How far (viewport units) a piece rises at the top of its bob, and when pulled all the way. */
 private const val LIFT = 26f
 private const val BOB_SECONDS = 0.9f
+private const val RAMP_SECONDS = 0.3f
+private val BobRate = 2f * PI.toFloat() / BOB_SECONDS
+private val BigPhase = PI.toFloat()
 private const val SHINE_SECONDS = 1.4f
+private const val CLOSING_SHINE_MS = 480
+private const val SHINE_HALF_WIDTH = 72f
+private const val SHINE_GAP = 8f
+private val ShineDirection = Offset(0.6f, -0.8f)
+private val ShineOrigin = ORIGIN + Offset(0f, VIEW_H)
+private val ShineTravel = VIEW_W * ShineDirection.x - (VIEW_H + LIFT) * ShineDirection.y +
+    2f * (SHINE_HALF_WIDTH + SHINE_GAP)
+private val SettleSpring = spring<Float>(dampingRatio = 0.70f, stiffness = 260f)
 
 /**
  * Laya's logo, doubling as Home's pull-to-refresh indicator: the small piece lifts and a light
@@ -69,60 +81,68 @@ fun LayaMark(
     val reduced by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
     val clock = remember { mutableFloatStateOf(0f) }
     var bouncing by remember { mutableStateOf(false) }
-    val released = remember { floatArrayOf(0f, 0f) }
-    val settle = remember { Animatable(1f) }
+    var settling by remember { mutableStateOf(false) }
+    val smallRise = remember { Animatable(0f) }
+    val bigRise = remember { Animatable(0f) }
     val gleam = remember { Animatable(-1f) }
 
     LaunchedEffect(refreshing, reduced) {
         when {
-            reduced -> { bouncing = false; settle.snapTo(1f) }
+            reduced -> {
+                bouncing = false
+                settling = false
+                gleam.snapTo(-1f)
+            }
             refreshing -> {
-                settle.snapTo(1f)
+                gleam.snapTo(-1f)
+                clock.floatValue = 0f
                 bouncing = true
+                settling = false
                 val start = withFrameNanos { it }
                 while (true) clock.floatValue = (withFrameNanos { it } - start) / 1_000_000_000f
             }
             bouncing -> {
-                released[0] = bob(clock.floatValue, 0f)
-                released[1] = bob(clock.floatValue, PI.toFloat())
+                val seconds = clock.floatValue
+                val sweep = shinePhase(seconds)
+                val start = if (sweep >= 1f - SHINE_GAP / (2f * ShineTravel)) 0f else sweep
+                smallRise.snapTo(bob(seconds, 0f))
+                bigRise.snapTo(bob(seconds, BigPhase))
+                gleam.snapTo(start)
+                settling = true
                 bouncing = false
-                settle.snapTo(0f)
                 launch {
-                    gleam.snapTo(0f)
-                    gleam.animateTo(1f, tween(900, easing = FastOutSlowInEasing))
+                    val remaining = 1f - start
+                    val duration = (remaining * CLOSING_SHINE_MS).roundToInt()
+                    val entrySlope = duration / (remaining * SHINE_SECONDS * 1_000f)
+                    val easing = CubicBezierEasing(1f / 3f, entrySlope / 3f, 2f / 3f, 1f)
+                    gleam.animateTo(1f, tween(duration, easing = easing))
                     gleam.snapTo(-1f)
                 }
-                settle.animateTo(1f, spring(dampingRatio = 0.42f, stiffness = 260f))
+                coroutineScope {
+                    launch { smallRise.animateTo(0f, SettleSpring, initialVelocity = bobVelocity(seconds, 0f)) }
+                    launch { bigRise.animateTo(0f, SettleSpring, initialVelocity = bobVelocity(seconds, BigPhase)) }
+                }
+                settling = false
             }
         }
     }
 
     Canvas(modifier.height(height).aspectRatio(VIEW_W / VIEW_H)) {
-        val pull = if (reduced || bouncing) 0f else pullFraction().coerceIn(0f, 1f)
+        val pull = if (reduced || bouncing || settling) 0f else pullFraction().coerceIn(0f, 1f)
         // Rise of each piece, in viewport units (up is positive).
         val (small, big) = when {
             reduced -> 0f to 0f
-            bouncing -> bob(clock.floatValue, 0f) to bob(clock.floatValue, PI.toFloat())
-            settle.isRunning -> lerp(released[0], 0f, settle.value) to lerp(released[1], 0f, settle.value)
+            bouncing -> bob(clock.floatValue, 0f) to bob(clock.floatValue, BigPhase)
+            settling -> smallRise.value to bigRise.value
             else -> LIFT * (pull * 1.6f).coerceIn(0f, 1f) to LIFT * 0.4f * (pull * 1.6f - 0.6f).coerceIn(0f, 1f)
         }
         val sweep = when {
             reduced -> -1f
+            bouncing -> shinePhase(clock.floatValue)
             gleam.value >= 0f -> gleam.value
-            bouncing -> (clock.floatValue / SHINE_SECONDS) % 1f
             pull > 0f -> pull
             else -> -1f
         }
-        val shine = if (sweep in 0f..1f) {
-            val x = ORIGIN.x + lerp(-0.45f, 1.45f, sweep) * VIEW_W
-            Brush.linearGradient(
-                0f to Color.Transparent,
-                0.5f to shineColor,
-                1f to Color.Transparent,
-                start = Offset(x - VIEW_W * 0.25f, ORIGIN.y + VIEW_H),
-                end = Offset(x + VIEW_W * 0.25f, ORIGIN.y),
-            )
-        } else null
         val dim = if (reduced && refreshing) 0.6f else 1f
         val fill: Brush = if (gradient != null) {
             Brush.linearGradient(
@@ -140,7 +160,19 @@ fun LayaMark(
             for ((path, rise) in listOf(SmallPiece to small, BigPiece to big)) {
                 translate(top = -rise) {
                     drawPath(path, fill)
-                    if (shine != null) drawPath(path, shine)
+                    if (sweep in 0f..1f) {
+                        // Keep the shine in logo coordinates while each piece moves through it.
+                        val center = ShineOrigin + ShineDirection * (sweep * ShineTravel - SHINE_HALF_WIDTH - SHINE_GAP) +
+                            Offset(0f, rise)
+                        val halfBand = ShineDirection * SHINE_HALF_WIDTH
+                        drawPath(path, Brush.linearGradient(
+                            0f to Color.Transparent,
+                            0.5f to shineColor,
+                            1f to Color.Transparent,
+                            start = center - halfBand,
+                            end = center + halfBand,
+                        ))
+                    }
                 }
             }
         }
@@ -149,4 +181,17 @@ fun LayaMark(
 
 /** A piece's rise mid-refresh: the two alternate, easing in over the first moment. */
 private fun bob(seconds: Float, phase: Float): Float =
-    LIFT * (0.5f + 0.5f * sin(2f * PI.toFloat() * seconds / BOB_SECONDS + phase)) * min(1f, seconds / 0.3f)
+    LIFT * bobWave(seconds * BobRate + phase) * bobRamp((seconds / RAMP_SECONDS).coerceIn(0f, 1f))
+
+private fun bobVelocity(seconds: Float, phase: Float): Float {
+    val angle = seconds * BobRate + phase
+    val u = (seconds / RAMP_SECONDS).coerceIn(0f, 1f)
+    val rampVelocity = 6f * u * (1f - u) / RAMP_SECONDS
+    return LIFT * (0.5f * BobRate * cos(angle) * bobRamp(u) + bobWave(angle) * rampVelocity)
+}
+
+private fun bobWave(angle: Float): Float = 0.5f + 0.5f * sin(angle)
+
+private fun bobRamp(u: Float): Float = u * u * (3f - 2f * u)
+
+private fun shinePhase(seconds: Float): Float = (seconds / SHINE_SECONDS) % 1f

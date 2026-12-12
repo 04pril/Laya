@@ -1,13 +1,16 @@
 package com.music.laya.ui.player
 
+import com.music.laya.data.model.Song
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.data.settings.permits
 import com.music.laya.data.sources.SourceConfig
 import com.music.laya.data.sources.SourceKind
+import io.ktor.http.Url
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.updateAndGet
 
@@ -64,11 +67,30 @@ internal data class ExhaustedLookup(
         nowRuledOut: Set<String>,
         measuredDurationSec: Int,
         sameRecording: (Int, Int) -> Boolean,
+        byHand: Boolean = false,
     ): Boolean =
-        sources == nowSources &&
+        !byHand &&
+            sources == nowSources &&
             quality == nowQuality &&
-            nowRuledOut.containsAll(ruledOut) &&
+            ruledOut == nowRuledOut &&
             sameRecording(durationSec, measuredDurationSec)
+}
+
+internal fun canReattachPreparedTrack(
+    prepared: Song,
+    upcoming: Song,
+    url: String,
+    isLoopback: Boolean,
+    pending: Job?,
+    nowEpochSeconds: Long,
+): Boolean {
+    // A loopback playlist can be evicted or belong to a retired listener port.
+    if (prepared != upcoming || isLoopback || pending?.isCancelled == true) return false
+    if (url.startsWith("file:")) return url.removePrefix("file:").isNotBlank()
+    if (!url.startsWith("https://") && !url.startsWith("http://")) return false
+    val parsed = runCatching { Url(url) }.getOrNull() ?: return false
+    val expires = parsed.parameters["expire"]?.toLongOrNull()
+    return parsed.host.isNotBlank() && (expires == null || expires > nowEpochSeconds)
 }
 
 internal data class NextPolicy(
