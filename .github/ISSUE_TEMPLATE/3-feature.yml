@@ -1,0 +1,44 @@
+name: 기능 제안
+description: 새 기능이나 개선 아이디어
+title: "[제안] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        아이디어 고마워요! 같은 제안이 이미 있으면 새로 만들기보다 그 이슈에 👍를 남겨 주세요.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 확인했어요
+      options:
+        - label: 같은 제안이 이미 있는지 검색해 봤어요.
+          required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 어느 플랫폼에 필요한가요?
+      multiple: true
+      options:
+        - 전체
+        - Android
+        - iPhone / iPad
+        - 데스크톱 (Windows·macOS·Linux)
+        - Android TV
+        - Wear OS
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 어떤 점이 불편한가요?
+      description: 지금 어떤 상황에서 무엇이 불편한지 적어 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 어떻게 되면 좋을까요?
+      description: 원하는 동작을 적어 주세요. 다른 앱에서 본 예시나 스크린샷이 있으면 좋아요.
+    validations:
+      required: true
