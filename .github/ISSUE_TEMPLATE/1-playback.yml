@@ -22,7 +22,7 @@ body:
     attributes:
       label: 앱 버전
       description: 설정 페이지 맨 아래 "laya …" 줄에 보이는 버전을 그대로 적어 주세요. 베타라면 베타 번호까지 꼭 적어 주세요.
-      placeholder: 예) 1.9.9-beta1
+      placeholder: 예) 1.9.9-beta.19 (또는 설정 화면 표기 그대로)
     validations:
       required: true
   - type: dropdown
@@ -32,8 +32,8 @@ body:
       description: 설정의 "재생 경로"에 고른 값이에요.
       options:
         - YouTube Music
+        - YouTube+무손실 (일반 YouTube + 애드온)
         - 일반 YouTube로만 재생
-        - 일반 YouTube + 애드온
     validations:
       required: true
   - type: dropdown
@@ -58,7 +58,10 @@ body:
     id: log
     attributes:
       label: 재생 로그
-      description: 문제가 생긴 곡을 재생 화면에 띄운 채 곡 메뉴(⋯) 맨 아래의 **로그 복사**를 누르고 여기에 붙여 넣어 주세요. iOS는 **곡 재생 로그 공유**도 돼요.
+      description: |
+        문제가 생긴 곡을 재생 화면에 띄운 채 곡 메뉴(⋯) 맨 아래의 **로그 복사**를 누르고 여기에 붙여 넣어 주세요. iOS는 **곡 재생 로그 공유**도 돼요.
+        - 여러 곡에 걸쳐 간헐적으로 끊기거나 문제가 생길 때는 **설정 › 연속 세션 로그 기록**을 켜고 재현한 뒤 공유/내보내기한 로그를 붙여 주세요.
+        - 재생 화면이 안 열려 로그를 복사할 수 없는 경우, 현재 상황과 어떤 화면에서 막히는지 적어 주세요.
       render: text
     validations:
       required: true
