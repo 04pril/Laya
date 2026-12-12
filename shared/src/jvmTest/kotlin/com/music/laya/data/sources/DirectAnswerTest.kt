@@ -249,4 +249,96 @@ class DirectAnswerTest {
         assertNull(video.stream)
         assertFalse(video.exhausted)
     }
+
+    @Test
+    fun zarzBrokerSourcesRunSequentiallyAndSkipSecondWhenFirstSatisfies() = runBlocking {
+        var qobuzSearched = false
+        val tidal = Fake("tidal", "https://tidal.example/song.flac", format = StreamFormat(codec = "flac"), kind = SourceKind.TIDAL)
+        val qobuz = Fake(
+            "qobuz",
+            "https://qobuz.example/song.flac",
+            format = StreamFormat(codec = "flac"),
+            kind = SourceKind.QOBUZ,
+            beforeSearch = { qobuzSearched = true },
+        )
+
+        val chosen = SourceResolver.bestAcross(
+            listOf(tidal, qobuz),
+            target,
+            StreamRequest.Lossless,
+            waitForAll = true,
+            respectSourceOrder = true,
+        )
+
+        assertEquals("tidal", chosen?.first?.configId)
+        assertFalse(qobuzSearched, "lower-ranked Zarz broker source must not be queried when higher-ranked broker already satisfied Lossless")
+    }
+
+    @Test
+    fun zarzBrokerSourcesFallThroughToSecondOnMissOrRejectionWhileOtherSourcesRace() = runBlocking {
+        val events = mutableListOf<String>()
+        val addonStarted = CompletableDeferred<Unit>()
+        val releaseTidal = CompletableDeferred<Unit>()
+        val tidal = Fake(
+            "tidal",
+            null,
+            kind = SourceKind.TIDAL,
+            beforeSearch = {
+                events += "tidal-start"
+                releaseTidal.await()
+                events += "tidal-end"
+            },
+        )
+        val qobuz = Fake(
+            "qobuz",
+            "https://qobuz.example/song.flac",
+            format = StreamFormat(codec = "flac"),
+            kind = SourceKind.QOBUZ,
+            beforeSearch = { events += "qobuz-start" },
+        )
+        val addon = Fake(
+            "addon",
+            null,
+            kind = SourceKind.ADDON,
+            beforeSearch = {
+                addonStarted.complete(Unit)
+                releaseTidal.complete(Unit)
+            },
+        )
+
+        val chosen = SourceResolver.bestAcross(
+            listOf(tidal, addon, qobuz),
+            target,
+            StreamRequest.Lossless,
+            waitForAll = true,
+            respectSourceOrder = true,
+        )
+
+        assertTrue(addonStarted.isCompleted)
+        assertEquals("qobuz", chosen?.first?.configId)
+        val lastTidalEnd = events.lastIndexOf("tidal-end")
+        val firstQobuzStart = events.indexOf("qobuz-start")
+        assertTrue(lastTidalEnd >= 0 && firstQobuzStart > lastTidalEnd, "expected Qobuz to start after Tidal finished, got $events")
+    }
+
+    @Test
+    fun zarzBrokerResultIsVisibleImmediatelyWhileNextBrokerContinues() = runBlocking {
+        // Rank 0 Qobuz returns lossy (belowRequest) while rank 1 Addon returns lossy and
+        // rank 2 slow Tidal is started lazily; Qobuz's rank 0 result must stay visible immediately
+        // so the lower-ranked Addon cannot beat it during the grace window.
+        val qobuz = Fake("qobuz", "https://qobuz.example/lossy.aac", format = StreamFormat(codec = "aac", kbps = 256), kind = SourceKind.QOBUZ)
+        val addon = Fake("addon", "https://addon.example/lossy.aac", delayMs = 20, format = StreamFormat(codec = "aac", kbps = 256), kind = SourceKind.ADDON)
+        val slowTidal = Fake("tidal", "https://tidal.example/song.flac", delayMs = 2_000, format = StreamFormat(codec = "flac"), kind = SourceKind.TIDAL)
+
+        val chosen = SourceResolver.bestAcross(
+            listOf(qobuz, addon, slowTidal),
+            target,
+            StreamRequest.Lossless,
+            waitForAll = false,
+            respectSourceOrder = true,
+            sourceOrderGraceMs = 50,
+        )
+
+        assertEquals("qobuz", chosen?.first?.configId)
+    }
 }

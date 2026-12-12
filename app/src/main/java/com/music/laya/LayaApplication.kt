@@ -266,11 +266,16 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
             object : androidx.lifecycle.DefaultLifecycleObserver {
                 override fun onStart(owner: androidx.lifecycle.LifecycleOwner) {
                     val now = System.currentTimeMillis()
-                    com.music.laya.data.sources.lossless.LosslessProvider.all.forEach { provider ->
-                        if (provider.session.expiresAtMs.value == null) return@forEach
-                        if (lastEarlyRenewal[provider.id]?.let { now - it < 10 * 60_000L } == true) return@forEach
+                    val due = com.music.laya.data.sources.lossless.LosslessProvider.all.filter { provider ->
+                        if (provider.session.expiresAtMs.value == null) return@filter false
+                        if (lastEarlyRenewal[provider.id]?.let { now - it < 10 * 60_000L } == true) return@filter false
                         lastEarlyRenewal[provider.id] = now
-                        CoroutineScope(Dispatchers.Main).launch { runCatching { provider.session.renewEarly() } }
+                        true
+                    }
+                    if (due.isNotEmpty()) {
+                        CoroutineScope(Dispatchers.Main).launch {
+                            for (provider in due) runCatching { provider.session.renewEarly() }
+                        }
                     }
                 }
             },

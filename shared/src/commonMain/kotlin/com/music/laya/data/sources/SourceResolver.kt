@@ -13,6 +13,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Deferred
 import com.music.laya.platform.ioDispatcher
@@ -1131,22 +1132,7 @@ object SourceResolver {
         }
         val context = callerContext.minusKey(Job) + searches + (latePriority ?: EmptyCoroutineContext)
         val scope = CoroutineScope(if (late != null) context + ioDispatcher else context)
-        val searchesByRank = sources
-            .map { source ->
-                scope.async {
-                    source to matchAndStream(
-                        source,
-                        resolvedTarget,
-                        request,
-                        waitForAll,
-                        strictLength,
-                        requireSharedArtist,
-                    )
-                }
-            }
-        val running = searchesByRank.toMutableList()
         val ranks = sources.mapIndexed { rank, source -> source.configId to rank }.toMap()
-        val rankedSearches = searchesByRank.withIndex().associate { (rank, search) -> search to rank }
         var best: Pair<MusicSource, SourceStream>? = null
         var handedOff = false
         fun rank(source: MusicSource) = ranks.getValue(source.configId)
@@ -1163,23 +1149,6 @@ object SourceResolver {
             if (isBetter(next, old)) return true
             return !isBetter(old, next) && rank(candidateSource) < rank(currentSource)
         }
-        suspend fun collectReady(candidates: List<Deferred<Pair<MusicSource, SourceStream?>>>) {
-            val first = select { candidates.forEach { candidate -> candidate.onAwait { candidate } } }
-            val ready = running.filter { it === first || it.isCompleted }
-            for (done in ready) {
-                val (source, stream) = done.await()
-                if (stream == null) {
-                    if (respectSourceOrder) TrackLog.d(TAG, "source order: ${source.displayName} returned no eligible stream")
-                } else if (!accept(source, stream)) {
-                    if (respectSourceOrder) TrackLog.d(TAG, "source order: ${source.displayName} rejected by playback validation")
-                } else {
-                    val candidate = source to stream
-                    val previous = best
-                    if (previous == null || outranks(candidate, previous)) best = candidate
-                }
-                running.remove(done)
-            }
-        }
         val satisfied: (Pair<MusicSource, SourceStream>?) -> Boolean = { candidate ->
             val stream = candidate?.second
             stream != null && !stream.belowRequest &&
@@ -1189,6 +1158,68 @@ object SourceResolver {
                         else stream.format.isLossless == true || stream.format.isDolbyAtmos
                     else -> true
                 }
+        }
+        suspend fun evaluate(source: MusicSource): Pair<MusicSource, SourceStream>? {
+            val stream = matchAndStream(
+                source,
+                resolvedTarget,
+                request,
+                waitForAll,
+                strictLength,
+                requireSharedArtist,
+            )
+            if (stream == null) {
+                if (respectSourceOrder) TrackLog.d(TAG, "source order: ${source.displayName} returned no eligible stream")
+                return null
+            }
+            currentCoroutineContext().ensureActive()
+            if (!accept(source, stream)) {
+                if (respectSourceOrder) TrackLog.d(TAG, "source order: ${source.displayName} rejected by playback validation")
+                return null
+            }
+            return source to stream
+        }
+        // Tidal and Qobuz share the same api.zarz.moe gateway; start only the highest-ranked
+        // broker source up front and launch the next one only if the previous did not satisfy
+        // the request. Each keeps its own fixed rank and delivers its stream immediately.
+        val remainingBrokers = ArrayDeque(sources.filter { it.sharesZarzBroker() })
+        fun startTask(source: MusicSource) = SearchTask(
+            source = source,
+            rank = rank(source),
+            deferred = scope.async { evaluate(source) },
+        )
+        fun shouldContinueBroker(candidate: Pair<MusicSource, SourceStream>?): Boolean {
+            if (remainingBrokers.isEmpty()) return false
+            if (candidate == null) return true
+            if (satisfied(candidate)) return false
+            if (candidate.second.format.isLossless == true && remainingBrokers.none { it.kind == SourceKind.TIDAL }) {
+                return false
+            }
+            return true
+        }
+        val running = buildList {
+            if (remainingBrokers.isNotEmpty()) {
+                add(startTask(remainingBrokers.removeFirst()))
+            }
+            for (source in sources) {
+                if (source.sharesZarzBroker()) continue
+                add(startTask(source))
+            }
+        }.toMutableList()
+        suspend fun collectReady(candidates: List<SearchTask>) {
+            val first = select { candidates.forEach { candidate -> candidate.deferred.onAwait { candidate } } }
+            val ready = running.filter { it === first || it.deferred.isCompleted }
+            for (done in ready) {
+                val candidate = done.deferred.await()
+                if (candidate != null) {
+                    val previous = best
+                    if (previous == null || outranks(candidate, previous)) best = candidate
+                }
+                running.remove(done)
+                if (done.source.sharesZarzBroker() && shouldContinueBroker(candidate)) {
+                    running += startTask(remainingBrokers.removeFirst())
+                }
+            }
         }
         try {
             while (running.isNotEmpty()) {
@@ -1205,7 +1236,7 @@ object SourceResolver {
                 val higherOnly = respectSourceOrder
                 val pending = if (higherOnly) {
                     val rank = rank(checkNotNull(best).first)
-                    running.filter { rankedSearches.getValue(it) < rank }
+                    running.filter { it.rank < rank }
                 } else {
                     running.toList()
                 }
@@ -1214,7 +1245,7 @@ object SourceResolver {
                         while (true) {
                             val targets = if (higherOnly) {
                                 val rank = rank(checkNotNull(best).first)
-                                running.filter { rankedSearches.getValue(it) < rank }
+                                running.filter { it.rank < rank }
                             } else {
                                 running.toList()
                             }
@@ -1248,7 +1279,19 @@ object SourceResolver {
                 late.invokeOnCompletion { searches.cancel() }
                 // runCatching: [late] must complete whatever happens, or a caller
                 // awaiting it would wait forever.
-                scope.launch { late.complete(runCatching { firstLossless(running, accept) }.getOrNull()) }
+                scope.launch {
+                    late.complete(
+                        runCatching {
+                            firstLossless(running) { done, candidate ->
+                                if (done.source.sharesZarzBroker() && shouldContinueBroker(candidate)) {
+                                    startTask(remainingBrokers.removeFirst())
+                                } else {
+                                    null
+                                }
+                            }
+                        }.getOrNull(),
+                    )
+                }
             }
         } finally {
             if (!handedOff) {
@@ -1263,23 +1306,35 @@ object SourceResolver {
         return best
     }
 
+    private class SearchTask(
+        val source: MusicSource,
+        val rank: Int,
+        val deferred: Deferred<Pair<MusicSource, SourceStream>?>,
+    )
+
+    private fun MusicSource.sharesZarzBroker(): Boolean =
+        kind == SourceKind.TIDAL || kind == SourceKind.QOBUZ
+
     private const val SOURCE_ORDER_GRACE_MS = 250L
     private const val PATIENT_SATISFIED_GRACE_MS = 3_000L
 
     /** The first of [running] to answer lossless (or Atmos), or null once none has. */
     private suspend fun firstLossless(
-        running: MutableList<Deferred<Pair<MusicSource, SourceStream?>>>,
-        accept: suspend (MusicSource, SourceStream) -> Boolean,
+        running: MutableList<SearchTask>,
+        nextOnDone: (SearchTask, Pair<MusicSource, SourceStream>?) -> SearchTask?,
     ): SourceStream? {
         while (running.isNotEmpty()) {
-            val done = select { running.forEach { candidate -> candidate.onAwait { candidate } } }
+            val done = select { running.forEach { candidate -> candidate.deferred.onAwait { candidate } } }
             running -= done
-            val (source, stream) = done.await()
-            if (stream == null || !accept(source, stream)) continue
-            if (stream.format.isLossless == true || stream.format.isDolbyAtmos) {
-                TrackLog.d(TAG, "late lossless: ${source.displayName} at ${stream.format.summary}")
-                return stream
+            val candidate = done.deferred.await()
+            if (candidate != null) {
+                val (source, stream) = candidate
+                if (stream.format.isLossless == true || stream.format.isDolbyAtmos) {
+                    TrackLog.d(TAG, "late lossless: ${source.displayName} at ${stream.format.summary}")
+                    return stream
+                }
             }
+            nextOnDone(done, candidate)?.let { running += it }
         }
         return null
     }

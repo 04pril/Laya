@@ -70,6 +70,23 @@ class ZarzException(message: String) : Exception(message)
 
 enum class VerificationLoss { Expired, Rejected }
 
+internal class BrokerThrottle(private val retryClock: TimeSource = TimeSource.Monotonic) {
+    val requestGate = ExtractionGate(foregroundByDefault = true)
+    private val lock = SynchronizedObject()
+    private var rateLimitedUntil: TimeMark? = null
+
+    fun cooldownRemaining(): Duration = synchronized(lock) {
+        rateLimitedUntil?.let { -it.elapsedNow() } ?: Duration.ZERO
+    }
+
+    fun recordRateLimit(delay: Duration) = synchronized(lock) {
+        val now = retryClock.markNow()
+        if ((rateLimitedUntil?.let { -it.elapsedNow() } ?: Duration.ZERO) < delay) {
+            rateLimitedUntil = now + delay
+        }
+    }
+}
+
 /**
  * A signed session with the `api.zarz.moe` broker the SpotiFLAC / Mornye Tidal and Qobuz
  * extensions stream through (LGPL-3.0, github.com/mornyeapp/Mornye — `signed_session/`).
@@ -85,6 +102,7 @@ class ZarzSession internal constructor(
     private val execute: suspend (HttpRequest) -> HttpResponse,
     private val sleep: suspend (Long) -> Unit,
     private val retryClock: TimeSource = TimeSource.Monotonic,
+    private val throttle: BrokerThrottle = BrokerThrottle(retryClock),
 ) {
     internal constructor(
         appVersion: String,
@@ -92,7 +110,8 @@ class ZarzSession internal constructor(
         execute: suspend (HttpRequest) -> HttpResponse,
     ) : this(appVersion, userAgent, execute, ::delay)
 
-    constructor(appVersion: String, userAgent: () -> String) : this(appVersion, userAgent, NetHttp::executeSuspend, ::delay)
+    constructor(appVersion: String, userAgent: () -> String) :
+        this(appVersion, userAgent, NetHttp::executeSuspend, ::delay, TimeSource.Monotonic, sharedThrottle)
 
     @Serializable
     private data class Record(
@@ -112,8 +131,7 @@ class ZarzSession internal constructor(
     private val key = "zarz_session_" + appVersion.substringBefore('@')
     private val mutex = Mutex()
     private var recentBootstrapFailure: BootstrapFailure? = null
-    private val requestGate = ExtractionGate(foregroundByDefault = true)
-    private var rateLimitedUntil: TimeMark? = null
+    private val requestGate get() = throttle.requestGate
     private val stateLock = SynchronizedObject()
     private var generation = 0L
     private var record: Record = LosslessStore.read(key)
@@ -504,9 +522,7 @@ class ZarzSession internal constructor(
         }
     }
 
-    private fun cooldownRemaining(): Duration = synchronized(stateLock) {
-        rateLimitedUntil?.let { -it.elapsedNow() } ?: Duration.ZERO
-    }
+    private fun cooldownRemaining(): Duration = throttle.cooldownRemaining()
 
     private fun rateLimitDelay(response: HttpResponse, error: JsonObject?, attempt: Int): Duration {
         val headerSec = response.headers.entries
@@ -634,12 +650,7 @@ class ZarzSession internal constructor(
             ).also { response ->
                 if (response.code == 429) {
                     val delay = rateLimitDelay(response, parseOrNull(response), rateLimitAttempt)
-                    synchronized(stateLock) {
-                        val now = retryClock.markNow()
-                        if ((rateLimitedUntil?.let { -it.elapsedNow() } ?: Duration.ZERO) < delay) {
-                            rateLimitedUntil = now + delay
-                        }
-                    }
+                    throttle.recordRateLimit(delay)
                 }
             }
         }
@@ -684,6 +695,7 @@ class ZarzSession internal constructor(
         const val BASE = "https://api.zarz.moe/v2"
         /** Where the captcha page sends its grant. Never opened by the OS: the WebView catches it. */
         const val CALLBACK = "mornye://session-grant"
+        internal val sharedThrottle = BrokerThrottle()
         private const val SCHEME = "ZARZ-HMAC-V1"
         private const val PREFIX = "X-Zarz-"
         private const val PLATFORM = "extension"

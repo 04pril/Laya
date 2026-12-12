@@ -345,4 +345,116 @@ class ZarzSessionRateLimitTest {
             assertEquals("next", result["ok"]?.jsonPrimitive?.content)
         }
     }
+
+    @Test
+    fun sharedBrokerThrottleSerializesAndShares429CooldownAcrossProviders() = runBlocking {
+        val beforeRead = LosslessStore.read
+        val beforeWrite = LosslessStore.write
+        val expires = Clock.System.now() + 6.hours
+        val store = mutableMapOf<String, String?>(
+            "zarz_session_tidal-web" to
+                """{"install_id":"t","session_id":"ts","session_secret":"tsec","expires_at":"$expires"}""",
+            "zarz_session_qobuz-web" to
+                """{"install_id":"q","session_id":"qs","session_secret":"qsec","expires_at":"$expires"}""",
+        )
+        try {
+            LosslessStore.read = { store[it] }
+            LosslessStore.write = { key, value -> store[key] = value }
+
+            val clock = TestTimeSource()
+            val shared = BrokerThrottle(clock)
+            val qobuzSleeps = mutableListOf<Long>()
+            val active = AtomicInteger(0)
+            val maxConcurrent = AtomicInteger(0)
+            val tidalEntered = CountDownLatch(1)
+            val releaseTidal = CountDownLatch(1)
+            val qobuzEntered = CountDownLatch(1)
+
+            val tidal = ZarzSession(
+                appVersion = "tidal-web@1.2.5",
+                userAgent = { "Mornye/5.5.1" },
+                execute = { req ->
+                    val n = active.incrementAndGet()
+                    maxConcurrent.accumulateAndGet(n, ::maxOf)
+                    try {
+                        if (req.url.endsWith("/session/refresh")) {
+                            HttpResponse(429, mapOf("Retry-After" to listOf("3")), """{"error":"slow"}""".encodeToByteArray(), req.url)
+                        } else {
+                            tidalEntered.countDown()
+                            assertTrue(releaseTidal.await(5, TimeUnit.SECONDS))
+                            HttpResponse(200, emptyMap(), """{"ok":"tidal"}""".encodeToByteArray(), req.url)
+                        }
+                    } finally {
+                        active.decrementAndGet()
+                    }
+                },
+                sleep = { ms -> clock += ms.milliseconds },
+                retryClock = clock,
+                throttle = shared,
+            )
+            val qobuz = ZarzSession(
+                appVersion = "qobuz-web@1.2.21",
+                userAgent = { "Mornye/5.5.1" },
+                execute = { req ->
+                    val n = active.incrementAndGet()
+                    maxConcurrent.accumulateAndGet(n, ::maxOf)
+                    qobuzEntered.countDown()
+                    try {
+                        HttpResponse(200, emptyMap(), """{"ok":"qobuz"}""".encodeToByteArray(), req.url)
+                    } finally {
+                        active.decrementAndGet()
+                    }
+                },
+                sleep = { ms ->
+                    qobuzSleeps += ms
+                    clock += ms.milliseconds
+                },
+                retryClock = clock,
+                throttle = shared,
+            )
+
+            // 1. Shared 429 cooldown: Tidal refresh receives 429 Retry-After: 3 without sleeping;
+            //    Qobuz's subsequent call must await the full 3000ms cooldown recorded by Tidal.
+            assertNull(tidal.renewNow())
+            assertEquals("qobuz", qobuz.get("/qbz/track/search?query=cooldown")["ok"]?.jsonPrimitive?.content)
+            assertEquals(listOf(3000L), qobuzSleeps)
+
+            // 2. Shared request gate: while Tidal holds the permit, Qobuz must stay queued until release.
+            val qobuzSecondEntered = CountDownLatch(1)
+            val qobuzGated = ZarzSession(
+                appVersion = "qobuz-web@1.2.21",
+                userAgent = { "Mornye/5.5.1" },
+                execute = { req ->
+                    val n = active.incrementAndGet()
+                    maxConcurrent.accumulateAndGet(n, ::maxOf)
+                    qobuzSecondEntered.countDown()
+                    try {
+                        HttpResponse(200, emptyMap(), """{"ok":"qobuz-gated"}""".encodeToByteArray(), req.url)
+                    } finally {
+                        active.decrementAndGet()
+                    }
+                },
+                sleep = { ms -> clock += ms.milliseconds },
+                retryClock = clock,
+                throttle = shared,
+            )
+            val tidalCall = async(Dispatchers.Default) {
+                tidal.post("/tickets", buildJsonObject { put("provider", "tid") })
+            }
+            assertTrue(tidalEntered.await(5, TimeUnit.SECONDS))
+            val qobuzCall = async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                qobuzGated.get("/qbz/track/search?query=gated")
+            }
+            // Wait long enough that an unshared gate would enter qobuzGated.execute immediately.
+            assertTrue(!qobuzSecondEntered.await(150, TimeUnit.MILLISECONDS))
+            releaseTidal.countDown()
+
+            assertEquals("tidal", tidalCall.await()["ok"]?.jsonPrimitive?.content)
+            assertEquals("qobuz-gated", qobuzCall.await()["ok"]?.jsonPrimitive?.content)
+            assertEquals(1, maxConcurrent.get())
+        } finally {
+            LosslessStore.read = beforeRead
+            LosslessStore.write = beforeWrite
+        }
+    }
 }
