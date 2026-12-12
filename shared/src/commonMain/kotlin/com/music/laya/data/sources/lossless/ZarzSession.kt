@@ -667,6 +667,8 @@ class ZarzSession internal constructor(
             ).also { response ->
                 if (response.code == 429) {
                     val delay = rateLimitDelay(response, parseOrNull(response), rateLimitAttempt)
+                    val path = if (url.startsWith(BASE)) url.removePrefix(BASE).substringBefore('?') else "<external>"
+                    TrackLog.w(TAG, "$appVersion: HTTP 429 on $method $path (cooldown ${delay.inWholeMilliseconds}ms)")
                     throttle.recordRateLimit(delay)
                 }
             }

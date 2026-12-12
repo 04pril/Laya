@@ -2,11 +2,15 @@ package com.music.laya.data.sources
 
 import com.music.laya.data.model.Song
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -340,5 +344,200 @@ class DirectAnswerTest {
         )
 
         assertEquals("qobuz", chosen?.first?.configId)
+    }
+
+    @Test
+    fun backgroundPrefetchWaitsForActiveForegroundSubstituteAndResumesOnCompletionOrCancel() = runBlocking {
+        withTimeout(5_000) {
+            val fgTidalStarted = CompletableDeferred<Unit>()
+            val releaseFgTidal = CompletableDeferred<Unit>()
+            val fgQobuzStarted = CompletableDeferred<Unit>()
+            val releaseFgQobuz = CompletableDeferred<Unit>()
+            val events = mutableListOf<String>()
+
+            val fgTidal = Fake(
+                "tidal",
+                null,
+                fails = true,
+                kind = SourceKind.TIDAL,
+                beforeSearch = {
+                    events += "fg-tidal-start"
+                    fgTidalStarted.complete(Unit)
+                    releaseFgTidal.await()
+                },
+            )
+            val fgQobuz = Fake(
+                "qobuz",
+                "https://qobuz.example/current.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.QOBUZ,
+                beforeSearch = {
+                    events += "fg-qobuz-start"
+                    fgQobuzStarted.complete(Unit)
+                    releaseFgQobuz.await()
+                    events += "fg-qobuz-end"
+                },
+            )
+            val bgTidal = Fake(
+                "tidal",
+                "https://tidal.example/next.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                beforeSearch = { events += "bg-prefetch-start" },
+            )
+
+            val foreground = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.substituteForYouTubeAnswer(
+                    target,
+                    listOf(fgTidal, fgQobuz),
+                    StreamRequest.Lossless,
+                    respectSourceOrder = true,
+                )
+            }
+            fgTidalStarted.await()
+
+            val background = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.prefetchSubstituteAnswer(
+                    target,
+                    listOf(bgTidal),
+                    StreamRequest.Lossless,
+                    patient = true,
+                    respectSourceOrder = true,
+                )
+            }
+
+            // Release Tidal failure so foreground falls through to Qobuz; background must stay deferred across the gap.
+            releaseFgTidal.complete(Unit)
+            fgQobuzStarted.await()
+            assertFalse(events.contains("bg-prefetch-start"), "background prefetch must not run during foreground Tidal->Qobuz fallback: $events")
+
+            releaseFgQobuz.complete(Unit)
+            assertEquals("https://qobuz.example/current.flac", foreground.await().stream?.url)
+            assertEquals("https://tidal.example/next.flac", background.await().stream?.url)
+            assertTrue(
+                events.indexOf("bg-prefetch-start") > events.indexOf("fg-qobuz-end"),
+                "expected background prefetch after foreground finished, got $events",
+            )
+
+            // Cancelled foreground lookup must also release the deferral gate without leaking.
+            val stalledStarted = CompletableDeferred<Unit>()
+            val stalled = Fake(
+                "tidal",
+                null,
+                kind = SourceKind.TIDAL,
+                beforeSearch = {
+                    stalledStarted.complete(Unit)
+                    awaitCancellation()
+                },
+            )
+            val cancelledFg = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.substituteForYouTubeAnswer(
+                    target,
+                    listOf(stalled),
+                    StreamRequest.Lossless,
+                    respectSourceOrder = true,
+                )
+            }
+            stalledStarted.await()
+            val waitingBg = async(start = CoroutineStart.UNDISPATCHED) {
+                SourceResolver.prefetchSubstituteAnswer(
+                    target,
+                    listOf(bgTidal),
+                    StreamRequest.Lossless,
+                    patient = true,
+                    respectSourceOrder = true,
+                )
+            }
+            cancelledFg.cancelAndJoin()
+            assertEquals("https://tidal.example/next.flac", waitingBg.await().stream?.url)
+        }
+    }
+
+    @Test
+    fun backgroundPrefetchStaysDeferredUntilLateBrokerHandoffCompletes() = runBlocking {
+        withTimeout(5_000) {
+            val lateTidalStarted = CompletableDeferred<Unit>()
+            val releaseLateTidal = CompletableDeferred<Unit>()
+            val lateQobuzStarted = CompletableDeferred<Unit>()
+            val releaseLateQobuz = CompletableDeferred<Unit>()
+            val events = mutableListOf<String>()
+
+            val fastLossy = Fake(
+                "addon",
+                "https://addon.example/lossy.aac",
+                format = StreamFormat(codec = "aac", kbps = 256),
+                kind = SourceKind.ADDON,
+            )
+            val lateTidal = Fake(
+                "tidal",
+                null,
+                fails = true,
+                kind = SourceKind.TIDAL,
+                beforeSearch = {
+                    events += "late-tidal-start"
+                    lateTidalStarted.complete(Unit)
+                    releaseLateTidal.await()
+                },
+            )
+            val lateQobuz = Fake(
+                "qobuz",
+                "https://qobuz.example/late.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.QOBUZ,
+                beforeSearch = {
+                    events += "late-qobuz-start"
+                    lateQobuzStarted.complete(Unit)
+                    releaseLateQobuz.await()
+                    events += "late-qobuz-end"
+                },
+            )
+            val bgTidal = Fake(
+                "tidal",
+                "https://tidal.example/next.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                beforeSearch = { events += "bg-prefetch-start" },
+            )
+
+            val late = CompletableDeferred<SourceStream?>()
+            try {
+                val quick = SourceResolver.substituteForYouTubeAnswer(
+                    target,
+                    listOf(lateTidal, lateQobuz, fastLossy),
+                    StreamRequest.Lossless,
+                    late = late,
+                    respectSourceOrder = false,
+                )
+                assertEquals("https://addon.example/lossy.aac", quick.stream?.url)
+                assertFalse(late.isCompleted)
+                lateTidalStarted.await()
+
+                val background = async(start = CoroutineStart.UNDISPATCHED) {
+                    SourceResolver.prefetchSubstituteAnswer(
+                        target,
+                        listOf(bgTidal),
+                        StreamRequest.Lossless,
+                        patient = true,
+                        respectSourceOrder = true,
+                    )
+                }
+
+                // Even after substituteForYouTubeAnswer returned the lossy quick answer, background prefetch must stay
+                // deferred across the handed-off Tidal->Qobuz chain until `late` completes.
+                releaseLateTidal.complete(Unit)
+                lateQobuzStarted.await()
+                assertFalse(events.contains("bg-prefetch-start"), "background prefetch ran during handed-off late Tidal->Qobuz chain: $events")
+
+                releaseLateQobuz.complete(Unit)
+                assertEquals("https://qobuz.example/late.flac", late.await()?.url)
+                assertEquals("https://tidal.example/next.flac", background.await().stream?.url)
+                assertTrue(
+                    events.indexOf("bg-prefetch-start") > events.indexOf("late-qobuz-end"),
+                    "expected background prefetch after late handoff finished, got $events",
+                )
+            } finally {
+                late.cancel()
+            }
+        }
     }
 }

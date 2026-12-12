@@ -20,6 +20,9 @@ import com.music.laya.platform.ioDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -295,6 +298,15 @@ object SourceResolver {
         return substituteForYouTubeAnswer(target, ranked.filterNot { it.configId in skipped }, requestForNow(), late, respectSourceOrder)
     }
 
+    private val foregroundSubstitutes = MutableStateFlow(0)
+
+    private suspend fun awaitForegroundSubstitutes(target: TrackMatcher.Target) {
+        if (foregroundSubstitutes.value > 0) {
+            TrackLog.d(TAG, "deferring prefetch for '${target.title}' while foreground lookup is active")
+            foregroundSubstitutes.first { it == 0 }
+        }
+    }
+
     internal suspend fun substituteForYouTubeAnswer(
         target: TrackMatcher.Target,
         ranked: List<MusicSource>,
@@ -304,8 +316,27 @@ object SourceResolver {
     ): PrefetchAnswer {
         if (target.title.isBlank() || target.isVideo) return PrefetchAnswer(null, exhausted = false)
         val failures = currentCoroutineContext()[SourceFailures] ?: SourceFailures()
-        val found = withContext(failures) {
-            bestAcross(ranked, target, request, late = late, respectSourceOrder = respectSourceOrder)
+        val found = if (ranked.isEmpty()) {
+            null
+        } else {
+            foregroundSubstitutes.update { it + 1 }
+            var handedOffToLate = false
+            try {
+                val result = withContext(failures) {
+                    bestAcross(ranked, target, request, late = late, respectSourceOrder = respectSourceOrder)
+                }
+                if (result != null && result.second.belowRequest && late != null && !late.isCompleted) {
+                    handedOffToLate = true
+                    late.invokeOnCompletion {
+                        foregroundSubstitutes.update { (it - 1).coerceAtLeast(0) }
+                    }
+                }
+                result
+            } finally {
+                if (!handedOffToLate) {
+                    foregroundSubstitutes.update { (it - 1).coerceAtLeast(0) }
+                }
+            }
         }
         // bestAcross can stop early or hand off to late only after finding a stream.
         // Module quick searches can still truncate their own backend searches.
@@ -542,11 +573,30 @@ object SourceResolver {
         respectSourceOrder: Boolean = false,
     ): PrefetchAnswer = withContext(ExtractionPriority(false)) {
         if (target.title.isBlank() || target.isVideo) return@withContext PrefetchAnswer(null, exhausted = false)
-        val active = SourceRegistry.activeForPlayback()
-        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE }
-            ?: return@withContext PrefetchAnswer(null, exhausted = false)
-        val ranked = rankedAbove(youtube.configId, active)
-        val request = requestForNow()
+        var ranked: List<MusicSource>
+        var request: StreamRequest
+        while (true) {
+            awaitForegroundSubstitutes(target)
+            val active = SourceRegistry.activeForPlayback()
+            val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE }
+                ?: return@withContext PrefetchAnswer(null, exhausted = false)
+            ranked = rankedAbove(youtube.configId, active)
+            request = requestForNow()
+            if (foregroundSubstitutes.value == 0) break
+        }
+        prefetchSubstituteAnswer(target, ranked, request, patient, respectSourceOrder, awaitForeground = false)
+    }
+
+    internal suspend fun prefetchSubstituteAnswer(
+        target: TrackMatcher.Target,
+        ranked: List<MusicSource>,
+        request: StreamRequest,
+        patient: Boolean = false,
+        respectSourceOrder: Boolean = false,
+        awaitForeground: Boolean = true,
+    ): PrefetchAnswer = withContext(ExtractionPriority(false)) {
+        if (target.title.isBlank() || target.isVideo) return@withContext PrefetchAnswer(null, exhausted = false)
+        if (awaitForeground) awaitForegroundSubstitutes(target)
         val losslessRanked = request is StreamRequest.Lossless && ranked.any { it.kind.canServeLossless }
         val failures = SourceFailures()
         val askedAll = patient && losslessRanked
