@@ -351,4 +351,33 @@ class PreparedTrackPolicyTest {
         assertFalse(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, emptySet(), 174, same))
         assertFalse(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, setOf(addon.id), 174, same, byHand = true))
     }
+
+    @Test
+    fun keepsInFlightNextPreparationOnlyWhenJobGenerationTrackAndPolicyMatch() {
+        val upcoming = Song("next-1", "Almond Chocolate", "ILLIT", null, queueEntryId = "entry-2")
+        val differentTrack = Song("next-2", "Almond Chocolate", "ILLIT", null, queueEntryId = "entry-2")
+        val policy = nextPolicy(listOf(tidal, qobuz, youtube))
+        val inFlight = InFlightNextPreparation(
+            generation = 7L, queueIndex = 2, song = upcoming, policy = policy, swapAheadWanted = false,
+        )
+
+        assertTrue(canKeepInFlightNextPreparation(inFlight, true, 7L, 2, upcoming.copy(), policy.copy(), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, false, 7L, 2, upcoming, policy.copy(), false))
+        assertFalse(canKeepInFlightNextPreparation(null, true, 7L, 2, upcoming, policy.copy(), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 8L, 2, upcoming, policy.copy(), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 7L, 1, upcoming, policy.copy(), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 7L, 2, null, policy.copy(), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 7L, 2, upcoming.copy(queueEntryId = "entry-3"), policy.copy(), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 7L, 2, differentTrack, policy.copy(), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 7L, 2, upcoming, policy.copy(pinned = true), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 7L, 2, upcoming, policy.copy(download = "file:///a.flac"), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 7L, 2, upcoming, policy.copy(ruledOut = setOf(tidal.id)), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 7L, 2, upcoming, policy.copy(sources = listOf(qobuz, youtube)), false))
+        assertFalse(canKeepInFlightNextPreparation(inFlight, true, 7L, 2, upcoming, policy.copy(), true))
+        assertFalse(
+            canKeepInFlightNextPreparation(
+                inFlight.copy(swapAheadWanted = true), true, 7L, 2, upcoming, policy.copy(), false,
+            ),
+        )
+    }
 }

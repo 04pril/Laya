@@ -170,6 +170,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             guard let self, let deck, deck === self.player else { return }
             self.logTiming(deck)
             self.reportProgress()
+            self.abortSwapIfTooCloseToEnd()
             // The lock screen extrapolates between updates; re-anchor it every few
             // seconds so buffering stalls don't leave it running ahead.
             self.progressTicks += 1
@@ -1458,6 +1459,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private static let swapAssetQueue = DispatchQueue(label: "laya.swap-asset", qos: .userInitiated)
     private static let swapBuildTimeout: TimeInterval = 4
     private static let swapReadyTimeout: TimeInterval = 8
+    private static let swapGuardedReadyTimeout: TimeInterval = 15
 
     /// Replaces the playing track with another copy of it, at the same position, without stopping the audio: the copy
     /// loads and seeks on the idle deck while the old one keeps playing, starts on the clock at the moment the old one
@@ -1486,6 +1488,19 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         let position = overridePos ?? (seekingToMs ?? pendingSeekMs).map { Double($0) / 1000 } ?? player.currentTime().seconds
         guard duration.isFinite, duration > 0, position.isFinite else { return false }
         return duration - position >= swapMinRemainingSec
+    }
+
+    private func abortSwapIfTooCloseToEnd() {
+        guard swapMinRemainingSec > 0, swapItem != nil || preparingSwap,
+              let old = currentItem, player.currentItem === old,
+              !isCurrentItemUnheard(old) else { return }
+        let duration = streamDuration(of: old)
+        let position = (seekingToMs ?? pendingSeekMs).map { Double($0) / 1000 } ?? player.currentTime().seconds
+        guard duration.isFinite, duration > 0, position.isFinite,
+              duration - position < swapMinRemainingSec else { return }
+        if cancelSwap() {
+            swapRefused("too close to track end; staying on the playing copy")
+        }
     }
 
     private func swapOnMain(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64, minRemainingMs: Int64) {
@@ -1546,7 +1561,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         let adoptMs = Int((adoptedAt - began) * 1000)
         let clearMs = Int((clearedAt - adoptedAt) * 1000)
         nativeLog("AudioEngine: source swap attached to idle deck in \(elapsedMs) ms (adopt \(adoptMs) ms, clear \(clearMs) ms)", warn: elapsedMs >= 500)
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.swapReadyTimeout) { [weak self, weak item] in
+        let readyTimeout = swapMinRemainingSec > 0 ? Self.swapGuardedReadyTimeout : Self.swapReadyTimeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + readyTimeout) { [weak self, weak item] in
             guard let self, let item, gen == self.swapGen, item === self.swapItem else { return }
             self.cancelSwap()
             self.swapRefused("did not become ready to switch in time; staying on the playing copy", warn: true)

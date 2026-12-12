@@ -68,10 +68,12 @@ import com.music.laya.playback.QueueEdits
 import com.music.laya.playback.QueueTimeline
 import com.music.laya.playback.QueueTimeline.asQueueEntry
 import com.music.laya.ui.player.ExhaustedLookup
+import com.music.laya.ui.player.InFlightNextPreparation
 import com.music.laya.ui.player.NextPolicy
 import com.music.laya.ui.player.QualitySwapDecision
 import com.music.laya.ui.player.RepeatModes
 import com.music.laya.ui.player.SharedPreparationLookup
+import com.music.laya.ui.player.canKeepInFlightNextPreparation
 import com.music.laya.ui.player.canReattachPreparedTrack
 import com.music.laya.ui.player.evaluateQualitySwap
 import com.music.laya.ui.player.handoffPlayerVersion
@@ -661,7 +663,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         nextGeneration++
         castReconcileJob?.cancel(); castLoading = null
         versionSwitching = false; upgrading = false; playingFromSource = false; handing = false
-        startJob?.cancel(); nextJob?.cancel(); upgradeJob?.cancel(); autoplayJob?.cancel()
+        startJob?.cancel(); cancelNextJob(); upgradeJob?.cancel(); autoplayJob?.cancel()
         cancelAutoplayWait()
         resetMix()
         playingOpened = null; pendingSwap = null; pendingVersionRevert = null; refusedAutoVersionEntries.clear()
@@ -788,7 +790,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         })
         if (song == null || autoNext() == previousNext) return
 
-        nextJob?.cancel()
+        cancelNextJob()
         if (IosCast.active) return castReconcile()
 
         // AVQueuePlayer can advance on its own before onEnded sees the new mode.
@@ -829,7 +831,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
         if (song == null) return
         if (IosCast.active) {
-            nextJob?.cancel()
+            cancelNextJob()
             IosCast.native?.trimAhead(0)
             return castReconcile()
         }
@@ -864,7 +866,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val resume = isPlaying || isLoading
         dismissalGeneration++
         startJob?.cancel()
-        nextJob?.cancel()
+        cancelNextJob()
         upgradeJob?.cancel()
         autoplayJob?.cancel()
         cancelAutoplayWait()
@@ -1479,11 +1481,26 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val generation: Long, val song: Song, val policy: NextPolicy, val opened: Opened,
     )
     private var nextGeneration = 0L
+    private var inFlightNext: InFlightNextPreparation? = null
+    private var retainedNextGeneration: Long? = null
     private var preparedNext: PreparedNext? = null
     /** Policy record for the successor currently owned by the native engine's next deck. */
     private var queuedNext: PreparedNext? = null
     /** Preparations handed to native [AudioEngine.setNext], keyed by generation for exact handoff lookup. */
     private val queuedPreparations = mutableMapOf<Long, PreparedNext>()
+
+    private fun cancelNextJob() {
+        nextJob?.cancel()
+        nextJob = null
+        inFlightNext = null
+        retainedNextGeneration = null
+    }
+
+    private fun swapAheadWanted(song: Song): Boolean =
+        MusicVideoChoice.swapAheadWanted(
+            song, ListenTogether.state.value.inParty, regularYouTube = usesRegularYouTube(song),
+            preserveEdition = true,
+        )
 
     private fun clearPreparations(keep: Opened? = null) {
         val playingPending = playingOpened?.second?.pending?.job
@@ -1526,6 +1543,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             // Commit the resolved item on the same thread that cancels or replaces the queue.
             withContext(Dispatchers.Main.immediate) commit@{
                 if (preparation != null) {
+                    if (inFlightNext?.generation == preparation) inFlightNext = null
+                    if (retainedNextGeneration == preparation) retainedNextGeneration = null
                     val preparedPolicy = checkNotNull(policy)
                     if (preparation != nextGeneration || queue.getOrNull(autoNext()) != song) {
                         cancelDiscardedPreparation(o)
@@ -1696,7 +1715,27 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             TrackLog.d("Laya", "iOS player swap refused, staying on ${playingOpened?.second?.sourceName ?: "current"}", about = now.videoId)
         }
         // The engine drops the queued next track when it lines a swap up (insertSwap), so re-queue once settled.
-        if (!IosCast.active && !handing && !reattachPreparedNext()) preResolveNext()
+        if (!IosCast.active && !handing && !reattachPreparedNext()) {
+            if (hasMatchingInFlightNext()) {
+                retainedNextGeneration = inFlightNext?.generation
+            } else {
+                preResolveNext()
+            }
+        }
+    }
+
+    private fun hasMatchingInFlightNext(): Boolean {
+        val at = autoNext()
+        val upcoming = queue.getOrNull(at) ?: return false
+        return canKeepInFlightNextPreparation(
+            inFlight = inFlightNext,
+            isJobActive = nextJob?.isActive == true,
+            currentGeneration = nextGeneration,
+            upcomingIndex = at,
+            upcoming = upcoming,
+            nowPolicy = nextPolicy(upcoming),
+            nowSwapAheadWanted = swapAheadWanted(upcoming),
+        )
     }
 
     private fun reattachPreparedNext(): Boolean {
@@ -1710,7 +1749,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 prepared.song, upcoming, opened.url, IosLongStream.isLoopback(opened.url), opened.pending?.job, nowSec,
             ) && prepared.policy.allowsPreparation(policyNow, upcoming, opened)
         } ?: return false
-        nextJob?.cancel()
+        cancelNextJob()
         preloaded = at
         queuePreparedNext(existing.copy(generation = ++nextGeneration, song = upcoming))
         return true
@@ -2241,7 +2280,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         position.report(fromMs)
         IosPlayerStore.saveQueue(queue, i)
         IosPlayerStore.saveState(fromMs, 0)
-        nextJob?.cancel()
+        cancelNextJob()
         upgradeJob?.cancel()
         startJob?.cancel()
         if (IosCast.active) {
@@ -2324,7 +2363,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     /** Resolves the following track now so the engine can start it gaplessly. */
     private fun preResolveNext(retried: Boolean = false) {
         if (IosCast.active) return castReconcile()
-        nextJob?.cancel()
+        cancelNextJob()
         val generation = ++nextGeneration
         val discarded = preparedNext?.takeIf { it !== queuedNext }
         preparedNext = null
@@ -2336,50 +2375,66 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             return engine.clearNext()
         }
         val at = preloaded
+        inFlightNext = InFlightNextPreparation(generation, at, upcoming, nextPolicy(upcoming), swapAheadWanted(upcoming))
         nextJob = scope.launch {
-            runCatching {
-                // Direct Source Stream: nothing is fetched for the next track until it is within the window of playing.
-                if (directActive() && !usesRegularYouTube(upcoming) && !IosDeviceAudio.isImported(upcoming.videoId) &&
-                    SourceRegistry.parseTrackKey(upcoming.videoId) == null
-                ) {
-                    // Android's automix_opus reads: Automix measures YouTube's copy now, while the play waits for the
-                    // window, or the next track is analysed too late to blend. The play's copy replaces it in hand().
-                    if (AppSettings.smartFadeEnabled.value && !upcoming.isVideo &&
-                        !isActiveStreamId(upcoming.videoId) && streams[upcoming.videoId] == null
+            try {
+                runCatching {
+                    // Direct Source Stream: nothing is fetched for the next track until it is within the window of playing.
+                    if (directActive() && !usesRegularYouTube(upcoming) && !IosDeviceAudio.isImported(upcoming.videoId) &&
+                        SourceRegistry.parseTrackKey(upcoming.videoId) == null
                     ) {
-                        runCatching { youtube(upcoming.videoId, foreground = false) }.getOrNull()?.let { yt ->
-                            if (!isActiveStreamId(upcoming.videoId) && streams[upcoming.videoId] == null) {
-                                streams[upcoming.videoId] = KaraokeSource(yt.url, yt.headers, yt.mime, yt.length, rendition = ++nextStreamRendition)
+                        // Android's automix_opus reads: Automix measures YouTube's copy now, while the play waits for the
+                        // window, or the next track is analysed too late to blend. The play's copy replaces it in hand().
+                        if (AppSettings.smartFadeEnabled.value && !upcoming.isVideo &&
+                            !isActiveStreamId(upcoming.videoId) && streams[upcoming.videoId] == null
+                        ) {
+                            runCatching { youtube(upcoming.videoId, foreground = false) }.getOrNull()?.let { yt ->
+                                if (!isActiveStreamId(upcoming.videoId) && streams[upcoming.videoId] == null) {
+                                    streams[upcoming.videoId] = KaraokeSource(yt.url, yt.headers, yt.mime, yt.length, rendition = ++nextStreamRendition)
+                                }
                             }
                         }
+                        // Counted to the fade, as Android's gate. Under Automix only until this track has loaded: the
+                        // lookup alone took most of the window (measured: a seek 14 s ahead of a blend, Tidal queued and
+                        // ready 4.5 s after it began, "window missed"). The engine still fetches no audio for the next
+                        // track until it is near (materializeNextIfDue), which a seek near the end triggers at once.
+                        while (durationMs <= 0 || (!AppSettings.smartFadeEnabled.value &&
+                                transitionAtMs.takeIf { it > 0 }.let { it ?: durationMs } - position.positionMs > DIRECT_WINDOW_MS)) delay(1_000)
                     }
-                    // Counted to the fade, as Android's gate. Under Automix only until this track has loaded: the
-                    // lookup alone took most of the window (measured: a seek 14 s ahead of a blend, Tidal queued and
-                    // ready 4.5 s after it began, "window missed"). The engine still fetches no audio for the next
-                    // track until it is near (materializeNextIfDue), which a seek near the end triggers at once.
-                    while (durationMs <= 0 || (!AppSettings.smartFadeEnabled.value &&
-                            transitionAtMs.takeIf { it > 0 }.let { it ?: durationMs } - position.positionMs > DIRECT_WINDOW_MS)) delay(1_000)
-                }
-                // "Prefer music-only": the next video becomes its audio release now, before the
-                // transition, so AutoMix (which never mixes into a video) can blend into it.
-                val audio = if (MusicVideoChoice.swapAheadWanted(
-                        upcoming, ListenTogether.state.value.inParty, regularYouTube = usesRegularYouTube(upcoming),
-                        preserveEdition = true,
-                    )
-                ) {
-                    YtMusicRepository.resolveAudio(upcoming).takeIf { it.videoId != upcoming.videoId }
-                } else null
-                val next = if (audio != null && queue.getOrNull(at) === upcoming) {
-                    MusicVideoChoice.audioInPlaceOf(upcoming, audio).also { swapped ->
-                        queue = queue.toMutableList().also { it[at] = swapped }
-                        IosPlayerStore.saveQueue(queue, index)
+                    // "Prefer music-only": the next video becomes its audio release now, before the
+                    // transition, so AutoMix (which never mixes into a video) can blend into it.
+                    val audio = if (swapAheadWanted(upcoming)) {
+                        YtMusicRepository.resolveAudio(upcoming).takeIf { it.videoId != upcoming.videoId }
+                    } else null
+                    val next = if (audio != null && queue.getOrNull(at) === upcoming && swapAheadWanted(upcoming)) {
+                        MusicVideoChoice.audioInPlaceOf(upcoming, audio).also { swapped ->
+                            queue = queue.toMutableList().also { it[at] = swapped }
+                            IosPlayerStore.saveQueue(queue, index)
+                        }
+                    } else upcoming
+                    val policy = nextPolicy(next)
+                    if (inFlightNext?.generation == generation) {
+                        inFlightNext = InFlightNextPreparation(generation, at, next, policy, swapAheadWanted(next))
                     }
-                } else upcoming
-                resolveInto(next, preparation = generation, policy = nextPolicy(next), retried = retried)
-            }.onFailure { failure ->
-                if (failure !is CancellationException) {
-                    TrackLog.w("Laya", "Next track preparation failed (${failure::class.simpleName})", about = upcoming.videoId)
+                    resolveInto(next, preparation = generation, policy = policy, retried = retried)
+                }.onFailure { failure ->
+                    if (failure !is CancellationException) {
+                        TrackLog.w("Laya", "Next track preparation failed (${failure::class.simpleName})", about = upcoming.videoId)
+                        if (!retried &&
+                            retainedNextGeneration == generation &&
+                            generation == nextGeneration &&
+                            !IosCast.active &&
+                            pendingMs == null &&
+                            !handing &&
+                            queue.getOrNull(autoNext()) != null
+                        ) {
+                            preResolveNext(retried = true)
+                        }
+                    }
                 }
+            } finally {
+                if (inFlightNext?.generation == generation) inFlightNext = null
+                if (retainedNextGeneration == generation) retainedNextGeneration = null
             }
         }
     }

@@ -90,6 +90,33 @@ internal data class ExhaustedLookup(
             sameRecording(durationSec, measuredDurationSec)
 }
 
+internal data class InFlightNextPreparation(
+    val generation: Long,
+    val queueIndex: Int,
+    val song: Song,
+    val policy: NextPolicy,
+    val swapAheadWanted: Boolean,
+)
+
+internal fun canKeepInFlightNextPreparation(
+    inFlight: InFlightNextPreparation?,
+    isJobActive: Boolean,
+    currentGeneration: Long,
+    upcomingIndex: Int,
+    upcoming: Song?,
+    nowPolicy: NextPolicy?,
+    nowSwapAheadWanted: Boolean,
+): Boolean =
+    isJobActive &&
+        inFlight != null &&
+        upcoming != null &&
+        nowPolicy != null &&
+        inFlight.generation == currentGeneration &&
+        inFlight.queueIndex == upcomingIndex &&
+        inFlight.song == upcoming &&
+        inFlight.policy == nowPolicy &&
+        inFlight.swapAheadWanted == nowSwapAheadWanted
+
 internal fun canReattachPreparedTrack(
     prepared: Song,
     upcoming: Song,
