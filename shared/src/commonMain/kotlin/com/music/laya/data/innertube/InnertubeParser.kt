@@ -1484,6 +1484,33 @@ object InnertubeParser {
         return out.values.toList()
     }
 
+    data class TrackText(val title: String, val artist: String, val album: String? = null)
+
+    /**
+     * Reads [videoId]'s localized title and artist credit from a `next` response
+     * without mutating [ArtistNameIndex].
+     */
+    fun parseTrackText(root: JsonElement, videoId: String): TrackText? {
+        val renderer = collectRenderers(root, "playlistPanelVideoRenderer")
+            .firstOrNull { it.s("videoId") == videoId }
+            ?: return null
+        val title = renderer.o("title").runs().trim()
+        val bylineRuns = renderer.o("longBylineText").a("runs").orEmpty()
+            .ifEmpty { renderer.o("shortBylineText").a("runs").orEmpty() }
+        val artist = bylineRuns.map { it.s("text").orEmpty() }
+            .takeWhile { !it.contains("•") }
+            .joinToString("")
+            .trim()
+        if (title.isBlank() && artist.isBlank()) return null
+        val album = bylineRuns.firstNotNullOfOrNull { run ->
+            val browse = run.o("navigationEndpoint").o("browseEndpoint")
+            val pageType = browse.o("browseEndpointContextSupportedConfigs")
+                .o("browseEndpointContextMusicConfig").s("pageType").orEmpty()
+            if ("ALBUM" in pageType) run.s("text")?.trim()?.takeIf { it.isNotBlank() } else null
+        }
+        return TrackText(title = title, artist = artist, album = album)
+    }
+
     /**
      * The account's own state for one track, read off the watch queue's row
      * menu: the thumbs rating, and the tokens that toggle library membership.

@@ -381,8 +381,18 @@ object SourceResolver {
         if (target.title.isBlank() || target.isVideo) return DirectAnswer(null, errored = false)
         val sources = directSources()
         if (sources.isEmpty()) return DirectAnswer(null, errored = false)
+        return directStream(target, sources, requestForNow(), rejects)
+    }
+
+    internal suspend fun directStream(
+        target: TrackMatcher.Target,
+        sources: List<MusicSource>,
+        request: StreamRequest,
+        rejects: suspend (SourceStream) -> Boolean = { false },
+    ): DirectAnswer {
+        if (target.title.isBlank() || target.isVideo || sources.isEmpty()) return DirectAnswer(null, errored = false)
         val failures = SourceFailures()
-        val request = requestForNow()
+        val resolvedTarget = withContext(failures) { EnglishTrackAliases.enrich(target) }
         var everyoneAnswered = false
         // In the listener's rank order, not the order they answer in: a quick JioSaavn 320 must
         // not end the search while a Tidal or Qobuz ranked above it is still looking — taking the
@@ -394,10 +404,10 @@ object SourceResolver {
                 async(failures) {
                     matchAndStream(
                         source,
-                        target,
+                        resolvedTarget,
                         request,
-                        strictLength = target.durationSec != null,
-                        requireSharedArtist = target.artist.isNotBlank(),
+                        strictLength = resolvedTarget.durationSec != null,
+                        requireSharedArtist = target.artist.isNotBlank() || TrackMatcher.hasArtist(resolvedTarget),
                     )?.takeUnless { rejects(it) }?.let { source to it }
                 }
             }
@@ -829,7 +839,12 @@ object SourceResolver {
         // already what [rankedAbove] says about a config that isn't in the list.
         val youtubeId = active.firstOrNull { it.kind == SourceKind.YOUTUBE }?.configId
         val ranked = rankedAbove(youtubeId.orEmpty(), active)
-        val strictLength = target.durationSec != null
+        val resolvedTarget = if (ranked.any { it.kind != SourceKind.YOUTUBE }) {
+            EnglishTrackAliases.enrich(target)
+        } else {
+            target
+        }
+        val strictLength = resolvedTarget.durationSec != null
 
         // Who is in the bit-exact walk, and who is left to the race below it.
         //
@@ -850,7 +865,7 @@ object SourceResolver {
         val elsewhereBest = async {
             bestAcross(
                 elsewhere,
-                target,
+                resolvedTarget,
                 // Their best lossy rendition, whichever rung is being served.
                 // Putting the lossless request to a source that cannot meet it
                 // would only come back marked [SourceStream.belowRequest] to
@@ -858,6 +873,7 @@ object SourceResolver {
                 StreamRequest.Best,
                 waitForAll = true,
                 strictLength = strictLength,
+                enrichAliases = false,
             ) { source, stream ->
                 // Bit-exact audio is *over* budget on the High rung, not a
                 // bonus on it. Someone who picked High over Lossless picked the
@@ -884,7 +900,7 @@ object SourceResolver {
         for (source in bitExact) {
             val stream = matchAndStream(
                 source,
-                target,
+                resolvedTarget,
                 // The request the guard above already narrowed, rather than a
                 // second statement of it that could drift from the first.
                 request,
@@ -1086,8 +1102,19 @@ object SourceResolver {
         respectSourceOrder: Boolean = false,
         sourceOrderGraceMs: Long = SOURCE_ORDER_GRACE_MS,
         satisfiedGraceMs: Long? = null,
+        enrichAliases: Boolean = true,
         accept: suspend (MusicSource, SourceStream) -> Boolean = { _, _ -> true },
     ): Pair<MusicSource, SourceStream>? {
+        val resolvedTarget = try {
+            if (enrichAliases && sources.any { it.kind != SourceKind.YOUTUBE }) {
+                EnglishTrackAliases.enrich(target)
+            } else {
+                target
+            }
+        } catch (e: Throwable) {
+            late?.complete(null)
+            throw e
+        }
         // The searches run under their own job rather than this call's, so the
         // ones still going when a lossy answer is taken can outlive it — see
         // [late]. Every other exit cancels them, as before.
@@ -1109,7 +1136,7 @@ object SourceResolver {
                 scope.async {
                     source to matchAndStream(
                         source,
-                        target,
+                        resolvedTarget,
                         request,
                         waitForAll,
                         strictLength,
@@ -1289,7 +1316,7 @@ object SourceResolver {
         // Covers can share both title and runtime. A lossless catalogue has to
         // corroborate a known credit before its audio can replace the selected song.
         val needsArtistMatch = requireSharedArtist ||
-            (source.kind.canServeLossless && TrackMatcher.artistNames(target.artist).isNotEmpty())
+            (source.kind.canServeLossless && TrackMatcher.hasArtist(target))
         for (query in TrackMatcher.queries(target)) {
             val candidates = attempt(source) {
                 source.search(
@@ -1304,7 +1331,7 @@ object SourceResolver {
             } ?: return null
             var matches = TrackMatcher.ranked(candidates, target)
             if (needsArtistMatch) {
-                matches = matches.filter { TrackMatcher.sharesArtist(target.artist, it.artist) }
+                matches = matches.filter { TrackMatcher.sharesArtist(target, it.artist) }
             }
             // JioSaavn can return different audio under the same title and
             // artist on different releases. With no album on the requested

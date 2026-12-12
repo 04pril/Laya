@@ -56,6 +56,12 @@ object TrackMatcher {
         val isExplicit: Boolean? = null,
         /** Music-video timing includes visual intros/outros that catalogue audio omits. */
         val isVideo: Boolean = false,
+        /** YouTube video id when the track originates from YouTube/YT Music. */
+        val videoId: String? = null,
+        /** Official localized alternate title (e.g. YT Music hl=en); supplements [title], never replaces it. */
+        val altTitle: String? = null,
+        /** Official localized alternate artist credit (e.g. YT Music hl=en); supplements [artist], never replaces it. */
+        val altArtist: String? = null,
     )
 
     fun targetOf(song: Song) = Target(
@@ -65,7 +71,47 @@ object TrackMatcher {
         song.albumName,
         song.isExplicit,
         song.isVideo,
+        videoId = song.videoId.takeIf { YOUTUBE_VIDEO_ID.matches(it) },
     )
+
+    /**
+     * Whether [target] comes from YouTube and lacks a Latin spelling on any artist
+     * credit or on a non-Latin title without a Latin bracketed alternate.
+     */
+    fun needsEnglishAlias(target: Target): Boolean {
+        val id = target.videoId ?: return false
+        if (!YOUTUBE_VIDEO_ID.matches(id)) return false
+        if (target.altTitle != null || target.altArtist != null) return false
+        val artistNeedsLatin = artistCredits(target.artist).any { credit ->
+            val nonBlank = credit.filter { it.isNotBlank() }
+            nonBlank.any { it.any(Char::isLetter) } && nonBlank.none { it.hasLatinLetters() }
+        }
+        if (artistNeedsLatin) return true
+        val parsed = parseTitle(target.title, target.artist)
+        return parsed.core.hasNonLatinLetters() &&
+            parsed.alternates.none { alt -> alt.words.any { it.hasLatinLetters() } }
+    }
+
+    /**
+     * Attaches official localized alternate title/artist credits when they add a
+     * new spelling without changing version markers or overwriting the originals.
+     */
+    fun withEnglishAlias(target: Target, altTitle: String?, altArtist: String?): Target {
+        val cleanTitle = altTitle?.trim()?.takeIf { candidate ->
+            if (candidate.isBlank()) return@takeIf false
+            val base = parseTitle(target.title, target.artist)
+            val alt = parseTitle(candidate, altArtist?.takeIf { it.isNotBlank() } ?: target.artist)
+            alt.core.isNotBlank() &&
+                alt.versions == base.versions &&
+                (alt.core != base.core || alt.alternates != base.alternates)
+        }
+        val baseArtists = artistNames(target.artist)
+        val cleanArtist = altArtist?.trim()?.takeIf { candidate ->
+            candidate.isNotBlank() && artistNames(candidate).any { it !in baseArtists }
+        }
+        return if (cleanTitle == null && cleanArtist == null) target
+        else target.copy(altTitle = cleanTitle, altArtist = cleanArtist)
+    }
 
     // ── Asking ──────────────────────────────────────────────────────────────
 
@@ -88,7 +134,7 @@ object TrackMatcher {
         val parts = parseTitle(target.title, target.artist)
         val title = parts.searchable
         if (title.isBlank()) return emptyList()
-        val artist = primaryArtist(target.artist)
+        val artist = primaryArtist(target)
         fun withArtist(text: String) = if (artist.isBlank()) text else "$text $artist"
         val out = mutableListOf(withArtist(title), title)
         // Prefer the filed alternate with its credit. A pure-katakana title
@@ -100,7 +146,11 @@ object TrackMatcher {
         // reading) — a half-garbled query helps nobody.
         val latin = romajiOf(title).trim()
         val alternate = parts.alternates.firstOrNull()
+        val altTitleSearch = target.altTitle
+            ?.let { parseTitle(it, target.altArtist ?: target.artist) }
+            ?.takeIf { it.searchable.isNotBlank() && it.searchable != title && it.versions == parts.versions }
         val otherScript = alternate?.let { withArtist((it.words + parts.versions).joinToString(" ")) }
+            ?: altTitleSearch?.let { withArtist(it.searchable) }
             ?: latin.takeIf { it.isNotBlank() && it != title && it.all { c -> c in LATIN_QUERY_CHARS } }
             ?: scriptMates(target.title).firstOrNull { it.isNotBlank() && it != title }
         otherScript?.let { out += it }
@@ -121,12 +171,30 @@ object TrackMatcher {
         } else outer
     }
 
+    internal fun primaryArtist(target: Target): String {
+        val primary = primaryArtist(target.artist)
+        if (primary.isNotBlank() && (!primary.any(Char::isLetter) || primary.hasLatinLetters())) return primary
+        val alt = target.altArtist?.let(::primaryArtist).orEmpty()
+        return if (alt.isNotBlank() && alt.hasLatinLetters()) alt else primary.ifBlank { alt }
+    }
+
+    /** Whether [target] carries any artist credit (original or localized alias). */
+    fun hasArtist(target: Target): Boolean = targetArtistNames(target).isNotEmpty()
+
     /** Whether both credits name at least one of the same artists. */
     fun sharesArtist(wanted: String, got: String): Boolean {
         val want = artistNames(wanted)
         val have = artistNames(got)
         return want.isNotEmpty() && have.isNotEmpty() &&
                 want.any { w -> have.any { h -> sameArtist(w, h) } }
+    }
+
+    /** Whether [target] (original or localized alias credit) shares at least one artist with [got]. */
+    fun sharesArtist(target: Target, got: String): Boolean {
+        val want = targetArtistNames(target)
+        val have = artistNames(got)
+        return want.isNotEmpty() && have.isNotEmpty() &&
+            want.any { w -> have.any { h -> sameArtist(w, h) } }
     }
 
     // ── Judging ─────────────────────────────────────────────────────────────
@@ -164,15 +232,20 @@ object TrackMatcher {
      */
     fun bestOfficialAudioForVideo(candidates: List<Song>, target: Target): Song? {
         val wanted = parseTitle(target.title, target.artist)
+        val altWanted = target.altTitle
+            ?.let { parseTitle(it, target.altArtist ?: target.artist) }
+            ?.takeIf { it.core.isNotBlank() && it.versions == wanted.versions }
         if (wanted.core.isEmpty()) return null
         return candidates
             .mapNotNull { candidate ->
                 val got = parseTitle(candidate.title, candidate.artist)
                 val matchesCore = wanted.core == got.core
+                val matchesAlt = !matchesCore && altWanted != null &&
+                    (altWanted.core == got.core || altWanted.matchesAlternate(got))
                 if (wanted.versions != got.versions ||
-                    (!matchesCore && !wanted.matchesAlternate(got))
+                    (!matchesCore && !matchesAlt && !wanted.matchesAlternate(got))
                 ) return@mapNotNull null
-                val artist = artistScore(target.artist, candidate.artist, requireShared = !matchesCore)
+                val artist = artistScore(target, candidate.artist, requireShared = !matchesCore)
                     ?: return@mapNotNull null
                 val duration = target.durationSec?.let { expected ->
                     secondsOf(candidate.durationText)?.let { actual -> -abs(expected - actual) }
@@ -205,7 +278,7 @@ object TrackMatcher {
             // stream URLs while a correct lossy result waits to be returned.
             .let { scored ->
                 val credited = scored.filter { (candidate, _) ->
-                    artistScore(target.artist, candidate.artist) != null
+                    artistScore(target, candidate.artist) != null
                 }
                 credited.ifEmpty { scored }
             }
@@ -221,6 +294,9 @@ object TrackMatcher {
      */
     fun score(candidate: Song, target: Target): Int? {
         val wanted = parseTitle(target.title, target.artist)
+        val altWanted = target.altTitle
+            ?.let { parseTitle(it, target.altArtist ?: target.artist) }
+            ?.takeIf { it.core.isNotBlank() && it.versions == wanted.versions }
         val got = parseTitle(candidate.title, candidate.artist)
         if (wanted.core.isBlank() || got.core.isBlank()) return null
         // Same word, different script: katakana コイコガレ vs romaji
@@ -229,13 +305,16 @@ object TrackMatcher {
         // romaji tail instead, and English loans like ドア/door don't
         // transliterate to each other either). Past that, a guarded
         // containment absorbs minor punctuation and symbol differences.
-        val matchesCore = when {
-            wanted.core == got.core -> true
-            romajiOf(wanted.core) == romajiOf(got.core) -> true
-            wanted.core.length <= 3 || got.core.length <= 3 -> false
-            else -> wanted.core.contains(got.core) || got.core.contains(wanted.core)
+        fun TitleParts.matchesCoreOf(other: TitleParts): Boolean = when {
+            core == other.core -> true
+            romajiOf(core) == romajiOf(other.core) -> true
+            core.length <= 3 || other.core.length <= 3 -> false
+            else -> core.contains(other.core) || other.core.contains(core)
         }
-        if (!matchesCore && !wanted.matchesAlternate(got)) return null
+        val matchesCore = wanted.matchesCoreOf(got)
+        val matchesAltTitle = !matchesCore && altWanted != null &&
+            (altWanted.matchesCoreOf(got) || altWanted.matchesAlternate(got))
+        if (!matchesCore && !matchesAltTitle && !wanted.matchesAlternate(got)) return null
         // Direction matters both ways round: asking for the album cut must not
         // land on the live take, and asking for the live take must not land on
         // the album cut. Markers living on the release rather than the row come
@@ -255,11 +334,11 @@ object TrackMatcher {
             (albumMarks intersect wanted.versions)
         if (wanted.versions != effectiveVersions) return null
 
-        val creditedArtist = artistScore(target.artist, candidate.artist, requireShared = !matchesCore)
+        val creditedArtist = artistScore(target, candidate.artist, requireShared = !matchesCore)
         // An addon can put the cover label on the release alone. Require a
         // shared artist for that release before allowing any duration rescue.
         if (candidate.albumName != null && COVER_ALBUM_LABEL.containsMatchIn(normalize(candidate.albumName)) &&
-            artistNames(target.artist).isNotEmpty() && !sharesArtist(target.artist, candidate.artist)
+            hasArtist(target) && !sharesArtist(target, candidate.artist)
         ) return null
         val duration = durationScore(
             target.durationSec,
@@ -296,8 +375,8 @@ object TrackMatcher {
             }
             ?: return null
         val explicit = explicitScore(target.isExplicit, candidate.isExplicit) ?: return null
-        return BASE + artist + duration + albumScore(target.album, candidate.albumName) + explicit +
-                contextScore(wanted, got)
+        val context = if (matchesAltTitle && altWanted != null) contextScore(altWanted, got) else contextScore(wanted, got)
+        return BASE + artist + duration + albumScore(target.album, candidate.albumName) + explicit + context
     }
 
     /**
@@ -614,7 +693,12 @@ object TrackMatcher {
                     it !in TRAILING_NOISE && it !in JOINING_WORDS
             }
 
-    private fun String.hasLatinLetters(): Boolean = any { it in 'a'..'z' }
+    private fun String.hasLatinLetters(): Boolean = any { it.isLatinLetter() }
+
+    private fun String.hasNonLatinLetters(): Boolean = any { it.isLetter() && !it.isLatinLetter() }
+
+    private fun Char.isLatinLetter(): Boolean =
+        isLetter() && (this in 'a'..'z' || this in 'A'..'Z' || this in '\u00C0'..'\u024F' || this in '\u1E00'..'\u1EFF')
 
     /**
      * Both spellings when a dash joins the same word in two scripts
@@ -717,13 +801,21 @@ object TrackMatcher {
      * A side with no credit at all scores zero unless a shared credit is
      * required to corroborate an alternate title.
      */
-    private fun artistScore(wanted: String, got: String, requireShared: Boolean = false): Int? {
-        val want = artistNames(wanted)
+    private fun artistScore(target: Target, got: String, requireShared: Boolean = false): Int? {
+        val baseWant = artistNames(target.artist)
+        val altWant = target.altArtist?.let(::artistNames).orEmpty()
+        val want = if (altWant.isEmpty()) baseWant else baseWant + altWant
         val have = artistNames(got)
         if (want.isEmpty() || have.isEmpty()) return if (requireShared) null else 0
-        val shared = sharesArtist(wanted, got)
+        val shared = want.any { w -> have.any { h -> sameArtist(w, h) } }
         if (!shared) return null
-        return if (want == have) ARTIST_EXACT else ARTIST_SHARED
+        return if (have == baseWant || (altWant.isNotEmpty() && have == altWant)) ARTIST_EXACT else ARTIST_SHARED
+    }
+
+    private fun targetArtistNames(target: Target): Set<List<String>> {
+        val base = artistNames(target.artist)
+        val alt = target.altArtist?.let(::artistNames).orEmpty()
+        return if (alt.isEmpty()) base else base + alt
     }
 
     /**
@@ -928,6 +1020,7 @@ object TrackMatcher {
     private val COVER_ALBUM_LABEL =
         Regex("""(?:^|[^\p{L}\p{N}])(?:covers?|karaoke|tribute|커버|카라오케|헌정|翻唱|カバー|カラオケ)(?:$|[^\p{L}\p{N}])""")
     private val LATIN = Regex("[a-z0-9]")
+    private val YOUTUBE_VIDEO_ID = Regex("[A-Za-z0-9_-]{11}")
     private const val LATIN_QUERY_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789 "
     private val KANA_ROMAJI: Map<Char, String> = run {
         fun row(consonant: String, kana: String, vowels: String = "aiueo"): Map<Char, String> =

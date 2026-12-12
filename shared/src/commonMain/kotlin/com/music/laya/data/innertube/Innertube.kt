@@ -662,6 +662,21 @@ object Innertube {
     }
 
     /**
+     * Anonymous `next` lookup for [videoId] in [language] without cookies or
+     * visitor state, used to read YouTube Music's localized track credits.
+     */
+    suspend fun nextLocalized(videoId: String, language: String = "en"): JsonObject =
+        postMusicAnonymous(
+            endpoint = "next",
+            language = language,
+            includeVisitorData = false,
+            attempts = 1,
+        ) {
+            put("videoId", videoId)
+            put("isAudioOnly", true)
+        }
+
+    /**
      * youtube.com's own `next` answer for [videoId], asked as the plain WEB
      * client: only its watch page carries the "Most replayed" heat markers
      * the player's Best Part button reads ([com.music.laya.data.bestpart.BestPart]).
@@ -1299,9 +1314,14 @@ object Innertube {
         clientId: String = WEB_REMIX_CLIENT_ID,
         clientName: String = "WEB_REMIX",
         clientVersion: String = webRemixVersion,
+        language: String? = null,
+        includeVisitorData: Boolean = true,
+        attempts: Int = 3,
         bodyExtras: JsonObjectBuilder.() -> Unit,
     ): JsonObject {
-        return withRetry {
+        val hl = language ?: currentLanguage
+        val acceptLang = if (language != null) "$language,en;q=0.9" else acceptLanguageHeader
+        return withRetry(attempts = attempts) {
             client.post("$MUSIC_BASE/$endpoint") {
                 contentType(ContentType.Application.Json)
                 parameter("prettyPrint", "false")
@@ -1310,9 +1330,9 @@ object Innertube {
                 header("Referer", "$MUSIC_ORIGIN/")
                 header("X-YouTube-Client-Name", clientId)
                 header("X-YouTube-Client-Version", clientVersion)
-                header("Accept-Language", acceptLanguageHeader)
-                parameter("hl", currentLanguage)
-                visitorData?.let { header("X-Goog-Visitor-Id", it) }
+                header("Accept-Language", acceptLang)
+                parameter("hl", hl)
+                if (includeVisitorData) visitorData?.let { header("X-Goog-Visitor-Id", it) }
                 // No Cookie / Authorization headers — anonymous request.
                 setBody(
                     buildJsonObject {
@@ -1320,9 +1340,9 @@ object Innertube {
                             putJsonObject("client") {
                                 put("clientName", clientName)
                                 put("clientVersion", clientVersion)
-                                put("hl", currentLanguage)
+                                put("hl", hl)
                                 put("gl", currentRegion)
-                                visitorData?.let { put("visitorData", it) }
+                                if (includeVisitorData) visitorData?.let { put("visitorData", it) }
                             }
                             putJsonObject("user") {
                                 put("lockedSafetyMode", false)

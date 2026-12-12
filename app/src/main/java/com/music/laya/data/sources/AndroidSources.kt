@@ -98,4 +98,5 @@ fun SourceResolver.targetIn(uri: Uri) = TrackMatcher.Target(
     album = uri.getQueryParameter("l"),
     isExplicit = uri.getQueryParameter("e")?.let { it == "1" },
     isVideo = uri.getQueryParameter("m") == "1",
+    videoId = uri.takeIf { it.authority == "watch" }?.getQueryParameter("v")?.takeIf { it.isNotBlank() },
 )

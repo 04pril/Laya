@@ -2603,14 +2603,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // [SourceResolver.prefetchSubstitute], which requires it.
                 val sourceOrder = SourceRegistry.configs.value
                 val warmed = SourceResolver.prefetchSubstitute(
-                    TrackMatcher.Target(
-                        title = audio.title,
-                        artist = audio.artist,
-                        durationSec = TrackMatcher.secondsOf(audio.durationText),
-                        album = audio.albumName,
-                        isExplicit = audio.isExplicit,
-                        isVideo = audio.isVideo,
-                    ),
+                    TrackMatcher.targetOf(audio),
                     respectSourceOrder = true,
                 )
                 if (warmed != null && sourceOrder == SourceRegistry.configs.value) {
