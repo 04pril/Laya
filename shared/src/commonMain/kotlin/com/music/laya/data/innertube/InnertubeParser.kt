@@ -1457,11 +1457,9 @@ object InnertubeParser {
             val videoId = renderer.s("videoId") ?: return@forEach
             val title = renderer.o("title").runs()
             if (title.isBlank()) return@forEach
-            // The byline packs artist, views and likes into one run list; only
-            // the leading runs before the first bullet are the credit.
             val bylineRuns = renderer.o("longBylineText").a("runs").orEmpty()
-            val byline = bylineRuns.map { it.s("text").orEmpty() }
-            val artist = byline.takeWhile { !it.contains("•") }.joinToString("").trim()
+            val byline = watchBylineParts(bylineRuns)
+            val artist = watchBylineArtist(byline)
             // Those same runs link out to the artist and album pages, which is
             // how a track started from the queue knows where it came from.
             val credits = creditsOf(bylineRuns)
@@ -1477,7 +1475,7 @@ object InnertubeParser {
                 albumName = credits.albumName,
                 // A catalogue track is credited "Artist • Album • Year"; the
                 // matching music video is "Artist • 417M views • 2.4M likes".
-                isVideo = byline.any { it.contains("views", ignoreCase = true) },
+                isVideo = byline.any { it.matches(VIEW_COUNT) },
                 isExplicit = renderer.hasExplicitBadge(),
             )
         }
@@ -1497,10 +1495,7 @@ object InnertubeParser {
         val title = renderer.o("title").runs().trim()
         val bylineRuns = renderer.o("longBylineText").a("runs").orEmpty()
             .ifEmpty { renderer.o("shortBylineText").a("runs").orEmpty() }
-        val artist = bylineRuns.map { it.s("text").orEmpty() }
-            .takeWhile { !it.contains("•") }
-            .joinToString("")
-            .trim()
+        val artist = watchBylineArtist(watchBylineParts(bylineRuns))
         if (title.isBlank() && artist.isBlank()) return null
         val album = bylineRuns.firstNotNullOfOrNull { run ->
             val browse = run.o("navigationEndpoint").o("browseEndpoint")
@@ -1510,6 +1505,13 @@ object InnertubeParser {
         }
         return TrackText(title = title, artist = artist, album = album)
     }
+
+    private fun watchBylineParts(runs: List<JsonElement>): List<String> =
+        runs.joinToString("") { it.s("text").orEmpty() }.split('•').map(String::trim)
+
+    private fun watchBylineArtist(parts: List<String>): String =
+        parts.firstOrNull { it.isNotBlank() && it.lowercase() !in RELEASE_WORDS }
+            ?.takeUnless(TALLY::matches).orEmpty()
 
     /**
      * The account's own state for one track, read off the watch queue's row
@@ -1817,13 +1819,19 @@ object InnertubeParser {
      * and "50 Cent" alone, so a number only disqualifies a segment when it is
      * counting one of the words YouTube counts with.
      */
+    private const val KOREAN_VIEW_COUNT = """(?:조회수(?:\s*[\d.,][\d.,\s천만억회]*)?|[\d.,][\d.,\s천만억회]*\s*조회수)"""
+    private const val ENGLISH_VIEW_COUNT = """(?:[\d.,]+\s*[KMB]?\s+|no\s+)views\b.*"""
+    private val VIEW_COUNT = Regex(
+        "$ENGLISH_VIEW_COUNT|$KOREAN_VIEW_COUNT",
+        RegexOption.IGNORE_CASE,
+    )
     private val TALLY = Regex(
-        """[\d.,]+\s*[KMB]?\s+(plays|views|likes|songs|tracks|subscribers|""" +
-            """hours?|minutes?|seconds?)\b.*""",
+        """[\d.,]+\s*[KMB]?\s+(plays|likes|songs|tracks|subscribers|""" +
+            """hours?|minutes?|seconds?)\b.*|$ENGLISH_VIEW_COUNT|$KOREAN_VIEW_COUNT""",
         RegexOption.IGNORE_CASE,
     )
     /** Header words that mark a page as a release, whose rows share its credit. */
-    private val RELEASE_WORDS = setOf("album", "single", "ep")
+    private val RELEASE_WORDS = setOf("album", "앨범", "single", "ep")
     private val HEADER_RENDERERS = listOf(
         "musicResponsiveHeaderRenderer",
         "musicDetailHeaderRenderer",
@@ -1831,9 +1839,9 @@ object InnertubeParser {
     /** Header lines that name the artist, in either header shape. */
     private val HEADER_CREDIT_LINES = listOf("straplineTextOne", "subtitle")
     private val TYPE_WORDS = setOf(
-        "song", "video", "album", "single", "ep", "artist",
+        "song", "video", "artist",
         "playlist", "podcast", "episode",
-    )
+    ) + RELEASE_WORDS
     /**
      * Flags a browse card as video content: "50 videos" in a subtitle
      * (instead of "50 songs"), or the word right in a title like

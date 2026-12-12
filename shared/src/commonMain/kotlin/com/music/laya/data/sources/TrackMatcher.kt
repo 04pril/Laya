@@ -608,10 +608,10 @@ object TrackMatcher {
 
     private fun bracketTitle(segment: String, artist: String): AlternateTitle? {
         val labels = ALNUM_WORD.findAll(segment).map { it.value }.toList()
-        if (labels.joinToString("") in ASIDE_LABELS ||
+        if (segment.trimStart().startsWith("with ") || labels.joinToString("") in ASIDE_LABELS ||
             labels.any {
                 it in VERSION_WORDS || it in TRAILING_NOISE || it in ASIDE_LABELS ||
-                    (it in NOISE_WORDS && it != "the" && it !in JOINING_WORDS)
+                    (it in NOISE_WORDS && it != "the" && it != "with" && it !in JOINING_WORDS)
             } || isArtistName(segment, artist)
         ) return null
 
@@ -824,9 +824,8 @@ object TrackMatcher {
      * Words rather than one run-together string, so that containment is
      * checked on whole names: "Queen" is inside "Queensrÿche" as text and is
      * not one of its artists, while "Atif Aslam" is genuinely one of
-     * "Atif Aslam, Tulsi Kumar". Single letters go — an initialled
-     * "A. R. Rahman" and a plain "AR Rahman" are the same person. Keep
-     * single non-ASCII letters, which can be a complete credit such as 비.
+     * "Atif Aslam, Tulsi Kumar". Ignore Latin initials within a name,
+     * but keep single-letter credits such as V and 비.
      */
     internal fun artistNames(value: String): Set<List<String>> = artistCredits(value).asSequence()
         .flatten()
@@ -836,7 +835,12 @@ object TrackMatcher {
 
     private fun artistWords(name: String): List<String> = name.split(WORD_SPLIT)
         .map { it.replace(NON_ALNUM, "") }
-        .filter { it.length > 1 || it.any { letter -> letter.code > 127 && letter.isLetter() } }
+        .filter { it.isNotEmpty() }
+        .let { words ->
+            words.filter { word ->
+                word.length > 1 || word.any { it.isLetter() && (words.size == 1 || it.code > 127) }
+            }
+        }
 
     private fun artistCredits(value: String): List<List<String>> {
         val text = normalize(value)
@@ -1007,7 +1011,7 @@ object TrackMatcher {
 
     private val BRACKETED = Regex("""[(\[]([^()\[\]]*)[)\]]""")
     private val DASH = Regex("""\s+[-–—|~〜]+\s+""")
-    private val FEATURING = Regex("""\b(feat|ft|featuring|with)\b.*""")
+    private val FEATURING = Regex("""\b(feat|ft|featuring)\b.*""")
     /** `~` and the wave dash `〜` join words in Japanese titles ("真夜中のドア〜stay"). */
     private val WORD_SPLIT = Regex("""[\s.·~〜]+""")
     /**

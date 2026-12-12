@@ -56,6 +56,7 @@ import okio.buffer
 import okio.use
 import platform.Foundation.NSApplicationSupportDirectory
 import platform.Foundation.NSDate
+import platform.Foundation.NSLock
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
 import platform.Foundation.NSURL
 import platform.Foundation.NSURLIsExcludedFromBackupKey
@@ -141,39 +142,59 @@ internal object IosDownloads {
         val base = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, true).first() as String
         (base.toPath() / "Downloads").also {
             fs.createDirectories(it)
-            // A transfer cut off by the app being killed leaves its .part behind.
-            fs.list(it).filter { f -> f.name.endsWith(".part") }.forEach { f -> fs.delete(f) }
-            // A file the index no longer names: a song saved again in another format (m4a, then flac) left
-            // the old one behind, kept for good. Skipped when the index can't be read, so nothing saved is lost.
-            val index = it / "index.json"
-            runCatching { json.decodeFromString(ListSerializer(Entry.serializer()), fs.read(index) { readUtf8() }) }.getOrNull()?.let { entries ->
-                val named = entries.flatMapTo(hashSetOf("index.json")) { e -> listOfNotNull(e.file, e.artwork) }
-                fs.list(it).filter { f -> f.name !in named && !f.name.startsWith("index.json") }.forEach { f -> fs.delete(f) }
-            }
             NSURL.fileURLWithPath(it.toString()).setResourceValue(true, NSURLIsExcludedFromBackupKey, null)
         }
     }
     private val indexFile get() = dir / "index.json"
+    private val indexLock = NSLock()
 
     private val _active = MutableStateFlow<Map<String, IosDownloadState>>(emptyMap())
     val active: StateFlow<Map<String, IosDownloadState>> = _active.asStateFlow()
 
     /** videoId to what was saved for it. Entries are checked against the disk before anything plays them. */
-    private val saved = MutableStateFlow(readIndex())
+    private val saved: MutableStateFlow<Map<String, Entry>>
+    private val indexReadable: Boolean
+
+    init {
+        val index = runCatching { readIndex() }
+        indexReadable = index.isSuccess
+        saved = MutableStateFlow(index.getOrDefault(emptyMap()))
+    }
+
     /** For the mark on rows and the menu row; a change here is also the cue to rebuild [page]. */
     val savedIds: StateFlow<Set<String>> get() = savedIdsFlow
     private val savedIdsFlow = MutableStateFlow(saved.value.keys)
 
-    private fun readIndex(): Map<String, Entry> = runCatching {
-        json.decodeFromString(ListSerializer(Entry.serializer()), fs.read(indexFile) { readUtf8() }).associateBy { it.id }
-    }.getOrDefault(emptyMap())
+    private fun readIndex(): Map<String, Entry> {
+        val files = fs.list(dir)
+        val entries = if (indexFile in files) {
+            json.decodeFromString(ListSerializer(Entry.serializer()), fs.read(indexFile) { readUtf8() })
+        } else {
+            null
+        }
+        // Without a decoded index, only abandoned transfers are safe to remove.
+        val named = entries?.flatMapTo(hashSetOf<String>()) { e -> listOfNotNull(e.file, e.artwork) }
+        files.filter { f ->
+            if (named == null) f.name.endsWith(".part") else f.name !in named && !f.name.startsWith("index.json")
+        }.forEach { f -> fs.delete(f) }
+        return entries.orEmpty().associateBy { it.id }
+    }
+
+    private inline fun <T> withIndexLock(block: () -> T): T {
+        indexLock.lock()
+        try {
+            return block()
+        } finally {
+            indexLock.unlock()
+        }
+    }
 
     private fun writeIndex(entries: Map<String, Entry>) {
-        saved.value = entries
-        savedIdsFlow.value = entries.keys
         val tmp = dir / "index.json.tmp"
         fs.write(tmp) { writeUtf8(json.encodeToString(ListSerializer(Entry.serializer()), entries.values.toList())) }
         fs.atomicMove(tmp, indexFile)
+        saved.value = entries
+        savedIdsFlow.value = entries.keys
     }
 
     // ---- Reading ------------------------------------------------------------
@@ -183,10 +204,10 @@ internal object IosDownloads {
     private fun onDisk(e: Entry) = fs.metadataOrNull(fileOf(e))?.size?.let { it > 0 } == true
 
     /** file:// URL of the saved copy of [videoId], or null (and the stale record dropped) when it is gone. */
-    fun fileUrl(videoId: String): String? {
-        val e = saved.value[videoId] ?: return null
-        if (!onDisk(e)) { writeIndex(saved.value - videoId); return null }
-        return "file://${fileOf(e)}"
+    fun fileUrl(videoId: String): String? = withIndexLock {
+        val e = saved.value[videoId] ?: return@withIndexLock null
+        if (!onDisk(e)) { writeIndex(saved.value - videoId); return@withIndexLock null }
+        "file://${fileOf(e)}"
     }
 
     fun streamDurationMs(videoId: String): Long = saved.value[videoId]?.streamDurationMs ?: 0L
@@ -253,8 +274,8 @@ internal object IosDownloads {
 
     fun dismissFailure(videoId: String) { if (_active.value[videoId] is IosDownloadState.Failed) clear(videoId) }
 
-    fun delete(videoId: String) {
-        val e = saved.value[videoId] ?: return
+    fun delete(videoId: String): Unit = withIndexLock {
+        val e = saved.value[videoId] ?: return@withIndexLock
         writeIndex(saved.value - videoId)
         fs.delete(fileOf(e), mustExist = false)
         e.artwork?.let { fs.delete(dir / it, mustExist = false) }
@@ -267,13 +288,14 @@ internal object IosDownloads {
     // ---- Doing --------------------------------------------------------------
 
     private suspend fun run(song: Song) {
+        check(indexReadable) { "Downloads index could not be read" }
         val id = song.videoId
         set(id, IosDownloadState.Running(0f))
         val quality = AppSettings.downloadQuality.value // pinned for this file
         // Under "Prefer music-only version" a music video is saved as its catalogue song, as it would
         // have played, under that song's own id — so playing it later offers the video again. With no
         // song to find, or the preference off, the video's own audio.
-        val track = if (song.isVideo && song.localUri == null && AppSettings.preferMusicOnly.value) {
+        val track = if (song.isVideo && song.localUri == null && AppSettings.preferMusicOnly.value && !UploadedTracks.contains(id)) {
             runCatching { YtMusicRepository.resolveAudio(song) }.getOrNull()?.takeIf { it.videoId != id } ?: song
         } else {
             song
@@ -297,13 +319,15 @@ internal object IosDownloads {
             fs.delete(tmp, mustExist = false)
         }
         val artwork = track.thumbnailUrl?.takeIf { it.startsWith("http") }?.let { saveArtwork(it, dir / "$name.jpg") }
-        writeIndex(
-            saved.value + (savedId to Entry(
-                savedId, track.title, track.artist, target.name, artwork?.name, track.thumbnailUrl, track.durationText,
-                track.albumName ?: song.albumName, track.albumId ?: song.albumId, track.artistId ?: song.artistId,
-                track.isExplicit, track.isVideo, route.badge, NSDate().timeIntervalSince1970, route.streamDurationMs,
-            )),
-        )
+        withIndexLock {
+            writeIndex(
+                saved.value + (savedId to Entry(
+                    savedId, track.title, track.artist, target.name, artwork?.name, track.thumbnailUrl, track.durationText,
+                    track.albumName ?: song.albumName, track.albumId ?: song.albumId, track.artistId ?: song.artistId,
+                    track.isExplicit, track.isVideo, route.badge, NSDate().timeIntervalSince1970, route.streamDurationMs,
+                )),
+            )
+        }
         TrackLog.d("Laya", "downloaded $id as $savedId, ${target.name} (${route.badge ?: route.ext})", about = id)
     }
 
@@ -323,11 +347,12 @@ internal object IosDownloads {
 
     /** The stream to keep: a source's file when one is storable, else YouTube's AAC under the quality's ceiling. */
     private suspend fun routeFor(song: Song, quality: DownloadQuality): Route {
-        fromSources(song, quality)?.let { return it }
+        val uploaded = UploadedTracks.contains(song.videoId)
+        if (!uploaded) fromSources(song, quality)?.let { return it }
         // A regular YouTube row (search, YouTube likes and playlists) is kept the way it plays: the guest
         // www.youtube.com player's AAC, which needs no YouTube Music access. The account's own uploads are not
         // public there, so they take the signed-in path below.
-        if (song.isRegularYouTube && !UploadedTracks.contains(song.videoId)) return regularRoute(song, quality)
+        if (song.isRegularYouTube && !uploaded) return regularRoute(song, quality)
         val ytId = youtubeSeedFor(song) ?: error(getString(Res.string.download_no_youtube_match))
         // m4a only: AVPlayer can't play the WebM/Opus rungs.
         val stream = StreamResolver.resolveForDownload(ytId, quality.maxKbps, requireM4a = true)

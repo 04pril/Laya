@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
@@ -97,9 +98,65 @@ class ZarzSessionRateLimitTest {
                 session.post("/dl/tid", buildJsonObject { put("id", "123") })
             }
             assertTrue(failure.message.orEmpty().contains("HTTP 429"))
-            assertTrue(failure.message.orEmpty().contains("Server busy, retry shortly"))
             assertEquals(3, attempts)
             assertEquals(listOf(1_200L, 2_400L), sleeps)
+            assertNull(session.renewNow())
+            assertEquals(3, attempts, "Proactive renewal must not bypass the signed call's cooldown")
+            assertTrue(session.verified.value)
+        }
+    }
+
+    @Test
+    fun refresh429ThrottlesSignedCallsAndOtherRenewals() = runBlocking {
+        val paths = mutableListOf<String>()
+        val sleeps = mutableListOf<Long>()
+        withSession("rl-refresh", sleeps, execute = { req ->
+            val path = req.url.substringAfterLast('/')
+            paths += path
+            if (path == "refresh") {
+                HttpResponse(429, mapOf("Retry-After" to listOf("7")), "{}".encodeToByteArray(), req.url)
+            } else {
+                HttpResponse(200, emptyMap(), """{"ok":"after cooldown"}""".encodeToByteArray(), req.url)
+            }
+        }) { session ->
+            assertNull(session.renewNow())
+            assertNull(session.renewNow())
+            assertEquals(listOf("refresh"), paths)
+            assertTrue(session.verified.value)
+            assertEquals("after cooldown", session.get("/stream")["ok"]?.jsonPrimitive?.content)
+            assertEquals(listOf(7_000L), sleeps)
+            assertEquals(listOf("refresh", "stream"), paths)
+        }
+    }
+
+    @Test
+    fun signedRejectionCannotBootstrapDuringAConcurrentRefreshCooldown() = runBlocking {
+        withTimeout(5_000) {
+            val signedStarted = CompletableDeferred<Unit>()
+            val refreshed = CompletableDeferred<Unit>()
+            var bootstraps = 0
+            withSession("rl-skip-silent", execute = { req ->
+                when (req.url.substringAfterLast('/')) {
+                    "stream" -> {
+                        signedStarted.complete(Unit)
+                        refreshed.await()
+                        HttpResponse(401, emptyMap(), """{"origin":"gateway","code":"SESSION_INVALID"}""".encodeToByteArray(), req.url)
+                    }
+                    "refresh" -> HttpResponse(429, mapOf("Retry-After" to listOf("7")), "{}".encodeToByteArray(), req.url)
+                    else -> {
+                        bootstraps++
+                        HttpResponse(503, emptyMap(), "{}".encodeToByteArray(), req.url)
+                    }
+                }
+            }) { session ->
+                val pending = async { assertFailsWith<ZarzException> { session.get("/stream") } }
+                signedStarted.await()
+                assertNull(session.renewNow())
+                refreshed.complete(Unit)
+                pending.await()
+                assertEquals(0, bootstraps, "Bootstrap must not run during the shared cooldown")
+                assertTrue(session.verified.value)
+            }
         }
     }
 

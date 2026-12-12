@@ -15,6 +15,8 @@ final class StreamCache {
     private let dir: URL
     private var entries: [String: Entry] = [:]
     private let lock = NSLock()
+    private var cooldowns: [String: DispatchTime] = [:]
+    private let cooldownLock = NSLock()
 
     private init() {
         dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("laya-stream")
@@ -41,6 +43,25 @@ final class StreamCache {
         SHA256.hash(data: Data(key.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
     }
     private func path(_ key: String) -> URL { dir.appendingPathComponent(Self.name(key) + ".bin") }
+
+    private func discardIdleEntry(_ entry: Entry, for url: URL) {
+        lock.lock(); defer { lock.unlock() }
+        let key = url.absoluteString
+        if entries[key] === entry, !entry.inUse { entries[key] = nil }
+    }
+
+    private func cooldown(for host: String?) -> DispatchTime? {
+        guard let host else { return nil }
+        cooldownLock.lock(); defer { cooldownLock.unlock() }
+        cooldowns = cooldowns.filter { $0.value > .now() }
+        return cooldowns[host]
+    }
+
+    private func throttle(_ host: String?, until deadline: DispatchTime) {
+        guard let host else { return }
+        cooldownLock.lock(); defer { cooldownLock.unlock() }
+        cooldowns[host] = max(cooldowns[host] ?? deadline, deadline)
+    }
 
     /// Applies a new limit at once, trimming the folder down to it.
     func setCap(_ bytes: Int64) {
@@ -112,6 +133,7 @@ final class StreamCache {
         fileprivate let path: URL
         private unowned let cache: StreamCache
         private let url: URL
+        private let host: String?
         private let headers: [String: String]
         private let id: String
         private let lock = NSLock()
@@ -122,6 +144,7 @@ final class StreamCache {
         private var _receivedHeaders = false
         private var _status = 0 // a refusal the retries gave up on
         private var _complete = false
+        private var fileFailed = false
         private var refs = 0
         private var waiters: [Int: (need: Int64?, headers: Bool, queue: DispatchQueue, block: () -> Void)] = [:]
         private var nextToken = 0
@@ -131,7 +154,8 @@ final class StreamCache {
         private var session: URLSession?
         private var task: URLSessionDataTask?
         private var lengthCheck: UUID?
-        /// Opened when a download starts, closed when the entry goes idle.
+        private var retryPending = false
+        /// Opened when a download starts, closed when it ends or the entry goes idle.
         private var wfd: Int32 = -1
         private var skip: Int64 = 0
         private var requestedOffset: Int64 = 0
@@ -147,7 +171,8 @@ final class StreamCache {
         private static let throttleDelays: [Double] = [1, 2, 4, 8, 16]
 
         fileprivate init(cache: StreamCache, url: URL, headers: [String: String], path: URL, id: String) {
-            self.cache = cache; self.url = url; self.headers = headers; self.path = path; self.id = id
+            self.cache = cache; self.url = url; host = url.host?.lowercased()
+            self.headers = headers; self.path = path; self.id = id
             super.init()
             if !FileManager.default.fileExists(atPath: path.path) {
                 FileManager.default.createFile(atPath: path.path, contents: nil)
@@ -169,6 +194,7 @@ final class StreamCache {
         deinit { if wfd >= 0 { close(wfd) }; if rfd >= 0 { close(rfd) } }
 
         var inUse: Bool { lock.lock(); defer { lock.unlock() }; return refs > 0 }
+        var cooldownDeadline: DispatchTime? { cache.cooldown(for: host) }
         var state: (written: Int64, length: Int64?, complete: Bool, status: Int, acceptsRanges: Bool, receivedHeaders: Bool) {
             lock.lock(); defer { lock.unlock() }
             return (_written, _length, _complete, _status, _acceptsRanges, _receivedHeaders)
@@ -182,13 +208,34 @@ final class StreamCache {
             let n = Int(max(0, min(Int64(count), _written - offset)))
             guard n > 0 else { return Data() }
             if rfd < 0 { rfd = open(path.path, O_RDONLY) }
-            guard rfd >= 0 else { return Data() }
+            guard rfd >= 0 else {
+                failReadingFile()
+                return Data()
+            }
             var data = Data(count: n)
             let fd = rfd
             let got = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, n, off_t(offset)) }
+            guard got == n else {
+                failReadingFile()
+                return Data()
+            }
             // A peek at an idle entry (isCompleteFlac) leaves nothing open behind it.
             if refs <= 0 { close(rfd); rfd = -1 }
-            return got > 0 ? data.prefix(got) : Data()
+            return data
+        }
+
+        /// Called with the entry lock held, so a reader sees failure before it can wait on the same bytes again.
+        private func failReadingFile() {
+            markFileFailed(NSURLErrorCannotOpenFile)
+            cache.queue.async { self.fail(NSURLErrorCannotOpenFile) }
+        }
+
+        private func markFileFailed(_ status: Int) {
+            fileFailed = true
+            _status = status
+            _written = 0
+            _complete = false
+            if rfd >= 0 { close(rfd); rfd = -1 }
         }
 
         /// Waits for the byte count, or for the content length when `need` is nil. A terminal result wakes either.
@@ -218,7 +265,7 @@ final class StreamCache {
             refs += 1
             // A new reader gets a fresh try: an earlier give-up (a dropped network, an expired link) must not fail this
             // URL for the rest of the run. Cleared here, under the lock, before the caller's first look at `state`.
-            let retry = _status != 0 && !_complete
+            let retry = _status != 0 && !_complete && !fileFailed
             if retry { _status = 0 }
             lock.unlock()
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path.path)
@@ -235,12 +282,12 @@ final class StreamCache {
             cache.queue.async {
                 self.lock.lock()
                 let stillIdle = self.refs <= 0
+                let failed = self.fileFailed
                 if stillIdle, self.rfd >= 0 { close(self.rfd); self.rfd = -1 }
                 self.lock.unlock()
                 guard stillIdle else { return } // re-acquired meanwhile
-                self.lengthCheck = nil
-                self.task?.cancel(); self.task = nil
-                if self.wfd >= 0 { close(self.wfd); self.wfd = -1 }
+                self.closeDownload(cancel: true)
+                if failed { self.cache.discardIdleEntry(self, for: self.url) }
             }
         }
 
@@ -257,10 +304,14 @@ final class StreamCache {
         private func startIfNeeded() {
             let s = state
             lock.lock(); let held = refs > 0; lock.unlock()
-            guard held, task == nil, !s.complete, s.status == 0 else { return }
+            guard held, task == nil, !retryPending, !s.complete, s.status == 0 else { return }
+            if let deadline = cache.cooldown(for: host) { return deferStart(until: deadline) }
             if let length = s.length, s.written >= length { return finish() }
-            if wfd < 0 { wfd = open(path.path, O_WRONLY | O_APPEND | O_CREAT, 0o644) }
-            guard wfd >= 0 else { return fail(NSURLErrorCannotWriteToFile) }
+            if wfd < 0 {
+                let flags = O_WRONLY | O_APPEND | (s.written == 0 ? O_CREAT : 0)
+                wfd = open(path.path, flags, 0o644)
+            }
+            guard wfd >= 0 else { return fail(NSURLErrorCannotWriteToFile, disk: true) }
             if session == nil {
                 let config = URLSessionConfiguration.default
                 config.timeoutIntervalForRequest = 20
@@ -287,20 +338,36 @@ final class StreamCache {
         }
 
         private func finish() {
-            lock.lock(); _complete = true; let length = _length ?? _written; lock.unlock()
+            lock.lock()
+            guard !fileFailed else { lock.unlock(); return }
+            _complete = true; let length = _length ?? _written
+            lock.unlock()
             try? Data(String(length).utf8).write(to: Self.lengthRecord(for: path), options: .atomic)
             nativeLog("StreamCache[\(id)]: complete, \(state.written) bytes in \(connections) connection(s)")
-            task = nil
-            session?.finishTasksAndInvalidate(); session = nil
+            closeDownload(cancel: false)
             wake()
             cache.trim()
         }
 
-        private func fail(_ status: Int) {
+        private func fail(_ status: Int, disk: Bool = false) {
             nativeLog("StreamCache[\(id)]: giving up, \(status > 0 ? "HTTP" : "transport code") \(status)", warn: true)
-            lock.lock(); _status = status; lock.unlock()
-            task = nil
+            lock.lock()
+            if !fileFailed {
+                if disk { markFileFailed(status) } else { _status = status }
+            }
+            let failed = fileFailed
+            lock.unlock()
+            closeDownload(cancel: true)
+            if failed { cache.discardIdleEntry(self, for: url) }
             wake()
+        }
+
+        private func closeDownload(cancel: Bool) {
+            lengthCheck = nil
+            task = nil
+            if cancel { session?.invalidateAndCancel() } else { session?.finishTasksAndInvalidate() }
+            session = nil
+            if wfd >= 0 { close(wfd); wfd = -1 }
         }
 
         /// A headerless 416 cannot distinguish a whole old cache file from a refused resume.
@@ -339,15 +406,35 @@ final class StreamCache {
             // 18 s, before falling back. Two retries there; the full ladder mid-track, and always for 429 (throttling).
             let atStart = state.written < Self.startBytes && status != 429
             let allowed = atStart ? min(Self.startRetries, delays.count) : delays.count
+            let delay = max(delays[min(attempt, allowed - 1)], retryAfter)
+            let deadline = DispatchTime.now() + delay
+            if status == 429 { cache.throttle(host, until: deadline) }
             guard attempt < allowed else {
                 nativeLog("StreamCache[\(id)]: last failure: \(reason)", warn: true)
                 let transportCode = error.flatMap { $0.domain == NSURLErrorDomain ? $0.code : nil }
                 return fail(status == 0 ? (transportCode ?? NSURLErrorNetworkConnectionLost) : status)
             }
-            let delay = max(delays[attempt], retryAfter)
             attempt += 1
             nativeLog("StreamCache[\(id)]: broke at \(state.written) (\(reason)), resuming in \(delay)s", warn: true)
-            cache.queue.asyncAfter(deadline: .now() + delay) { self.startIfNeeded() }
+            deferStart(until: deadline)
+        }
+
+        private func deferStart(until deadline: DispatchTime) {
+            retryPending = true
+            cache.queue.asyncAfter(deadline: deadline) { [weak self] in
+                guard let self else { return }
+                self.retryPending = false
+                self.startIfNeeded()
+            }
+        }
+
+        private static func retryAfter(_ value: String?) -> Double {
+            guard let value else { return 0 }
+            if let seconds = Double(value), seconds.isFinite { return max(0, seconds) }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            return max(0, formatter.date(from: value)?.timeIntervalSinceNow ?? 0)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -368,7 +455,7 @@ final class StreamCache {
             guard status == 200 || status == 206 else {
                 completionHandler(.cancel)
                 if status == 429 || status >= 500 || status == 0 {
-                    return retry(status: status, retryAfter: http?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 0)
+                    return retry(status: status, retryAfter: Self.retryAfter(http?.value(forHTTPHeaderField: "Retry-After")))
                 }
                 return fail(status)
             }
@@ -402,12 +489,15 @@ final class StreamCache {
             }
             if chunk.isEmpty { return }
             if let end = responseEnd, Int64(chunk.count) > end - state.written {
-                dataTask.cancel()
                 return fail(NSURLErrorBadServerResponse)
             }
             let count = chunk.withUnsafeBytes { write(wfd, $0.baseAddress, chunk.count) }
-            if count > 0 { lock.lock(); _written += Int64(count); lock.unlock() }
-            guard count == chunk.count else { dataTask.cancel(); return fail(NSURLErrorCannotWriteToFile) }
+            if count > 0 {
+                lock.lock()
+                if !fileFailed { _written += Int64(count) }
+                lock.unlock()
+            }
+            guard count == chunk.count else { return fail(NSURLErrorCannotWriteToFile, disk: true) }
             progressed = true
             if state.written >> 22 != (state.written - Int64(chunk.count)) >> 22 { print("StreamCache[\(id)]: \(state.written >> 20) MB of \(state.length.map { String($0 >> 20) } ?? "?")") }
             wake()
@@ -416,7 +506,7 @@ final class StreamCache {
         func urlSession(_ session: URLSession, task finished: URLSessionTask, didCompleteWithError error: Error?) {
             guard finished === task else { return }
             let s = state
-            if let error, (error as NSError).code == NSURLErrorCancelled { return }
+            if let error, (error as NSError).code == NSURLErrorCancelled { return fail(NSURLErrorCancelled) }
             if error == nil, skip == 0, (responseEnd == nil || s.written == responseEnd),
                s.length.map({ s.written == $0 }) ?? !partialResponse {
                 lock.lock(); _length = _length ?? _written; lock.unlock()

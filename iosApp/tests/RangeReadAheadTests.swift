@@ -26,12 +26,13 @@ enum RangeReadAheadTests {
         check(ahead.take(1000, end: 1999) { got = $0 }, "covers a fetched range")
         check(got??.count == 1000, "hands over a landed range at once")
 
-        // Wanted before it lands: handed over when it does.
+        // Rolling the window forward must not cancel the in-flight range being consumed.
         var later: Data?? = nil
-        check(ahead.take(2000, end: 2999) { later = $0 }, "covers a range in flight")
+        check(ahead.take(2000, end: 2999, planNext: (3999, 1000)) { later = $0 }, "covers an in-flight range while planning ahead")
         check(later == nil, "waits for it")
-        pending[2000]!(bytes(2000, 2999))
-        check(later??.count == 1000, "hands it over on landing")
+        let originalPayload = Data(repeating: 7, count: 1000)
+        pending[2000]!(originalPayload)
+        check(later == .some(originalPayload), "hands over the original payload after the window advances")
 
         // A short or failed range is nil: fetched the usual way.
         ahead.plan(after: 2999, limit: 3999, chunkBytes: 1000)

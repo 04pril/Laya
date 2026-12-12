@@ -17,6 +17,11 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 
+internal fun logResolvedSourceStream(source: String, stream: SourceStream): SourceStream {
+    TrackLog.d("Laya", "  ✓ $source ${stream.format.summary}")
+    return stream
+}
+
 /**
  * The built-in Tidal or Qobuz source. Silent — no search, no stream — until the listener has
  * passed the broker's one-time check from the sources screen, so an unverified source costs the
@@ -67,8 +72,7 @@ class LosslessSource(
             return null
         } ?: return null
         if (stream.transport != null && !SourceRegistry.host.acceptTransport(stream.url, stream.transport)) return null
-        TrackLog.d(TAG, "  ✓ ${provider.label} ${stream.format.summary} ${stream.url.take(96)}")
-        return SourceStream(url = stream.url, format = stream.format)
+        return logResolvedSourceStream(provider.label, SourceStream(url = stream.url, format = stream.format))
     }
 
     companion object {

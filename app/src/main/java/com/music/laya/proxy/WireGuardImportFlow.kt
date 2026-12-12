@@ -24,12 +24,18 @@ import androidx.compose.ui.window.DialogProperties
 import com.music.laya.R
 import com.music.laya.data.AppProxyKind
 import com.music.laya.data.AppProxyRoute
+import com.music.laya.data.AppProxyScope
+import com.music.laya.data.settings.IosCustomization
+import com.music.laya.data.settings.IosPlaybackMode
 import java.io.IOException
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal fun activeProxyScope(requested: AppProxyScope?, stored: AppProxyScope): AppProxyScope =
+    requested ?: stored.takeUnless { it == AppProxyScope.OFF } ?: AppProxyScope.ALL
 
 /**
  * One import path shared by first-run onboarding and the normal proxy editor.
@@ -57,18 +63,26 @@ object WireGuardConfImporter {
             ?: throw IOException("Unable to read configuration")
     }
 
-    internal fun saveProfile(context: Context, profile: String, activate: Boolean, allowEndpointDns: Boolean) {
+    internal fun saveProfile(
+        context: Context,
+        profile: String,
+        activate: Boolean,
+        allowEndpointDns: Boolean,
+        requestedScope: AppProxyScope?,
+    ) {
         WireGuardProfileStore.saveValidated(context, profile, allowEndpointDns)
         if (!activate) return
         // commit() is synchronous. The helper process will kill this process
         // immediately after confirmation, so queued .apply() is not safe.
-        if (AppProxyStore.scope(context) == com.music.laya.data.AppProxyScope.OFF) {
-            AppProxyStore.saveScope(context, com.music.laya.data.AppProxyScope.ALL)
-        }
+        val proxyScope = activeProxyScope(requestedScope, AppProxyStore.scope(context))
         AppProxyStore.save(
             context,
             AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 9),
         )
+        AppProxyStore.saveScope(context, proxyScope)
+        if (requestedScope == AppProxyScope.LISTS_ONLY) {
+            IosCustomization.setPlaybackMode(IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
+        }
     }
 }
 
@@ -82,7 +96,10 @@ class WireGuardImportUiState internal constructor(
 )
 
 @Composable
-fun rememberWireGuardImportUiState(activateOnImport: Boolean = true): WireGuardImportUiState {
+fun rememberWireGuardImportUiState(
+    activateOnImport: Boolean = true,
+    requestedScope: AppProxyScope? = null,
+): WireGuardImportUiState {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var importing by remember { mutableStateOf(false) }
@@ -98,7 +115,7 @@ fun rememberWireGuardImportUiState(activateOnImport: Boolean = true): WireGuardI
                 val profile = read()
                 try {
                     withContext(Dispatchers.IO) {
-                        WireGuardConfImporter.saveProfile(context, profile, activateOnImport, allowEndpointDns)
+                        WireGuardConfImporter.saveProfile(context, profile, activateOnImport, allowEndpointDns, requestedScope)
                     }
                     restartRequired = true
                 } catch (_: WireGuardEndpoint.ConsentRequired) {

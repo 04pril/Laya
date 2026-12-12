@@ -112,11 +112,10 @@ internal object EncryptedPrefs {
         encrypted: SharedPreferences,
         overwriteExisting: Boolean,
         retirePlain: () -> Boolean,
-    ): Boolean = try {
-        val entries = plain.all
-        if (entries.isEmpty()) {
-            true
-        } else {
+    ): Boolean {
+        return try {
+            val entries = plain.all
+            if (entries.isEmpty()) return true
             val toCopy = LinkedHashMap<String, Any?>()
             val edit = encrypted.edit()
             for ((key, value) in entries) {
@@ -127,8 +126,12 @@ internal object EncryptedPrefs {
                     is Int -> edit.putInt(key, value)
                     is Long -> edit.putLong(key, value)
                     is Float -> edit.putFloat(key, value)
-                    is Set<*> -> edit.putStringSet(key, value.filterIsInstance<String>().toSet())
-                    else -> continue
+                    is Set<*> -> {
+                        val strings = value.filterIsInstance<String>().toSet()
+                        if (strings.size != value.size) return false
+                        edit.putStringSet(key, strings)
+                    }
+                    else -> return false
                 }
                 toCopy[key] = value
             }
@@ -137,10 +140,10 @@ internal object EncryptedPrefs {
                 if (toCopy.any { (key, value) -> !readBackMatches(encrypted, key, value) }) return false
             }
             retirePlain()
+        } catch (e: Throwable) {
+            Log.w(TAG, "failed migrating fallback prefs: ${describe(e)}")
+            false
         }
-    } catch (e: Throwable) {
-        Log.w(TAG, "failed migrating fallback prefs: ${describe(e)}")
-        false
     }
 
     private fun readBackMatches(encrypted: SharedPreferences, key: String, expected: Any?): Boolean = when (expected) {
@@ -148,8 +151,8 @@ internal object EncryptedPrefs {
         is Boolean -> encrypted.contains(key) && encrypted.getBoolean(key, !expected) == expected
         is Int -> encrypted.contains(key) && encrypted.getInt(key, expected xor 1) == expected
         is Long -> encrypted.contains(key) && encrypted.getLong(key, expected xor 1L) == expected
-        is Float -> encrypted.contains(key) && encrypted.getFloat(key, expected + 1f) == expected
-        is Set<*> -> encrypted.getStringSet(key, null) == expected.filterIsInstance<String>().toSet()
+        is Float -> encrypted.contains(key) && encrypted.getFloat(key, 0f).toBits() == expected.toBits()
+        is Set<*> -> encrypted.getStringSet(key, null) == expected
         else -> false
     }
 

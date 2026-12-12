@@ -44,10 +44,10 @@ final class RangeReadAhead {
             window.append((offset, end))
             offset = end + 1
         }
-        let wanted = Set(window.map { $0.0 })
-        for (start, slot) in slots where !wanted.contains(start) && slot.waiters.isEmpty {
-            slot.cancel()
+        let wanted = Dictionary(uniqueKeysWithValues: window)
+        for (start, slot) in slots where wanted[start] != slot.end && slot.waiters.isEmpty {
             slots[start] = nil
+            slot.cancel()
         }
         for (start, end) in window where slots[start] == nil {
             nextSlotId &+= 1
@@ -63,17 +63,25 @@ final class RangeReadAhead {
     }
 
     /// Hands over [start, end] if it was fetched ahead: at once, or when it lands. nil means fetch it the usual way.
+    /// Reserve this range before rolling the window forward, and roll it before a synchronous delivery can reenter.
     /// Returns false when no read-ahead covers that range.
-    func take(_ start: Int64, end: Int64, _ deliver: @escaping (Data?) -> Void) -> Bool {
-        guard var slot = slots[start], slot.end == end else { return false }
-        if let data = slot.data {
-            slots[start] = nil
-            deliver(data)
-        } else {
-            slot.waiters.append(deliver)
-            slots[start] = slot
+    func take(_ start: Int64, end: Int64, planNext: (limit: Int64, chunkBytes: Int64)? = nil,
+              _ deliver: @escaping (Data?) -> Void) -> Bool {
+        var taken = false
+        var ready: Data?
+        if var slot = slots[start], slot.end == end {
+            taken = true
+            if let data = slot.data {
+                slots[start] = nil
+                ready = data
+            } else {
+                slot.waiters.append(deliver)
+                slots[start] = slot
+            }
         }
-        return true
+        if let planNext { plan(after: end, limit: planNext.limit, chunkBytes: planNext.chunkBytes) }
+        if let ready { deliver(ready) }
+        return taken
     }
 
     func cancelAll() {

@@ -3974,6 +3974,13 @@ class PlaybackService : MediaLibraryService() {
         // Karaoke is for one song: the next starts with it off.
         Karaoke.trackChanged(mediaItem?.mediaId)
         val exoPlayer = player ?: return
+        // Gapless playback and crossfade handoffs need not fire onIsPlayingChanged.
+        if (mediaItem != null &&
+            (alreadyAudible || (exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY))
+        ) {
+            audibleMediaId = mediaItem.mediaId
+            consecutiveErrorSkips = 0
+        }
         trackGeneration++
         latestSeekPosition = null
         if (mediaItem == null) {
@@ -4078,12 +4085,6 @@ class PlaybackService : MediaLibraryService() {
                 "TIMING first audio: 0ms, the crossfade covered it",
                 about = mediaItem?.mediaId,
             )
-            // The other way a track becomes audible. `onIsPlayingChanged` never
-            // fires across a crossfade handoff — the incoming track has been
-            // sounding since before it was current — so without this a blended
-            // advance would leave every track looking like it never started.
-            audibleMediaId = mediaItem?.mediaId
-            consecutiveErrorSkips = 0
         }
         // And the same instant on the wall clock, which is the one
         // logcat stamps its lines with — see [TrackLog].
@@ -9225,17 +9226,19 @@ class PlaybackService : MediaLibraryService() {
             isForPlayback: Boolean,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future(Dispatchers.IO) {
             // 1. If player currently holds items in its queue, resume from it
-            val activePlayer = player
-            if (activePlayer != null && activePlayer.mediaItemCount > 0) {
+            val currentQueue = withContext(Dispatchers.Main) {
+                val activePlayer = player ?: return@withContext null
+                if (activePlayer.mediaItemCount == 0) return@withContext null
                 val currentItems = (0 until activePlayer.mediaItemCount).map { activePlayer.getMediaItemAt(it) }
                 val startIndex = activePlayer.currentMediaItemIndex.coerceIn(0, currentItems.size - 1)
                 val startPositionMs = activePlayer.currentPosition.coerceAtLeast(0L)
-                return@future MediaSession.MediaItemsWithStartPosition(
+                MediaSession.MediaItemsWithStartPosition(
                     ImmutableList.copyOf(currentItems),
                     startIndex,
                     startPositionMs,
                 )
             }
+            if (currentQueue != null) return@future currentQueue
 
             // 2. Fallback to local downloaded songs (offline-ready)
             val downloaded = Downloads.getDownloadedSongs(this@PlaybackService)

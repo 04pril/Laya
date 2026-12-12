@@ -83,6 +83,17 @@ class LosslessPersistenceAndAlarmsTest {
     }
 
     @Test
+    fun `unsupported fallback values prevent retiring the original preferences`() {
+        val plain = InMemoryPrefs(mutableMapOf("sources" to "edited-source-list", "unreadable" to doubleArrayOf(1.0)))
+        val encrypted = InMemoryPrefs(mutableMapOf("sources" to "older-source-list"))
+
+        val active = EncryptedPrefs.recover(plain, encrypted, overwriteExisting = true) { plain.edit().clear().commit() }
+
+        assertEquals("edited-source-list", active.getString("sources", null))
+        assertTrue(active.contains("unreadable"))
+    }
+
+    @Test
     fun `renewal after a failed migration wins on the next launch`() {
         val key = "zarz_session_tidal-web"
         val plain = InMemoryPrefs(mutableMapOf(key to "fallback"))

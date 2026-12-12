@@ -211,10 +211,33 @@ class TrackMatcherBilingualTest {
     fun unspacedJapaneseWaveDashKeepsTheJoinedTailSearchable() {
         val target = TrackMatcher.Target("真夜中のドア〜stay with me", "Miki Matsubara", 200)
         assertEquals(
-            listOf("真夜中のドア stay miki matsubara", "真夜中のドア stay"),
+            listOf("真夜中のドア stay with me miki matsubara", "真夜中のドア stay with me"),
             TrackMatcher.queries(target),
         )
-        assertNotNull(TrackMatcher.score(song("真夜中のドア stay", artist = "Miki Matsubara"), target))
+        assertNotNull(TrackMatcher.score(song("真夜中のドア stay with me", artist = "Miki Matsubara"), target))
+    }
+
+    @Test
+    fun ordinaryWithStaysInTrackTitles() {
+        for (title in listOf("With or Without You", "Stay With Me")) {
+            val target = TrackMatcher.Target(title, "The Artist", 200)
+            assertContains(TrackMatcher.queries(target), title.lowercase())
+            for (suffix in listOf(" feat. Guest", " ft. Guest", " featuring Guest", " (with Guest)", " [with Guest]")) {
+                assertContains(TrackMatcher.queries(target.copy(title = title + suffix)), title.lowercase())
+            }
+        }
+        val bilingual = TrackMatcher.Target("그대와 (Stay With Me)", "The Artist")
+        assertNotNull(TrackMatcher.score(song("Stay With Me", artist = "The Artist"), bilingual))
+    }
+
+    @Test
+    fun singleLetterArtistCreditRejectsCoversWithoutTreatingInitialsAsCredits() {
+        val target = TrackMatcher.Target("Slow Dancing", "V")
+        assertNotNull(TrackMatcher.score(song("Slow Dancing", artist = "V"), target))
+        assertNull(TrackMatcher.score(song("Slow Dancing", artist = "Another Artist"), target))
+        assertNull(TrackMatcher.score(song("Slow Dancing", artist = "V. Another"), target))
+        assertTrue(TrackMatcher.hasArtist(target))
+        assertTrue(TrackMatcher.sharesArtist(target, "V"))
     }
 
     @Test

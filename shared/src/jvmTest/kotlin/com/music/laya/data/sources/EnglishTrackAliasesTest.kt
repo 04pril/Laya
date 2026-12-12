@@ -352,7 +352,7 @@ class EnglishTrackAliasesTest {
     @Test
     fun singleAsciiLetterArtistStillRequiresSharedArtistWhenEnforced() = runBlocking {
         val target = TrackMatcher.Target("Christmas Tree", "V", durationSec = 200, videoId = "abcdefghijk")
-        assertFalse(TrackMatcher.hasArtist(target))
+        assertTrue(TrackMatcher.hasArtist(target))
         assertTrue(target.artist.isNotBlank())
         val unrelated = FakeLosslessSource(
             configId = "tidal",

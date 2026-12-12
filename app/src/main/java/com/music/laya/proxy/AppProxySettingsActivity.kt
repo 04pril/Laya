@@ -49,7 +49,7 @@ class AppProxySettingsActivity : AppCompatActivity() {
                 serverPort == initial.port && username.trim() == initial.username
             var error by remember { mutableStateOf(false) }
             var restart by remember { mutableStateOf(false) }
-            val importer = rememberWireGuardImportUiState()
+            val importer = rememberWireGuardImportUiState(requestedScope = requestedScope)
             WireGuardImportRestartDialog(importer)
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 Column(Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
@@ -129,7 +129,7 @@ class AppProxySettingsActivity : AppCompatActivity() {
                         else runCatching {
                             val context = this@AppProxySettingsActivity
                             val scope = if (route.kind == AppProxyKind.DIRECT) AppProxyScope.OFF else
-                                requestedScope ?: AppProxyStore.scope(context).takeUnless { it == AppProxyScope.OFF } ?: AppProxyScope.ALL
+                                activeProxyScope(requestedScope, AppProxyStore.scope(context))
                             AppProxyStore.save(context, route)
                             AppProxyStore.saveScope(context, scope)
                             if (scope == AppProxyScope.LISTS_ONLY) {

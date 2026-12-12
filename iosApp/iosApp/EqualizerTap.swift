@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import LayaKit
 import MediaToolbox
+import os
 import QuartzCore
 
 /// Target curve shared by every item's tap. Plain pointers, no locks: the audio
@@ -18,13 +19,22 @@ enum EqualizerTuning {
     static var dsp = false
     /// A crossfade is planned: every item needs its tap, which renders the blend's fader and filters.
     static var fades = false
-    static var skipSilence = false
-    /// Whether the player is currently racing through silence; toggled from the audio thread.
-    static var skipping = false
+    struct Silence {
+        var enabled = false
+        var item: UInt?
+        var generation: UInt64 = 0
+        var skipping = false
+
+        mutating func reset() {
+            generation &+= 1
+            skipping = false
+        }
+    }
+
+    static let silence = OSAllocatedUnfairLock(initialState: Silence())
+    // Only main reads or replaces the callback; rendering publishes scalar state.
     static var onSkipping: ((Bool) -> Void)?
-    /// The playing item, the only one skip-silence listens to (each tap runs its own deck's chain).
-    static var dspKey: UnsafeRawPointer?
-    static var wanted: Bool { eqOn || dsp || skipSilence || fades }
+    static var wanted: Bool { eqOn || dsp || fades || silence.withLock { $0.enabled } }
 
     static func set(gains: [Float], qs: [Float], preampDb: Float, balance: Float) {
         for i in 0..<slots { values[i] = gains[i]; values[slots + i] = qs[i] }
@@ -46,11 +56,12 @@ final class EqualizerTap {
     /// Android's silence threshold (1024 of 32768) and minimum run (1 s).
     private static let silentLevel: Float = 0.03
 
-    private let key: UnsafeRawPointer
+    private let key: UInt
     /// This item's own chain (karaoke, widening, reverb, transition), so two tracks overlapping never share a stateful processor.
     private let deck: IosDeck
     private var scratch: UnsafeMutablePointer<Float>?
     private var quietFrames = 0
+    private var silenceGeneration: UInt64?
 
     private var sampleRate: Float = 44_100
     private var channels = 2
@@ -72,7 +83,7 @@ final class EqualizerTap {
     private var channelGain = [Float](repeating: 1, count: maxChannels)
 
     init(key: UnsafeRawPointer) {
-        self.key = key
+        self.key = UInt(bitPattern: key)
         deck = IosDsp.shared.acquire(key: Int64(Int(bitPattern: key)))
     }
 
@@ -130,8 +141,7 @@ final class EqualizerTap {
             loggedFirstBlock = true
             nativeLog("EqualizerTap: HLS mix tap processing frames=\(frames) media=\(mediaSec.isNaN ? "?" : String(format: "%.2f", mediaSec))s")
         }
-        let current = EqualizerTuning.dspKey == key
-        if current && EqualizerTuning.skipSilence { listen(buffers, frames: frames) }
+        listen(buffers, frames: frames)
         // Android's order: karaoke and widening, then the equaliser, then reverb and the transition (fader and filters last).
         // Karaoke's centre-cancel needs the untouched stereo image, so it runs before the EQ's balance.
         if deck.wantsPre() {
@@ -148,6 +158,12 @@ final class EqualizerTap {
     /// second is played at 4x instead (speed restored when sound returns, so the first ~100 ms of
     /// a note after a gap is sped up). A silent outro still plays out at 4x rather than being cut.
     private func listen(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int) {
+        let snapshot = EqualizerTuning.silence.withLockIfAvailable { $0 }
+        guard let snapshot, snapshot.enabled, snapshot.item == key else { return }
+        if silenceGeneration != snapshot.generation {
+            silenceGeneration = snapshot.generation
+            quietFrames = 0
+        }
         var peak: Float = 0
         for b in buffers {
             guard let d = b.mData?.assumingMemoryBound(to: Float.self) else { continue }
@@ -155,9 +171,17 @@ final class EqualizerTap {
         }
         quietFrames = peak < Self.silentLevel ? quietFrames + frames : 0
         let skipping = quietFrames > Int(sampleRate)
-        if skipping != EqualizerTuning.skipping {
-            EqualizerTuning.skipping = skipping
-            EqualizerTuning.onSkipping?(skipping)
+        guard skipping != snapshot.skipping else { return }
+        let changed = EqualizerTuning.silence.withLockIfAvailable { state in
+            guard state.generation == snapshot.generation, state.skipping != skipping else { return false }
+            state.skipping = skipping
+            return true
+        }
+        if changed == true {
+            DispatchQueue.main.async {
+                let skipping = EqualizerTuning.silence.withLock { $0.skipping }
+                EqualizerTuning.onSkipping?(skipping)
+            }
         }
     }
 

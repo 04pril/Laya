@@ -55,7 +55,17 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var speed: Float = 1
     /// Racing through a silent stretch (see EqualizerTap.listen).
     private var skipping = false
-    private var currentItem: AVPlayerItem?
+    private var currentItem: AVPlayerItem? {
+        didSet {
+            guard oldValue !== currentItem else { return }
+            let key = currentItem.map { UInt(bitPattern: Unmanaged.passUnretained($0).toOpaque()) }
+            EqualizerTuning.silence.withLock {
+                $0.item = key
+                $0.reset()
+            }
+            setSkipping(false)
+        }
+    }
     private var nextItem: AVPlayerItem?
     /// Items already reported as failed, so the status, the notification and the loader don't report one failure three times.
     private var failedItems = Set<ObjectIdentifier>()
@@ -332,7 +342,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         stop()
         lap("stop")
         IosDsp.shared.reset()
-        setSkipping(false)
         // Built off main, as the next track already is (materializeNextIfDue): creating the item took 11.8 s on a slow
         // connection with main blocked the whole time, the app frozen. Calls meanwhile are held (onMain), and a stop
         // meanwhile drops the result.
@@ -561,7 +570,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             queuedStart = nil
             dropItem(old)
             IosDsp.shared.reset()
-            setSkipping(false)
             becomeCurrent(next)
             updateFadeTimer()
             activateSession()
@@ -781,6 +789,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     func setSpeed(speed: Float) {
+        if !Thread.isMainThread { DispatchQueue.main.async { self.setSpeed(speed: speed) }; return }
         self.speed = speed
         applyRate()
         updateNowPlayingTiming()
@@ -791,16 +800,23 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     private func setSkipping(_ on: Bool) {
-        EqualizerTuning.skipping = on
         guard on != skipping else { return }
         skipping = on
         applyRate()
     }
 
     func setEffects(dsp: Bool, skipSilence: Bool) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.setEffects(dsp: dsp, skipSilence: skipSilence) }
+            return
+        }
         EqualizerTuning.dsp = dsp
-        EqualizerTuning.skipSilence = skipSilence
-        EqualizerTuning.onSkipping = { [weak self] on in DispatchQueue.main.async { self?.setSkipping(on) } }
+        EqualizerTuning.onSkipping = { [weak self] on in self?.setSkipping(on) }
+        EqualizerTuning.silence.withLock {
+            guard $0.enabled != skipSilence else { return }
+            $0.enabled = skipSilence
+            $0.reset()
+        }
         if !skipSilence { setSkipping(false) }
         if EqualizerTuning.wanted { [currentItem, nextItem].forEach { $0.map(EqualizerTap.attach) } }
     }
@@ -1274,7 +1290,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         loaders[ObjectIdentifier(item)]?.replayTerminalFailure()
         lastWatchedPosition = -1
         stuckAt = -1
-        EqualizerTuning.dspKey = UnsafeRawPointer(Unmanaged.passUnretained(item).toOpaque())
         IosDsp.shared.setCurrent(key: Self.key(of: item))
         seekingToMs = nil
         // .initial: a queued item is usually ready before it becomes current.
@@ -1386,7 +1401,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                              position, buffered, now.isPlaybackLikelyToKeepUp ? "true" : "false",
                              playing ? "true" : "false", player.reasonForWaitingToPlay?.rawValue ?? "none"))
             IosDsp.shared.reset()
-            setSkipping(false)
             let prep = nextPreparation ?? 0
             nextItem = nil
             nextPreparation = nil
@@ -2050,7 +2064,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         parked = false
         fadeSkipped = false
         IosDsp.shared.reset()
-        setSkipping(false)
         becomeCurrent(f.item)
         listener?.onAdvancedToNext(preparation: f.preparation)
     }

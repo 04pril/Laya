@@ -471,14 +471,15 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
         // On a slow connection the ranges after this one are already on their way (RangeReadAhead): this one may have
         // landed, or be about to. The header range is always asked for itself, it is normalized as a unit.
-        if slowConnection, !readsHeader, loadingRequest.dataRequest != nil {
-            readAhead.plan(after: chunkEnd, limit: min(end, (knownLength ?? Int64.max) - 1), chunkBytes: chunkBytes)
-        }
-        if !readsHeader, readAhead.take(start, end: chunkEnd, { [weak self] data in
+        let lookahead = slowConnection ? (min(end, (knownLength ?? Int64.max) - 1), chunkBytes) : nil
+        if !readsHeader, loadingRequest.dataRequest != nil,
+           loadingRequest.contentInformationRequest == nil || knownLength != nil,
+           readAhead.take(start, end: chunkEnd, planNext: lookahead, { [weak self] data in
             guard let self else { return }
             guard let data else { return self.request(loadingRequest, from: start, end: end, attempt: attempt) } // the usual way
             self.rangeCache.store(offset: start, data: data)
             guard self.isActive(loadingRequest) else { return }
+            if let length = self.knownLength { loadingRequest.contentInformationRequest?.contentLength = length }
             self.deliver(data, request: loadingRequest, start: start, began: began, probe: isOpeningProbe)
             self.advance(loadingRequest, next: start + Int64(data.count), end: end)
         }) { return }
@@ -838,8 +839,15 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         if now.status != 0 && now.written <= s.next { return fail(s, now.status) }
         if s.rangeAllowed, !rangeRefused, !precise, !now.complete, s.next - now.written >= seekWindow {
             if !now.receivedHeaders { return waitFor(s, entry, need: nil, headers: true) }
-            if now.acceptsRanges, rangeServe == nil { return seekRange(s) }
-            s.waitingForRange = now.acceptsRanges
+            if now.acceptsRanges {
+                if rangeServe == nil {
+                    if let deadline = entry.cooldownDeadline {
+                        return waitFor(s, entry, need: s.next + 1, retryAt: deadline)
+                    }
+                    return seekRange(s)
+                }
+                s.waitingForRange = true
+            }
         }
         waitFor(s, entry, need: s.next + 1)
     }
@@ -886,12 +894,21 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         task.resume()
     }
 
-    private func waitFor(_ s: Serve, _ entry: StreamCache.Entry, need: Int64?, headers: Bool = false) {
+    private func waitFor(_ s: Serve, _ entry: StreamCache.Entry, need: Int64?, headers: Bool = false,
+                         retryAt: DispatchTime? = nil) {
         var token: Int?
         token = entry.wait(for: need, headers: headers, on: queue) { [weak self, weak s] in
             if let self, let s, s.token == token { self.pump(s) }
         }
         s.token = token
+        if let retryAt, let token {
+            queue.asyncAfter(deadline: retryAt) { [weak self, weak s] in
+                guard let self, let s, s.token == token, self.isActive(s.request),
+                      self.serves[ObjectIdentifier(s.request)] === s else { return }
+                self.entry?.cancelWait(token)
+                self.pump(s)
+            }
+        }
     }
 
     private func wakeRangeWaiter() {

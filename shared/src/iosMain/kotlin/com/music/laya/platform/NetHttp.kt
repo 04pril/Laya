@@ -1,7 +1,6 @@
 package com.music.laya.platform
 
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.darwin.Darwin
+import io.ktor.client.HttpClientConfig
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.header
@@ -19,16 +18,17 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
 actual object NetHttp {
-    private val client by lazy {
-        HttpClient(Darwin) {
-            expectSuccess = false
-            followRedirects = true
-            install(HttpTimeout)
-        }
+    private fun HttpClientConfig<*>.configureNetHttp() {
+        expectSuccess = false
+        followRedirects = true
+        install(HttpTimeout)
     }
 
+    private val client by lazy { ktorClient { configureNetHttp() } }
+    private val proxiedClient by lazy { catalogKtorClient { configureNetHttp() } }
+
     actual suspend fun executeSuspend(request: HttpRequest): HttpResponse = try {
-        val r = client.request(request.url) {
+        val r = (if (request.useAppProxyWhenEnabled) proxiedClient else client).request(request.url) {
             method = HttpMethod.parse(request.method)
             request.headers.forEach { (k, v) -> header(k, v) }
             request.contentType?.let { contentType(ContentType.parse(it)) }

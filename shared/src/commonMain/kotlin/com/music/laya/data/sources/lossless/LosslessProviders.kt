@@ -41,6 +41,21 @@ data class LosslessTrack(
 /** [transport] is `dash` when [url] is a manifest rather than the file itself. */
 data class LosslessStream(val url: String, val format: StreamFormat, val transport: String? = null)
 
+internal class TidalTokenCache {
+    class Token(val value: String, val expiresAt: Instant)
+
+    private val lock = Mutex()
+    private var token: Token? = null
+
+    suspend fun get(fetch: suspend () -> Token): Token = lock.withLock {
+        token?.takeIf { Clock.System.now() < it.expiresAt } ?: fetch().also { token = it }
+    }
+
+    suspend fun reject(used: Token) = lock.withLock {
+        if (token === used) token = null
+    }
+}
+
 /**
  * The built-in Tidal and Qobuz sources: catalogue search against each service's own public web
  * API, streams through the broker the SpotiFLAC extensions use — see [ZarzSession]. Logic ported
@@ -73,13 +88,10 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
         private const val API = "https://tidal.com/v1"
         private const val CLIENT_ID = "txNoH4kkV41MfH25"
         private const val CLIENT_KEY = "dQjy0MinCEvxi1O4UmxvxWnDjt4cgHBPw8ll6nYBk98="
-        private val tokenLock = Mutex()
-        private var token = ""
-        private var tokenExpires = Instant.DISTANT_PAST
+        private val tokens = TidalTokenCache()
 
         /** Tidal's signed-out web session: search answers nothing else since 2026-11-20. */
-        private suspend fun accessToken(): String = tokenLock.withLock {
-            if (token.isNotBlank() && Clock.System.now() < tokenExpires) return token
+        private suspend fun accessToken(): TidalTokenCache.Token = tokens.get {
             val response = http(
                 "https://auth.tidal.com/v1/oauth2/token",
                 method = "POST",
@@ -87,17 +99,17 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
                 contentType = "application/x-www-form-urlencoded",
             )
             val body = response.second?.jsonObject ?: throw ZarzException("Tidal token request failed (HTTP ${response.first})")
-            token = body.str("access_token").ifBlank { throw ZarzException("Tidal gave no access token") }
+            val token = body.str("access_token").ifBlank { throw ZarzException("Tidal gave no access token") }
             val lifetime = body["expires_in"]?.jsonPrimitive?.intOrNull ?: 3600
-            tokenExpires = Clock.System.now() + (lifetime - 60).coerceAtLeast(60).seconds
-            token
+            TidalTokenCache.Token(token, Clock.System.now() + (lifetime - 60).coerceAtLeast(60).seconds)
         }
 
         override suspend fun search(query: String, limit: Int): List<LosslessTrack> {
             val url = "$API/search/tracks?query=${query.encodeURLParameter()}&limit=$limit&offset=0" +
                 "&countryCode=US&locale=en_US&deviceType=BROWSER"
-            val (code, body) = http(url, headers = mapOf("Authorization" to "Bearer ${accessToken()}"))
-            if (code == 401) token = ""
+            val used = accessToken()
+            val (code, body) = http(url, headers = mapOf("Authorization" to "Bearer ${used.value}"))
+            if (code == 401) tokens.reject(used)
             val items = body?.jsonObject?.get("items")?.jsonArray ?: throw ZarzException("Tidal search failed (HTTP $code)")
             return items.mapNotNull { element ->
                 val track = element.jsonObject
