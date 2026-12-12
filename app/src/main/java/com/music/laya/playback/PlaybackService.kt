@@ -5893,7 +5893,14 @@ class PlaybackService : MediaLibraryService() {
         // swaps in the moment it lands, with no wait before the first note.
         val late = CompletableDeferred<SourceStream?>()
         val lookup = scope.async(Dispatchers.IO + TrackLog.about(videoId)) {
-            withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) { SourceResolver.substituteForYouTube(target, late, respectSourceOrder = true) }
+            var completed = false
+            val stream = withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) {
+                SourceResolver.substituteForYouTube(target, late, respectSourceOrder = true).also { completed = true }
+            }
+            if (!completed) {
+                TrackLog.d("Laya", "Lossless lookup timed out after ${SUBSTITUTE_TIMEOUT_MS}ms", about = videoId)
+            }
+            stream
         }
         // Started now rather than after the modules have had their say, and
         // wrapped rather than thrown from: it is awaited only on the paths

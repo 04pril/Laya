@@ -231,6 +231,8 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
 
     func configureBrowser(store: WKWebsiteDataStore) -> Bool { YTMUWGConfigureBrowserDataStore(store) }
 
+    func configureBrokerBrowser(store: WKWebsiteDataStore) -> Bool { YTMUWGConfigureCatalogBrowserDataStore(store) }
+
     func applyLanguage(language: String) {
         guard ["ko", "en"].contains(language) else { return }
         UserDefaults.standard.set(language, forKey: "app_language_override")

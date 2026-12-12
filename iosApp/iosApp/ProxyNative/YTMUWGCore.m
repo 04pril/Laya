@@ -282,18 +282,19 @@ static void ApplyProxy(NSURLSessionConfiguration *config) {
     }
 }
 
-BOOL YTMUWGConfigureBrowserDataStore(id dataStore) {
+static BOOL ConfigureBrowserDataStore(id dataStore, BOOL includeCatalogOnly) {
     // The network process used by WebKit does not inherit URLSession hooks.
     // Keep the same mode, per-launch authentication and no-direct-failover policy.
     if (!gActive) {
         if (!YTMUWGSettingEnabled() || !YTMUMasterEnabled()) return YES;
         // Just enabled, or unsupported: restart/configure instead of silently
-        // opening an unproxied login page.
+        // opening an unproxied page.
         atomic_fetch_add(&gBrowserConfigFailures, 1);
         return NO;
     }
-    // Lists only: Google sign-in works from any region, so it stays direct.
-    if (gCatalogOnly) return YES;
+    // Lists only: Google sign-in works from any region, so it stays direct,
+    // while broker verification follows the catalog proxy route.
+    if (gCatalogOnly && !includeCatalogOnly) return YES;
     @try {
         if (!YTMUWGIsSupportedOS() || ![dataStore respondsToSelector:sSetProxyConfigurations] ||
             ![dataStore respondsToSelector:sProxyConfigurations]) {
@@ -319,6 +320,14 @@ BOOL YTMUWGConfigureBrowserDataStore(id dataStore) {
         atomic_fetch_add(&gBrowserConfigFailures, 1);
         return NO;
     }
+}
+
+BOOL YTMUWGConfigureBrowserDataStore(id dataStore) {
+    return ConfigureBrowserDataStore(dataStore, NO);
+}
+
+BOOL YTMUWGConfigureCatalogBrowserDataStore(id dataStore) {
+    return ConfigureBrowserDataStore(dataStore, YES);
 }
 
 #pragma mark - Hooks

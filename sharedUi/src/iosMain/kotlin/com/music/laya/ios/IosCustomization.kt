@@ -41,6 +41,7 @@ interface IosCustomizationNative {
     fun deviceAudioFileUrl(id: String): String?
     fun removeDeviceAudioFile(id: String): Boolean
     fun configureBrowser(store: WKWebsiteDataStore): Boolean
+    fun configureBrokerBrowser(store: WKWebsiteDataStore): Boolean
     fun applyLanguage(language: String)
     fun setCarScreenOn(enabled: Boolean)
     /** The Now Playing to app association's state, appended to Copy log (#27). */

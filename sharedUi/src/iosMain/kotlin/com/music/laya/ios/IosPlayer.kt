@@ -1325,7 +1325,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 SourceResolver.prefetchSubstituteAnswer(target, patient = true, respectSourceOrder = true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Throwable) {
+            } catch (failure: Throwable) {
+                TrackLog.w("Laya", "Lossless prefetch failed (${failure::class.simpleName})", about = song.videoId)
                 SourceResolver.PrefetchAnswer(null, exhausted = false)
             }
             answer.stream?.let { return fromSource(it) }
@@ -1344,6 +1345,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val lookup = scope.async(ioDispatcher) {
             val answer = withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) {
                 SourceResolver.substituteForYouTubeAnswer(target, late, respectSourceOrder = true)
+            }
+            if (answer == null) {
+                TrackLog.d("Laya", "Lossless lookup timed out after ${SUBSTITUTE_TIMEOUT_MS}ms", about = song.videoId)
             }
             val exhausted = target.durationSec?.takeIf { answer?.exhausted == true }?.let {
                 ExhaustedLookup(sourcesSnapshot, qualitySnapshot, ruledOutSnapshot, it)
@@ -1864,7 +1868,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     pending.await()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Throwable) {
+                } catch (failure: Throwable) {
+                    TrackLog.w("Laya", "Lossless pending lookup failed (${failure::class.simpleName})", about = song.videoId)
                     null
                 } finally {
                     NerdStats.onLosslessRaceEnd(song.videoId)
@@ -1908,7 +1913,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val playingSec = withTimeoutOrNull(10_000) {
             while (durationMs <= 0) delay(250)
             (durationMs / 1000).toInt()
-        } ?: return null
+        } ?: run {
+            TrackLog.d("Laya", "Lossless second look skipped: duration wait timed out", about = song.videoId)
+            return null
+        }
         val target = playbackMatchTarget(song)
         val expected = target.durationSec
         val sec = if (expected != null && TrackMatcher.isSevereMismatch(expected, playingSec)) expected else playingSec
@@ -1920,19 +1928,34 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 sameRecording = SourceResolver::sameRecordingAs,
                 byHand = byHand,
             ) == true
-        ) return null
+        ) {
+            TrackLog.d("Laya", "Lossless second look skipped: lookup already exhausted", about = song.videoId)
+            return null
+        }
         NerdStats.onLosslessRaceStart(song.videoId)
         return try {
             withContext(ioDispatcher) {
-                withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS * 2) {
-                    runCatching {
+                val timeoutMs = SUBSTITUTE_TIMEOUT_MS * 2
+                var completed = false
+                val upgraded = withTimeoutOrNull(timeoutMs) {
+                    try {
                         SourceResolver.upgradeFor(
                             target.copy(durationSec = sec), playing = playing.format, servedBy = playing.sourceConfigId,
                             byHand = byHand, respectSourceOrder = true,
                             losslessSourcesOnly = usesRegularYouTube(song),
-                        )
-                    }.getOrNull()
+                        ).also { completed = true }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        completed = true
+                        TrackLog.w("Laya", "Lossless second look failed (${failure::class.simpleName})", about = song.videoId)
+                        null
+                    }
                 }
+                if (!completed) {
+                    TrackLog.d("Laya", "Lossless second look timed out after ${timeoutMs}ms", about = song.videoId)
+                }
+                upgraded
             }
         } finally { NerdStats.onLosslessRaceEnd(song.videoId) }
     }

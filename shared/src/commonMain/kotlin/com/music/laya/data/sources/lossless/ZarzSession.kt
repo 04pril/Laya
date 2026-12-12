@@ -30,6 +30,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -362,14 +363,16 @@ class ZarzSession internal constructor(
         var sessionRetries = 0
         var needsRefresh = true
         while (true) {
-            var retryProvider = false
+            var providerRetryDelay: Long? = null
             var rejectedSession: Record? = null
             val result = requestGate.withPermit(priority) {
                 if (recordAt(expectedGeneration) == null) throw VerificationRequired()
                 val remaining = cooldownRemaining()
                 if (remaining.isPositive()) {
                     val ms = remaining.inWholeMilliseconds
-                    sleep(if (ms.milliseconds < remaining) ms + 1 else ms)
+                    val sleepMs = if (ms.milliseconds < remaining) ms + 1 else ms
+                    TrackLog.d(TAG, "$appVersion: broker cooldown ${sleepMs}ms")
+                    sleep(sleepMs)
                     if (requestGate.hasHigherPriorityWaiter()) return@withPermit null
                 }
                 if (needsRefresh) {
@@ -396,10 +399,13 @@ class ZarzSession internal constructor(
                     response.code == 429 -> {
                         if (++rateLimitRetries <= MAX_RATE_LIMIT_RETRIES) return@withPermit null
                     }
-                    response.code == 503 && broker.origin == "provider" && broker.code == "PROVIDER_UNAVAILABLE" && providerRetries < 2 -> {
-                        providerRetries++
-                        retryProvider = true
-                        return@withPermit null
+                    broker.canRetryProvider(response.code) && providerRetries < 2 -> {
+                        val delayMs = providerRetryDelayMs(response, error)
+                        if (delayMs != null) {
+                            providerRetries++
+                            providerRetryDelay = delayMs
+                            return@withPermit null
+                        }
                     }
                     broker.rejectsSession(response.code) -> {
                         TrackLog.w(TAG, "$appVersion: signed session rejected (${broker.details(response.code)})")
@@ -422,7 +428,7 @@ class ZarzSession internal constructor(
                 recoverRejectedSession(it, expectedGeneration, canRetry = sessionRetries < 1)
                 sessionRetries++
             }
-            if (retryProvider) sleep(PROVIDER_RETRY_MS)
+            providerRetryDelay?.let { sleep(it) }
         }
     }
 
@@ -524,13 +530,24 @@ class ZarzSession internal constructor(
 
     private fun cooldownRemaining(): Duration = throttle.cooldownRemaining()
 
-    private fun rateLimitDelay(response: HttpResponse, error: JsonObject?, attempt: Int): Duration {
+    private fun retryAfterSeconds(response: HttpResponse, error: JsonObject?): Long? {
         val headerSec = response.headers.entries
             .firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
-            ?.value?.firstOrNull()?.trim()?.toLongOrNull()
-        val bodySec = error?.get("retry_after")
-            ?.let { runCatching { it.jsonPrimitive.contentOrNull?.toLongOrNull() }.getOrNull() }
-        return (headerSec ?: bodySec)?.takeIf { it > 0 }?.seconds ?: (RATE_LIMIT_BASE_MS * attempt).milliseconds
+            ?.value?.firstOrNull()?.trim()?.toLongOrNull()?.takeIf { it > 0 }
+        val bodySec = error?.positiveLong("retry_after_seconds") ?: error?.positiveLong("retry_after")
+        return headerSec ?: bodySec
+    }
+
+    private fun rateLimitDelay(response: HttpResponse, error: JsonObject?, attempt: Int): Duration {
+        val seconds = retryAfterSeconds(response, error)
+        return seconds?.coerceAtMost(MAX_RATE_LIMIT_DELAY_SECONDS)?.seconds
+            ?: (RATE_LIMIT_BASE_MS * attempt).milliseconds
+    }
+
+    private fun providerRetryDelayMs(response: HttpResponse, error: JsonObject?): Long? {
+        val seconds = retryAfterSeconds(response, error) ?: return PROVIDER_RETRY_MS
+        if (seconds > MAX_PROVIDER_RETRY_SECONDS) return null
+        return seconds * 1_000L
     }
 
     private val refreshScope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -669,6 +686,8 @@ class ZarzSession internal constructor(
         val code = fields?.str("code")?.uppercase().orEmpty()
         val origin = fields?.str("origin")?.lowercase().orEmpty()
         val action = fields?.str("action").orEmpty()
+        val retryable = fields?.bool("retryable") == true
+        val retryMode = fields?.str("retry_mode")?.lowercase().orEmpty()
 
         fun rejectsSession(status: Int): Boolean = (origin.isEmpty() || origin == "gateway") && when (status) {
             401 -> code == "SESSION_INVALID"
@@ -676,6 +695,10 @@ class ZarzSession internal constructor(
             428 -> code == "VERIFY_REQUIRED"
             else -> false
         }
+
+        fun canRetryProvider(status: Int): Boolean =
+            status == 503 && origin == "provider" && code == "PROVIDER_UNAVAILABLE" &&
+                retryable && retryMode == "same_operation"
 
         fun details(status: Int): String =
             "HTTP $status, code=${safe(code, "SESSION_INVALID", "REQUEST_AUTH_INVALID", "VERIFY_REQUIRED", "PROVIDER_UNAVAILABLE")}, " +
@@ -702,13 +725,21 @@ class ZarzSession internal constructor(
         private const val WINDOW_SECONDS = 300L
         private const val CALL_TIMEOUT_MS = 30_000L
         private const val PROVIDER_RETRY_MS = 1_500L
+        private const val MAX_PROVIDER_RETRY_SECONDS = 3L
         private const val MAX_RATE_LIMIT_RETRIES = 2
         private const val RATE_LIMIT_BASE_MS = 1_200L
+        private const val MAX_RATE_LIMIT_DELAY_SECONDS = 120L
         private const val TAG = "Laya"
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
         private fun JsonObject.str(name: String): String =
             this[name]?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }.orEmpty()
+
+        private fun JsonObject.bool(name: String): Boolean? =
+            this[name]?.let { runCatching { it.jsonPrimitive.takeIf { p -> !p.isString }?.booleanOrNull }.getOrNull() }
+
+        private fun JsonObject.positiveLong(name: String): Long? =
+            this[name]?.let { runCatching { it.jsonPrimitive.contentOrNull?.toLongOrNull() }.getOrNull() }?.takeIf { it > 0 }
 
         /** The `grant` on a captcha callback, or null when [url] is not one. */
         fun grantFrom(url: String, callback: String = CALLBACK): String? {

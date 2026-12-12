@@ -247,7 +247,12 @@ class ZarzSessionRateLimitTest {
                 paths += path
                 if (path == "prefetch" && prefetchEntered.complete(Unit)) {
                     returnUnavailable.await()
-                    HttpResponse(503, emptyMap(), """{"origin":"provider","code":"PROVIDER_UNAVAILABLE"}""".encodeToByteArray(), req.url)
+                    HttpResponse(
+                        503,
+                        emptyMap(),
+                        """{"origin":"provider","code":"PROVIDER_UNAVAILABLE","retryable":true,"retry_mode":"same_operation"}""".encodeToByteArray(),
+                        req.url,
+                    )
                 } else {
                     HttpResponse(200, emptyMap(), """{"ok":"$path"}""".encodeToByteArray(), req.url)
                 }
@@ -455,6 +460,96 @@ class ZarzSessionRateLimitTest {
         } finally {
             LosslessStore.read = beforeRead
             LosslessStore.write = beforeWrite
+        }
+    }
+
+    @Test
+    fun honorsRetryAfterSecondsAndCaps429DelayAt120Seconds() = runBlocking {
+        val sleeps = mutableListOf<Long>()
+        var attempts = 0
+        withSession("rl-cap", sleeps, execute = { req ->
+            attempts++
+            when (attempts) {
+                1 -> HttpResponse(429, emptyMap(), """{"retry_after_seconds":4}""".encodeToByteArray(), req.url)
+                2 -> HttpResponse(429, mapOf("Retry-After" to listOf("3600")), """{"retry_after_seconds":7200}""".encodeToByteArray(), req.url)
+                else -> HttpResponse(200, emptyMap(), """{"ok":"capped"}""".encodeToByteArray(), req.url)
+            }
+        }) { session ->
+            val result = session.post("/dl/tid", buildJsonObject { put("id", "123") })
+            assertEquals("capped", result["ok"]?.jsonPrimitive?.content)
+            assertEquals(3, attempts)
+            assertEquals(listOf(4_000L, 120_000L), sleeps)
+        }
+    }
+
+    @Test
+    fun retries503OnlyWhenRetryableSameOperationAndWithinDelayCap() = runBlocking {
+        // Missing retryable/retry_mode: fail fast without sleeping.
+        val missingFlagsSleeps = mutableListOf<Long>()
+        var missingFlagsAttempts = 0
+        withSession("rl-503-no-flags", missingFlagsSleeps, execute = { req ->
+            missingFlagsAttempts++
+            HttpResponse(503, emptyMap(), """{"origin":"provider","code":"PROVIDER_UNAVAILABLE"}""".encodeToByteArray(), req.url)
+        }) { session ->
+            assertFailsWith<ZarzException> { session.get("/dl/tid") }
+            assertEquals(1, missingFlagsAttempts)
+            assertEquals(emptyList(), missingFlagsSleeps)
+        }
+
+        // Wrong retry_mode: fail fast without sleeping.
+        val wrongModeSleeps = mutableListOf<Long>()
+        var wrongModeAttempts = 0
+        withSession("rl-503-wrong-mode", wrongModeSleeps, execute = { req ->
+            wrongModeAttempts++
+            HttpResponse(
+                503,
+                emptyMap(),
+                """{"origin":"provider","code":"PROVIDER_UNAVAILABLE","retryable":true,"retry_mode":"new_ticket"}""".encodeToByteArray(),
+                req.url,
+            )
+        }) { session ->
+            assertFailsWith<ZarzException> { session.get("/dl/tid") }
+            assertEquals(1, wrongModeAttempts)
+            assertEquals(emptyList(), wrongModeSleeps)
+        }
+
+        // Server asks for > 3s retry delay: fail fast so Qobuz fallback is not starved.
+        val longDelaySleeps = mutableListOf<Long>()
+        var longDelayAttempts = 0
+        withSession("rl-503-long-delay", longDelaySleeps, execute = { req ->
+            longDelayAttempts++
+            HttpResponse(
+                503,
+                emptyMap(),
+                """{"origin":"provider","code":"PROVIDER_UNAVAILABLE","retryable":true,"retry_mode":"same_operation","retry_after_seconds":10}""".encodeToByteArray(),
+                req.url,
+            )
+        }) { session ->
+            assertFailsWith<ZarzException> { session.get("/dl/tid") }
+            assertEquals(1, longDelayAttempts)
+            assertEquals(emptyList(), longDelaySleeps)
+        }
+
+        // Valid retryable same_operation with <= 3s hint: honors hint and succeeds on retry.
+        val shortDelaySleeps = mutableListOf<Long>()
+        var shortDelayAttempts = 0
+        withSession("rl-503-short-delay", shortDelaySleeps, execute = { req ->
+            shortDelayAttempts++
+            if (shortDelayAttempts == 1) {
+                HttpResponse(
+                    503,
+                    emptyMap(),
+                    """{"origin":"provider","code":"PROVIDER_UNAVAILABLE","retryable":true,"retry_mode":"same_operation","retry_after_seconds":2}""".encodeToByteArray(),
+                    req.url,
+                )
+            } else {
+                HttpResponse(200, emptyMap(), """{"ok":"recovered"}""".encodeToByteArray(), req.url)
+            }
+        }) { session ->
+            val result = session.get("/dl/tid")
+            assertEquals("recovered", result["ok"]?.jsonPrimitive?.content)
+            assertEquals(2, shortDelayAttempts)
+            assertEquals(listOf(2_000L), shortDelaySleeps)
         }
     }
 }

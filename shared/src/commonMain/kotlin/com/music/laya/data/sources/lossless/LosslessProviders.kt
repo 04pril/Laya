@@ -62,7 +62,7 @@ internal class TidalTokenCache {
  * from SpotiFLAC-Extension `tidal-web` and `qobuz-web` (LGPL-3.0).
  */
 sealed class LosslessProvider(val id: String, val label: String, appVersion: String) {
-    val session = ZarzSession(appVersion) { userAgent }
+    val session = ZarzSession(appVersion) { "Mornye/$appVersion" }
 
     abstract suspend fun search(query: String, limit: Int): List<LosslessTrack>
 
@@ -259,8 +259,8 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
         private val json = Json { ignoreUnknownKeys = true }
 
         /**
-         * Sent on every broker and catalogue call. Matches what Mornye sends to api.zarz.moe
-         * (`Mornye/{AppInfo.version}`, no `v`, no platform); bump with Mornye's releases.
+         * Sent on catalogue API calls (`tidal.com` / `qobuz.com`). Broker calls send
+         * `Mornye/$appVersion` via [ZarzSession] to match Mornye's signed-session coordinator.
          * Set at build time from LOSSLESS_USER_AGENT (local.properties or the environment).
          */
         const val userAgent: String = LOSSLESS_USER_AGENT
