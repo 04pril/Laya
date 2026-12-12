@@ -79,6 +79,7 @@ import androidx.media3.session.MediaLibraryService.LibraryParams
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionCommands
 import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
@@ -3765,8 +3766,11 @@ class PlaybackService : MediaLibraryService() {
         // Keeps the CPU awake while this player is playing. Normal output gets
         // that from Android's audio server, but direct USB and AAudio exclusive
         // feed the DAC from this process, and without it a screen-off phone
-        // suspends mid-track and the stream underruns.
-        .setWakeMode(C.WAKE_MODE_LOCAL)
+        // suspends mid-track and the stream underruns. NETWORK rather than
+        // LOCAL: it also holds a Wi-Fi lock, so a screen-off phone streaming
+        // over Wi-Fi doesn't drop into power save and stall the next load.
+        // Both locks need only WAKE_LOCK, and ExoPlayer releases them on pause.
+        .setWakeMode(C.WAKE_MODE_NETWORK)
         // Back restarts the track once you're this far into it; only a
         // press before that steps to the previous one.
         .setMaxSeekToPreviousPositionMs(BACK_RESTARTS_AFTER_MS)
@@ -9080,10 +9084,42 @@ class PlaybackService : MediaLibraryService() {
      */
     private inner class MediaLibraryCallback : MediaLibrarySession.Callback {
 
+        /**
+         * Whether [controller] may browse the library and use the app's own
+         * commands: this app (its UI, widget, Wear bridge), the system's media
+         * notification, Android Auto and Automotive, and the platform itself
+         * (system and Bluetooth uids, or anything holding the privileged
+         * MEDIA_CONTENT_CONTROL, as System UI and Bluetooth's AVRCP do).
+         *
+         * Anything else installed on the phone gets the transport controls a
+         * remote needs and nothing more: no recent, liked or playlist rows to
+         * read, no Like or queue-editing commands, and no local file it can
+         * put in the queue (see [resolveMediaItems]).
+         */
+        private fun hasFullAccess(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
+            controller.packageName == packageName ||
+                session.isMediaNotificationController(controller) ||
+                session.isAutomotiveController(controller) ||
+                session.isAutoCompanionController(controller) ||
+                controller.uid in 0 until android.os.Process.FIRST_APPLICATION_UID ||
+                runCatching {
+                    packageManager.checkPermission(
+                        "android.permission.MEDIA_CONTENT_CONTROL",
+                        controller.packageName,
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                }.getOrDefault(false)
+
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
+            if (!hasFullAccess(session, controller)) {
+                TrackLog.d("Laya", "media controller ${controller.packageName} connected with transport controls only")
+                return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+                    .setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
+                    .setAvailableSessionCommands(SessionCommands.EMPTY)
+                    .build()
+            }
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
                 .buildUpon()
                 .add(favoriteCommand)
@@ -9596,7 +9632,7 @@ class PlaybackService : MediaLibraryService() {
             startIndex: Int,
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future(Dispatchers.IO) {
-            val resolved = resolveMediaItems(mediaItems)
+            val resolved = resolveMediaItems(mediaItems, hasFullAccess(mediaSession, controller))
             val validIndex = startIndex.coerceIn(0, (resolved.size - 1).coerceAtLeast(0))
             MediaSession.MediaItemsWithStartPosition(
                 ImmutableList.copyOf(resolved),
@@ -9610,14 +9646,25 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             mediaItems: List<MediaItem>,
         ): ListenableFuture<List<MediaItem>> = scope.future(Dispatchers.IO) {
-            resolveMediaItems(mediaItems)
+            resolveMediaItems(mediaItems, hasFullAccess(mediaSession, controller))
         }
 
-        private suspend fun resolveMediaItems(mediaItems: List<MediaItem>): List<MediaItem> {
+        /**
+         * [trusted] is [hasFullAccess] for the asking controller. Another app
+         * may still search or name a track, but the library's own rows and any
+         * item it hands over with a non-web address (file://, content://) are
+         * dropped: those would let it read the listener's library through the
+         * queue, or play files of this app's choosing.
+         */
+        private suspend fun resolveMediaItems(mediaItems: List<MediaItem>, trusted: Boolean): List<MediaItem> {
             val resolved = mutableListOf<MediaItem>()
             for (item in mediaItems) {
                 val id = item.mediaId
                 val searchQuery = item.requestMetadata.searchQuery
+                if (!trusted && !untrustedItemAllowed(item)) {
+                    TrackLog.w("Laya", "dropped a media item from an outside controller")
+                    continue
+                }
                 when {
                     !searchQuery.isNullOrBlank() -> {
                         val cached = searchResults[searchQuery]
@@ -9734,9 +9781,23 @@ class PlaybackService : MediaLibraryService() {
                     }
                 }
             }
-            return if (resolved.isEmpty()) mediaItems else resolved
+            return if (resolved.isEmpty() && trusted) mediaItems else resolved
+        }
+
+        private fun untrustedItemAllowed(item: MediaItem): Boolean {
+            if (!item.requestMetadata.searchQuery.isNullOrBlank()) return true
+            val id = item.mediaId
+            if (id in LIBRARY_ROW_IDS || id.startsWith("playlist:") || id.startsWith("browse:")) return false
+            val scheme = (item.localConfiguration?.uri ?: item.requestMetadata.mediaUri)?.scheme?.lowercase()
+            return scheme == null || scheme == "http" || scheme == "https"
         }
     }
+
+    /** The library's own rows, which only a trusted controller may play or browse. */
+    private val LIBRARY_ROW_IDS = setOf(
+        MEDIA_ROOT_ID, MEDIA_RECENTS_ID, MEDIA_QUICK_PICKS_ID, MEDIA_LIKED_ID,
+        MEDIA_DOWNLOADS_ID, MEDIA_PLAYLISTS_ID, MEDIA_LOCAL_MUSIC_ID,
+    )
 
     private fun buildContentStyleBundle(browsableHint: Int, playableHint: Int): Bundle =
         Bundle().apply {

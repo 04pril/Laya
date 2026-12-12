@@ -31,6 +31,8 @@
 #include "iso_packet_policy.h"
 
 using laya::usb::IsoPacketView;
+using laya::usb::kMaxConsecutiveFailedTransfers;
+using laya::usb::packetAsSent;
 using laya::usb::packetCompleted;
 using laya::usb::packetMusicBytes;
 using laya::usb::packetShort;
@@ -85,6 +87,11 @@ struct Candidate {
 };
 
 constexpr int kCandidateInts = 17;
+
+// How long a drain waits for libusb to acknowledge cancelled transfers. Each
+// transfer has its own 500 ms timeout, so a healthy controller is done well
+// inside this.
+constexpr auto kDrainTimeout = std::chrono::seconds(2);
 
 struct ControlRequest {
     bool input;
@@ -159,20 +166,23 @@ struct Slot {
         return true;
     }
 
-    // A short isochronous completion is a recoverable underrun, not a route
-    // loss. The bytes the device did not accept are zeroed before this buffer
-    // is submitted again, so stale audio is never mistaken for new samples.
+    // What packet [i] actually delivered. A packet the controller failed, and
+    // every packet of a transfer that failed as a whole (an error or timeout,
+    // not a detach: run() treats that as fatal first), delivered nothing.
+    IsoPacketView sent(int i, bool outbound) const {
+        const auto &packet = transfer->iso_packet_desc[i];
+        if (transfer->status != LIBUSB_TRANSFER_COMPLETED) return {true, outbound, packet.length, 0};
+        return packetAsSent({packet.status == LIBUSB_TRANSFER_COMPLETED, outbound, packet.length, packet.actual_length});
+    }
+
+    // A short or failed isochronous packet is a recoverable underrun, not a
+    // route loss. The bytes the device did not accept are zeroed before this
+    // buffer is submitted again, so stale audio is never mistaken for new samples.
     void padShortPackets() {
         const bool outbound = (transfer->endpoint & 0x80) == 0;
         std::size_t start = 0;
         for (int i = 0; i < transfer->num_iso_packets; ++i) {
-            const auto &packet = transfer->iso_packet_desc[i];
-            const IsoPacketView view{
-                packet.status == LIBUSB_TRANSFER_COMPLETED,
-                outbound,
-                packet.length,
-                packet.actual_length,
-            };
+            const IsoPacketView view = sent(i, outbound);
             if (packetShort(view)) {
                 const std::size_t from = packetUnsentOffset(view, start);
                 const std::size_t count = packetUnsentLength(view);
@@ -181,25 +191,23 @@ struct Slot {
                               bytes.begin() + static_cast<long>(from + count), 0);
                 }
             }
-            start += packet.length;
+            start += view.length;
         }
     }
 
     // Music frames the device actually accepted: the queued audio at the
-    // front of the buffer, less whatever a short packet left unsent. The
-    // silence padding after it never counts, so the played-frame clock stops
-    // when the queue runs dry instead of running on with the padding.
+    // front of the buffer, less whatever a short or failed packet left
+    // unsent. The silence padding after it never counts, so the played-frame
+    // clock stops when the queue runs dry instead of running on with the padding.
     std::size_t acceptedMusicFrames(std::size_t frameBytes) const {
         if (frameBytes == 0) return 0;
         const std::size_t musicBytes = static_cast<std::size_t>(musicFrames) * frameBytes;
         std::size_t start = 0;
         std::size_t accepted = 0;
         for (int i = 0; i < transfer->num_iso_packets; ++i) {
-            const auto &packet = transfer->iso_packet_desc[i];
-            accepted += packetMusicBytes(
-                {packet.status == LIBUSB_TRANSFER_COMPLETED, true, packet.length, packet.actual_length},
-                start, musicBytes);
-            start += packet.length;
+            const IsoPacketView view = sent(i, true);
+            accepted += packetMusicBytes(view, start, musicBytes);
+            start += view.length;
         }
         return accepted / frameBytes;
     }
@@ -269,7 +277,10 @@ public:
     }
 
     ~Session() {
-        drain();
+        if (!drain()) {
+            abandon();
+            return;
+        }
         slots.clear();
         feedbackSlot.reset();
         release();
@@ -332,17 +343,38 @@ public:
 
     // Cancellation is asynchronous: keep every buffer and the context alive
     // until libusb acknowledges it, including after a detach or an error.
-    void drain() {
+    // Bounded, so a controller that never answers can't hang the worker and,
+    // through close()'s join, whoever is closing the output. False when the
+    // deadline passed with transfers still pending.
+    bool drain() {
         auto any = [this] {
             for (auto &slot : slots) if (slot->pending) return true;
             return feedbackSlot && feedbackSlot->pending;
         };
         for (auto &slot : slots) if (slot->pending) libusb_cancel_transfer(slot->transfer);
         if (feedbackSlot && feedbackSlot->pending) libusb_cancel_transfer(feedbackSlot->transfer);
+        const auto deadline = std::chrono::steady_clock::now() + kDrainTimeout;
         while (any()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
             timeval timeout{0, 1000};
             libusb_handle_events_timeout(context, &timeout);
         }
+        return true;
+    }
+
+    // After a drain that timed out, libusb may still write into the transfer
+    // buffers, so nothing it can reach is freed: the slots, the handle and the
+    // context are leaked on purpose. A few hundred kilobytes once, against a
+    // use-after-free in the audio path.
+    void abandon() {
+        for (auto &slot : slots) slot.release();
+        slots.clear();
+        feedbackSlot.release();
+        claimed.clear();
+        handleOwner.release();
+        contextOwner.release();
+        handle = nullptr;
+        context = nullptr;
     }
 
     void release() {
@@ -374,6 +406,7 @@ public:
         uint8_t marker = 0x05;
         auto lastFeedback = std::chrono::steady_clock::now();
         bool started = false;
+        int failedTransfers = 0;
         for (;;) {
             events();
             std::unique_lock<std::mutex> lock(state.mutex);
@@ -387,7 +420,7 @@ public:
             }
             if (state.flush != state.flushed) {
                 lock.unlock();
-                drain();
+                require(drain(), "USB cancellation timed out");
                 lock.lock();
                 state.bytes.clear();
                 state.frames = 0;
@@ -400,13 +433,23 @@ public:
                 clock = PacketClock(chosen.format.sampleRate, interval);
                 marker = 0x05;
                 started = false;
+                failedTransfers = 0;
                 state.changed.notify_all();
             }
             // Account for transfers that completed, playing or not, so a pause
             // does not hold back the frame count by what was in flight.
             for (auto &slot : slots) {
                 if (slot->pending || !slot->submitted) continue;
-                require(slot->success(), "USB audio transfer failed");
+                // A detach or an unexpected cancel ends the route; anything
+                // else is a dropout, counted below like a short packet.
+                const int status = slot->transfer->status;
+                require(status != LIBUSB_TRANSFER_NO_DEVICE, "USB audio device disconnected");
+                require(status != LIBUSB_TRANSFER_CANCELLED, "USB audio transfer cancelled");
+                if (slot->success()) {
+                    failedTransfers = 0;
+                } else {
+                    require(++failedTransfers < kMaxConsecutiveFailedTransfers, "USB audio transfer failed");
+                }
                 slot->padShortPackets();
                 // Music a short packet left unsent is gone: it was taken off
                 // the queue and is never sent again. The sink waits for every
@@ -460,6 +503,7 @@ public:
             }
             state.changed.notify_all();
         }
+        // On a timeout ~Session drains again and, failing again, abandons.
         drain();
     }
 };

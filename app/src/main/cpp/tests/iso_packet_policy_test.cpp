@@ -7,6 +7,7 @@
 #include <iostream>
 
 using laya::usb::IsoPacketView;
+using laya::usb::packetAsSent;
 using laya::usb::packetCompleted;
 using laya::usb::packetMusicBytes;
 using laya::usb::packetShort;
@@ -59,6 +60,23 @@ int main() {
 
     // Music ending mid-packet: only the music part of that packet counts.
     assert(transferMusicBytes(full, 2, 288) == 288);
+
+    // A failed packet delivered nothing: it reads as a zero-length short
+    // packet, so its bytes are zeroed and its music counts as dropped.
+    const IsoPacketView failed = packetAsSent({false, true, 192, 192});
+    assert(packetCompleted(failed));
+    assert(failed.actual == 0 && failed.length == 192);
+    assert(packetShort(failed));
+    assert(packetUnsentOffset(failed, 384) == 384);
+    assert(packetUnsentLength(failed) == 192);
+    // An impossible actual length is distrusted the same way.
+    assert(packetAsSent({true, true, 96, 192}).actual == 0);
+    // A good packet passes through untouched.
+    assert(packetAsSent({true, true, 192, 96}).actual == 96);
+
+    // One failed packet inside the music costs that packet's music only.
+    const IsoPacketView failedFirst[] = {packetAsSent({false, true, 192, 192}), {true, true, 192, 192}};
+    assert(transferMusicBytes(failedFirst, 2, 384) == 192);
 
     std::cout << "iso packet policy tests passed\n";
     return 0;
