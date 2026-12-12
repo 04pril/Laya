@@ -489,49 +489,68 @@ object SourceResolver {
      *   rather than only the quick ones — for the next queued track, which has
      *   the current one's whole length to be found in.
      */
+    data class PrefetchAnswer(val stream: SourceStream?, val exhausted: Boolean)
+
     suspend fun prefetchSubstitute(
         target: TrackMatcher.Target,
         patient: Boolean = false,
         respectSourceOrder: Boolean = false,
-    ): SourceStream? = withContext(ExtractionPriority(false)) {
-        if (target.title.isBlank() || target.isVideo) return@withContext null
+    ): SourceStream? = prefetchSubstituteAnswer(target, patient, respectSourceOrder).stream
+
+    suspend fun prefetchSubstituteAnswer(
+        target: TrackMatcher.Target,
+        patient: Boolean = false,
+        respectSourceOrder: Boolean = false,
+    ): PrefetchAnswer = withContext(ExtractionPriority(false)) {
+        if (target.title.isBlank() || target.isVideo) return@withContext PrefetchAnswer(null, exhausted = false)
         val active = SourceRegistry.activeForPlayback()
-        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return@withContext null
+        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE }
+            ?: return@withContext PrefetchAnswer(null, exhausted = false)
         val ranked = rankedAbove(youtube.configId, active)
         val request = requestForNow()
         val losslessRanked = request is StreamRequest.Lossless && ranked.any { it.kind.canServeLossless }
+        val failures = SourceFailures()
+        val askedAll = patient && losslessRanked
         // [patient] is the next track in the queue: there is a whole track's
         // length to wait, so every source is asked and a lossless answer is
         // waited for — that is what lets automix cut straight into the FLAC.
-        val (source, stream) = if (patient && losslessRanked) {
-            // Every source's *patient* search, all waited for, best kept. The
-            // quick per-source search this used before gave up on exactly the
-            // slow module or addon backend holding the FLAC, so the next track
-            // was pinned to JioSaavn's 320 and only reached lossless through a
-            // mid-track upgrade — the break this lookup exists to avoid.
-            bestAcross(
-                ranked,
-                target,
-                request,
-                waitForAll = true,
-                respectSourceOrder = respectSourceOrder,
-                satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
-            )
-        } else {
-            val quick = ranked.filter { it.kind.worthPrefetching }
-            if (quick.isEmpty()) return@withContext null
-            bestAcross(quick, target, request, respectSourceOrder = respectSourceOrder)
-        } ?: return@withContext null
+        val match = withContext(failures) {
+            if (askedAll) {
+                // Every source's *patient* search, all waited for, best kept. The
+                // quick per-source search this used before gave up on exactly the
+                // slow module or addon backend holding the FLAC, so the next track
+                // was pinned to JioSaavn's 320 and only reached lossless through a
+                // mid-track upgrade — the break this lookup exists to avoid.
+                bestAcross(
+                    ranked,
+                    target,
+                    request,
+                    waitForAll = true,
+                    respectSourceOrder = respectSourceOrder,
+                    satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
+                )
+            } else {
+                val quick = ranked.filter { it.kind.worthPrefetching }
+                if (quick.isEmpty()) null
+                else bestAcross(quick, target, request, respectSourceOrder = respectSourceOrder)
+            }
+        } ?: return@withContext PrefetchAnswer(
+            stream = null,
+            exhausted = askedAll && !failures.any && target.durationSec != null,
+        )
+        val (source, stream) = match
         // Pinning a lossy settle-for locks the track to it before the lossless
         // sources ranked alongside ever get asked — playback then opened
         // JioSaavn's 320 and only reached the FLAC via the slow second look.
         // Left unpinned, playback races every source instead.
-        if (!patient && stream.belowRequest && losslessRanked) return@withContext null
+        if (!patient && stream.belowRequest && losslessRanked) {
+            return@withContext PrefetchAnswer(null, exhausted = false)
+        }
         TrackLog.d(
             TAG,
             "warmed: '${target.title}' from ${source.displayName} at ${stream.format.summary}",
         )
-        stream
+        PrefetchAnswer(stream, exhausted = false)
     }
 
     /**
@@ -1293,7 +1312,9 @@ object SourceResolver {
                 matches = matches.filter { TrackMatcher.withinSeconds(it, target, UPGRADE_DRIFT_SEC) }
             }
             if (matches.isEmpty()) continue
-            return streamBest(source, matches, target, request)
+            val opened = streamBest(source, matches, target, request)
+            if (opened == null) currentCoroutineContext()[SourceFailures]?.any = true
+            return opened
         }
         // Named: a silent miss read in the log exactly like a source never asked.
         TrackLog.d(TAG, "${source.displayName} has no match for '${target.title}' by '${target.artist}'")

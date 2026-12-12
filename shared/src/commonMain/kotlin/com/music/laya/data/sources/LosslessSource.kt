@@ -8,6 +8,7 @@ import com.music.laya.data.sources.lossless.VerificationRequired
 import kotlinx.coroutines.CoroutineScope
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.AudioQuality
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,7 +36,10 @@ class LosslessSource(
         if (provider.session.verified.value) SourceHealth.Ok("Verified") else SourceHealth.Rejected("Verifies when turned on")
 
     override suspend fun search(query: String, limit: Int, waitForAll: Boolean, request: StreamRequest?): List<Song> {
-        if (!provider.session.verified.value) return emptyList()
+        if (!provider.session.verified.value) {
+            currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+            return emptyList()
+        }
         return provider.search(query, limit).map { track ->
             Song(
                 videoId = SourceRegistry.trackKey(config.id, track.id),
@@ -51,11 +55,15 @@ class LosslessSource(
     }
 
     override suspend fun stream(trackId: String, request: StreamRequest): SourceStream? {
-        if (!provider.session.verified.value) return null
+        if (!provider.session.verified.value) {
+            currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+            return null
+        }
         val stream = try {
             provider.stream(trackId)
         } catch (e: VerificationRequired) {
             TrackLog.w(TAG, "${provider.label}: verification required; check the Sources screen")
+            currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
             return null
         } ?: return null
         if (stream.transport != null && !SourceRegistry.host.acceptTransport(stream.url, stream.transport)) return null

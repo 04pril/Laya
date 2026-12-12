@@ -66,6 +66,7 @@ import com.music.laya.playback.toneCurve
 import com.music.laya.playback.QueueEdits
 import com.music.laya.playback.QueueTimeline
 import com.music.laya.playback.QueueTimeline.asQueueEntry
+import com.music.laya.ui.player.ExhaustedLookup
 import com.music.laya.ui.player.NextPolicy
 import com.music.laya.ui.player.QualitySwapDecision
 import com.music.laya.ui.player.RepeatModes
@@ -177,7 +178,27 @@ private class Opened(
     val direct: Boolean = false,
     /** True only for local downloaded or imported device files, never remote sources. */
     val localFile: Boolean = false,
-)
+    /** Snapshot of a clean exhaustive prefetch miss, so the playback-start second look is not repeated unchanged. */
+    val exhaustedLookup: ExhaustedLookup? = null,
+) {
+    fun withExhaustedLookup(lookup: ExhaustedLookup): Opened = Opened(
+        url = url,
+        headers = headers,
+        mime = mime,
+        length = length,
+        sourceName = sourceName,
+        format = format,
+        pending = pending,
+        pendingSources = pendingSources,
+        pendingQuality = pendingQuality,
+        configId = configId,
+        fileDurationMs = fileDurationMs,
+        sourceConfigId = sourceConfigId,
+        direct = direct,
+        localFile = localFile,
+        exhaustedLookup = lookup,
+    )
+}
 
 private class KaraokeSource(
     val url: String,
@@ -1289,8 +1310,24 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
         if (direct) return openWithDirectAddons(song, patient)
         if (patient) {
-            val warmed = runCatching { SourceResolver.prefetchSubstitute(target, patient = true, respectSourceOrder = true) }.getOrNull()
-            return warmed?.let { fromSource(it) } ?: youtube(song.videoId, foreground = false)
+            val sourcesSnapshot = SourceRegistry.configs.value
+            val qualitySnapshot = AppSettings.effectiveAudioQuality
+            val ruledOutSnapshot = PlaybackFailures.ruledOut(target)
+            val answer = try {
+                SourceResolver.prefetchSubstituteAnswer(target, patient = true, respectSourceOrder = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                SourceResolver.PrefetchAnswer(null, exhausted = false)
+            }
+            answer.stream?.let { return fromSource(it) }
+            val yt = youtube(song.videoId, foreground = false)
+            val targetDuration = target.durationSec
+            return if (answer.exhausted && targetDuration != null) {
+                yt.withExhaustedLookup(ExhaustedLookup(sourcesSnapshot, qualitySnapshot, ruledOutSnapshot, targetDuration))
+            } else {
+                yt
+            }
         }
         val pendingSources = SourceRegistry.configs.value
         val pendingQuality = AppSettings.effectiveAudioQuality
@@ -1823,6 +1860,14 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val target = playbackMatchTarget(song)
         val expected = target.durationSec
         val sec = if (expected != null && TrackMatcher.isSevereMismatch(expected, playingSec)) expected else playingSec
+        if (!byHand && playing.exhaustedLookup?.stillExhausted(
+                nowSources = SourceRegistry.configs.value,
+                nowQuality = AppSettings.effectiveAudioQuality,
+                nowRuledOut = PlaybackFailures.ruledOut(target),
+                measuredDurationSec = playingSec,
+                sameRecording = SourceResolver::sameRecordingAs,
+            ) == true
+        ) return null
         NerdStats.onLosslessRaceStart(song.videoId)
         return try {
             withContext(ioDispatcher) {

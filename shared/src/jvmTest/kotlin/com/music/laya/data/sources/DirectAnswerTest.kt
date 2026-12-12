@@ -134,4 +134,39 @@ class DirectAnswerTest {
         )
         assertEquals("qobuz", ranked?.first?.configId)
     }
+
+    @Test
+    fun matchedRowWithNullStreamIsNotACleanMiss() {
+        val unplayable = object : MusicSource {
+            override val configId = "unplayable"
+            override val kind = SourceKind.ADDON
+            override val displayName = "unplayable"
+            override suspend fun health(): SourceHealth = SourceHealth.Ok()
+            override suspend fun search(query: String, limit: Int, waitForAll: Boolean, request: StreamRequest?): List<Song> =
+                listOf(Song("unplayable-1", "Song", "Artist", null, durationText = "3:20"))
+            override suspend fun stream(trackId: String, request: StreamRequest): SourceStream? = null
+        }
+        val (stream, errored) = run(unplayable)
+        assertNull(stream)
+        assertTrue(errored)
+    }
+
+    @Test
+    fun prefetchSubstituteAnswerDoesNotMarkBlankVideoOrDurationlessTargetExhausted() = runBlocking {
+        val blank = SourceResolver.prefetchSubstituteAnswer(
+            TrackMatcher.Target(title = "", artist = "Artist", durationSec = 200),
+            patient = true,
+            respectSourceOrder = true,
+        )
+        assertNull(blank.stream)
+        assertFalse(blank.exhausted)
+
+        val video = SourceResolver.prefetchSubstituteAnswer(
+            TrackMatcher.Target(title = "Song", artist = "Artist", durationSec = 200, isVideo = true),
+            patient = true,
+            respectSourceOrder = true,
+        )
+        assertNull(video.stream)
+        assertFalse(video.exhausted)
+    }
 }

@@ -447,7 +447,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private static let foregroundAssetQueue = DispatchQueue(label: "laya.current-asset", qos: .userInitiated)
 
     private func materializeNextIfDue() {
-        guard let p = pendingNext, preparingNext == nil, let current = currentItem, swapItem == nil else { return }
+        guard let p = pendingNext, preparingNext == nil, let current = currentItem,
+              swapItem == nil, !preparingSwap, retiringSwapDeck == nil else { return }
         let duration = streamDuration(of: current)
         let position = current.currentTime().seconds
         guard current.status == .readyToPlay, duration.isFinite, duration > 0, position.isFinite else { return }
@@ -519,7 +520,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     func promoteNext(preparation: Int64, request: IosPlaybackRequest) -> Bool {
-        guard Thread.isMainThread, heldCalls == nil, fade == nil, joinScheduled == nil, reopening == nil else {
+        guard Thread.isMainThread, heldCalls == nil, fade == nil, joinScheduled == nil,
+              reopening == nil, retiringSwapDeck == nil else {
             return false
         }
         if nextPreparation == preparation, swapItem == nil,
@@ -610,8 +612,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         nextPreparation = nil
         guard let item = nextItem else { return }
         nextItem = nil
+        let pendingRetire = pendingRetireNext === item
+        if pendingRetire { pendingRetireNext = nil }
         if joinScheduled != nil { joinScheduled = nil; idle.pause(); idle.automaticallyWaitsToMinimizeStalling = true }
-        if parked { idle.removeAllItems(); parked = false } else { player.remove(item) }
+        if parked { idle.removeAllItems(); parked = false }
+        else if !pendingRetire { player.remove(item) }
         dropItem(item)
         updateFadeTimer()
     }
@@ -708,6 +713,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         endRebuffer("stopped")
         playGeneration &+= 1 // a track still being built is not started
         heldCalls = nil
+        finishRetiringSwapDeck(placePendingNext: false)
         cancelSwap(resume: false)
         pendingNext = nil
         cancelNextPreparation()
@@ -1245,7 +1251,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         nativeLog("AudioEngine: track over at \(item.currentTime().seconds)s (reason=\(reason), parked=\(parked), next=\(nextItem != nil), held=\(pendingNext != nil))")
         // No forced build of a next track not yet placed: that would put an asset creation back on main. Kotlin
         // starts the next track from onEnded below instead (a short gap rather than a gapless join, in this rare case).
-        if parked { return handOverNow() }
+        if parked { return handOverNow(oldItem: item) }
         if let next = nextItem, player.items().contains(next) { return player.advanceToNextItem() }
         player.pause()
         currentItem = nil
@@ -1403,8 +1409,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     private func beginAutomaticTiming(_ item: AVPlayerItem) {
         let request = IosPlaybackRequest(id: UUID().uuidString, uptime: ProcessInfo.processInfo.systemUptime)
-        let isHls = (item.asset as? AVURLAsset)?.url.pathExtension.lowercased() == "m3u8"
-        beginPlaybackTiming(PlaybackTiming(request: request, path: isHls ? "hls" : "gapless"))
+        beginPlaybackTiming(PlaybackTiming(request: request, path: isHls(item) ? "hls" : "gapless"))
     }
 
     private func reportProgress() {
@@ -1430,6 +1435,9 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var swapItem: AVPlayerItem?
     private var swapObservation: NSKeyValueObservation?
     private var preparingSwap = false
+    private var swapRetireTimer: Timer?
+    private var retiringSwapDeck: AVQueuePlayer?
+    private var pendingRetireNext: AVPlayerItem?
     private var swapGen = 0
     private var swapMinRemainingSec: Double = 0
     private var currentItemSounded = false
@@ -1472,7 +1480,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         // Allow preparation while the opening copy is still unheard: if the better source opens first, it takes over
         // immediately at 0 s (or pendingSeekMs) instead of waiting on a stalled YouTube proxy fetch; if the opening
         // copy starts sounding first, swapAlign crossfades at the live playhead as usual.
-        guard fade == nil, !parked, let old = currentItem, player.currentItem === old, old.status != .failed
+        guard fade == nil, joinScheduled == nil, let old = currentItem, player.currentItem === old, old.status != .failed
         else { return swapRefused("skipped") }
         if !isCurrentItemUnheard(old) && !hasRemainingForSwap(old) {
             return swapRefused("too close to track end; staying on the playing copy")
@@ -1492,8 +1500,9 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 self.preparingSwap = false
                 nativeLog("AudioEngine: source swap asset built in \(elapsedMs) ms off main")
                 guard let built, let old, self.currentItem === old, self.player.currentItem === old,
-                      old.status != .failed, self.fade == nil, !self.parked else {
+                      old.status != .failed, self.fade == nil, self.joinScheduled == nil else {
                     built?.loader?.cancelAll()
+                    self.materializeNextIfDue()
                     return self.swapRefused("dropped during preparation; staying on the playing copy")
                 }
                 self.insertSwap(built, generation: gen)
@@ -1510,6 +1519,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         let began = CACurrentMediaTime()
         let item = adopt(built)
         let adoptedAt = CACurrentMediaTime()
+        finishRetiringSwapDeck(placePendingNext: false)
         clearNextOnMain() // Kotlin queues it again once the swap is in
         swapItem = item
         let deck = idle
@@ -1680,6 +1690,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             cancelSwap()
             return swapRefused("no longer eligible; staying on the playing copy")
         }
+        finishRetiringSwapDeck(placePendingNext: false)
         swapItem = nil
         swapObservation = nil
         let out = player
@@ -1698,37 +1709,52 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             moving = rehomed(queued)
             nextItem = moving
         }
-        func retire() {
-            out.pause()
-            out.removeAllItems()
-            if let moving, self.nextItem === moving, self.fade == nil {
-                self.place(moving)
-                self.updateFadeTimer()
-            }
-            out.volume = self.appGain
-            deck.volume = self.appGain
-        }
+        retiringSwapDeck = out
+        pendingRetireNext = moving
         let wasPausedForReopen = resumeAfterSeek
         resumeAfterSeek = false
         if out.timeControlStatus == .paused && !wasPausedForReopen { // paused (or interrupted) while the copy was lining up
             deck.pause()
-            retire()
+            finishRetiringSwapDeck()
+            materializeNextIfDue()
         } else {
             go() // a deck that stalled since its start sits at rate 0; this puts it back to playing (waiting for bytes if it must)
             let began = CACurrentMediaTime()
-            let timer = Timer(timeInterval: 0.02, repeats: true) { t in
+            let timer = Timer(timeInterval: 0.02, repeats: true) { [weak self] t in
+                guard let self, self.retiringSwapDeck === out else { t.invalidate(); return }
                 let f = min(1, (CACurrentMediaTime() - began) / 0.16)
                 deck.volume = Float(f) * self.appGain
                 out.volume = Float(1 - f) * self.appGain
-                if f >= 1 { t.invalidate(); retire() }
+                if f >= 1 {
+                    t.invalidate()
+                    self.finishRetiringSwapDeck()
+                    self.materializeNextIfDue()
+                }
             }
+            swapRetireTimer = timer
             RunLoop.main.add(timer, forMode: .common)
         }
-        materializeNextIfDue()
         reportProgress()
         updateNowPlayingTiming()
         nativeLog("AudioEngine: source swapped at \(player.currentTime().seconds)s")
         listener?.onSourceSwap(applied: true)
+    }
+
+    private func finishRetiringSwapDeck(placePendingNext: Bool = true) {
+        swapRetireTimer?.invalidate()
+        swapRetireTimer = nil
+        guard let out = retiringSwapDeck else { return }
+        retiringSwapDeck = nil
+        let moving = pendingRetireNext
+        pendingRetireNext = nil
+        out.pause()
+        out.removeAllItems()
+        out.volume = appGain
+        player.volume = appGain
+        if placePendingNext, let moving, nextItem === moving, fade == nil {
+            place(moving)
+            placeNext()
+        }
     }
 
     /// The asked-for copy will not play: Kotlin puts its record of the playing source back (what the player shows,
@@ -1746,7 +1772,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         swapGen += 1
         let wasPreparing = preparingSwap
         preparingSwap = false
-        guard let item = swapItem else { return wasPreparing }
+        guard let item = swapItem else {
+            if wasPreparing && resume { materializeNextIfDue() }
+            return wasPreparing
+        }
         swapItem = nil
         swapObservation = nil
         idle.pause()
@@ -1806,17 +1835,16 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
     }
 
-    /// Puts [item], which sits on no deck, where the plan needs it: parked on the idle deck for a fade, behind the current item otherwise.
-    /// Whether the next item waits on the idle deck: for a fade, or for an exact join after an HLS track. AVQueuePlayer
-    /// does not buffer the item queued behind an HLS one (Tidal's loopback playlists, long YouTube): measured, the
-    /// next Qobuz FLAC sat at 0 s buffered and sounded 815 ms after the Tidal track ended, where a FLAC-to-FLAC join
-    /// had 140 s ready. Parked and prerolled on the other deck, it is started at the outgoing track's end instead.
-    private func wantsPark() -> Bool {
-        fade == nil && ((transition.fadeMs > 0 && !fadeSkipped) || currentIsHls())
+    /// Whether the next item waits on the idle deck: for a fade, or for an exact join when either side is HLS.
+    /// AVQueuePlayer does not prebuffer across an HLS boundary (Tidal's loopback playlists, long YouTube), whether
+    /// HLS is outgoing or incoming: both sat at 0 s buffered and sounded 0.8–1.25 s late. Parked and prerolled on
+    /// the other deck, it is started at the outgoing track's end instead.
+    private func wantsPark(for item: AVPlayerItem? = nil) -> Bool {
+        fade == nil && ((transition.fadeMs > 0 && !fadeSkipped) || isHls(currentItem) || isHls(item ?? nextItem))
     }
 
-    private func currentIsHls() -> Bool {
-        guard let url = (currentItem?.asset as? AVURLAsset)?.url else { return false }
+    private func isHls(_ item: AVPlayerItem?) -> Bool {
+        guard let url = (item?.asset as? AVURLAsset)?.url else { return false }
         return url.pathExtension.lowercased() == "m3u8"
     }
 
@@ -1868,7 +1896,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     private func place(_ item: AVPlayerItem) {
-        if wantsPark() {
+        if wantsPark(for: item) {
+            if retiringSwapDeck != nil { finishRetiringSwapDeck(placePendingNext: false) }
             idle.removeAllItems()
             idle.insert(item, after: nil)
             idle.pause()
@@ -1893,8 +1922,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Moves the queued next item to wherever the plan now wants it. A removed item cannot join another deck at once
     /// (AVFoundation throws), so it goes as a fresh item over the same asset.
     private func placeNext() {
-        guard fade == nil, let old = nextItem else { return updateFadeTimer() }
-        if wantsPark() != parked {
+        guard fade == nil, retiringSwapDeck == nil, let old = nextItem else { return updateFadeTimer() }
+        if wantsPark(for: old) != parked {
             if parked { idle.removeAllItems() } else { player.remove(old) }
             let item = rehomed(old)
             nextItem = item
@@ -2047,13 +2076,13 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     /// Nothing faded: the parked track starts now, the old one having run out.
-    private func handOverNow() {
+    private func handOverNow(oldItem: AVPlayerItem? = nil) {
         guard let item = nextItem else { return }
         joinScheduled = nil
         let deck = idle
         deck.automaticallyWaitsToMinimizeStalling = true
         if deck.rate == 0 { deck.rate = speed }
-        let f = Fade(out: player, inn: deck, item: item, oldItem: nil, start: 0, length: 0, inSpeed: speed, preparation: nextPreparation ?? 0)
+        let f = Fade(out: player, inn: deck, item: item, oldItem: oldItem, start: 0, length: 0, inSpeed: speed, preparation: nextPreparation ?? 0)
         fade = f
         finishFade(f)
     }

@@ -1,6 +1,7 @@
 package com.music.laya.data.sources.lossless
 
 import com.music.laya.data.TrackLog
+import com.music.laya.data.sources.SourceResolver
 import com.music.laya.data.sources.StreamFormat
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.NetHttp
@@ -8,6 +9,7 @@ import com.music.laya.platform.ioDispatcher
 import io.ktor.http.encodeURLParameter
 import kotlin.io.encoding.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -173,16 +175,18 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
          */
         override suspend fun search(query: String, limit: Int): List<LosslessTrack> {
             val params = "query=${query.encodeURLParameter()}&limit=$limit&offset=0"
+            var signedSearchFailed = false
             val body = runCatching { session.get("/qbz/track/search?$params&app_id=$APP_ID") }
                 .onFailure {
                     if (it is CancellationException || it is VerificationRequired) throw it
+                    signedSearchFailed = true
                     TrackLog.w(TAG, "Qobuz: signed search failed: ${it.message}")
                 }
                 .getOrNull()
                 ?: http("https://www.qobuz.com/api.json/0.2/track/search?$params", headers = mapOf("X-App-Id" to WIDGET_APP_ID)).second?.jsonObject
             val items = body?.get("tracks")?.jsonObject?.get("items")?.jsonArray
                 ?: throw ZarzException("Qobuz search returned no track list")
-            return items.mapNotNull { element ->
+            val tracks = items.mapNotNull { element ->
                 val track = element.jsonObject
                 if (track["streamable"]?.jsonPrimitive?.contentOrNull == "false") return@mapNotNull null
                 val version = track.str("version")
@@ -198,6 +202,10 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
                     explicit = track["parental_warning"]?.jsonPrimitive?.contentOrNull == "true",
                 )
             }
+            if (signedSearchFailed && tracks.isEmpty()) {
+                currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+            }
+            return tracks
         }
 
         override suspend fun stream(trackId: String): LosslessStream? {

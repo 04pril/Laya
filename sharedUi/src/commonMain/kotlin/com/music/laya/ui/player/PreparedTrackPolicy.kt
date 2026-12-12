@@ -52,6 +52,25 @@ private fun effectivePlaybackOrder(sources: List<SourceConfig>, quality: AudioQu
         .filter { it.isAllowedForPlayback(quality) }
         .sortedBy { if (it.kind.isOrderable) SourceKind.USER_ADDED else it.kind.rank }
 
+internal data class ExhaustedLookup(
+    val sources: List<SourceConfig>,
+    val quality: AudioQuality,
+    val ruledOut: Set<String>,
+    val durationSec: Int,
+) {
+    fun stillExhausted(
+        nowSources: List<SourceConfig>,
+        nowQuality: AudioQuality,
+        nowRuledOut: Set<String>,
+        measuredDurationSec: Int,
+        sameRecording: (Int, Int) -> Boolean,
+    ): Boolean =
+        sources == nowSources &&
+            quality == nowQuality &&
+            nowRuledOut.containsAll(ruledOut) &&
+            sameRecording(durationSec, measuredDurationSec)
+}
+
 internal data class NextPolicy(
     val mode: IosPlaybackMode,
     val quality: AudioQuality,

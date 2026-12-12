@@ -12,6 +12,7 @@ import com.music.laya.data.sources.addon.AddonTrack
 import com.music.laya.platform.ioDispatcher
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 
 /**
@@ -199,10 +200,14 @@ class AddonSource(
     ): List<Song> =
         withContext(ioDispatcher) {
             if (query.isBlank()) return@withContext emptyList()
-            if (!admitted("a search")) return@withContext emptyList()
+            if (!admitted("a search")) {
+                currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+                return@withContext emptyList()
+            }
             val tier = request?.tier ?: AddonClient.TIER_LOSSLESS
             val tracks = client.search(query, tier).getOrElse { failure ->
                 TrackLog.w(TAG, "${config.displayName}: search failed — ${failure.message}")
+                currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
                 return@withContext emptyList()
             }
             tracks.asSequence()
@@ -252,7 +257,10 @@ class AddonSource(
      */
     suspend fun stream(trackId: String, request: StreamRequest, stereoOnly: Boolean): SourceStream? =
         withContext(ioDispatcher) {
-            if (!admitted("a stream")) return@withContext null
+            if (!admitted("a stream")) {
+                currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+                return@withContext null
+            }
             val tier = request.tier
             val result = client.stream(trackId, tier, stereoOnly)
             val answer = result.getOrNull()
@@ -265,6 +273,7 @@ class AddonSource(
                 val failure = result.exceptionOrNull()
                 if (failure !is AddonNotFound) {
                     TrackLog.w(TAG, "${config.displayName}: stream failed for $trackId — ${failure?.message}")
+                    currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
                 }
                 return@withContext fromRow(trackId, tier)
             }

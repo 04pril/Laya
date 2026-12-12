@@ -273,4 +273,18 @@ class PreparedTrackPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun exhaustedLookupSkipsSecondLookUntilSourcesQualityFailuresOrRuntimeChange() {
+        val sources = listOf(tidal, qobuz, youtube)
+        val exhausted = ExhaustedLookup(sources, AudioQuality.LOSSLESS, setOf(addon.id), durationSec = 174)
+        val same = { a: Int, b: Int -> kotlin.math.abs(a - b) <= 2 }
+
+        assertTrue(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, setOf(addon.id), 173, same))
+        assertTrue(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, setOf(addon.id, qobuz.id), 174, same))
+        assertFalse(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, setOf(addon.id), 185, same))
+        assertFalse(exhausted.stillExhausted(listOf(tidal, qobuz, addon, youtube), AudioQuality.LOSSLESS, setOf(addon.id), 174, same))
+        assertFalse(exhausted.stillExhausted(sources, AudioQuality.HIGH, setOf(addon.id), 174, same))
+        assertFalse(exhausted.stillExhausted(sources, AudioQuality.LOSSLESS, emptySet(), 174, same))
+    }
 }
