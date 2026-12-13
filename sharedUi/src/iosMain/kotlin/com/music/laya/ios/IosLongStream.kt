@@ -18,6 +18,8 @@ import kotlinx.coroutines.CancellationException
 internal object IosLongStream {
     /** Set at launch: registers a playlist with the loopback server, segments fetched with the given headers. */
     var register: ((playlist: String, segments: List<String>, headers: Map<String, String>) -> String?)? = null
+    /** Set at launch: revives the loopback server for a retained playlist URL, returning the active URL if still present. */
+    var revive: ((url: String) -> String?)? = null
 
     private const val MIN_SECONDS = 15 * 60
     private const val READ_TIMEOUT_MS = 8_000L

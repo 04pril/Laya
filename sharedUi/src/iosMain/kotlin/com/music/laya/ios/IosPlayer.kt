@@ -144,6 +144,8 @@ private const val SUBSTITUTE_TIMEOUT_MS = 20_000L
 private const val FIRST_SUBSTITUTE_TIMEOUT_MS = 35_000L
 /** How long a failed track waits for another source to find it before YouTube is asked instead. */
 private const val OTHER_SOURCE_TIMEOUT_MS = 8_000L
+/** Minimum gap before retrying the same queue item locally after a loopback HLS socket drop (-1004). */
+private const val LOOPBACK_RETRY_COOLDOWN_MS = 15_000L
 /** Android's UPGRADE_MIN_REMAINING_MS: an upgrade this close to the end is not worth the swap. */
 private const val UPGRADE_MIN_REMAINING_MS = 20_000L
 /**
@@ -195,6 +197,24 @@ private class Opened(
     /** Snapshot of a clean exhaustive miss, so the playback-start second look is not repeated unchanged. */
     val exhaustedLookup: ExhaustedLookup? = null,
 ) {
+    fun withUrl(newUrl: String): Opened = Opened(
+        url = newUrl,
+        headers = headers,
+        mime = mime,
+        length = length,
+        sourceName = sourceName,
+        format = format,
+        pending = pending,
+        pendingSources = pendingSources,
+        pendingQuality = pendingQuality,
+        configId = configId,
+        fileDurationMs = fileDurationMs,
+        sourceConfigId = sourceConfigId,
+        direct = direct,
+        localFile = localFile,
+        exhaustedLookup = exhaustedLookup,
+    )
+
     fun withExhaustedLookup(lookup: ExhaustedLookup): Opened = Opened(
         url = url,
         headers = headers,
@@ -720,6 +740,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         queuedOpened = null; versionOpened.clear(); offSite.clear(); streams.clear()
         failedSources.clear()
         unproven = null
+        loopbackRetryFor = null; loopbackRetryAtMs = 0L
         cancelSleep()
         IosMusicVideo.stopAndDismiss()
         if (IosCast.active) IosCast.native?.pause()
@@ -2875,6 +2896,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         party.onLocalIntent()
     }
 
+    private var loopbackRetryFor: String? = null
+    private var loopbackRetryAtMs = 0L
+
     override fun onError(message: String, httpStatus: Int) {
         if (handing) return
         pendingSwap = null
@@ -2887,61 +2911,119 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             IosPlayerHost.showMessage(Res.string.couldnt_play_song, failed.title)
             return
         }
+        val opened = playingOpened?.takeIf { it.first == failed.videoId }?.second
+        // Our own loopback HLS server not answering (-1004 on 127.0.0.1) is not the source's fault: revive locally first.
+        val loopbackDown = "-1004" in message && opened != null && IosLongStream.isLoopback(opened.url)
+        val failedEntry = failed.queueEntryId
+        val entryKey = failedEntry ?: failed.videoId
+        val nowMs = com.music.laya.data.MonotonicClock.nowMs()
+        val canRetryLoopback = loopbackDown &&
+            IosLongStream.revive != null &&
+            !(loopbackRetryFor == entryKey && nowMs - loopbackRetryAtMs < LOOPBACK_RETRY_COOLDOWN_MS)
+        if (canRetryLoopback && opened != null) {
+            loopbackRetryFor = entryKey
+            loopbackRetryAtMs = nowMs
+            val at = pendingMs ?: position.positionMs
+            val request = startupRequest ?: playbackRequest()
+            isLoading = true
+            upgradeJob?.cancel()
+            startJob?.cancel()
+            startJob = scope.launch {
+                val revivedUrl = try {
+                    withContext(ioDispatcher) { IosLongStream.revive?.invoke(opened.url) }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (!isActive || song?.queueEntryId != failedEntry || song?.videoId != failed.videoId) return@launch
+                if (revivedUrl != null) {
+                    playbackLog.event(failed.videoId, "loopback HLS revived; retrying ${playbackLog.label(opened.sourceName)}")
+                    TrackLog.w("Laya", "loopback HLS listener dropped; retrying ${opened.sourceName} locally", about = failed.videoId)
+                    hand(failed, opened.withUrl(revivedUrl), next = false, request = request)
+                    bindKaraoke()
+                    if (at > 0) engine.seekTo(at)
+                    preResolveNext()
+                    return@launch
+                }
+                if (!allowsAddons(failed) || !offSite.remove(failed.videoId)) {
+                    recover(failed, "$message ($httpStatus)", httpStatus)
+                    return@launch
+                }
+                val via = NerdStats.exactSourceFor(failed.videoId) ?: opened.sourceName
+                val excluded = failedSources.toSet() + listOfNotNull(opened.configId)
+                NerdStats.clearDeclared(failed.videoId)
+                finishAddonFallback(failed, failedEntry, via, message, httpStatus, excluded, at, request)
+            }
+            return
+        }
         // A source that failed after being picked is not asked again (Android's PlaybackFallback). The next enabled
         // source that has the track is, in the user's order, before YouTube: a picked Qobuz row whose file would not
         // download went straight to YouTube even with the track on Tidal, and to silence when YouTube had none.
         if (!allowsAddons(failed) || !offSite.remove(failed.videoId)) return recover(failed, "$message ($httpStatus)", httpStatus)
         val via = NerdStats.exactSourceFor(failed.videoId) ?: "source"
-        // Our own loopback HLS server not answering (-1004 on 127.0.0.1) is not the source's fault: no penalty.
-        val loopbackDown = "-1004" in message &&
-            playingOpened?.takeIf { it.first == failed.videoId }?.second?.url?.let(IosLongStream::isLoopback) == true
-        playingOpened?.takeIf { it.first == failed.videoId && !loopbackDown }?.second?.configId?.let { config ->
-            failedSources.add(config)
-            PlaybackFailures.record(config, playbackMatchTarget(failed)) // and skipped for this track for an hour
-            // Never started there, and not a rate limit: if another source now plays it, the fault was this source's
-            // own and is kept across launches (onProgress). A dead network fails every source and proves nothing.
-            if (httpStatus != 429 && position.positionMs < 1_000) {
-                unproven = failed.videoId to ((unproven?.takeIf { it.first == failed.videoId }?.second ?: emptySet()) + config)
+        if (!loopbackDown) {
+            opened?.configId?.let { config ->
+                failedSources.add(config)
+                PlaybackFailures.record(config, playbackMatchTarget(failed)) // and skipped for this track for an hour
+                // Never started there, and not a rate limit: if another source now plays it, the fault was this source's
+                // own and is kept across launches (onProgress). A dead network fails every source and proves nothing.
+                if (httpStatus != 429 && position.positionMs < 1_000) {
+                    unproven = failed.videoId to ((unproven?.takeIf { it.first == failed.videoId }?.second ?: emptySet()) + config)
+                }
             }
         }
-        val excluded = failedSources.toSet()
-        val failedEntry = failed.queueEntryId
+        val excluded = if (loopbackDown) failedSources.toSet() + listOfNotNull(opened?.configId) else failedSources.toSet()
         NerdStats.clearDeclared(failed.videoId)
         val at = position.positionMs
         val request = startupRequest ?: playbackRequest()
         isLoading = true
         upgradeJob?.cancel()
+        startJob?.cancel()
         startJob = scope.launch {
-            runCatching {
-                val other = withContext(ioDispatcher) {
-                    withTimeoutOrNull(OTHER_SOURCE_TIMEOUT_MS) {
-                        SourceResolver.otherSourceFor(
-                            playbackMatchTarget(failed), excluded,
-                            losslessSourcesOnly = usesRegularYouTube(failed), respectSourceOrder = true,
-                        )
-                    }
+            finishAddonFallback(failed, failedEntry, via, message, httpStatus, excluded, at, request)
+        }
+    }
+
+    private suspend fun finishAddonFallback(
+        failed: Song,
+        failedEntry: String?,
+        via: String,
+        message: String,
+        httpStatus: Int,
+        excluded: Set<String>,
+        at: Long,
+        request: IosPlaybackRequest,
+    ) {
+        runCatching {
+            val other = withContext(ioDispatcher) {
+                withTimeoutOrNull(OTHER_SOURCE_TIMEOUT_MS) {
+                    SourceResolver.otherSourceFor(
+                        playbackMatchTarget(failed), excluded,
+                        losslessSourcesOnly = usesRegularYouTube(failed), respectSourceOrder = true,
+                    )
                 }
-                val o = if (other != null) {
-                    val (source, stream) = other
-                    playbackLog.event(failed.videoId, "source fallback from=${playbackLog.label(via)} to=${playbackLog.label(source.displayName)} httpStatus=$httpStatus")
-                    TrackLog.w("Laya", "$via failed to play: $message ($httpStatus), trying ${source.displayName}", about = failed.videoId)
-                    withContext(ioDispatcher) { fromSource(stream) }
-                } else {
-                    playbackLog.event(failed.videoId, "source fallback from=${playbackLog.label(via)} to=YouTube httpStatus=$httpStatus")
-                    TrackLog.w("Laya", "$via failed to play: $message ($httpStatus), falling back to YouTube", about = failed.videoId)
-                    withContext(ioDispatcher) { youtubeFallback(failed) }
-                }
-                if (song?.queueEntryId != failedEntry || song?.videoId != failed.videoId) return@launch
-                hand(failed, o, next = false, request = request)
-                bindKaraoke()
-                if (at > 0) engine.seekTo(at)
-                preResolveNext()
-            }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException || song?.queueEntryId != failedEntry) return@onFailure
-                isLoading = false
-                TrackLog.w("Laya", "fallback after $via failed (${it::class.simpleName})", about = failed.videoId)
-                if (usesRegularYouTube(failed)) recover(failed, "fallback after $via failed", httpStatus)
             }
+            val o = if (other != null) {
+                val (source, stream) = other
+                playbackLog.event(failed.videoId, "source fallback from=${playbackLog.label(via)} to=${playbackLog.label(source.displayName)} httpStatus=$httpStatus")
+                TrackLog.w("Laya", "$via failed to play: $message ($httpStatus), trying ${source.displayName}", about = failed.videoId)
+                withContext(ioDispatcher) { fromSource(stream) }
+            } else {
+                playbackLog.event(failed.videoId, "source fallback from=${playbackLog.label(via)} to=YouTube httpStatus=$httpStatus")
+                TrackLog.w("Laya", "$via failed to play: $message ($httpStatus), falling back to YouTube", about = failed.videoId)
+                withContext(ioDispatcher) { youtubeFallback(failed) }
+            }
+            if (song?.queueEntryId != failedEntry || song?.videoId != failed.videoId) return
+            hand(failed, o, next = false, request = request)
+            bindKaraoke()
+            if (at > 0) engine.seekTo(at)
+            preResolveNext()
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException || song?.queueEntryId != failedEntry) return@onFailure
+            isLoading = false
+            TrackLog.w("Laya", "fallback after $via failed (${it::class.simpleName})", about = failed.videoId)
+            if (usesRegularYouTube(failed)) recover(failed, "fallback after $via failed", httpStatus)
         }
     }
 

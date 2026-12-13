@@ -61,6 +61,8 @@ fun MainViewController(
     cast: CastNative,
     /** Serves an HLS index on loopback; every segment is fetched with [headers] through the app's own URLSession. */
     registerTidalHls: (playlist: String, segments: List<String>, headers: Map<String, String>) -> String?,
+    /** Restarts the loopback HLS listener if iOS reclaimed it and returns the live URL for a retained playlist. */
+    reviveTidalHls: (url: String) -> String?,
     onStatusBarLight: (Boolean) -> Unit,
 ): UIViewController {
     // Not NSLog: Kotlin strings passed through its C varargs crash (EXC_BAD_ACCESS).
@@ -157,6 +159,7 @@ fun MainViewController(
         }
     }
     IosLongStream.register = registerTidalHls
+    IosLongStream.revive = reviveTidalHls
     SourceRegistry.init(IosSourcesHost)
     com.music.laya.data.sources.LosslessSource.watchExpiry(kotlinx.coroutines.MainScope()) { provider ->
         val notice = if (provider.session.verificationLoss.value == VerificationLoss.Rejected) {

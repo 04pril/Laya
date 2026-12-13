@@ -7,7 +7,8 @@ enum PlaybackStreamingTests {
         cacheEnforcesBudgetWhenAppending()
         try chunkedBodyEndsOnlyOnCleanEOF()
         try fixedLengthAndHeadBodiesStayUnframed()
-        print("PASS: byte-range cache merging and eviction; HLS segment framing and truncation")
+        try loopbackReviveRebindsPortAndServesRetainedPlaylist()
+        print("PASS: byte-range cache merging and eviction; HLS segment framing, truncation, and loopback revive")
     }
 
     private static func cacheCoalescesAndKeepsNewestBytes() {
@@ -91,6 +92,49 @@ enum PlaybackStreamingTests {
         let head = TidalHlsServer.SegmentBody(length: nil, head: true)
         let headEnd = try head.finish(nil)
         precondition(!head.isChunked && headEnd == nil, "A HEAD response must not send a chunked body")
+    }
+
+    private static func loopbackReviveRebindsPortAndServesRetainedPlaylist() throws {
+        let server = TidalHlsServer()
+        defer { server.stop() }
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n"
+        guard let registered = server.register(
+            playlist: playlist,
+            segments: ["https://example.com/init.m4s", "https://example.com/seg-1.m4s"]
+        ) else {
+            preconditionFailure("TidalHlsServer.register must bind a loopback playlist URL")
+        }
+        guard let parsed = URL(string: registered), let id = parsed.pathComponents.dropFirst(2).first else {
+            preconditionFailure("Registered URL must follow /tidal/<id>/playlist.m3u8")
+        }
+
+        // Rebinding a stale port for a retained playlist must return the active port.
+        let stalePortUrl = "http://127.0.0.1:1/tidal/\(id)/playlist.m3u8"
+        precondition(server.revive(url: stalePortUrl) == registered,
+                     "revive(url:) must rebind a stale port to the live loopback port")
+        precondition(server.revive(url: "http://127.0.0.1:1/tidal/nonexistent/playlist.m3u8") == nil,
+                     "revive(url:) must reject unknown playlist IDs")
+        precondition(server.revive(url: "https://example.com/tidal/\(id)/playlist.m3u8") == nil,
+                     "revive(url:) must reject non-loopback URLs")
+
+        // After the listener is stopped, revive(url:) must restart it and keep serving the retained playlist.
+        server.stop()
+        guard let revived = server.revive(url: stalePortUrl), let revivedUrl = URL(string: revived) else {
+            preconditionFailure("revive(url:) must restart a stopped listener for a retained playlist")
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        var fetchedStatus = 0
+        var fetchedBody: Data?
+        let session = URLSession(configuration: .ephemeral)
+        session.dataTask(with: revivedUrl) { data, response, _ in
+            fetchedStatus = (response as? HTTPURLResponse)?.statusCode ?? 0
+            fetchedBody = data
+            done.signal()
+        }.resume()
+        precondition(done.wait(timeout: .now() + 3) == .success, "Loopback playlist fetch must complete promptly")
+        precondition(fetchedStatus == 200 && fetchedBody == Data(playlist.utf8),
+                     "Revived loopback URL must serve the retained HLS playlist after listener restart")
     }
 }
 

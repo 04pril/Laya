@@ -649,6 +649,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     func resume() {
+        TidalHlsServer.shared.ensureListeningAsync()
         onMain {
             self.activateSession()
             self.go()
@@ -1025,10 +1026,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private static func build(url: String, headers: [String: String], mimeType: String,
                               contentLength: Int64, chunkBytes: Int64, fastProxyOpening: Bool = false) -> Built? {
         guard let source = URL(string: url) else { return nil }
-        if TidalHlsServer.shared.owns(source) {
+        if let resolved = TidalHlsServer.shared.reviveIfOwned(source) {
             let bytes = PlaybackByteTiming()
-            TidalHlsServer.shared.observeFirstByte(for: source, timing: bytes)
-            let item = AVPlayerItem(url: source)
+            TidalHlsServer.shared.observeFirstByte(for: resolved, timing: bytes)
+            let item = AVPlayerItem(url: resolved)
             item.preferredForwardBufferDuration = 30
             return Built(item: item, loader: nil, bytes: bytes)
         }
@@ -2206,6 +2207,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     private func observeSystemEvents() {
         let center = NotificationCenter.default
+        notificationTokens.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { _ in
+            TidalHlsServer.shared.ensureListeningAsync()
+        })
         notificationTokens.append(center.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in

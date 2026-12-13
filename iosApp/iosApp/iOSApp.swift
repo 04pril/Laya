@@ -52,6 +52,9 @@ struct ComposeView: UIViewControllerRepresentable {
             registerTidalHls: { playlist, segments, headers in
                 TidalHlsServer.shared.register(playlist: playlist, segments: segments, headers: headers)
             },
+            reviveTidalHls: { url in
+                TidalHlsServer.shared.revive(url: url)
+            },
             onStatusBarLight: { light in host.light = light.boolValue }
         ))
         return host

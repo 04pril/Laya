@@ -310,6 +310,7 @@ final class TidalHlsServer {
     }
 
     private let queue = DispatchQueue(label: "laya.tidal-hls")
+    private let lifecycleQueue = DispatchQueue(label: "laya.tidal-hls.lifecycle")
     private var listener: NWListener?
     private var port: NWEndpoint.Port?
     private var playlists: [String: Playlist] = [:]
@@ -327,7 +328,24 @@ final class TidalHlsServer {
     }
 
     func start() {
-        queue.async { self.startIfNeeded() }
+        ensureListeningAsync()
+    }
+
+    func stop() {
+        lifecycleQueue.sync {
+            queue.sync {
+                listener?.cancel()
+                listener = nil
+                port = nil
+            }
+        }
+    }
+
+    /// Checks listener liveness off the main thread and restarts on the same port when iOS reclaimed the socket.
+    func ensureListeningAsync() {
+        lifecycleQueue.async { [weak self] in
+            _ = self?.livePortLocked()
+        }
     }
 
     private func startIfNeeded(preferred: NWEndpoint.Port? = nil, onReady: (() -> Void)? = nil) {
@@ -388,8 +406,12 @@ final class TidalHlsServer {
     }
 
     /// The listener's port, restarted (on the same port when it is free, so URLs handed out earlier still work) when
-    /// the socket has gone. Called off [queue].
+    /// the socket has gone. Called off [queue] and [lifecycleQueue].
     private func livePort() -> NWEndpoint.Port? {
+        lifecycleQueue.sync { livePortLocked() }
+    }
+
+    private func livePortLocked() -> NWEndpoint.Port? {
         if let current = queue.sync(execute: { port }), answers(on: current) { return current }
         let ready = DispatchSemaphore(value: 0)
         queue.sync {
@@ -402,6 +424,15 @@ final class TidalHlsServer {
         }
         _ = ready.wait(timeout: .now() + 1.5)
         return queue.sync { port }
+    }
+
+    private func playlistId(for url: URL) -> String? {
+        guard url.scheme == "http", url.host == "127.0.0.1", url.lastPathComponent == "playlist.m3u8" else {
+            return nil
+        }
+        let parts = url.pathComponents
+        guard parts.count == 4, parts[1] == "tidal" else { return nil }
+        return parts[2]
     }
 
     func register(playlist: String, segments: [String], headers: [String: String] = [:]) -> String? {
@@ -423,14 +454,20 @@ final class TidalHlsServer {
         }
     }
 
-    func owns(_ url: URL) -> Bool {
-        guard url.scheme == "http", url.host == "127.0.0.1", url.lastPathComponent == "playlist.m3u8" else {
-            return false
-        }
+    /// Re-verifies and restarts the loopback listener for a retained playlist URL, rebinding to the active port if needed.
+    func reviveIfOwned(_ url: URL) -> URL? {
+        guard let id = playlistId(for: url) else { return nil }
+        guard queue.sync(execute: { playlists[id] != nil }) else { return nil }
+        guard let activePort = livePort() else { return nil }
         return queue.sync {
-            url.port == port.map { Int($0.rawValue) } &&
-                playlists[url.deletingLastPathComponent().lastPathComponent] != nil
+            guard playlists[id] != nil else { return nil }
+            return URL(string: "http://127.0.0.1:\(activePort.rawValue)/tidal/\(id)/playlist.m3u8")
         }
+    }
+
+    func revive(url: String) -> String? {
+        guard let parsed = URL(string: url) else { return nil }
+        return reviveIfOwned(parsed)?.absoluteString
     }
 
     func observeFirstByte(for url: URL, timing: PlaybackByteTiming) {
