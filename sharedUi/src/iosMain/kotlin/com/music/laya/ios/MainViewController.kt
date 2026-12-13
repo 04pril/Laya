@@ -123,6 +123,12 @@ fun MainViewController(
                 "claude_api_key" -> Keychain.set(KEYCHAIN_CLAUDE_API_KEY, value)
                 else -> false
             }
+            override fun readTranslationSecret(key: String): Result<String?> = when (key) {
+                "microsoft_translator_key" -> Keychain.read(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY)
+                "gemini_api_key" -> Keychain.read(KEYCHAIN_GEMINI_API_KEY)
+                "claude_api_key" -> Keychain.read(KEYCHAIN_CLAUDE_API_KEY)
+                else -> Result.success(null)
+            }
         },
     )
     com.music.laya.data.settings.IosCustomization.install(NSUserDefaultsSettings(NSUserDefaults.standardUserDefaults),

@@ -259,8 +259,8 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         // The public "apps open right now" count; see Presence.
         com.music.laya.data.presence.AndroidPresence.install(this)
         backgroundInit.join()
-        // Each time the app comes to the front, a held Tidal / Qobuz session is renewed (at most every ten
-        // minutes a provider): it then lasts a full term from the last use, not from the last captcha (#72).
+        // Each time the app comes to the front, a held Tidal / Qobuz session is renewed (at most once an
+        // hour a provider): it then lasts a full term from the last use, not from the last captcha (#72).
         val lastEarlyRenewal = mutableMapOf<String, Long>()
         androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : androidx.lifecycle.DefaultLifecycleObserver {
@@ -268,7 +268,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
                     val now = System.currentTimeMillis()
                     val due = com.music.laya.data.sources.lossless.LosslessProvider.all.filter { provider ->
                         if (provider.session.expiresAtMs.value == null) return@filter false
-                        if (lastEarlyRenewal[provider.id]?.let { now - it < 10 * 60_000L } == true) return@filter false
+                        if (lastEarlyRenewal[provider.id]?.let { now - it < 60 * 60_000L } == true) return@filter false
                         lastEarlyRenewal[provider.id] = now
                         true
                     }

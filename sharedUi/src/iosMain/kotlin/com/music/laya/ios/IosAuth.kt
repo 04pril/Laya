@@ -84,7 +84,10 @@ internal object Keychain {
         }
     }
 
-    fun get(key: String): String? = memScoped {
+    fun get(key: String): String? = read(key).getOrNull()
+
+    /** success(null) only for errSecItemNotFound; any other error (a locked Keychain) is a failure. */
+    fun read(key: String): Result<String?> = memScoped {
         val result = alloc<CFTypeRefVar>()
         val status = withQuery(
             key,
@@ -94,9 +97,13 @@ internal object Keychain {
             },
             use = { dict -> SecItemCopyMatching(dict, result.ptr) },
         )
-        if (status != errSecSuccess) return@memScoped null
-        val data = CFBridgingRelease(result.value) as? NSData ?: return@memScoped null
+        if (status == errSecItemNotFound) return@memScoped Result.success(null)
+        if (status != errSecSuccess) return@memScoped Result.failure(IllegalStateException("Keychain read failed: $status"))
+        val data = CFBridgingRelease(result.value) as? NSData
+            ?: return@memScoped Result.failure(IllegalStateException("Keychain item has no data"))
         NSString.create(data = data, encoding = NSUTF8StringEncoding)?.toString()
+            ?.let { Result.success(it) }
+            ?: Result.failure(IllegalStateException("Keychain item is not UTF-8"))
     }
 
     fun set(key: String, value: String?): Boolean {

@@ -13,7 +13,8 @@
 // four isochronous OUT transfers and the explicit feedback transfer. No
 // resampling or gain happens anywhere below the queue.
 //
-// Every raw libusb pointer belongs to the worker. Transfer buffers keep
+// Every raw libusb pointer belongs to the worker, or, once a drain on close
+// times out, to the shared reaper (usb_reaper.h). Transfer buffers keep
 // stable addresses until libusb acknowledges completion or cancellation,
 // including on detach and error paths, before any memory is freed. Class
 // control requests (the DAC's volume) are queued to the same worker rather
@@ -23,12 +24,15 @@
 // (UsbDescriptors.kt); this side is handed the candidates in preference order
 // and opens the first one the device accepts.
 
+#include <fcntl.h>
 #include <jni.h>
 #include <libusb.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include "iso_packet_policy.h"
+#include "usb_reaper.h"
 
 using laya::usb::IsoPacketView;
 using laya::usb::kMaxConsecutiveFailedTransfers;
@@ -223,9 +227,26 @@ struct HandleClose {
     void operator()(libusb_device_handle *handle) const { libusb_close(handle); }
 };
 
-class Session {
+struct OwnedFd {
+    int fd;
+    explicit OwnedFd(int fd) : fd(fd) {}
+    OwnedFd(const OwnedFd &) = delete;
+    OwnedFd &operator=(const OwnedFd &) = delete;
+    ~OwnedFd() {
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+// A Job itself, so handing a session whose drain timed out to the reaper
+// allocates nothing: the reaper keeps handling its events and frees it once
+// no transfer is pending.
+class Session final : public laya::usb::Reaper::Job {
     // Declared first so they are destroyed last, after every transfer and
-    // claimed interface, and also when the constructor throws.
+    // claimed interface, and also when the constructor throws. libusb never
+    // closes a wrapped descriptor, and Android closes its own once close()
+    // returns, so the session keeps a duplicate for as long as the reaper may
+    // still be handling its events.
+    OwnedFd deviceFd;
     std::unique_ptr<libusb_context, ContextExit> contextOwner;
     std::unique_ptr<libusb_device_handle, HandleClose> handleOwner;
 
@@ -240,14 +261,15 @@ public:
     std::vector<std::unique_ptr<Slot>> slots;
     std::unique_ptr<Slot> feedbackSlot;
 
-    Session(int fd, const std::vector<Candidate> &candidates) {
+    Session(int fd, const std::vector<Candidate> &candidates) : deviceFd(fcntl(fd, F_DUPFD_CLOEXEC, 0)) {
+        require(deviceFd.fd >= 0, "USB descriptor could not be duplicated");
         // NO_DEVICE_DISCOVERY is required on Android: the USB permission grant
         // is the file descriptor, not a scan of /dev.
         libusb_init_option option{};
         option.option = LIBUSB_OPTION_NO_DEVICE_DISCOVERY;
         check(libusb_init_context(&context, &option, 1));
         contextOwner.reset(context);
-        check(libusb_wrap_sys_device(context, static_cast<intptr_t>(fd), &handle));
+        check(libusb_wrap_sys_device(context, static_cast<intptr_t>(deviceFd.fd), &handle));
         handleOwner.reset(handle);
         highSpeed = libusb_get_device_speed(libusb_get_device(handle)) >= LIBUSB_SPEED_HIGH;
         check(libusb_set_auto_detach_kernel_driver(handle, 1));
@@ -276,11 +298,8 @@ public:
         throw std::runtime_error(failure);
     }
 
-    ~Session() {
-        if (!drain()) {
-            abandon();
-            return;
-        }
+    // Destroyed only once no transfer is pending: see retire().
+    ~Session() override {
         slots.clear();
         feedbackSlot.reset();
         release();
@@ -341,20 +360,21 @@ public:
         check(libusb_handle_events_timeout(context, &timeout));
     }
 
+    bool pending() const noexcept {
+        for (auto &slot : slots) if (slot->pending) return true;
+        return feedbackSlot && feedbackSlot->pending;
+    }
+
     // Cancellation is asynchronous: keep every buffer and the context alive
     // until libusb acknowledges it, including after a detach or an error.
     // Bounded, so a controller that never answers can't hang the worker and,
     // through close()'s join, whoever is closing the output. False when the
     // deadline passed with transfers still pending.
-    bool drain() {
-        auto any = [this] {
-            for (auto &slot : slots) if (slot->pending) return true;
-            return feedbackSlot && feedbackSlot->pending;
-        };
+    bool drain() noexcept {
         for (auto &slot : slots) if (slot->pending) libusb_cancel_transfer(slot->transfer);
         if (feedbackSlot && feedbackSlot->pending) libusb_cancel_transfer(feedbackSlot->transfer);
         const auto deadline = std::chrono::steady_clock::now() + kDrainTimeout;
-        while (any()) {
+        while (pending()) {
             if (std::chrono::steady_clock::now() >= deadline) return false;
             timeval timeout{0, 1000};
             libusb_handle_events_timeout(context, &timeout);
@@ -362,19 +382,13 @@ public:
         return true;
     }
 
-    // After a drain that timed out, libusb may still write into the transfer
-    // buffers, so nothing it can reach is freed: the slots, the handle and the
-    // context are leaked on purpose. A few hundred kilobytes once, against a
-    // use-after-free in the audio path.
-    void abandon() {
-        for (auto &slot : slots) slot.release();
-        slots.clear();
-        feedbackSlot.release();
-        claimed.clear();
-        handleOwner.release();
-        contextOwner.release();
-        handle = nullptr;
-        context = nullptr;
+    // Continues a drain that timed out; true once nothing is pending.
+    bool service(laya::usb::Reaper::Clock::duration budget) noexcept override {
+        if (!pending()) return true;
+        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(budget).count();
+        timeval timeout{static_cast<time_t>(micros / 1000000), static_cast<suseconds_t>(micros % 1000000)};
+        libusb_handle_events_timeout(context, &timeout);
+        return !pending();
     }
 
     void release() {
@@ -503,10 +517,15 @@ public:
             }
             state.changed.notify_all();
         }
-        // On a timeout ~Session drains again and, failing again, abandons.
-        drain();
     }
 };
+
+// Waits at most kDrainTimeout; whatever is still pending then is left to the
+// shared reaper rather than blocking the caller.
+void retire(std::unique_ptr<Session> session) noexcept {
+    if (session->drain()) return;
+    laya::usb::Reaper::shared().adopt(std::move(session));
+}
 
 class Output {
     State state;
@@ -525,6 +544,9 @@ public:
 
     Output(int fd, std::vector<Candidate> candidates) {
         require(fd >= 0 && !candidates.empty() && candidates.size() <= 32, "Invalid USB device/configuration");
+        // Prepare the single reaper worker before transfers begin so a timed-out
+        // teardown never spawns a thread or allocates, and retry any earlier failure.
+        laya::usb::Reaper::shared().prepare();
         std::promise<std::pair<int, Format>> opened;
         auto result = opened.get_future();
         worker = std::thread([this, fd, candidates = std::move(candidates), opened = std::move(opened)]() mutable {
@@ -547,7 +569,7 @@ public:
                 state.error = e.what();
                 state.playing = false;
             }
-            session.reset();
+            retire(std::move(session));
             std::lock_guard<std::mutex> lock(state.mutex);
             for (auto &request : state.controls) {
                 request->reply.set_exception(std::make_exception_ptr(std::runtime_error("USB output closed")));

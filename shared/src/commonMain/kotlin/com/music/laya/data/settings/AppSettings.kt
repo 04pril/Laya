@@ -162,6 +162,23 @@ open class AppSettingsHost {
         else -> false
     }
     /**
+     * The stored translation key. A failure means the store could not be read right
+     * now (a locked Keychain), not that it holds no key: success(null) is "none saved".
+     */
+    open fun readTranslationSecret(key: String): Result<String?> = Result.success(
+        when (key) {
+            "microsoft_translator_key" -> microsoftTranslatorKey
+            "gemini_api_key" -> geminiApiKey
+            "claude_api_key" -> claudeApiKey
+            else -> null
+        },
+    )
+    /** Removes a plain preference, returning only once the removal is on disk. */
+    open fun removePreferenceDurably(settings: Settings, key: String): Boolean {
+        settings.remove(key)
+        return true
+    }
+    /**
      * True where the platform keeps the account tokens in [ACCOUNT_SECRETS]
      * (Last.fm, ListenBrainz, Spotify, PaxSenix) in its own encrypted store,
      * out of the backed-up settings file. Read and written by preference key.
@@ -182,7 +199,7 @@ open class AppSettingsHost {
 }
 
 /** Keeps the `prefs.getX` / `prefs.edit().putX().apply()` call shape the Android code always had. */
-private class Prefs(private val s: Settings) {
+private class Prefs(val s: Settings) {
     fun getBoolean(k: String, d: Boolean) = s.getBoolean(k, d)
     fun getInt(k: String, d: Int) = s.getInt(k, d)
     fun getLong(k: String, d: Long) = s.getLong(k, d)
@@ -1134,19 +1151,11 @@ object AppSettings {
         trackLyricsOffsetRevision.value++
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
         translationProvider.value = com.music.laya.data.lyrics.TranslationProvider.named(prefs.getString(KEY_TRANSLATION_PROVIDER, null))
+        unreadableTranslationSecrets.clear()
         if (host.managesTranslationSecrets) {
-            microsoftTranslatorKey.value = migrateTranslationSecret(
-                KEY_MICROSOFT_TRANSLATOR_KEY,
-                read = { host.microsoftTranslatorKey },
-            )
-            geminiApiKey.value = migrateTranslationSecret(
-                KEY_GEMINI_API_KEY,
-                read = { host.geminiApiKey },
-            )
-            claudeApiKey.value = migrateTranslationSecret(
-                KEY_CLAUDE_API_KEY,
-                read = { host.claudeApiKey },
-            )
+            microsoftTranslatorKey.value = migrateTranslationSecret(KEY_MICROSOFT_TRANSLATOR_KEY)
+            geminiApiKey.value = migrateTranslationSecret(KEY_GEMINI_API_KEY)
+            claudeApiKey.value = migrateTranslationSecret(KEY_CLAUDE_API_KEY)
         } else {
             microsoftTranslatorKey.value = prefs.getString(KEY_MICROSOFT_TRANSLATOR_KEY, "").orEmpty()
             geminiApiKey.value = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
@@ -1734,64 +1743,74 @@ object AppSettings {
         applyTranslationEngines()
     }
 
-    fun setMicrosoftTranslator(key: String, region: String) {
-        microsoftTranslatorKey.value = key.trim()
+    /**
+     * False, with nothing changed, when the key could not be stored. Without [keyEdited]
+     * the stored key is left alone and only the region is saved.
+     */
+    fun setMicrosoftTranslator(key: String, region: String, keyEdited: Boolean = true): Boolean {
+        if (keyEdited && !saveTranslationKey(KEY_MICROSOFT_TRANSLATOR_KEY, microsoftTranslatorKey, key)) return false
         microsoftTranslatorRegion.value = region.trim()
-        if (host.managesTranslationSecrets) {
-            val next = microsoftTranslatorKey.value.ifEmpty { null }
-            val persisted = host.saveTranslationSecret(KEY_MICROSOFT_TRANSLATOR_KEY, next)
-            val editor = prefs.edit().putString(KEY_MICROSOFT_TRANSLATOR_REGION, microsoftTranslatorRegion.value)
-            if (persisted && host.microsoftTranslatorKey.orEmpty() == microsoftTranslatorKey.value) {
-                editor.remove(KEY_MICROSOFT_TRANSLATOR_KEY)
-            }
-            editor.apply()
-        } else {
-            prefs.edit()
-                .putString(KEY_MICROSOFT_TRANSLATOR_KEY, microsoftTranslatorKey.value)
-                .putString(KEY_MICROSOFT_TRANSLATOR_REGION, microsoftTranslatorRegion.value)
-                .apply()
-        }
+        prefs.edit().putString(KEY_MICROSOFT_TRANSLATOR_REGION, microsoftTranslatorRegion.value).apply()
         applyTranslationEngines()
+        return true
     }
 
-    fun setGemini(key: String, model: String) {
-        geminiApiKey.value = key.trim()
+    /** As [setMicrosoftTranslator], with the model in place of the region. */
+    fun setGemini(key: String, model: String, keyEdited: Boolean = true): Boolean {
+        if (keyEdited && !saveTranslationKey(KEY_GEMINI_API_KEY, geminiApiKey, key)) return false
         geminiModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL }
-        if (host.managesTranslationSecrets) {
-            val next = geminiApiKey.value.ifEmpty { null }
-            val persisted = host.saveTranslationSecret(KEY_GEMINI_API_KEY, next)
-            val editor = prefs.edit().putString(KEY_GEMINI_MODEL, geminiModel.value)
-            if (persisted && host.geminiApiKey.orEmpty() == geminiApiKey.value) {
-                editor.remove(KEY_GEMINI_API_KEY)
-            }
-            editor.apply()
-        } else {
-            prefs.edit()
-                .putString(KEY_GEMINI_API_KEY, geminiApiKey.value)
-                .putString(KEY_GEMINI_MODEL, geminiModel.value)
-                .apply()
-        }
+        prefs.edit().putString(KEY_GEMINI_MODEL, geminiModel.value).apply()
         applyTranslationEngines()
+        return true
     }
 
-    fun setClaude(key: String, model: String) {
-        claudeApiKey.value = key.trim()
+    /** As [setMicrosoftTranslator], with the model in place of the region. */
+    fun setClaude(key: String, model: String, keyEdited: Boolean = true): Boolean {
+        if (keyEdited && !saveTranslationKey(KEY_CLAUDE_API_KEY, claudeApiKey, key)) return false
         claudeModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL }
-        if (host.managesTranslationSecrets) {
-            val next = claudeApiKey.value.ifEmpty { null }
-            val persisted = host.saveTranslationSecret(KEY_CLAUDE_API_KEY, next)
-            val editor = prefs.edit().putString(KEY_CLAUDE_MODEL, claudeModel.value)
-            if (persisted && host.claudeApiKey.orEmpty() == claudeApiKey.value) {
-                editor.remove(KEY_CLAUDE_API_KEY)
-            }
-            editor.apply()
-        } else {
-            prefs.edit()
-                .putString(KEY_CLAUDE_API_KEY, claudeApiKey.value)
-                .putString(KEY_CLAUDE_MODEL, claudeModel.value)
-                .apply()
-        }
+        prefs.edit().putString(KEY_CLAUDE_MODEL, claudeModel.value).apply()
         applyTranslationEngines()
+        return true
+    }
+
+    /** Translation keys the host's store held but could not read at load, so [flow] values for them are not the stored key. */
+    private val unreadableTranslationSecrets = mutableSetOf<String>()
+
+    /** Stores [input] under [key] and publishes it to [flow] only once the store reads it back. */
+    private fun saveTranslationKey(key: String, flow: MutableStateFlow<String>, input: String): Boolean {
+        val next = input.trim()
+        if (!host.managesTranslationSecrets) {
+            prefs.edit().putString(key, next).apply()
+            flow.value = next
+            return true
+        }
+        // Clear any leftover legacy plain copy durably before clearing the secure store so a crash cannot resurrect it.
+        if (next.isEmpty() && !host.removePreferenceDurably(prefs.s, key)) {
+            return false
+        }
+        val priorRead = host.readTranslationSecret(key)
+        val hasKnownPrior = priorRead.isSuccess || key !in unreadableTranslationSecrets
+        val priorValue = if (priorRead.isSuccess) priorRead.getOrNull()?.ifEmpty { null } else flow.value.ifEmpty { null }
+        val saved = host.saveTranslationSecret(key, next.ifEmpty { null })
+        val verified = saved && host.readTranslationSecret(key).map { it.orEmpty() }.getOrNull() == next
+        if (!verified) {
+            // A failed or unverified write may still have reached the store or its cache; restore the prior key when known.
+            if (hasKnownPrior) {
+                host.saveTranslationSecret(key, priorValue)
+            }
+            val actual = host.readTranslationSecret(key)
+            if (actual.isSuccess) {
+                unreadableTranslationSecrets -= key
+                flow.value = actual.getOrNull().orEmpty()
+            } else {
+                unreadableTranslationSecrets += key
+            }
+            return false
+        }
+        unreadableTranslationSecrets -= key
+        if (next.isNotEmpty() && prefs.contains(key)) prefs.edit().remove(key).apply()
+        flow.value = next
+        return true
     }
 
     /**
@@ -1940,9 +1959,8 @@ object AppSettings {
 
     fun setPaxSenixApiKey(value: String) {
         val normalized = com.music.laya.data.lyrics.normalizePaxSenixApiKey(value)
-        paxSenixApiKey.value = normalized
-        writeAccountSecret(KEY_PAXSENIX_API_KEY, normalized)
-        com.music.laya.data.lyrics.PaxSenix.setApiKey(normalized)
+        writeAccountSecret(KEY_PAXSENIX_API_KEY, normalized, paxSenixApiKey)
+        com.music.laya.data.lyrics.PaxSenix.setApiKey(paxSenixApiKey.value)
     }
 
     /**
@@ -2036,18 +2054,15 @@ object AppSettings {
     }
 
     fun setLastfmSessionKey(value: String) {
-        lastfmSessionKey.value = value
-        writeAccountSecret(KEY_LASTFM_SESSION_KEY, value)
+        writeAccountSecret(KEY_LASTFM_SESSION_KEY, value, lastfmSessionKey)
     }
 
     fun setLastfmApiKey(value: String) {
-        lastfmApiKey.value = value
-        writeAccountSecret(KEY_LASTFM_API_KEY, value)
+        writeAccountSecret(KEY_LASTFM_API_KEY, value, lastfmApiKey)
     }
 
     fun setLastfmSecret(value: String) {
-        lastfmSecret.value = value
-        writeAccountSecret(KEY_LASTFM_SECRET, value)
+        writeAccountSecret(KEY_LASTFM_SECRET, value, lastfmSecret)
     }
 
     fun setLastfmEndpoint(value: String) {
@@ -2056,8 +2071,7 @@ object AppSettings {
     }
 
     fun setSpotifySpdcToken(value: String) {
-        spotifySpdcToken.value = value
-        writeAccountSecret(KEY_SPOTIFY_SPDC_TOKEN, value)
+        writeAccountSecret(KEY_SPOTIFY_SPDC_TOKEN, value, spotifySpdcToken)
         host.spotifyTokenChanged()
     }
 
@@ -2147,8 +2161,7 @@ object AppSettings {
     }
 
     fun setListenBrainzToken(value: String) {
-        listenBrainzToken.value = value
-        writeAccountSecret(KEY_LISTENBRAINZ_TOKEN, value)
+        writeAccountSecret(KEY_LISTENBRAINZ_TOKEN, value, listenBrainzToken)
     }
 
     fun setListenBrainzPrimaryArtistOnly(value: Boolean) {
@@ -2519,24 +2532,21 @@ object AppSettings {
         KEY_PAXSENIX_API_KEY,
     )
 
-    private inline fun migrateTranslationSecret(
-        key: String,
-        read: () -> String?,
-    ): String {
+    private fun migrateTranslationSecret(key: String): String {
         val legacy = prefs.getString(key, "").orEmpty()
-        if (legacy.isNotEmpty()) {
-            val existing = read()
-            val target = existing?.takeIf { it.isNotEmpty() } ?: legacy
-            val persisted = host.saveTranslationSecret(key, target) && read() == target
-            if (persisted) {
-                prefs.edit().remove(key).apply()
-            } else {
-                return legacy
-            }
-        } else if (prefs.contains(key)) {
-            prefs.edit().remove(key).apply()
+        val existing = host.readTranslationSecret(key).getOrElse {
+            unreadableTranslationSecrets += key
+            return legacy
         }
-        return read().orEmpty()
+        if (legacy.isEmpty()) {
+            if (prefs.contains(key)) prefs.edit().remove(key).apply()
+            return existing.orEmpty()
+        }
+        val target = existing?.takeIf { it.isNotEmpty() } ?: legacy
+        val persisted = host.saveTranslationSecret(key, target) &&
+            host.readTranslationSecret(key).getOrNull() == target
+        if (persisted) prefs.edit().remove(key).apply()
+        return target
     }
 
     /** Moves any value an older version left in plain prefs into the host's store. */
@@ -2562,14 +2572,26 @@ object AppSettings {
             prefs.getString(key, "").orEmpty()
         }
 
-    private fun writeAccountSecret(key: String, value: String) {
+    /** Publishes [value] to [flow] only after durable persistence succeeds; a failed clear keeps [flow] on the stored token. */
+    private fun writeAccountSecret(key: String, value: String, flow: MutableStateFlow<String>) {
         if (host.managesAccountSecrets) {
+            // Unconditional: an earlier async removal can hide a plain copy still on disk, which the next launch would migrate back.
+            if (value.isEmpty() && !host.removePreferenceDurably(prefs.s, key)) {
+                flow.value = readAccountSecret(key)
+                return
+            }
             val persisted = host.setAccountSecret(key, value)
-            if (persisted && prefs.contains(key) && host.accountSecret(key).orEmpty() == value) {
+            if (!persisted) {
+                flow.value = readAccountSecret(key)
+                return
+            }
+            if (value.isNotEmpty() && prefs.contains(key) && host.accountSecret(key).orEmpty() == value) {
                 prefs.edit().remove(key).apply()
             }
+            flow.value = value
         } else {
             prefs.edit().putString(key, value).apply()
+            flow.value = value
         }
     }
 

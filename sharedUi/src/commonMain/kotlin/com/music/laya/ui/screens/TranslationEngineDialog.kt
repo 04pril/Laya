@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.music.laya.data.lyrics.TranslationEngines
 import com.music.laya.data.lyrics.TranslationProvider
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.sharedui.resources.*
@@ -45,6 +46,11 @@ fun TranslationEngineDialog(onDismiss: () -> Unit) {
     var claudeKey by remember { mutableStateOf(AppSettings.claudeApiKey.value) }
     var claudeModel by remember { mutableStateOf(AppSettings.claudeModel.value) }
     var prompt by remember { mutableStateOf(AppSettings.translationPrompt.value) }
+    var saveFailed by remember { mutableStateOf(false) }
+    // Typed into since the last successful save. A shown blank can stand for a stored key that could not be read.
+    var microsoftKeyEdited by remember { mutableStateOf(false) }
+    var geminiKeyEdited by remember { mutableStateOf(false) }
+    var claudeKeyEdited by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -66,17 +72,17 @@ fun TranslationEngineDialog(onDismiss: () -> Unit) {
                 when (provider) {
                     TranslationProvider.GOOGLE -> Unit
                     TranslationProvider.MICROSOFT -> {
-                        KeyField(stringResource(Res.string.translation_engine_api_key), microsoftKey) { microsoftKey = it }
+                        KeyField(stringResource(Res.string.translation_engine_api_key), microsoftKey) { microsoftKey = it; microsoftKeyEdited = true }
                         PlainField(stringResource(Res.string.translation_engine_region), microsoftRegion) { microsoftRegion = it }
                         Hint(stringResource(Res.string.translation_engine_microsoft_hint))
                     }
                     TranslationProvider.GEMINI -> {
-                        KeyField(stringResource(Res.string.translation_engine_api_key), geminiKey) { geminiKey = it }
+                        KeyField(stringResource(Res.string.translation_engine_api_key), geminiKey) { geminiKey = it; geminiKeyEdited = true }
                         PlainField(stringResource(Res.string.translation_engine_model), geminiModel) { geminiModel = it }
                         Hint(stringResource(Res.string.translation_engine_gemini_hint))
                     }
                     TranslationProvider.CLAUDE -> {
-                        KeyField(stringResource(Res.string.translation_engine_api_key), claudeKey) { claudeKey = it }
+                        KeyField(stringResource(Res.string.translation_engine_api_key), claudeKey) { claudeKey = it; claudeKeyEdited = true }
                         PlainField(stringResource(Res.string.translation_engine_model), claudeModel) { claudeModel = it }
                         Hint(stringResource(Res.string.translation_engine_claude_hint))
                     }
@@ -96,13 +102,33 @@ fun TranslationEngineDialog(onDismiss: () -> Unit) {
                 if (provider != TranslationProvider.GOOGLE) {
                     Hint(stringResource(Res.string.translation_engine_fallback_hint))
                 }
+                if (saveFailed) {
+                    Text(
+                        text = stringResource(Res.string.something_went_wrong),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                AppSettings.setMicrosoftTranslator(microsoftKey, microsoftRegion)
-                AppSettings.setGemini(geminiKey, geminiModel)
-                AppSettings.setClaude(claudeKey, claudeModel)
+                // Only engines with changes are written; one that saved stops counting as edited, so a retry skips it.
+                val normalizedMsRegion = microsoftRegion.trim()
+                val normalizedGeminiModel = geminiModel.trim().ifBlank { TranslationEngines.DEFAULT_GEMINI_MODEL }
+                val normalizedClaudeModel = claudeModel.trim().ifBlank { TranslationEngines.DEFAULT_CLAUDE_MODEL }
+                val microsoftSaved = !microsoftKeyEdited && normalizedMsRegion == AppSettings.microsoftTranslatorRegion.value ||
+                    AppSettings.setMicrosoftTranslator(microsoftKey, microsoftRegion, microsoftKeyEdited)
+                        .also { if (it) microsoftKeyEdited = false }
+                val geminiSaved = !geminiKeyEdited && normalizedGeminiModel == AppSettings.geminiModel.value ||
+                    AppSettings.setGemini(geminiKey, geminiModel, geminiKeyEdited)
+                        .also { if (it) geminiKeyEdited = false }
+                val claudeSaved = !claudeKeyEdited && normalizedClaudeModel == AppSettings.claudeModel.value ||
+                    AppSettings.setClaude(claudeKey, claudeModel, claudeKeyEdited)
+                        .also { if (it) claudeKeyEdited = false }
+                saveFailed = !(microsoftSaved && geminiSaved && claudeSaved)
+                if (saveFailed) return@TextButton
                 AppSettings.setTranslationPrompt(prompt)
                 AppSettings.setTranslationProvider(provider)
                 onDismiss()

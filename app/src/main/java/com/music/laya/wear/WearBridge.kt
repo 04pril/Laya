@@ -743,12 +743,16 @@ class WearCommandService : WearableListenerService() {
                 val from = (current - 1).coerceAtLeast(0)
                 val to = (current + WearBridge.queueAhead).coerceAtMost(controller.mediaItemCount - 1)
                 val rows = (from..to).map { i ->
-                    val metadata = controller.getMediaItemAt(i).mediaMetadata
+                    val item = controller.getMediaItemAt(i)
+                    val metadata = item.mediaMetadata
                     WearBridge.QueueRow(
                         index = i,
                         title = metadata.title?.toString().orEmpty(),
                         artist = metadata.artist?.toString().orEmpty(),
-                        artworkUrl = metadata.artworkUri?.toString(),
+                        artworkUrl = com.music.laya.playback.LocalMediaSources.localArtwork(
+                            item,
+                            metadata.artworkUri?.toString(),
+                        ),
                     )
                 }
                 val mediaId = controller.currentMediaItem?.mediaId

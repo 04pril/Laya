@@ -60,7 +60,7 @@ object IosLosslessBackground {
         ) { _ -> renewEarly() }
     }
 
-    private const val EARLY_GAP_MS = 10 * 60_000L
+    private const val EARLY_GAP_MS = 60 * 60_000L
     private val lastEarly = mutableMapOf<String, Long>()
 
     private fun renewEarly() {

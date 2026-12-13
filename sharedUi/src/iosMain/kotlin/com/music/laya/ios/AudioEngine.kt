@@ -114,6 +114,8 @@ interface AudioEngineListener {
     /** Lock screen, Control Center, headphones, or the system handing the audio back after a call. */
     fun onRemotePlayPause(play: Boolean)
     fun onRemoteTogglePlayPause()
+    /** Main thread. Whether Play has something to start with no item loaded here: a stopped or restored track, a cast, a start in flight. */
+    fun canResumePlayback(): Boolean
     fun onRemoteSeek(positionMs: Long)
     /** The system paused the audio without the listener asking: a call, Siri, the headphones coming out. */
     fun onSystemPause()

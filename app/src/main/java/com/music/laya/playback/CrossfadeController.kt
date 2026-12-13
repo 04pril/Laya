@@ -269,8 +269,10 @@ class CrossfadeController(
 
     private fun armAutoMixVisual(outIndex: Int, nextIndex: Int, items: List<MediaItem>) {
         fun trackAt(index: Int): AutoMixVisualTrack? {
+            val item = items[index]
             val identity = queueEntryIdentityAt(items, index, MediaItem::mediaId) { it.queueEntryId } ?: return null
-            return AutoMixVisualTrack(identity, index, items[index].mediaMetadata.artworkUri?.toString())
+            val artwork = LocalMediaSources.localArtwork(item, item.mediaMetadata.artworkUri?.toString())
+            return AutoMixVisualTrack(identity, index, artwork)
         }
         val from = trackAt(outIndex) ?: return
         val to = trackAt(nextIndex) ?: return

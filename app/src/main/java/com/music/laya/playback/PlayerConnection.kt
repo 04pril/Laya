@@ -454,7 +454,7 @@ fun MediaItem.toSong() = Song(
     videoId = mediaId,
     title = mediaMetadata.title?.toString().orEmpty(),
     artist = mediaMetadata.artist?.toString().orEmpty(),
-    thumbnailUrl = mediaMetadata.artworkUri?.toString(),
+    thumbnailUrl = LocalMediaSources.localArtwork(this, mediaMetadata.artworkUri?.toString()),
     durationText = mediaMetadata.extras?.getString(EXTRA_DURATION),
     artistId = mediaMetadata.extras?.getString(EXTRA_ARTIST_ID),
     artists = mediaMetadata.extras?.artistsFromBundle() ?: emptyList(),
@@ -476,9 +476,130 @@ fun MediaItem.toSong() = Song(
     playbackSourceType = mediaMetadata.extras?.getString(EXTRA_PLAYBACK_SOURCE_TYPE)
         ?.let { runCatching { PlaybackSourceType.valueOf(it) }.getOrNull() },
     playbackSourceId = mediaMetadata.extras?.getString(EXTRA_PLAYBACK_SOURCE_ID),
-    localUri = mediaMetadata.extras?.getString(EXTRA_LOCAL_URI),
-    localPath = mediaMetadata.extras?.getString(EXTRA_LOCAL_PATH),
+    localUri = localSourceUri,
+    localPath = localSourcePath,
 )
+
+/**
+ * Device-local addresses of queued tracks, held in this process only. They never
+ * ride in [MediaMetadata.extras]: Media3 copies those to every connected
+ * controller and into the platform session's public metadata, so a filesystem
+ * path there is readable by any app that connects. The item itself carries only
+ * [EXTRA_IS_LOCAL]. A cover stored as a file is published under an opaque
+ * stand-in (see [exportedArtwork]) for the same reason.
+ *
+ * Each built item keeps its own record for as long as the item is alive, so a
+ * queued track never loses it; the per-id record that answers for copies of
+ * the item (a controller's, a rebuilt one) is bounded, because browsing a large
+ * library builds an item per row.
+ */
+internal object LocalMediaSources {
+    data class Source(val uri: String?, val path: String?, val artwork: String? = null)
+
+    const val CAPACITY = 1024
+    private const val ARTWORK_SCHEME = "laya-art"
+
+    // Identity-based weak key so two equal MediaItem instances (e.g. a browse copy and a live queued item)
+    // keep distinct entries and GC of one never evicts the other.
+    private class IdentityWeakKey(
+        referent: Any,
+        queue: java.lang.ref.ReferenceQueue<Any>? = null,
+    ) : java.lang.ref.WeakReference<Any>(referent, queue) {
+        private val hash = System.identityHashCode(referent)
+        override fun hashCode(): Int = hash
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is IdentityWeakKey) return false
+            val self = get()
+            val that = other.get()
+            return self != null && self === that
+        }
+    }
+
+    private val lock = Any()
+    private val refQueue = java.lang.ref.ReferenceQueue<Any>()
+    private val byItem = HashMap<IdentityWeakKey, Pair<String, Source>>()
+    private val byMediaId = lru<Source>()
+    private val artworkByToken = lru<String>()
+
+    private fun <V> lru() = object : LinkedHashMap<String, V>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>): Boolean = size > CAPACITY
+    }
+
+    private fun expungeStaleLocked() {
+        while (true) {
+            val ref = refQueue.poll() ?: break
+            byItem.remove(ref)
+        }
+    }
+
+    /** Remembers [source] for [item], merged into what [mediaId] already knew: a known address is never forgotten for a null. */
+    fun record(item: Any, mediaId: String, source: Source) {
+        if (source.uri == null && source.path == null && source.artwork == null) return
+        synchronized(lock) {
+            expungeStaleLocked()
+            val known = byItem[IdentityWeakKey(item)]?.second
+                ?: byMediaId[mediaId]
+                ?: byItem.values.firstOrNull { it.first == mediaId }?.second
+            val merged = Source(
+                uri = source.uri ?: known?.uri,
+                path = source.path ?: known?.path,
+                artwork = source.artwork ?: known?.artwork,
+            )
+            byItem[IdentityWeakKey(item, refQueue)] = mediaId to merged
+            byMediaId[mediaId] = merged
+        }
+    }
+
+    fun source(item: Any?, mediaId: String): Source? = synchronized(lock) {
+        expungeStaleLocked()
+        item?.let { byItem[IdentityWeakKey(it)] }?.second
+            ?: byMediaId[mediaId]
+            ?: byItem.values.firstOrNull { it.first == mediaId }?.second
+    }
+
+    /**
+     * What a cover is published as. A `file://` or `content://` cover names a
+     * local path or MediaStore entry on the device, so it goes out as
+     * `laya-art://local/<digest>`, which only [localArtwork] in this process can
+     * turn back into the local URI.
+     */
+    fun exportedArtwork(artwork: String?): String? {
+        if (artwork == null ||
+            (!artwork.startsWith("file:", ignoreCase = true) && !artwork.startsWith("content:", ignoreCase = true))
+        ) return artwork
+        val token = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(artwork.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        synchronized(lock) { artworkByToken[token] = artwork }
+        return "$ARTWORK_SCHEME://local/$token"
+    }
+
+    /** The cover [exported] stands in for, or [exported] itself when it is not a stand-in. */
+    fun localArtwork(item: Any?, exported: String?): String? {
+        if (exported == null || !exported.startsWith("$ARTWORK_SCHEME://local/")) return exported
+        val token = exported.substringAfterLast('/')
+        return synchronized(lock) {
+            expungeStaleLocked()
+            artworkByToken[token]
+                ?: item?.let { byItem[IdentityWeakKey(it)] }?.second?.artwork
+                ?: byItem.values.firstNotNullOfOrNull { (_, source) ->
+                    source.artwork?.takeIf { exportedArtwork(it) == exported }
+                }
+        }
+    }
+}
+
+private val MediaItem.isLocalSource: Boolean
+    get() = mediaMetadata.extras?.getBoolean(EXTRA_IS_LOCAL) == true
+
+/** @see Song.localUri */
+internal val MediaItem.localSourceUri: String?
+    get() = if (isLocalSource) LocalMediaSources.source(this, mediaId)?.uri else null
+
+/** @see Song.localPath */
+internal val MediaItem.localSourcePath: String?
+    get() = if (isLocalSource) LocalMediaSources.source(this, mediaId)?.path else null
 
 internal val mediaItemTiers = java.util.Collections.synchronizedMap(java.util.WeakHashMap<MediaItem, QueueTier>())
 internal val mediaItemEntryIds = java.util.Collections.synchronizedMap(java.util.WeakHashMap<MediaItem, String>())
@@ -553,11 +674,8 @@ private const val EXTRA_ALBUM_ID = "laya.albumId"
 /** @see Song.setVideoId */
 private const val EXTRA_SET_VIDEO_ID = "laya.setVideoId"
 
-/** @see Song.localUri */
-internal const val EXTRA_LOCAL_URI = "laya.localUri"
-
-/** @see Song.localPath */
-internal const val EXTRA_LOCAL_PATH = "laya.localPath"
+/** Whether the item plays off the device; its address stays in [LocalMediaSources]. */
+internal const val EXTRA_IS_LOCAL = "laya.isLocal"
 
 /**
  * How long the track runs, as the row that queued it said.
@@ -724,6 +842,7 @@ fun Song.toMediaItem(): MediaItem {
         // reach.
         else -> "laya://watch?v=$videoId${matchQuery()}"
     }
+    val artwork = artworkAt(NOTIFICATION_ART_PX)
     return MediaItem.Builder()
         .setMediaId(videoId)
         .setUri(resolvePlaybackUri(uriString, localPath))
@@ -744,7 +863,7 @@ fun Song.toMediaItem(): MediaItem {
             // Sized here rather than left as stored: this is what the lock
             // screen, the notification and Android Auto draw, all of them
             // large, and none of them go back for a better copy later.
-            .setArtworkUri(artworkAt(NOTIFICATION_ART_PX)?.toUri())
+            .setArtworkUri(LocalMediaSources.exportedArtwork(artwork)?.toUri())
             // System media surfaces (One UI's Now Bar, Android Auto, Assistant)
             // classify a session by its media type; untyped sessions get treated
             // as generic audio and lose the music-specific card.
@@ -767,36 +886,15 @@ fun Song.toMediaItem(): MediaItem {
             // back a null duration and later matching loses the `&d=` it
             // depends on.
             .apply {
+                val isLocal = offlineUri != null || localPath != null
                 if (queueTier != QueueTier.CONTEXT || queueEntryId != null || fromAutoplay ||
-                    offlineUri != null || durationText != null ||
+                    isLocal || durationText != null ||
                     artistId != null || albumId != null || setVideoId != null ||
                     isExplicit != null || isVideo || isVideoOrigin || isRegularYouTube || radioName != null ||
                     sourceQuality != null ||
                     playbackSource != null || playbackSourceType != null || playbackSourceId != null
                 ) {
-                    setExtras(
-                        bundleOf(
-                            EXTRA_QUEUE_TIER to queueTier.name,
-                            EXTRA_QUEUE_ENTRY_ID to queueEntryId,
-                            EXTRA_FROM_AUTOPLAY to fromAutoplay,
-                            EXTRA_RADIO_NAME to radioName,
-                            EXTRA_PLAYBACK_SOURCE to playbackSource,
-                            EXTRA_PLAYBACK_SOURCE_TYPE to playbackSourceType?.name,
-                            EXTRA_PLAYBACK_SOURCE_ID to playbackSourceId,
-                            EXTRA_LOCAL_URI to offlineUri,
-                            EXTRA_LOCAL_PATH to localPath,
-                            EXTRA_DURATION to durationText,
-                            EXTRA_ARTIST_ID to artistId,
-                            EXTRA_ALBUM_ID to albumId,
-                            EXTRA_SET_VIDEO_ID to setVideoId,
-                            EXTRA_EXPLICIT to isExplicit,
-                            "laya.regularYouTube" to isRegularYouTube,
-                            EXTRA_IS_VIDEO to isVideo,
-                            EXTRA_VIDEO_ORIGIN to isVideoOrigin,
-                            EXTRA_SOURCE_QUALITY to sourceQuality,
-                            EXTRA_SOURCE_HI_RES to sourceHiRes,
-                        ),
-                    )
+                    setExtras(bundleOf(*exportedMetadataExtras(isLocal)))
                 }
             }
             .build(),
@@ -805,8 +903,43 @@ fun Song.toMediaItem(): MediaItem {
     .also { item ->
         queueEntryId?.let { mediaItemEntryIds[item] = it }
         mediaItemTiers[item] = queueTier
+        LocalMediaSources.record(
+            item,
+            videoId,
+            LocalMediaSources.Source(
+                uri = offlineUri,
+                path = localPath,
+                artwork = artwork?.takeIf { LocalMediaSources.exportedArtwork(it) != it },
+            ),
+        )
     }
 }
+
+/**
+ * The extras a queue item carries across the session. Every connected
+ * controller and the platform session can read these, so a local track says
+ * only that it is local, never where it lives — see [LocalMediaSources].
+ */
+internal fun Song.exportedMetadataExtras(isLocal: Boolean): Array<Pair<String, Any?>> = arrayOf(
+    EXTRA_QUEUE_TIER to queueTier.name,
+    EXTRA_QUEUE_ENTRY_ID to queueEntryId,
+    EXTRA_FROM_AUTOPLAY to fromAutoplay,
+    EXTRA_RADIO_NAME to radioName,
+    EXTRA_PLAYBACK_SOURCE to playbackSource,
+    EXTRA_PLAYBACK_SOURCE_TYPE to playbackSourceType?.name,
+    EXTRA_PLAYBACK_SOURCE_ID to playbackSourceId,
+    EXTRA_IS_LOCAL to isLocal,
+    EXTRA_DURATION to durationText,
+    EXTRA_ARTIST_ID to artistId,
+    EXTRA_ALBUM_ID to albumId,
+    EXTRA_SET_VIDEO_ID to setVideoId,
+    EXTRA_EXPLICIT to isExplicit,
+    "laya.regularYouTube" to isRegularYouTube,
+    EXTRA_IS_VIDEO to isVideo,
+    EXTRA_VIDEO_ORIGIN to isVideoOrigin,
+    EXTRA_SOURCE_QUALITY to sourceQuality,
+    EXTRA_SOURCE_HI_RES to sourceHiRes,
+)
 
 /**
  * The current song reopened through YouTube alone, bypassing every substitute

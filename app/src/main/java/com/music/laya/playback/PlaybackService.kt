@@ -2177,7 +2177,9 @@ class PlaybackService : MediaLibraryService() {
             // Media3's own loader and cache, with the cover squared on its way to the system.
             .setBitmapLoader(
                 androidx.media3.session.CacheBitmapLoader(
-                    SquareArtBitmapLoader(androidx.media3.datasource.DataSourceBitmapLoader(this)),
+                    LocalArtworkBitmapLoader(
+                        SquareArtBitmapLoader(androidx.media3.datasource.DataSourceBitmapLoader(this)),
+                    ),
                 ),
             )
             .build()
@@ -6255,12 +6257,11 @@ class PlaybackService : MediaLibraryService() {
         if (requestUri != null && (requestUri.scheme == "file" || requestUri.scheme == "content")) {
             return true
         }
-        val extras = mediaItem?.mediaMetadata?.extras
-        val localUri = extras?.getString(EXTRA_LOCAL_URI)
+        val localUri = mediaItem?.localSourceUri
         if (!localUri.isNullOrBlank() && (localUri.startsWith("content://") || localUri.startsWith("file://"))) {
             return true
         }
-        val localPath = extras?.getString(EXTRA_LOCAL_PATH)
+        val localPath = mediaItem?.localSourcePath
         if (!localPath.isNullOrBlank()) {
             return true
         }
@@ -6342,13 +6343,12 @@ class PlaybackService : MediaLibraryService() {
             return requestUri
         }
 
-        val extras = mediaItem?.mediaMetadata?.extras
-        val localUriStr = extras?.getString(EXTRA_LOCAL_URI)
+        val localUriStr = mediaItem?.localSourceUri
         if (!localUriStr.isNullOrBlank()) {
             return Uri.parse(localUriStr)
         }
 
-        val localPath = extras?.getString(EXTRA_LOCAL_PATH)
+        val localPath = mediaItem?.localSourcePath
         if (!localPath.isNullOrBlank()) {
             return Uri.fromFile(java.io.File(localPath))
         }
@@ -8262,8 +8262,14 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
-        mediaSession
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
+        val session = mediaSession ?: return null
+        if (!hasFullAccess(session, controllerInfo)) {
+            TrackLog.d("Laya", "untrusted media controller ${controllerInfo.packageName} (uid=${controllerInfo.uid}) denied session")
+            return null
+        }
+        return session
+    }
 
     /**
      * Called by Android when the user swipes this app's task away from the
@@ -9079,49 +9085,95 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun hasFullAccess(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
+        ExternalControllerPolicy.hasFullAccess(
+            ExternalControllerPolicy.ControllerFacts(
+                isSelf = ExternalControllerPolicy.isSelf(controller.uid, android.os.Process.myUid()),
+                isVerifiedCar = isVerifiedCarController(session, controller),
+                isPlatformUid = ExternalControllerPolicy.isPlatformUid(controller.uid),
+                holdsMediaContentControl = uidHoldsMediaContentControl(controller.uid),
+            ),
+        )
+
+    private fun packagesForUid(uid: Int): List<String> =
+        if (uid < 0) emptyList() else runCatching { packageManager.getPackagesForUid(uid)?.toList() }.getOrNull().orEmpty()
+
+    /** Permissions belong to the uid, so whatever package the caller named is beside the point. */
+    private fun uidHoldsMediaContentControl(uid: Int): Boolean = packagesForUid(uid).any { pkg ->
+        runCatching {
+            packageManager.checkPermission("android.permission.MEDIA_CONTENT_CONTROL", pkg) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Media3's Auto and Automotive checks compare package names only, which
+     * any app can claim: by installing under the name where the real one is
+     * absent, or below API 33 by naming it from its own uid. The name has to
+     * belong to the calling uid, and be backed by the platform: a
+     * preinstalled (or updated preinstalled) app, or one signed with
+     * Android Auto's release key.
+     */
+    private fun isVerifiedCarController(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean {
+        val claimsCar = session.isAutomotiveController(controller) || session.isAutoCompanionController(controller)
+        if (!claimsCar) return false
+        val pkg = controller.packageName
+        val boundToUid = ExternalControllerPolicy.packageBelongsToUid(controller.uid, pkg, packagesForUid(controller.uid)) &&
+            runCatching { packageManager.getApplicationInfo(pkg, 0).uid == controller.uid }.getOrDefault(false)
+        if (!boundToUid) return false
+        return ExternalControllerPolicy.isVerifiedCarController(
+            claimsCarPackage = true,
+            packageBoundToUid = true,
+            isSystemApp = isSystemPackage(pkg),
+            signerDigests = signerDigests(pkg),
+        )
+    }
+
+    private fun isSystemPackage(pkg: String): Boolean = runCatching {
+        val flags = packageManager.getApplicationInfo(pkg, 0).flags
+        flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or
+            android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+    }.getOrDefault(false)
+
+    /** SHA-256 of each certificate [pkg] is currently signed with. */
+    private fun signerDigests(pkg: String): List<ByteArray> = runCatching {
+        val pm = packageManager
+        val signatures = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(pkg, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES).signingInfo
+                ?: return@runCatching emptyList()
+            if (info.hasMultipleSigners()) {
+                info.apkContentsSigners
+            } else {
+                info.signingCertificateHistory?.takeLast(1)?.toTypedArray()
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkg, android.content.pm.PackageManager.GET_SIGNATURES).signatures
+        }
+        signatures.orEmpty().map { java.security.MessageDigest.getInstance("SHA-256").digest(it.toByteArray()) }
+    }.getOrDefault(emptyList())
+
     /**
      * Handles browsing and content resolution for Android Auto and other MediaBrowser clients.
      */
     private inner class MediaLibraryCallback : MediaLibrarySession.Callback {
 
-        /**
-         * Whether [controller] may browse the library and use the app's own
-         * commands: this app (its UI, widget, Wear bridge), the system's media
-         * notification, Android Auto and Automotive, and the platform itself
-         * (system and Bluetooth uids, or anything holding the privileged
-         * MEDIA_CONTENT_CONTROL, as System UI and Bluetooth's AVRCP do).
-         *
-         * Anything else installed on the phone gets the transport controls a
-         * remote needs and nothing more: no recent, liked or playlist rows to
-         * read, no Like or queue-editing commands, and no local file it can
-         * put in the queue (see [resolveMediaItems]).
-         */
-        private fun hasFullAccess(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
-            controller.packageName == packageName ||
-                session.isMediaNotificationController(controller) ||
-                session.isAutomotiveController(controller) ||
-                session.isAutoCompanionController(controller) ||
-                controller.uid in 0 until android.os.Process.FIRST_APPLICATION_UID ||
-                runCatching {
-                    packageManager.checkPermission(
-                        "android.permission.MEDIA_CONTENT_CONTROL",
-                        controller.packageName,
-                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                }.getOrDefault(false)
-
         private val untrustedPlayerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
             .buildUpon()
-            .remove(Player.COMMAND_GET_TIMELINE)
-            .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
-            .remove(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
-            .remove(Player.COMMAND_SET_PLAYLIST_METADATA)
+            .removeAll(*ExternalControllerPolicy.UNTRUSTED_WITHHELD_PLAYER_COMMANDS)
             .build()
 
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
-            if (!hasFullAccess(session, controller)) {
+            val trusted = hasFullAccess(session, controller)
+            val isLegacy = controller.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
+            if (!ExternalControllerPolicy.acceptsConnection(trusted, isLegacy)) {
+                TrackLog.d("Laya", "untrusted media controller ${controller.packageName} (uid=${controller.uid}) refused")
+                return MediaSession.ConnectionResult.reject()
+            }
+            if (!trusted) {
                 TrackLog.d("Laya", "media controller ${controller.packageName} connected with transport controls only")
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
                     .setAvailablePlayerCommands(untrustedPlayerCommands)
@@ -9154,7 +9206,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPostConnect(session: MediaSession, controller: MediaSession.ControllerInfo) {
-            if (session.isAutoCompanionController(controller) || session.isAutomotiveController(controller)) {
+            if (isVerifiedCarController(session, controller)) {
                 carControllers += controller
                 CarConnectionState.connected.value = true
                 refreshCustomLayouts()
@@ -9422,7 +9474,18 @@ class PlaybackService : MediaLibraryService() {
                 MEDIA_LOCAL_MUSIC_ID -> {
                     val local = LocalMediaRepository.getLocalMusic(this@PlaybackService)
                     local.forEach { songCache[it.videoId] = it }
-                    if (local.isNotEmpty()) local.map { it.toMediaItem() } else listOf(
+                    if (local.isNotEmpty()) {
+                        // Trusted browse list (Android Auto): keep MediaStore content:// albumart URIs
+                        // directly so Media3's legacy browser adapter forwards a resolvable iconUri.
+                        local.map { song ->
+                            val item = song.toMediaItem()
+                            val art = song.thumbnailUrl?.takeIf { it.startsWith("content:", ignoreCase = true) }
+                                ?: return@map item
+                            item.buildUpon()
+                                .setMediaMetadata(item.mediaMetadata.buildUpon().setArtworkUri(Uri.parse(art)).build())
+                                .build()
+                        }
+                    } else listOf(
                         createInfoItem(
                             "msg:empty_local",
                             getString(R.string.auto_empty_offline_title),
@@ -9640,11 +9703,13 @@ class PlaybackService : MediaLibraryService() {
             startIndex: Int,
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future(Dispatchers.IO) {
-            val (resolved, validIndex) = resolveMediaItemsWithStartIndex(
-                mediaItems,
-                startIndex,
-                hasFullAccess(mediaSession, controller),
-            )
+            val trusted = hasFullAccess(mediaSession, controller)
+            val (resolved, validIndex) = resolveMediaItemsWithStartIndex(mediaItems, startIndex, trusted)
+            // Answered with an empty list, Media3 would replace the listener's
+            // queue with nothing; a failed future leaves the player untouched.
+            if (!ExternalControllerPolicy.mayReplaceQueue(trusted, resolved.size)) {
+                throw IllegalArgumentException("no playable item in an outside controller's request")
+            }
             MediaSession.MediaItemsWithStartPosition(
                 ImmutableList.copyOf(resolved),
                 validIndex,
@@ -9883,9 +9948,7 @@ class PlaybackService : MediaLibraryService() {
             if (requestScheme != null && requestScheme != "http" && requestScheme != "https") return false
             val artworkScheme = item.mediaMetadata.artworkUri?.scheme?.lowercase()
             if (artworkScheme != null && artworkScheme != "http" && artworkScheme != "https") return false
-            val extras = item.mediaMetadata.extras
-            if (!extras?.getString(EXTRA_LOCAL_URI).isNullOrBlank()) return false
-            if (!extras?.getString(EXTRA_LOCAL_PATH).isNullOrBlank()) return false
+            if (item.mediaMetadata.extras?.getBoolean(EXTRA_IS_LOCAL) == true) return false
             return true
         }
     }
@@ -10434,4 +10497,87 @@ class PlaybackService : MediaLibraryService() {
          */
         const val PARTY_QUEUE_ECHO_TIMEOUT_MS = 5_000L
     }
+}
+
+/** Loads the on-device covers [LocalMediaSources.exportedArtwork] stands in for. */
+@UnstableApi
+private class LocalArtworkBitmapLoader(private val inner: androidx.media3.common.util.BitmapLoader) :
+    androidx.media3.common.util.BitmapLoader {
+    override fun supportsMimeType(mimeType: String): Boolean = inner.supportsMimeType(mimeType)
+
+    override fun decodeBitmap(data: ByteArray): ListenableFuture<android.graphics.Bitmap> = inner.decodeBitmap(data)
+
+    override fun loadBitmap(uri: Uri): ListenableFuture<android.graphics.Bitmap> =
+        inner.loadBitmap(LocalMediaSources.localArtwork(null, uri.toString())?.let(Uri::parse) ?: uri)
+}
+
+/** What an outside media controller may see and do; the decisions behind [PlaybackService]'s session callback. */
+internal object ExternalControllerPolicy {
+
+    /**
+     * SHA-256 of Android Auto's release signing certificates, current and
+     * rotated, as listed for com.google.android.projection.gearhead in the
+     * Universal Android Music Player's allowed_media_browser_callers.xml.
+     */
+    private val ANDROID_AUTO_RELEASE_CERT_SHA256: List<ByteArray> = listOf(
+        "fd:b0:0c:43:db:de:8b:51:cb:31:2a:a8:1d:3b:5f:a1:77:13:ad:b9:4b:28:f5:98:d7:7f:8e:b8:9d:ac:ee:df",
+        "1c:a8:dc:c0:be:d3:cb:d8:72:d2:cb:79:12:00:c0:29:2c:a9:97:57:68:a8:2d:67:6b:8b:42:4f:b6:5b:52:95",
+    ).map { hex -> hex.split(':').map { it.toInt(16).toByte() }.toByteArray() }
+
+    /**
+     * Player commands an untrusted controller does not get. The current item
+     * and the metadata are among them because a local track's name its
+     * content:// address and on-device artwork; the timeline would hand over
+     * the whole queue.
+     */
+    val UNTRUSTED_WITHHELD_PLAYER_COMMANDS: IntArray = intArrayOf(
+        Player.COMMAND_GET_TIMELINE,
+        Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
+        Player.COMMAND_GET_METADATA,
+        Player.COMMAND_CHANGE_MEDIA_ITEMS,
+        Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+        Player.COMMAND_SET_PLAYLIST_METADATA,
+    )
+
+    data class ControllerFacts(
+        val isSelf: Boolean,
+        val isVerifiedCar: Boolean,
+        val isPlatformUid: Boolean,
+        val holdsMediaContentControl: Boolean,
+    )
+
+    fun hasFullAccess(facts: ControllerFacts): Boolean =
+        facts.isSelf || facts.isVerifiedCar || facts.isPlatformUid || facts.holdsMediaContentControl
+
+    fun isSelf(controllerUid: Int, ownUid: Int): Boolean = controllerUid == ownUid
+
+    fun isPlatformUid(uid: Int): Boolean = uid in 0 until android.os.Process.FIRST_APPLICATION_UID
+
+    /** [packagesForUid] is what the package manager lists for the caller's Binder uid. */
+    fun packageBelongsToUid(uid: Int, packageName: String, packagesForUid: Collection<String>): Boolean =
+        uid >= 0 && packageName in packagesForUid
+
+    /** [signerDigests] are the SHA-256 of every certificate the package is signed with. */
+    fun isVerifiedCarController(
+        claimsCarPackage: Boolean,
+        packageBoundToUid: Boolean,
+        isSystemApp: Boolean,
+        signerDigests: List<ByteArray>,
+    ): Boolean =
+        claimsCarPackage && packageBoundToUid && (
+            isSystemApp ||
+                (signerDigests.isNotEmpty() && signerDigests.all { d -> ANDROID_AUTO_RELEASE_CERT_SHA256.any { it.contentEquals(d) } })
+            )
+
+    /**
+     * Media3 1.11.0 includes the platform session token in every accepted
+     * ConnectionState (legacy and Media3 alike), exposing unfiltered platform
+     * metadata such as local mediaIds. Only trusted controllers are accepted.
+     */
+    fun acceptsConnection(trusted: Boolean, isLegacyController: Boolean): Boolean = trusted
+
+    fun untrustedMayUse(command: Int): Boolean = command !in UNTRUSTED_WITHHELD_PLAYER_COMMANDS
+
+    /** Whether a set-media-items answer of [resolvedCount] items may replace the queue. */
+    fun mayReplaceQueue(trusted: Boolean, resolvedCount: Int): Boolean = trusted || resolvedCount > 0
 }

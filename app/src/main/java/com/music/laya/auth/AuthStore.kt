@@ -109,13 +109,22 @@ class AuthStore(context: Context) {
 
     private fun setSingleSecret(key: String, value: String?): Boolean {
         val normalized = value?.takeIf { it.isNotEmpty() }
-        val editor = if (normalized == null && EncryptedPrefs.isTransientFallback(STORE_NAME)) {
-            // Keep an empty tombstone in plain fallback so Keystore recovery overwrites any older encrypted token.
-            prefs.edit().putString(key, "")
-        } else {
-            prefs.edit().putString(key, normalized)
+        val previous = runCatching { prefs.getString(key, null) }
+        val committed = runCatching {
+            val editor = if (normalized == null && EncryptedPrefs.isTransientFallback(STORE_NAME)) {
+                // Keep an empty tombstone in plain fallback so Keystore recovery overwrites any older encrypted token.
+                prefs.edit().putString(key, "")
+            } else {
+                prefs.edit().putString(key, normalized)
+            }
+            editor.commit()
+        }.getOrDefault(false)
+        if (committed) return true
+        // A failed commit still lands in the in-memory cache, where a later read in this process would see it.
+        if (previous.isSuccess) {
+            runCatching { prefs.edit().putString(key, previous.getOrNull()).apply() }
         }
-        return editor.commit()
+        return false
     }
 
     var discordToken: String?
@@ -155,6 +164,18 @@ class AuthStore(context: Context) {
     fun saveTranslationSecret(key: String, value: String?): Boolean = when (key) {
         KEY_MICROSOFT_TRANSLATOR_KEY, KEY_GEMINI_API_KEY, KEY_CLAUDE_API_KEY -> setSingleSecret(key, value)
         else -> false
+    }
+
+    /**
+     * A failure when the encrypted store is in a transient fallback and the plain copy has
+     * no entry for [key]: the encrypted key, if any, is out of reach rather than absent.
+     */
+    fun readTranslationSecret(key: String): Result<String?> = when {
+        key != KEY_MICROSOFT_TRANSLATOR_KEY && key != KEY_GEMINI_API_KEY && key != KEY_CLAUDE_API_KEY ->
+            Result.success(null)
+        EncryptedPrefs.isTransientFallback(STORE_NAME) && !runCatching { prefs.contains(key) }.getOrDefault(false) ->
+            Result.failure(IllegalStateException("encrypted store unavailable"))
+        else -> runCatching { getSingleSecret(key) }
     }
 
     /**

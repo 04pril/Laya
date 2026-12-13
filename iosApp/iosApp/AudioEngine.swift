@@ -2330,12 +2330,12 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     /// Whether a lock-screen or headphone Play has something to start. Not only a loaded item: a queue restored at
-    /// launch, a stopped track and a cast session all show a song on the lock screen with no `currentItem` here, and
-    /// Kotlin knows how to start each of them. So with a listener, anything the lock screen is showing counts; the
-    /// command is refused only when nothing is shown (see `dismissNowPlaying`).
+    /// launch, a track that ran out, a cast session and a start still resolving show a song on the lock screen with
+    /// no `currentItem` here, and only Kotlin knows whether it can start (or pause) them. An item still being built
+    /// off main (`heldCalls`) counts too: a Pause then has to reach Kotlin, which stops the build.
     private var remotePlayActionable: Bool {
-        if player.currentItem != nil { return true }
-        return listener != nil && nowPlaying[MPMediaItemPropertyTitle] != nil
+        if player.currentItem != nil || heldCalls != nil { return true }
+        return listener?.canResumePlayback() == true
     }
 
     private func requestPlaying(_ play: Bool) {
