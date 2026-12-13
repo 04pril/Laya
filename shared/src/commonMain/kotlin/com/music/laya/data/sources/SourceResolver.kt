@@ -27,6 +27,7 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.Duration
 
 /**
  * Turns a queued track into an openable stream, using whichever source can
@@ -469,7 +470,14 @@ object SourceResolver {
             return DirectAnswer(null, errored = false)
         }
         val failures = SourceFailures()
-        val resolvedTarget = withContext(failures) { EnglishTrackAliases.enrich(target) }
+        val foreground = currentCoroutineContext()[ExtractionPriority]?.isForeground != false
+        val resolvedTarget = withContext(failures) {
+            if (sources.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
+                EnglishTrackAliases.enrich(target)
+            } else {
+                target
+            }
+        }
         var everyoneAnswered = false
         // In the listener's rank order, not the order they answer in: a quick JioSaavn 320 must
         // not end the search while a Tidal or Qobuz ranked above it is still looking — taking the
@@ -963,7 +971,8 @@ object SourceResolver {
         // already what [rankedAbove] says about a config that isn't in the list.
         val youtubeId = active.firstOrNull { it.kind == SourceKind.YOUTUBE }?.configId
         val ranked = rankedAbove(youtubeId.orEmpty(), active)
-        val resolvedTarget = if (ranked.any { it.kind != SourceKind.YOUTUBE }) {
+        val foreground = currentCoroutineContext()[ExtractionPriority]?.isForeground != false
+        val resolvedTarget = if (ranked.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
             EnglishTrackAliases.enrich(target)
         } else {
             target
@@ -1229,8 +1238,10 @@ object SourceResolver {
         enrichAliases: Boolean = true,
         accept: suspend (MusicSource, SourceStream) -> Boolean = { _, _ -> true },
     ): Pair<MusicSource, SourceStream>? {
+        val callerContext = currentCoroutineContext()
+        val foreground = callerContext[ExtractionPriority]?.isForeground != false
         val resolvedTarget = try {
-            if (enrichAliases && sources.any { it.kind != SourceKind.YOUTUBE }) {
+            if (enrichAliases && sources.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
                 EnglishTrackAliases.enrich(target)
             } else {
                 target
@@ -1247,8 +1258,7 @@ object SourceResolver {
         // (the resolving data source) takes its event loop with it when it
         // returns, and anything still running on it would never run again.
         // Otherwise the caller's own dispatcher, as before.
-        val callerContext = currentCoroutineContext()
-        val latePriority = if (late != null && callerContext[ExtractionPriority]?.isForeground != false) {
+        val latePriority = if (late != null && foreground) {
             ExtractionPriority(true)
         } else {
             null
@@ -1438,6 +1448,9 @@ object SourceResolver {
     private fun MusicSource.sharesZarzBroker(): Boolean =
         kind == SourceKind.TIDAL || kind == SourceKind.QOBUZ
 
+    private fun MusicSource.brokerCooldownRemaining(foreground: Boolean): Duration? =
+        (this as? BrokerCooldownSource)?.brokerCooldownRemaining(foreground)
+
     private const val SOURCE_ORDER_GRACE_MS = 250L
     private const val PATIENT_SATISFIED_GRACE_MS = 3_000L
 
@@ -1495,7 +1508,14 @@ object SourceResolver {
         // corroborate a known credit before its audio can replace the selected song.
         val needsArtistMatch = requireSharedArtist ||
             (source.kind.canServeLossless && TrackMatcher.hasArtist(target))
+        val priority = currentCoroutineContext()[ExtractionPriority]
         for (query in TrackMatcher.queries(target)) {
+            source.brokerCooldownRemaining(priority?.isForeground != false)?.let { left ->
+                currentCoroutineContext()[SourceFailures]?.any = true
+                val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
+                TrackLog.d(TAG, "${source.displayName}: skipping lookup during broker cooldown (${leftMs}ms left)")
+                return null
+            }
             val candidates = attempt(source) {
                 source.search(
                     query,
@@ -1548,6 +1568,12 @@ object SourceResolver {
             val opened = streamBest(source, matches, target, request)
             if (opened == null) currentCoroutineContext()[SourceFailures]?.any = true
             return opened
+        }
+        source.brokerCooldownRemaining(priority?.isForeground != false)?.let { left ->
+            currentCoroutineContext()[SourceFailures]?.any = true
+            val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
+            TrackLog.d(TAG, "${source.displayName}: skipping lookup during broker cooldown (${leftMs}ms left)")
+            return null
         }
         // Named: a silent miss read in the log exactly like a source never asked.
         TrackLog.d(TAG, "${source.displayName} has no match for '${target.title}' by '${target.artist}'")
@@ -1642,8 +1668,15 @@ object SourceResolver {
     ): SourceStream? {
         val wantsLossless = request is StreamRequest.Lossless
         val ordered = preferred(matches, target, wantsLossless)
+        val priority = currentCoroutineContext()[ExtractionPriority]
         var settleFor: SourceStream? = null
         for (match in ordered.take(STREAM_ATTEMPTS)) {
+            source.brokerCooldownRemaining(priority?.isForeground != false)?.let { left ->
+                currentCoroutineContext()[SourceFailures]?.any = true
+                val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
+                TrackLog.d(TAG, "${source.displayName}: skipping remaining matches during broker cooldown (${leftMs}ms left)")
+                return settleFor
+            }
             val trackId = SourceRegistry.parseTrackKey(match.videoId)?.second ?: match.videoId
             val opened = attempt(source) { source.stream(trackId, request) } ?: continue
             // The row this URL came from knows how long the recording is; the

@@ -1,6 +1,8 @@
 package com.music.laya.data.sources.lossless
 
+import com.music.laya.data.TrackLog
 import com.music.laya.data.innertube.ExtractionPriority
+import com.music.laya.data.model.Song
 import com.music.laya.data.sources.SourceResolver
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.HttpResponse
@@ -30,6 +32,8 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlin.time.TestTimeSource
 
 class ZarzSessionRateLimitTest {
@@ -41,6 +45,7 @@ class ZarzSessionRateLimitTest {
             sleeps += ms
             clock += ms.milliseconds
         },
+        wallClock: () -> Instant = { Clock.System.now() },
         execute: suspend (HttpRequest) -> HttpResponse,
         block: suspend (ZarzSession) -> Unit,
     ) {
@@ -60,6 +65,7 @@ class ZarzSessionRateLimitTest {
                 execute = execute,
                 sleep = sleep,
                 retryClock = clock,
+                wallClock = wallClock,
             )
             block(session)
         } finally {
@@ -465,7 +471,7 @@ class ZarzSessionRateLimitTest {
     }
 
     @Test
-    fun honorsRetryAfterSecondsAndCaps429DelayAt120Seconds() = runBlocking {
+    fun honorsRetryAfterSecondsAndCaps429DelayAtFifteenMinutes() = runBlocking {
         val sleeps = mutableListOf<Long>()
         val clock = TestTimeSource()
         var attempts = 0
@@ -481,12 +487,241 @@ class ZarzSessionRateLimitTest {
             assertEquals(2, attempts)
             assertEquals(listOf(4_000L), sleeps)
 
-            clock += 110_000.milliseconds
+            // Past the old 120s cap, the 15-minute cooldown must still fail fast without hitting the broker.
+            clock += 120_000.milliseconds
+            assertFailsWith<ZarzException> { session.post("/dl/tid", buildJsonObject { put("id", "123") }) }
+            assertEquals(2, attempts)
+            assertEquals(listOf(4_000L), sleeps)
+
+            clock += 770_000.milliseconds
             val result = session.post("/dl/tid", buildJsonObject { put("id", "123") })
             assertEquals("capped", result["ok"]?.jsonPrimitive?.content)
             assertEquals(3, attempts)
             assertEquals(listOf(4_000L, 10_000L), sleeps)
         }
+    }
+
+    @Test
+    fun logsRawRetryAfterAndSafeGatewayCodeOn429WhileMaskingUnsafeValues() = runBlocking {
+        val trackId = "rl-log-isolation-test"
+        val clock = TestTimeSource()
+        withContext(TrackLog.about(trackId)) {
+            withSession("rl-log-safe", clock = clock, execute = { req ->
+                HttpResponse(
+                    429,
+                    emptyMap(),
+                    """{"code":"TICKET_RATE_LIMITED","origin":"gateway","action":"retry_later","retry_after":75151}""".encodeToByteArray(),
+                    req.url,
+                )
+            }) { session ->
+                val failure = assertFailsWith<ZarzException> { session.post("/tickets", buildJsonObject { put("id", "1") }) }
+                val message = failure.message.orEmpty()
+                assertTrue(message.contains("code=TICKET_RATE_LIMITED"), "unexpected exception: $message")
+                assertTrue(message.contains("origin=gateway"), "unexpected exception: $message")
+                assertTrue(message.contains("action=retry_later"), "unexpected exception: $message")
+            }
+
+            withSession("rl-log-mask", clock = clock, execute = { req ->
+                HttpResponse(
+                    429,
+                    mapOf("Retry-After" to listOf("60")),
+                    """{"code":"DEADBEEF12345678","origin":"gateway","action":"opaque_example_123456"}""".encodeToByteArray(),
+                    req.url,
+                )
+            }) { session ->
+                val failure = assertFailsWith<ZarzException> { session.post("/tickets", buildJsonObject { put("id", "2") }) }
+                val message = failure.message.orEmpty()
+                assertTrue(message.contains("code=<unrecognized>"), "unexpected exception: $message")
+                assertTrue(message.contains("action=<unrecognized>"), "unexpected exception: $message")
+                assertTrue(!message.contains("DEADBEEF12345678"))
+                assertTrue(!message.contains("opaque_example_123456"))
+            }
+
+            withSession("rl-log-url", clock = clock, execute = { req ->
+                HttpResponse(
+                    429,
+                    mapOf("Retry-After" to listOf("60")),
+                    """{"code":"UNKNOWN_CODE_99","origin":"gateway","action":"https://evil.example/secret"}""".encodeToByteArray(),
+                    req.url,
+                )
+            }) { session ->
+                val failure = assertFailsWith<ZarzException> { session.post("/tickets", buildJsonObject { put("id", "3") }) }
+                val message = failure.message.orEmpty()
+                assertTrue(message.contains("code=<unrecognized>"), "unexpected exception: $message")
+                assertTrue(message.contains("action=<unrecognized>"), "unexpected exception: $message")
+                assertTrue(!message.contains("UNKNOWN_CODE_99"))
+                assertTrue(!message.contains("evil.example"))
+            }
+        }
+
+        val log = TrackLog.forTrack(Song(trackId, "Test", "Artist", null), null)
+        assertTrue(
+            log.contains("cooldown 900000ms, retryAfter=75151s(retry_after), HTTP 429, code=TICKET_RATE_LIMITED, origin=gateway, action=retry_later"),
+            "expected raw retry_after and allowlisted gateway code in track log:\n$log",
+        )
+        assertTrue(
+            log.contains("cooldown 60000ms, retryAfter=60s(header), HTTP 429, code=<unrecognized>, origin=gateway, action=<unrecognized>"),
+            "expected masked unsafe values in track log:\n$log",
+        )
+        assertTrue(!log.contains("DEADBEEF12345678"))
+        assertTrue(!log.contains("opaque_example_123456"))
+        assertTrue(!log.contains("UNKNOWN_CODE_99"))
+        assertTrue(!log.contains("evil.example"))
+    }
+
+    @Test
+    fun parsesHttpDateAndZeroRetryAfterHeaders() = runBlocking {
+        val trackId = "rl-http-date-zero-test"
+        val fixedNow = Instant.parse("2026-12-13T02:00:00Z")
+        val clock = TestTimeSource()
+        val sleeps = mutableListOf<Long>()
+        var dateAttempts = 0
+        var zeroAttempts = 0
+
+        withContext(TrackLog.about(trackId)) {
+            withSession(
+                appName = "rl-http-date",
+                sleeps = sleeps,
+                clock = clock,
+                wallClock = { fixedNow },
+                execute = { req ->
+                    dateAttempts++
+                    if (dateAttempts == 1) {
+                        HttpResponse(
+                            429,
+                            mapOf("Retry-After" to listOf("Sun, 13 Dec 2026 02:30:00 GMT")),
+                            """{"code":"RATE_LIMITED","origin":"gateway"}""".encodeToByteArray(),
+                            req.url,
+                        )
+                    } else {
+                        HttpResponse(200, emptyMap(), """{"ok":"recovered"}""".encodeToByteArray(), req.url)
+                    }
+                },
+            ) { session ->
+                assertFailsWith<ZarzException> { session.post("/tickets", buildJsonObject { put("id", "date-1") }) }
+                assertEquals(1, dateAttempts)
+
+                clock += 120_000.milliseconds
+                assertFailsWith<ZarzException> { session.post("/tickets", buildJsonObject { put("id", "date-2") }) }
+                assertEquals(1, dateAttempts)
+
+                clock += 770_000.milliseconds
+                val recovered = session.post("/tickets", buildJsonObject { put("id", "date-3") })
+                assertEquals("recovered", recovered["ok"]?.jsonPrimitive?.content)
+                assertEquals(2, dateAttempts)
+                assertEquals(listOf(10_000L), sleeps)
+            }
+
+            val zeroSleeps = mutableListOf<Long>()
+            withSession(
+                appName = "rl-zero",
+                sleeps = zeroSleeps,
+                clock = TestTimeSource(),
+                wallClock = { fixedNow },
+                execute = { req ->
+                    zeroAttempts++
+                    if (zeroAttempts == 1) {
+                        HttpResponse(429, mapOf("Retry-After" to listOf("0")), """{}""".encodeToByteArray(), req.url)
+                    } else {
+                        HttpResponse(200, emptyMap(), """{"ok":"after-zero"}""".encodeToByteArray(), req.url)
+                    }
+                },
+            ) { session ->
+                val result = session.post("/tickets", buildJsonObject { put("id", "zero-1") })
+                assertEquals("after-zero", result["ok"]?.jsonPrimitive?.content)
+                assertEquals(2, zeroAttempts)
+                assertEquals(listOf(1_200L), zeroSleeps)
+            }
+        }
+
+        val log = TrackLog.forTrack(Song(trackId, "Test", "Artist", null), null)
+        assertTrue(
+            log.contains("cooldown 900000ms, retryAfter=1800s(header-date), HTTP 429, code=RATE_LIMITED, origin=gateway"),
+            "expected HTTP-date Retry-After to log raw seconds and cap at 900s:\n$log",
+        )
+        assertTrue(
+            log.contains("cooldown 1200ms, retryAfter=0s(header), HTTP 429"),
+            "expected literal Retry-After: 0 to preserve value and source in log:\n$log",
+        )
+
+        // RFC 850 50-year timestamp cutoff and pre-1970 dates must both parse as expired (0s), never as future cooldowns.
+        val rfc850Expired = ZarzSession.parseHttpDate("Friday, 31-Dec-76 12:00:00 GMT", fixedNow)
+        assertEquals(Instant.parse("1976-12-31T12:00:00Z"), rfc850Expired)
+        val preEpoch = ZarzSession.parseHttpDate("Wed, 31 Dec 1969 23:59:59 GMT", fixedNow)
+        assertEquals(Instant.parse("1969-12-31T23:59:59Z"), preEpoch)
+
+        val expiredDateTrack = "rl-expired-http-date-test"
+        val expiredSleeps = mutableListOf<Long>()
+        var expiredAttempts = 0
+        withContext(TrackLog.about(expiredDateTrack)) {
+            withSession(
+                appName = "rl-rfc850-expired",
+                sleeps = expiredSleeps,
+                clock = TestTimeSource(),
+                wallClock = { fixedNow },
+                execute = { req ->
+                    expiredAttempts++
+                    when (expiredAttempts) {
+                        1 -> HttpResponse(429, mapOf("Retry-After" to listOf("Friday, 31-Dec-76 12:00:00 GMT")), """{}""".encodeToByteArray(), req.url)
+                        2 -> HttpResponse(429, mapOf("Retry-After" to listOf("Wed, 31 Dec 1969 23:59:59 GMT")), """{}""".encodeToByteArray(), req.url)
+                        else -> HttpResponse(200, emptyMap(), """{"ok":"expired-dates"}""".encodeToByteArray(), req.url)
+                    }
+                },
+            ) { session ->
+                val result = session.post("/tickets", buildJsonObject { put("id", "expired-1") })
+                assertEquals("expired-dates", result["ok"]?.jsonPrimitive?.content)
+                assertEquals(3, expiredAttempts)
+                assertEquals(listOf(1_200L, 2_400L), expiredSleeps)
+            }
+        }
+        val expiredLog = TrackLog.forTrack(Song(expiredDateTrack, "Test", "Artist", null), null)
+        assertTrue(
+            expiredLog.contains("cooldown 1200ms, retryAfter=0s(header-date), HTTP 429"),
+            "expected expired RFC 850 date to log 0s(header-date):\n$expiredLog",
+        )
+        assertTrue(
+            expiredLog.contains("cooldown 2400ms, retryAfter=0s(header-date), HTTP 429"),
+            "expected pre-1970 date to log 0s(header-date):\n$expiredLog",
+        )
+    }
+
+    @Test
+    fun qobuzResolutionSkipsPublicFallbackWhenSignedSearchTriggersCooldown() = runBlocking {
+        var publicCalls = 0
+        val failures = SourceResolver.SourceFailures()
+        withContext(failures) {
+            assertFailsWith<ZarzException> {
+                LosslessProvider.Qobuz.searchTracks(
+                    query = "Song Artist",
+                    limit = 5,
+                    skipPublicFallbackOnCooldown = true,
+                    signedSearch = { throw ZarzException("HTTP 429, code=RATE_LIMITED, origin=gateway, action=-") },
+                    publicSearch = {
+                        publicCalls++
+                        buildJsonObject { put("tracks", buildJsonObject {}) }
+                    },
+                    cooldownRemaining = { 900.seconds },
+                )
+            }
+        }
+        assertEquals(0, publicCalls, "resolution search must not hit Qobuz public fallback during broker cooldown")
+        assertTrue(failures.any)
+
+        // Explicit catalogue search keeps the public fallback path available.
+        var explicitPublicCalls = 0
+        val emptyTracks = LosslessProvider.Qobuz.searchTracks(
+            query = "Song Artist",
+            limit = 5,
+            skipPublicFallbackOnCooldown = false,
+            signedSearch = { throw ZarzException("HTTP 429") },
+            publicSearch = {
+                explicitPublicCalls++
+                kotlinx.serialization.json.Json.parseToJsonElement("""{"tracks":{"items":[]}}""") as kotlinx.serialization.json.JsonObject
+            },
+            cooldownRemaining = { 900.seconds },
+        )
+        assertEquals(1, explicitPublicCalls)
+        assertTrue(emptyTracks.isEmpty())
     }
 
     @Test

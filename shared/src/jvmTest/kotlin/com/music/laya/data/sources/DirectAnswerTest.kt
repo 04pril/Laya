@@ -1,5 +1,6 @@
 package com.music.laya.data.sources
 
+import com.music.laya.data.TrackLog
 import com.music.laya.data.model.Song
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -17,6 +18,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /** Direct Source Stream's two needs from [SourceResolver.bestAcross]: errors told apart from misses, and a rejected answer not ending the search. */
 class DirectAnswerTest {
@@ -34,8 +37,12 @@ class DirectAnswerTest {
         val songTitle: String = "Song",
         val durationText: String = "3:20",
         val beforeSearch: suspend () -> Unit = {},
-    ) : MusicSource {
+        val cooldownRemaining: (Boolean) -> Duration? = { null },
+        val onStream: suspend (String) -> SourceStream? = { url?.let { SourceStream(it, format = format) } },
+        val songs: List<Song>? = null,
+    ) : MusicSource, BrokerCooldownSource {
         override val displayName = configId
+        override fun brokerCooldownRemaining(foreground: Boolean): Duration? = cooldownRemaining(foreground)
         override suspend fun health(): SourceHealth = SourceHealth.Ok()
         override suspend fun search(query: String, limit: Int, waitForAll: Boolean, request: StreamRequest?): List<Song> {
             beforeSearch()
@@ -45,9 +52,10 @@ class DirectAnswerTest {
                 currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
                 return emptyList()
             }
+            if (songs != null) return songs
             return if (hasMatch) listOf(Song("$configId-1", songTitle, "Artist", null, durationText = durationText)) else emptyList()
         }
-        override suspend fun stream(trackId: String, request: StreamRequest) = url?.let { SourceStream(it, format = format) }
+        override suspend fun stream(trackId: String, request: StreamRequest) = onStream(trackId)
     }
 
     private fun run(vararg sources: MusicSource, accept: suspend (MusicSource, SourceStream) -> Boolean = { _, _ -> true }) = runBlocking {
@@ -837,5 +845,187 @@ class DirectAnswerTest {
             assertEquals("https://tidal.example/long.flac", manual?.url)
             assertEquals(1, searches)
         }
+    }
+
+    @Test
+    fun skipsBrokerSearchDuringCooldownWithoutMarkingCleanMiss() {
+        runBlocking {
+            var tidalSearches = 0
+            var qobuzSearches = 0
+            val cooledTidal = Fake(
+                "tidal",
+                "https://tidal.example/a.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                beforeSearch = { tidalSearches++ },
+                cooldownRemaining = { 900.seconds },
+            )
+            val cooledQobuz = Fake(
+                "qobuz",
+                "https://qobuz.example/a.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.QOBUZ,
+                beforeSearch = { qobuzSearches++ },
+                cooldownRemaining = { 900.seconds },
+            )
+
+            val sub = SourceResolver.substituteForYouTubeAnswer(target, listOf(cooledTidal, cooledQobuz), StreamRequest.Lossless)
+            assertNull(sub.stream)
+            assertFalse(sub.exhausted, "cooldown skip must not be cached as a clean catalogue miss")
+
+            val direct = SourceResolver.directStream(target, listOf(cooledTidal, cooledQobuz), StreamRequest.Lossless)
+            assertNull(direct.stream)
+            assertTrue(direct.errored, "directStream must report cooldown skip as an error, not a clean miss")
+
+            val prefetch = SourceResolver.prefetchSubstituteAnswer(target, listOf(cooledTidal, cooledQobuz), StreamRequest.Lossless, patient = true)
+            assertNull(prefetch.stream)
+            assertFalse(prefetch.exhausted, "patient prefetch must not treat cooldown skip as exhausted")
+            assertEquals(0, tidalSearches)
+            assertEquals(0, qobuzSearches)
+
+            // Non-broker sources ranked alongside cooled-down brokers still resolve normally.
+            val addon = Fake("addon", "https://addon.example/a.flac", format = StreamFormat(codec = "flac"), kind = SourceKind.ADDON)
+            val withAddon = SourceResolver.substituteForYouTubeAnswer(target, listOf(cooledTidal, addon), StreamRequest.Lossless)
+            assertEquals("https://addon.example/a.flac", withAddon.stream?.url)
+            assertEquals(0, tidalSearches)
+
+            // Background skips cooldown tail while foreground is allowed to run.
+            var tailSearches = 0
+            val tailTidal = Fake(
+                "tidal-tail",
+                "https://tidal.example/tail.flac",
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                beforeSearch = { tailSearches++ },
+                cooldownRemaining = { foreground -> if (foreground) null else 5.seconds },
+            )
+            val bgTail = SourceResolver.prefetchSubstituteAnswer(target, listOf(tailTidal), StreamRequest.Lossless, patient = true)
+            assertNull(bgTail.stream)
+            assertFalse(bgTail.exhausted)
+            assertEquals(0, tailSearches)
+
+            val fgTail = SourceResolver.substituteForYouTubeAnswer(target, listOf(tailTidal), StreamRequest.Lossless)
+            assertEquals("https://tidal.example/tail.flac", fgTail.stream?.url)
+            assertEquals(1, tailSearches)
+
+            // If match #1 trips a broker cooldown inside streamBest, remaining matches are skipped immediately.
+            var cooldownActive = false
+            var streamAttempts = 0
+            val midStreamTrip = Fake(
+                "tidal-trip",
+                url = null,
+                format = StreamFormat(codec = "flac"),
+                kind = SourceKind.TIDAL,
+                songs = listOf(
+                    Song("tidal-1", "Song", "Artist", null, durationText = "3:20"),
+                    Song("tidal-2", "Song", "Artist", null, durationText = "3:20"),
+                ),
+                cooldownRemaining = { if (cooldownActive) 900.seconds else null },
+                onStream = {
+                    streamAttempts++
+                    cooldownActive = true
+                    null
+                },
+            )
+            val tripped = SourceResolver.substituteForYouTubeAnswer(target, listOf(midStreamTrip), StreamRequest.Lossless)
+            assertNull(tripped.stream)
+            assertFalse(tripped.exhausted)
+            assertEquals(1, streamAttempts, "remaining matches must not be tried once broker cooldown starts")
+        }
+    }
+
+    @Test
+    fun demotedLateBrokerSearchReEvaluatesCooldownPriorityBetweenQueries() = runBlocking {
+        // Multi-query target (title with parenthetical) so the broker loops across queries.
+        val multiQueryTarget = TrackMatcher.Target(
+            title = "Song (Remastered)",
+            artist = "Artist",
+            durationSec = 200,
+        )
+        assertTrue(TrackMatcher.queries(multiQueryTarget).size >= 2)
+
+        val firstQueryEntered = CompletableDeferred<Unit>()
+        val releaseFirstQuery = CompletableDeferred<Unit>()
+        var brokerSearches = 0
+
+        val fastLossy = Fake(
+            "addon-lossy",
+            "https://addon.example/a.mp3",
+            format = StreamFormat(codec = "mp3", kbps = 320),
+            kind = SourceKind.ADDON,
+            beforeSearch = { withTimeout(5_000) { firstQueryEntered.await() } },
+        )
+        val slowBroker = Fake(
+            "tidal-demoted",
+            url = null,
+            hasMatch = false,
+            format = StreamFormat(codec = "flac"),
+            kind = SourceKind.TIDAL,
+            cooldownRemaining = { foreground -> if (foreground) null else 5.seconds },
+            beforeSearch = {
+                brokerSearches++
+                if (brokerSearches == 1) {
+                    firstQueryEntered.complete(Unit)
+                    withTimeout(5_000) { releaseFirstQuery.await() }
+                }
+            },
+        )
+
+        val late = CompletableDeferred<SourceStream?>()
+        val chosen = SourceResolver.bestAcross(
+            sources = listOf(slowBroker, fastLossy),
+            target = multiQueryTarget,
+            request = StreamRequest.Lossless,
+            respectSourceOrder = false,
+            late = late,
+            enrichAliases = false,
+        )
+        // Addon answered with a lossy settle-for and handed slowBroker off to late (demoting it to background).
+        assertEquals("https://addon.example/a.mp3", chosen?.second?.url)
+        assertEquals(true, chosen?.second?.belowRequest)
+        withTimeout(5_000) { firstQueryEntered.await() }
+        assertFalse(late.isCompleted, "broker search must still be running in the handed-off late path")
+        releaseFirstQuery.complete(Unit)
+
+        val lateResult = withTimeout(5_000) { late.await() }
+        assertNull(lateResult)
+        assertEquals(
+            1,
+            brokerSearches,
+            "once demoted to background during the cooldown tail, subsequent queries must be skipped",
+        )
+    }
+
+    @Test
+    fun finalQueryTrippingBrokerCooldownDoesNotLogCatalogueMiss() = runBlocking {
+        val trackId = "final-query-cooldown-no-miss-log"
+        val singleQueryTarget = TrackMatcher.Target(title = "Song", artist = "", durationSec = 200)
+        assertEquals(1, TrackMatcher.queries(singleQueryTarget).size)
+        var cooldownActive = false
+        var searchCalls = 0
+        val trippingBroker = Fake(
+            "qobuz-final-trip",
+            url = null,
+            hasMatch = false,
+            format = StreamFormat(codec = "flac"),
+            kind = SourceKind.QOBUZ,
+            cooldownRemaining = { if (cooldownActive) 900.seconds else null },
+            beforeSearch = {
+                searchCalls++
+                cooldownActive = true
+            },
+        )
+
+        val answer = withContext(TrackLog.about(trackId)) {
+            SourceResolver.substituteForYouTubeAnswer(singleQueryTarget, listOf(trippingBroker), StreamRequest.Lossless)
+        }
+        assertNull(answer.stream)
+        assertFalse(answer.exhausted)
+        assertEquals(1, searchCalls)
+        val log = TrackLog.forTrack(Song(trackId, "Song", "", null), null)
+        assertFalse(
+            log.contains("qobuz-final-trip has no match"),
+            "cooldown triggered on the final query must not log a misleading catalogue miss:\n$log",
+        )
     }
 }

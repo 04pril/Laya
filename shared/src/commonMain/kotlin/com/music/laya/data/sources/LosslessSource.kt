@@ -16,6 +16,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
+import kotlin.time.Duration
+
+internal interface BrokerCooldownSource {
+    fun brokerCooldownRemaining(foreground: Boolean): Duration?
+}
 
 internal fun logResolvedSourceStream(source: String, stream: SourceStream): SourceStream {
     TrackLog.d("Laya", "  ✓ $source ${stream.format.summary}")
@@ -29,13 +34,16 @@ internal fun logResolvedSourceStream(source: String, stream: SourceStream): Sour
  */
 class LosslessSource(
     override val config: SourceConfig,
-) : MusicSource, SourceRegistry.ConfigBacked {
+) : MusicSource, SourceRegistry.ConfigBacked, BrokerCooldownSource {
 
     val provider: LosslessProvider = providerFor(config.kind)
 
     override val configId: String get() = config.id
     override val kind: SourceKind get() = config.kind
     override val displayName: String get() = config.label.ifBlank { kind.label }
+
+    override fun brokerCooldownRemaining(foreground: Boolean): Duration? =
+        provider.session.takeIf { it.verified.value }?.failFastCooldownRemaining(foreground)
 
     override suspend fun health(): SourceHealth =
         if (provider.session.verified.value) SourceHealth.Ok("Verified") else SourceHealth.Rejected("Verifies when turned on")
@@ -45,7 +53,12 @@ class LosslessSource(
             currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
             return emptyList()
         }
-        return provider.search(query, limit).map { track ->
+        val tracks = if (request != null) {
+            provider.searchForResolution(query, limit)
+        } else {
+            provider.search(query, limit)
+        }
+        return tracks.map { track ->
             Song(
                 videoId = SourceRegistry.trackKey(config.id, track.id),
                 title = track.title,

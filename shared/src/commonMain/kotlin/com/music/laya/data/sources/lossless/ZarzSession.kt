@@ -140,6 +140,7 @@ class ZarzSession internal constructor(
     private val sleep: suspend (Long) -> Unit,
     private val retryClock: TimeSource = TimeSource.Monotonic,
     private val throttle: BrokerThrottle = BrokerThrottle(retryClock),
+    private val wallClock: () -> Instant = { Clock.System.now() },
 ) {
     internal constructor(
         appVersion: String,
@@ -580,22 +581,38 @@ class ZarzSession internal constructor(
 
     private fun cooldownRemaining(): Duration = throttle.cooldownRemaining()
 
-    private fun retryAfterSeconds(response: HttpResponse, error: JsonObject?): Long? {
-        val headerSec = response.headers.entries
+    internal fun failFastCooldownRemaining(foreground: Boolean): Duration? =
+        throttle.failFastRemaining(foreground)
+
+    private data class RetryAfterHint(val seconds: Long, val source: String)
+
+    private fun retryAfterHint(response: HttpResponse, error: JsonObject?): RetryAfterHint? {
+        val header = response.headers.entries
             .firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
-            ?.value?.firstOrNull()?.trim()?.toLongOrNull()?.takeIf { it > 0 }
-        val bodySec = error?.positiveLong("retry_after_seconds") ?: error?.positiveLong("retry_after")
-        return headerSec ?: bodySec
+            ?.value?.firstOrNull()?.trim()
+        if (!header.isNullOrEmpty()) {
+            header.toLongOrNull()?.takeIf { it >= 0 }?.let { return RetryAfterHint(it, "header") }
+            val now = wallClock()
+            parseHttpDate(header, now)?.let { target ->
+                val deltaMs = (target.toEpochMilliseconds() - now.toEpochMilliseconds()).coerceAtLeast(0L)
+                val seconds = if (deltaMs == 0L) 0L else (deltaMs + 999L) / 1_000L
+                return RetryAfterHint(seconds, "header-date")
+            }
+        }
+        error?.nonNegativeLong("retry_after_seconds")?.let { return RetryAfterHint(it, "retry_after_seconds") }
+        error?.nonNegativeLong("retry_after")?.let { return RetryAfterHint(it, "retry_after") }
+        return null
     }
 
-    private fun rateLimitDelay(response: HttpResponse, error: JsonObject?, attempt: Int): Duration {
-        val seconds = retryAfterSeconds(response, error)
-        return seconds?.coerceAtMost(MAX_RATE_LIMIT_DELAY_SECONDS)?.seconds
+    private fun retryAfterSeconds(response: HttpResponse, error: JsonObject?): Long? =
+        retryAfterHint(response, error)?.seconds
+
+    private fun rateLimitDelay(hint: RetryAfterHint?, attempt: Int): Duration =
+        hint?.seconds?.takeIf { it > 0 }?.coerceAtMost(MAX_RATE_LIMIT_DELAY_SECONDS)?.seconds
             ?: (RATE_LIMIT_BASE_MS * attempt).milliseconds
-    }
 
     private fun providerRetryDelayMs(response: HttpResponse, error: JsonObject?): Long? {
-        val seconds = retryAfterSeconds(response, error) ?: return PROVIDER_RETRY_MS
+        val seconds = retryAfterSeconds(response, error)?.takeIf { it > 0 } ?: return PROVIDER_RETRY_MS
         if (seconds > MAX_PROVIDER_RETRY_SECONDS) return null
         return seconds * 1_000L
     }
@@ -716,9 +733,13 @@ class ZarzSession internal constructor(
                 ),
             ).also { response ->
                 if (response.code == 429) {
-                    val delay = rateLimitDelay(response, parseOrNull(response), rateLimitAttempt)
+                    val error = parseOrNull(response)
+                    val hint = retryAfterHint(response, error)
+                    val delay = rateLimitDelay(hint, rateLimitAttempt)
                     val path = if (url.startsWith(BASE)) url.removePrefix(BASE).substringBefore('?') else "<external>"
-                    TrackLog.w(TAG, "$appVersion: HTTP 429 on $method $path (cooldown ${delay.inWholeMilliseconds}ms)")
+                    val retrySummary = hint?.let { "${it.seconds}s(${it.source})" } ?: "none"
+                    val details = BrokerError(error).details(response.code)
+                    TrackLog.w(TAG, "$appVersion: HTTP 429 on $method $path (cooldown ${delay.inWholeMilliseconds}ms, retryAfter=$retrySummary, $details)")
                     throttle.recordRateLimit(delay)
                 }
             }
@@ -737,7 +758,7 @@ class ZarzSession internal constructor(
     private class BrokerError(fields: JsonObject?) {
         val code = fields?.str("code")?.uppercase().orEmpty()
         val origin = fields?.str("origin")?.lowercase().orEmpty()
-        val action = fields?.str("action").orEmpty()
+        val action = fields?.str("action")?.lowercase().orEmpty()
         val retryable = fields?.bool("retryable") == true
         val retryMode = fields?.str("retry_mode")?.lowercase().orEmpty()
 
@@ -753,10 +774,10 @@ class ZarzSession internal constructor(
                 retryable && retryMode == "same_operation"
 
         fun details(status: Int): String =
-            "HTTP $status, code=${safe(code, "SESSION_INVALID", "REQUEST_AUTH_INVALID", "VERIFY_REQUIRED", "PROVIDER_UNAVAILABLE")}, " +
-                "origin=${safe(origin, "gateway", "provider")}, action=${safe(action, "bootstrap_session", "verify")}"
+            "HTTP $status, code=${safe(code, KNOWN_ERROR_CODES)}, " +
+                "origin=${safe(origin, KNOWN_ERROR_ORIGINS)}, action=${safe(action, KNOWN_ERROR_ACTIONS)}"
 
-        private fun safe(value: String, vararg known: String): String = when {
+        private fun safe(value: String, known: Set<String>): String = when {
             value.isEmpty() -> "-"
             value in known -> value
             else -> "<unrecognized>"
@@ -780,9 +801,55 @@ class ZarzSession internal constructor(
         private const val MAX_PROVIDER_RETRY_SECONDS = 3L
         private const val MAX_RATE_LIMIT_RETRIES = 2
         private const val RATE_LIMIT_BASE_MS = 1_200L
-        private const val MAX_RATE_LIMIT_DELAY_SECONDS = 120L
+        // Matches Mornye's 15-minute cap so a client that switches networks recovers without restart.
+        private const val MAX_RATE_LIMIT_DELAY_SECONDS = 900L
         private const val TAG = "Laya"
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        private val KNOWN_ERROR_CODES = setOf(
+            "SESSION_INVALID",
+            "SESSION_EXPIRED",
+            "SESSION_REVOKED",
+            "REQUEST_AUTH_INVALID",
+            "VERIFY_REQUIRED",
+            "PROVIDER_UNAVAILABLE",
+            "RATE_LIMITED",
+            "RATE_LIMIT_EXCEEDED",
+            "TOO_MANY_REQUESTS",
+            "TICKET_RATE_LIMITED",
+            "CLIENT_RATE_LIMITED",
+            "SESSION_RATE_LIMITED",
+            "PROVIDER_RATE_LIMITED",
+            "UPSTREAM_RATE_LIMITED",
+            "TEMPORARILY_BLOCKED",
+            "IP_BLOCKED",
+            "QUOTA_EXCEEDED",
+            "COOLDOWN_ACTIVE",
+            "TICKET_INVALID",
+            "TICKET_EXPIRED",
+            "INVALID_REQUEST",
+            "BAD_REQUEST",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "INTERNAL_ERROR",
+            "SERVICE_UNAVAILABLE",
+        )
+        private val KNOWN_ERROR_ORIGINS = setOf("gateway", "provider")
+        private val KNOWN_ERROR_ACTIONS = setOf(
+            "bootstrap_session",
+            "verify",
+            "retry_later",
+            "retry",
+            "wait",
+            "backoff",
+            "cooldown",
+            "refresh_session",
+            "reverify",
+            "none",
+        )
+        private val HTTP_MONTHS = mapOf(
+            "jan" to 1, "feb" to 2, "mar" to 3, "apr" to 4, "may" to 5, "jun" to 6,
+            "jul" to 7, "aug" to 8, "sep" to 9, "oct" to 10, "nov" to 11, "dec" to 12,
+        )
 
         private fun JsonObject.str(name: String): String =
             this[name]?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }.orEmpty()
@@ -790,8 +857,100 @@ class ZarzSession internal constructor(
         private fun JsonObject.bool(name: String): Boolean? =
             this[name]?.let { runCatching { it.jsonPrimitive.takeIf { p -> !p.isString }?.booleanOrNull }.getOrNull() }
 
-        private fun JsonObject.positiveLong(name: String): Long? =
-            this[name]?.let { runCatching { it.jsonPrimitive.contentOrNull?.toLongOrNull() }.getOrNull() }?.takeIf { it > 0 }
+        private fun JsonObject.nonNegativeLong(name: String): Long? =
+            this[name]?.let { runCatching { it.jsonPrimitive.contentOrNull?.toLongOrNull() }.getOrNull() }?.takeIf { it >= 0 }
+
+        internal fun parseHttpDate(raw: String, now: Instant): Instant? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val parts = trimmed.split(Regex("\\s+"))
+            val parsed = when {
+                // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+                parts.size == 6 && parts[0].endsWith(",") && parts[5].equals("GMT", ignoreCase = true) -> {
+                    val day = parts[1].toIntOrNull()
+                    val month = HTTP_MONTHS[parts[2].lowercase()]
+                    val year = parts[3].toIntOrNull()
+                    toUtcInstant(year, month, day, parts[4])
+                }
+                // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
+                parts.size == 4 && parts[0].endsWith(",") && parts[3].equals("GMT", ignoreCase = true) -> {
+                    val dateParts = parts[1].split('-')
+                    if (dateParts.size != 3) null else {
+                        val day = dateParts[0].toIntOrNull()
+                        val month = HTTP_MONTHS[dateParts[1].lowercase()]
+                        val twoDigit = dateParts[2].toIntOrNull()?.takeIf { it in 0..99 }
+                        resolveRfc850Instant(twoDigit, month, day, parts[2], now)
+                    }
+                }
+                // ANSI C asctime(): Sun Nov  6 08:49:37 1994
+                parts.size == 5 -> {
+                    val month = HTTP_MONTHS[parts[1].lowercase()]
+                    val day = parts[2].toIntOrNull()
+                    val year = parts[4].toIntOrNull()
+                    toUtcInstant(year, month, day, parts[3])
+                }
+                else -> null
+            }
+            return parsed
+        }
+
+        private fun resolveRfc850Instant(yy: Int?, month: Int?, day: Int?, time: String, now: Instant): Instant? {
+            if (yy == null) return null
+            val nowYear = now.toString().substringBefore('-').toIntOrNull() ?: 2000
+            val baseYear = (nowYear / 100) * 100 + yy
+            val cutoff = plusFiftyYears(now)
+            val candidate = toUtcInstant(baseYear, month, day, time)
+            if (candidate != null) {
+                if (cutoff != null && candidate > cutoff) {
+                    return toUtcInstant(baseYear - 100, month, day, time)
+                }
+                val nextCentury = toUtcInstant(baseYear + 100, month, day, time)
+                if (cutoff != null && nextCentury != null && nextCentury <= cutoff) {
+                    return nextCentury
+                }
+                return candidate
+            }
+            // Leap day (e.g. 29-Feb) can be invalid in baseYear but valid in the adjusted century.
+            val prevCentury = toUtcInstant(baseYear - 100, month, day, time)
+            if (prevCentury != null && (cutoff == null || prevCentury <= cutoff)) return prevCentury
+            val nextCentury = toUtcInstant(baseYear + 100, month, day, time)
+            if (nextCentury != null && (cutoff == null || nextCentury <= cutoff)) return nextCentury
+            return null
+        }
+
+        private fun plusFiftyYears(now: Instant): Instant? {
+            val iso = now.toString()
+            val dash = iso.indexOf('-')
+            if (dash <= 0) return null
+            val targetYear = (iso.substring(0, dash).toIntOrNull() ?: return null) + 50
+            val rest = iso.substring(dash)
+            val direct = runCatching { Instant.parse(targetYear.toString().padStart(4, '0') + rest) }.getOrNull()
+            if (direct != null) return direct
+            // Feb 29 + 50 years lands on a non-leap year; use the same time on Feb 28 as the 50-year cutoff.
+            return runCatching {
+                Instant.parse(targetYear.toString().padStart(4, '0') + rest.replaceFirst("-02-29", "-02-28"))
+            }.getOrNull()
+        }
+
+        private fun toUtcInstant(year: Int?, month: Int?, day: Int?, time: String): Instant? {
+            if (year == null || month == null || day == null) return null
+            if (year !in 1..9999 || month !in 1..12 || day !in 1..31) return null
+            val hms = time.split(':')
+            if (hms.size != 3) return null
+            val hour = hms[0].toIntOrNull()?.takeIf { it in 0..23 } ?: return null
+            val minute = hms[1].toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+            val rawSecond = hms[2].toIntOrNull()?.takeIf { it in 0..60 } ?: return null
+            val second = rawSecond.coerceAtMost(59)
+            val iso = buildString {
+                append(year.toString().padStart(4, '0')).append('-')
+                append(month.toString().padStart(2, '0')).append('-')
+                append(day.toString().padStart(2, '0')).append('T')
+                append(hour.toString().padStart(2, '0')).append(':')
+                append(minute.toString().padStart(2, '0')).append(':')
+                append(second.toString().padStart(2, '0')).append('Z')
+            }
+            return runCatching { Instant.parse(iso) }.getOrNull()
+        }
 
         /** The `grant` on a captcha callback, or null when [url] is not one. */
         fun grantFrom(url: String, callback: String = CALLBACK): String? {

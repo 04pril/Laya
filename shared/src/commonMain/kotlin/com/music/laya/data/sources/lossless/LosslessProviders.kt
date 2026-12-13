@@ -1,6 +1,7 @@
 package com.music.laya.data.sources.lossless
 
 import com.music.laya.data.TrackLog
+import com.music.laya.data.innertube.ExtractionPriority
 import com.music.laya.data.sources.SourceResolver
 import com.music.laya.data.sources.StreamFormat
 import com.music.laya.platform.HttpRequest
@@ -65,6 +66,10 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
     val session = ZarzSession(appVersion) { "Mornye/$appVersion" }
 
     abstract suspend fun search(query: String, limit: Int): List<LosslessTrack>
+
+    /** Search used during automatic playback/download resolution; may skip pointless public fallback during broker cooldown. */
+    internal open suspend fun searchForResolution(query: String, limit: Int): List<LosslessTrack> =
+        search(query, limit)
 
     /** Null when the provider has no lossless copy; throws [VerificationRequired] when unverified. */
     abstract suspend fun stream(trackId: String): LosslessStream?
@@ -185,17 +190,41 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
          * The broker's signed Qobuz catalogue first, as qobuz-web does; Qobuz's own public API, which
          * answers this app id with nothing for most queries, only when that fails.
          */
-        override suspend fun search(query: String, limit: Int): List<LosslessTrack> {
+        override suspend fun search(query: String, limit: Int): List<LosslessTrack> =
+            searchTracks(query, limit, skipPublicFallbackOnCooldown = false)
+
+        override suspend fun searchForResolution(query: String, limit: Int): List<LosslessTrack> =
+            searchTracks(query, limit, skipPublicFallbackOnCooldown = true)
+
+        internal suspend fun searchTracks(
+            query: String,
+            limit: Int,
+            skipPublicFallbackOnCooldown: Boolean,
+            signedSearch: suspend (String) -> JsonObject = { path -> session.get(path) },
+            publicSearch: suspend (String) -> JsonObject? = { params ->
+                http("https://www.qobuz.com/api.json/0.2/track/search?$params", headers = mapOf("X-App-Id" to WIDGET_APP_ID)).second?.jsonObject
+            },
+            cooldownRemaining: (Boolean) -> kotlin.time.Duration? = { foreground ->
+                session.failFastCooldownRemaining(foreground)
+            },
+        ): List<LosslessTrack> {
             val params = "query=${query.encodeURLParameter()}&limit=$limit&offset=0"
-            var signedSearchFailed = false
-            val body = runCatching { session.get("/qbz/track/search?$params&app_id=$APP_ID") }
+            var signedFailure: Throwable? = null
+            val body = runCatching { signedSearch("/qbz/track/search?$params&app_id=$APP_ID") }
                 .onFailure {
                     if (it is CancellationException || it is VerificationRequired) throw it
-                    signedSearchFailed = true
+                    signedFailure = it
                     TrackLog.w(TAG, "Qobuz: signed search failed: ${it.message}")
                 }
                 .getOrNull()
-                ?: http("https://www.qobuz.com/api.json/0.2/track/search?$params", headers = mapOf("X-App-Id" to WIDGET_APP_ID)).second?.jsonObject
+                ?: run {
+                    val foreground = currentCoroutineContext()[ExtractionPriority]?.isForeground != false
+                    if (skipPublicFallbackOnCooldown && cooldownRemaining(foreground) != null) {
+                        currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+                        throw signedFailure ?: ZarzException("Qobuz: broker cooldown active")
+                    }
+                    publicSearch(params)
+                }
             val items = body?.get("tracks")?.jsonObject?.get("items")?.jsonArray
                 ?: throw ZarzException("Qobuz search returned no track list")
             val tracks = items.mapNotNull { element ->
@@ -214,7 +243,7 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
                     explicit = track["parental_warning"]?.jsonPrimitive?.contentOrNull == "true",
                 )
             }
-            if (signedSearchFailed) {
+            if (signedFailure != null) {
                 currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
             }
             return tracks
