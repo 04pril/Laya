@@ -1670,6 +1670,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Deletes a playlist imported onto this device, and closes its page as [deletePlaylist] does. */
+    fun deleteLocalPlaylist(browseId: String) {
+        com.music.laya.data.spotify.LocalPlaylistStore.deletePlaylist(browseId)
+        _detailStack.value = _detailStack.value.filterNot { it.browseId == browseId }
+        navigator.onDetailStackShrunk(_detailStack.value.size)
+    }
+
     /**
      * Whether [browseId] is a playlist this account can be asked to edit.
      *

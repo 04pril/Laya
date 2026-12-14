@@ -372,9 +372,9 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
                     // The sources screen renders the two differently, and
                     // painting a transient outage as a configuration error
                     // sends people to re-paste a URL that was always correct.
-                    response.code >= 500 -> throw AddonUnavailable("HTTP ${response.code}")
+                    response.code >= 500 -> throw AddonUnavailable("HTTP ${response.code}", response.code)
                     response.code != 429 -> throw AddonException("HTTP ${response.code}")
-                    attempt >= MAX_RETRIES -> throw AddonUnavailable("This addon is rate limiting Laya")
+                    attempt >= MAX_RETRIES -> throw AddonUnavailable("This addon is rate limiting Laya", response.code)
                     else -> retryAfterMs(response.header("Retry-After"), attempt)
                 }
             }
@@ -555,7 +555,7 @@ class AddonException(message: String) : Exception(message)
  * the whole distinction
  * [SourceHealth][com.music.laya.data.sources.SourceHealth] draws.
  */
-class AddonUnavailable(message: String) : Exception(message)
+class AddonUnavailable(message: String, val status: Int? = null) : Exception(message)
 
 /** The addon answered, and does not have what was asked for. A miss, not a fault. */
 class AddonNotFound : Exception("Not held by this addon")

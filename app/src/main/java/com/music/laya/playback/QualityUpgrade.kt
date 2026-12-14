@@ -2,6 +2,7 @@ package com.music.laya.playback
 
 import android.net.Uri
 import android.util.Log
+import com.music.laya.data.LosslessOutcomes
 import com.music.laya.data.TrackLog
 import com.music.laya.data.NerdStats
 import com.music.laya.data.sources.SourceResolver
@@ -10,6 +11,7 @@ import com.music.laya.data.sources.StreamFormat
 import com.music.laya.data.sources.StreamRequest
 import com.music.laya.data.sources.TrackMatcher
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 internal data class UpgradePlayhead(val entryGeneration: Long, val seekGeneration: Long, val position: Long) {
@@ -524,19 +526,23 @@ object QualityUpgrade {
             // again from scratch — this time waiting on every module, which is
             // what the live path could not afford to do. The source already
             // serving the track is left out — see [SourceResolver.upgradeFor].
-            SourceResolver.upgradeFor(
-                waiting.target.copy(durationSec = effectiveDurationSec),
-                playing = waiting.playing,
-                servedBy = waiting.servedBy,
-                // Asked for by hand, the match is the one that picked the copy
-                // in the first place rather than the two-second one. A track
-                // reverted to YouTube is measured at YouTube's upload length,
-                // which for a video's audio can sit several seconds off every
-                // catalogue copy — so the strict match found nothing, ever,
-                // and a song only JioSaavn holds could never come back to it.
-                byHand = mediaId in handAsked,
-                respectSourceOrder = true,
-            ).also {
+            val target = waiting.target.copy(durationSec = effectiveDurationSec)
+            val outcome = SourceResolver.beginLosslessOutcome(mediaId, target.takeUnless { mediaId in handAsked }, retry = true)
+            withContext(outcome) {
+                SourceResolver.upgradeFor(
+                    waiting.target.copy(durationSec = effectiveDurationSec),
+                    playing = waiting.playing,
+                    servedBy = waiting.servedBy,
+                    // Asked for by hand, the match is the one that picked the copy
+                    // in the first place rather than the two-second one. A track
+                    // reverted to YouTube is measured at YouTube's upload length,
+                    // which for a video's audio can sit several seconds off every
+                    // catalogue copy — so the strict match found nothing, ever,
+                    // and a song only JioSaavn holds could never come back to it.
+                    byHand = mediaId in handAsked,
+                    respectSourceOrder = true,
+                )
+            }.also {
                 found = it
                 if (it != null && needsLosslessFollowUp(it.format)) {
                     followUps[mediaId] = waiting.copy(

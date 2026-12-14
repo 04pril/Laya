@@ -1,6 +1,8 @@
 package com.music.laya.playback
 
 import android.os.SystemClock
+import com.music.laya.data.LosslessMissReason
+import com.music.laya.data.LosslessOutcomes
 import com.music.laya.data.NerdStats
 import com.music.laya.data.TrackLog
 import com.music.laya.data.YtMusicRepository
@@ -128,7 +130,7 @@ object DirectSourceGate {
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    private class Lookup(val work: Deferred<SourceStream?>, val startedAtMs: Long)
+    private class Lookup(val work: Deferred<SourceStream?>, val startedAtMs: Long, val outcome: LosslessOutcomes.Track)
 
     private val lookups = ConcurrentHashMap<String, Lookup>()
 
@@ -138,8 +140,9 @@ object DirectSourceGate {
      * ponytail: process-lifetime, bounded; a source enabled later is only
      * asked once the entry ages out.
      */
-    private val missed = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > KEPT
+    private class Miss(val at: Long, val outcome: LosslessOutcomes.Track?)
+    private val missed = object : LinkedHashMap<String, Miss>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Miss>?) = size > KEPT
     }
 
     /**
@@ -148,13 +151,23 @@ object DirectSourceGate {
      * one search. Null means nothing had it in time; the caller falls back to
      * YouTube and says so with [startedOnYouTube].
      */
-    suspend fun lookup(videoId: String, target: TrackMatcher.Target): SourceStream? {
-        synchronized(missed) {
-            missed[videoId]?.let { at -> if (SystemClock.elapsedRealtime() - at < MISS_KEPT_MS) return null }
+    suspend fun lookup(
+        videoId: String, target: TrackMatcher.Target, onSpeculativeOutcome: ((LosslessOutcomes.Track) -> Unit)? = null,
+    ): SourceStream? {
+        val cached = synchronized(missed) {
+            missed[videoId]?.takeIf { SystemClock.elapsedRealtime() - it.at < MISS_KEPT_MS }
         }
+        if (cached != null) {
+            cached.outcome?.let { if (onSpeculativeOutcome == null) it.activate() else onSpeculativeOutcome(it) }
+            return null
+        }
+        val outcome = SourceResolver.beginLosslessOutcome(videoId, target, speculative = true)
         val fresh = Lookup(
-            work = scope.async(TrackLog.about(videoId), start = CoroutineStart.LAZY) { find(videoId, target) },
+            work = scope.async(TrackLog.about(videoId) + outcome, start = CoroutineStart.LAZY) {
+                find(videoId, target)
+            },
             startedAtMs = SystemClock.elapsedRealtime(),
+            outcome = outcome,
         )
         val running = lookups.putIfAbsent(videoId, fresh)
         if (running != null) {
@@ -164,8 +177,11 @@ object DirectSourceGate {
             fresh.work.start()
         }
         val lookup = running ?: fresh
+        if (onSpeculativeOutcome == null) lookup.outcome.activate() else onSpeculativeOutcome(lookup.outcome)
         val waited = SystemClock.elapsedRealtime() - lookup.startedAtMs
-        return withTimeoutOrNull(LOOKUP_TIMEOUT_MS - waited) { lookup.work.await() }
+        return withTimeoutOrNull(LOOKUP_TIMEOUT_MS - waited) { lookup.work.await() }.also {
+            if (it == null && lookup.work.isActive) lookup.outcome.overall(LosslessMissReason.TIMEOUT)
+        }
     }
 
     /** The lookup for [videoId] if it is still going, past the point anyone waits for it. */
@@ -181,7 +197,8 @@ object DirectSourceGate {
         // Only a clean "nobody has it" is remembered. A source that errored may
         // have it once it recovers, so the next play asks again.
         if (answer.stream == null && !answer.errored) {
-            synchronized(missed) { missed[videoId] = SystemClock.elapsedRealtime() }
+            val outcome = LosslessOutcomes.currentLookup()
+            synchronized(missed) { missed[videoId] = Miss(SystemClock.elapsedRealtime(), outcome) }
         }
         return answer.stream
     }

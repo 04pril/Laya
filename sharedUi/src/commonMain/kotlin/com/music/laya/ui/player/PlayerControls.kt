@@ -217,9 +217,11 @@ internal fun PlayerScrubber(
     transitionWindow: ClosedFloatingPointRange<Float>?,
     onScrub: (Float) -> Unit,
     onScrubFinished: () -> Unit,
-    centerLabel: @Composable BoxScope.() -> Unit = {},
+    centerLabel: @Composable BoxScope.(elapsed: String, remaining: String) -> Unit = { _, _ -> },
 ) {
     val shown = shown()
+    val elapsed = formatTime((shown * durationMs).toLong())
+    val remaining = "-" + formatTime(durationMs - (shown * durationMs).toLong())
     // Held as a State and read only inside the bar's draw: the blend republishes
     // every fade tick, and collecting it by value here would recompose the
     // scrubber and its labels thirty times a second for a change only the
@@ -256,12 +258,12 @@ internal fun PlayerScrubber(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = formatTime((shown * durationMs).toLong()),
+                    text = elapsed,
                     style = MaterialTheme.typography.labelMedium,
                     color = LocalPlayerTint.current.copy(alpha = 0.55f),
                 )
                 Text(
-                    text = "-" + formatTime(durationMs - (shown * durationMs).toLong()),
+                    text = remaining,
                     style = MaterialTheme.typography.labelMedium,
                     color = LocalPlayerTint.current.copy(alpha = 0.55f),
                 )
@@ -275,7 +277,7 @@ internal fun PlayerScrubber(
                     .matchParentSize()
                     .graphicsLayer { alpha = 1f - mixPulse.cover },
             ) {
-                centerLabel()
+                centerLabel(elapsed, remaining)
             }
             val mixingShown by remember { derivedStateOf { mixPulse.cover > 0f } }
             if (mixingShown) {
@@ -367,13 +369,18 @@ internal val LocalPlayerTint = compositionLocalOf { Color.White }
 
 /**
  * The quality badge between the timestamps — "Lossless", "Hi-Res", a loading
- * shimmer while a lossless source is still being looked for.
+ * shimmer while a lossless source is still being looked for — and, where
+ * Settings asks for it, the name of the source serving the track beside it.
  */
 @Composable
 internal fun PlaybackQualityLabel(
     song: Song,
     isLoading: Boolean,
+    elapsed: String,
+    remaining: String,
     modifier: Modifier = Modifier,
+    /** The source name's tap, while Settings lets it open the lossless lookup's outcome. */
+    onOpenSource: () -> Unit = {},
 ) {
     val wifiQuality by PlayerSettings.audioQualityWifi.collectAsStateWithLifecycle()
     val cellularQuality by PlayerSettings.audioQualityCellular.collectAsStateWithLifecycle()
@@ -390,12 +397,112 @@ internal fun PlaybackQualityLabel(
     // should keep saying "loading" through that stretch rather than going
     // blank only to possibly say "loading" again a moment later.
     val racingLossless by NerdStats.racingLossless.collectAsStateWithLifecycle()
-    LosslessOrStats(
+    val showSource by PlayerSettings.showAudioSource.collectAsStateWithLifecycle()
+    val showReason by PlayerSettings.showLosslessReason.collectAsStateWithLifecycle()
+    val badge = qualityBadge(
         isLoading = isLoading,
         stillRacing = song.videoId in racingLossless,
         losslessRequested = effectiveQuality == AudioQuality.LOSSLESS,
         nerdStats = nerdStats,
+    )
+    if (!showSource) {
+        badge?.let { QualityBadgeLabel(it, modifier) }
+        return
+    }
+    val source = nerdStats.forPlayingSong(song)?.sourceName
+        ?: stringResource(Res.string.audio_source_unknown)
+    val measurer = rememberTextMeasurer()
+    val timeStyle = MaterialTheme.typography.labelMedium
+    val remainingWidth = measurer.measure(remaining, timeStyle).size.width
+    val badgeStyle = sourceBadgeTextStyle()
+    val separator = " · "
+    val nameWidth = measurer.measure(source, badgeStyle).size.width
+    val abbreviatedWidth = measurer.measure(source.take(1) + "…", badgeStyle).size.width
+    val minSourceWidth = minOf(nameWidth, abbreviatedWidth) +
+        if (badge == null) 0 else measurer.measure(separator, badgeStyle).size.width
+    Layout(
         modifier = modifier,
+        content = {
+            badge?.let { QualityBadgeLabel(it) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (badge != null) BadgeText(separator, alpha = 0.45f)
+                AudioSourceName(
+                    name = source,
+                    onClick = onOpenSource.takeIf { showReason },
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+        },
+    ) { measurables, constraints ->
+        // The badge keeps the exact place and height it has with the source
+        // off — centred, as [Alignment.Center] rounds — and the source only
+        // takes what is left before the remaining timestamp.
+        val width = constraints.maxWidth
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val badgePlaceable = if (badge != null) measurables[0].measure(loose) else null
+        val badgeLeft = badgePlaceable?.let { ((width - it.width) / 2f).roundToInt() } ?: 0
+        val badgeEnd = badgePlaceable?.let {
+            if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) width - badgeLeft else badgeLeft + it.width
+        }
+        val sourceRoom = if (badgeEnd != null) {
+            width - remainingWidth - badgeEnd
+        } else {
+            width - 2 * maxOf(measurer.measure(elapsed, timeStyle).size.width, remainingWidth)
+        }
+        val sourcePlaceable = if (sourceRoom >= minSourceWidth) {
+            measurables.last().measure(loose.copy(maxWidth = sourceRoom))
+        } else null
+        val height = badgePlaceable?.height ?: sourcePlaceable?.height ?: 0
+        layout(width, height) {
+            badgePlaceable?.place(badgeLeft, 0)
+            sourcePlaceable?.placeRelative(
+                x = badgeEnd ?: (width - sourcePlaceable.width) / 2,
+                y = (height - sourcePlaceable.height) / 2,
+            )
+        }
+    }
+}
+
+internal fun NerdStats.Snapshot?.forPlayingSong(song: Song): NerdStats.Snapshot? =
+    this?.takeIf { it.mediaId == song.videoId }
+
+@Composable
+private fun sourceBadgeTextStyle(): TextStyle = MaterialTheme.typography.labelMedium.copy(
+    fontWeight = FontWeight.Medium,
+    fontSize = (MaterialTheme.typography.labelMedium.fontSize.value + BADGE_SIZE_BUMP).sp,
+)
+
+/** Text in the quality badge's own type. */
+@Composable
+private fun BadgeText(text: String, alpha: Float, modifier: Modifier = Modifier) {
+    Text(
+        text = text,
+        style = sourceBadgeTextStyle(),
+        color = LocalPlayerTint.current.copy(alpha = alpha),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
+}
+
+/**
+ * The serving source's name in the badge row. With [onClick] it opens the
+ * lossless lookup's outcome: a little brighter, and a button to accessibility.
+ */
+@Composable
+private fun AudioSourceName(name: String, onClick: (() -> Unit)?, modifier: Modifier = Modifier) {
+    if (onClick == null) {
+        BadgeText(name, alpha = 0.45f, modifier = modifier)
+        return
+    }
+    val openLabel = stringResource(Res.string.audio_source_open)
+    val sourceLabel = stringResource(Res.string.audio_source)
+    BadgeText(
+        text = name,
+        alpha = 0.7f,
+        modifier = modifier
+            .semantics { contentDescription = "$sourceLabel: $name" }
+            .clickable(onClickLabel = openLabel, role = Role.Button, onClick = onClick),
     )
 }
 
@@ -1899,21 +2006,19 @@ private fun formatTime(ms: Long): String {
 }
 
 /**
- * The gap between the two timestamps under the seek bar: just the "Lossless"
- * badge when one applies, and nothing otherwise. The stats line that used to
+ * What the gap between the two timestamps under the seek bar announces: just
+ * the "Lossless" badge when one applies, and null otherwise. The stats line that used to
  * fall back to lives inside the sleeve now (see the bottom-centre overlay on
  * the artwork Box above), so there is no tap here to swap it in — the two say
  * the same thing at different resolutions, both read off the stream being
  * decoded rather than off what a source offered to send.
  */
-@Composable
-private fun LosslessOrStats(
+private fun qualityBadge(
     isLoading: Boolean,
     stillRacing: Boolean,
     losslessRequested: Boolean,
     nerdStats: NerdStats.Snapshot?,
-    modifier: Modifier = Modifier,
-) {
+): QualityBadge? =
     when {
         // Still resolving — either the player itself is buffering, or a
         // module is still racing YouTube for this track in the background
@@ -1937,7 +2042,26 @@ private fun LosslessOrStats(
         // only a genuinely unmeasured track — or a real race via
         // [stillRacing] — earns this label.
         (stillRacing && nerdStats?.isLossless != true) ||
-            (isLoading && losslessRequested && nerdStats == null) -> LosslessLabel(
+            (isLoading && losslessRequested && nerdStats == null) -> QualityBadge.UPGRADING
+        // Same line Tidal, Qobuz and Apple Music draw it at — see
+        // [NerdStats.Snapshot.isHiRes].
+        nerdStats?.isLossless == true -> if (nerdStats.isHiRes) QualityBadge.HI_RES_LOSSLESS else QualityBadge.LOSSLESS
+        nerdStats?.isDolbyAtmos == true -> QualityBadge.DOLBY_ATMOS
+        // Lossy, but the good end of lossy — a module's 320kbps tier, which
+        // for a great many tracks is the best copy that exists anywhere the
+        // app can reach. See [NerdStats.Snapshot.isHiQuality].
+        nerdStats?.isHiQuality == true -> QualityBadge.HIGH_QUALITY
+        // Below that, no badge: "Medium Quality" and "Data Saver" are gone.
+        // The space under the bar is kept for what is worth announcing.
+        else -> null
+    }
+
+private enum class QualityBadge { UPGRADING, LOSSLESS, HI_RES_LOSSLESS, DOLBY_ATMOS, HIGH_QUALITY }
+
+@Composable
+private fun QualityBadgeLabel(badge: QualityBadge, modifier: Modifier = Modifier) {
+    when (badge) {
+        QualityBadge.UPGRADING -> LosslessLabel(
             text = stringResource(Res.string.upgrading_quality),
             iconPainter = painterResource(Res.drawable.ic_lossless),
             // Breathes for as long as the search runs: a wait, not a result,
@@ -1946,10 +2070,8 @@ private fun LosslessOrStats(
             animated = false,
             modifier = modifier,
         )
-        nerdStats?.isLossless == true -> LosslessLabel(
-            // Same line Tidal, Qobuz and Apple Music draw it at — see
-            // [NerdStats.Snapshot.isHiRes].
-            text = stringResource(if (nerdStats.isHiRes) Res.string.hi_res_lossless else Res.string.lossless),
+        QualityBadge.LOSSLESS, QualityBadge.HI_RES_LOSSLESS -> LosslessLabel(
+            text = stringResource(if (badge == QualityBadge.HI_RES_LOSSLESS) Res.string.hi_res_lossless else Res.string.lossless),
             iconPainter = painterResource(Res.drawable.ic_lossless),
             // Shimmer is reserved for the thing that was asked for and
             // confirmed. It is what makes the badge read as an achievement
@@ -1957,16 +2079,13 @@ private fun LosslessOrStats(
             animated = true,
             modifier = modifier,
         )
-        nerdStats?.isDolbyAtmos == true -> LosslessLabel(
+        QualityBadge.DOLBY_ATMOS -> LosslessLabel(
             text = "Dolby Atmos",
             animated = true,
             iconPainter = painterResource(Res.drawable.ic_dolby_atmos),
             modifier = modifier,
         )
-        // Lossy, but the good end of lossy — a module's 320kbps tier, which
-        // for a great many tracks is the best copy that exists anywhere the
-        // app can reach. See [NerdStats.Snapshot.isHiQuality].
-        nerdStats?.isHiQuality == true -> LosslessLabel(
+        QualityBadge.HIGH_QUALITY -> LosslessLabel(
             text = stringResource(Res.string.high_quality),
             animated = false,
             iconPainter = rememberVectorPainter(Icons.Rounded.Headphones),
@@ -1974,9 +2093,6 @@ private fun LosslessOrStats(
             iconSize = 13.dp,
             modifier = modifier,
         )
-        // Below that, no badge: "Medium Quality" and "Data Saver" are gone.
-        // The space under the bar is kept for what is worth announcing.
-        else -> {}
     }
 }
 

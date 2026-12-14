@@ -289,6 +289,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // The process singleton: a widget intent may have built it, queue restored, before any UI existed.
     val player = remember { IosPlayer.shared(engine) }
     var nowPlayingOpen by remember { mutableStateOf(false) }
+    var playbackInfoOpen by remember(nowPlayingOpen) { mutableStateOf(false) }
     // Pushed pages (one global stack; a tab tap clears it) and the long-press menu.
     var stack by remember { mutableStateOf(emptyList<IosPage>()) }
     var menuSong by remember { mutableStateOf<Song?>(null) }
@@ -3094,9 +3095,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 (m.videoId in pinnedOriginals || (!player.playingFromSource && player.canSubstitute(m)))
                             ) ({ player.upgradeQuality() }) else null,
                             upgradeInProgress = player.upgrading,
-                            onCopyLog = if (nowPlayingOpen) ({
-                                scope.launch { IosPlayerHost.showMessage("Copied ${copyTrackLog(m)} log lines") }
-                            }) else null,
+                            onPlaybackInfo = if (nowPlayingOpen && m.videoId == song?.videoId &&
+                                AppSettings.showAudioSource.value
+                            ) ({ playbackInfoOpen = true }) else null,
+                            onCopyLog = if (nowPlayingOpen) ({ IosPlayerHost.copyTrackLog(m) }) else null,
                             onSharePlaybackLog = if (nowPlayingOpen && IosPlaybackLog.enabled) ({
                                 if (!sharePlaybackLog(player.playbackLog.report(m))) {
                                     IosPlayerHost.showMessage(logShareError)
@@ -3325,6 +3327,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         lyricsUnavailable = lyricsChecked && lyrics == null,
                                         lyricsOffsetOpen = lyricsOffsetPicker,
                                         onDismissLyricsOffset = { lyricsOffsetPicker = false },
+                                        playbackInfoOpen = playbackInfoOpen,
+                                        onPlaybackInfoChange = { playbackInfoOpen = it },
                                         windowWidth = maxWidth,
                                         windowHeight = maxHeight,
                         )

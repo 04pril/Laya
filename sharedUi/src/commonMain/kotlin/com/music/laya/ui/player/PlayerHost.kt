@@ -180,6 +180,9 @@ interface PlayerHost {
     /** A short, non-blocking notice — a Toast on the phone. */
     fun showMessage(message: String)
 
+    /** The player menu's "Copy log" for [song]: its track log on the clipboard, and a notice saying so. */
+    fun copyTrackLog(song: Song)
+
     /** The full signal-chain readout, opened from the output drawer. */
     @Composable
     fun AudioPipelineDialog(hazeState: HazeState, isPlaying: Boolean, onDismiss: () -> Unit)
@@ -330,6 +333,10 @@ interface PlayerSettingsSource {
      */
     val reverbEnabled: StateFlow<Boolean>
     val showNerdStats: StateFlow<Boolean>
+    /** The serving source's name beside the quality badge. */
+    val showAudioSource: StateFlow<Boolean>
+    /** That name opening the lossless lookup's outcome; only in force with [showAudioSource]. */
+    val showLosslessReason: StateFlow<Boolean>
     /** Whether the "Best Part" button is offered on the artwork. */
     val showBestPart: StateFlow<Boolean>
     val smartAnalysis: StateFlow<SmartAnalysis>

@@ -1500,7 +1500,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         guard duration.isFinite, duration > 0, position.isFinite,
               duration - position < swapMinRemainingSec else { return }
         if cancelSwap() {
-            swapRefused("too close to track end; staying on the playing copy")
+            swapRefusedAtEnd()
         }
     }
 
@@ -1513,7 +1513,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         guard fade == nil, joinScheduled == nil, let old = currentItem, player.currentItem === old, old.status != .failed
         else { return swapRefused("skipped") }
         if !isCurrentItemUnheard(old) && !hasRemainingForSwap(old) {
-            return swapRefused("too close to track end; staying on the playing copy")
+            return swapRefusedAtEnd()
         }
         let gen = swapGen
         preparingSwap = true
@@ -1577,7 +1577,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                         self.swapTakeOverUnopened(deck, item, gen)
                     } else if let old = self.currentItem, self.player.currentItem === old, !self.hasRemainingForSwap(old) {
                         self.cancelSwap()
-                        self.swapRefused("too close to track end; staying on the playing copy")
+                        self.swapRefusedAtEnd()
                     } else {
                         self.swapAlign(item, deck, gen, attempt: 0)
                     }
@@ -1595,14 +1595,14 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         if !isCurrentItemUnheard(old) {
             if !hasRemainingForSwap(old) {
                 cancelSwap()
-                return swapRefused("too close to track end; staying on the playing copy")
+                return swapRefusedAtEnd()
             }
             return swapAlign(item, deck, gen, attempt: 0)
         }
         let targetSeekMs = pendingSeekMs ?? seekingToMs
         if let seekMs = targetSeekMs, seekMs > 0, !hasRemainingForSwap(item, atPositionSec: Double(seekMs) / 1000) {
             cancelSwap()
-            return swapRefused("too close to track end; staying on the playing copy")
+            return swapRefusedAtEnd()
         }
         if let seekMs = targetSeekMs {
             // Keep pendingSeekMs intact until takeover commits, so if the opening item becomes ready first it still seeks.
@@ -1623,14 +1623,14 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         if !isCurrentItemUnheard(oldItem) {
             if !hasRemainingForSwap(oldItem) {
                 cancelSwap()
-                return swapRefused("too close to track end; staying on the playing copy")
+                return swapRefusedAtEnd()
             }
             return swapAlign(item, deck, gen, attempt: 0)
         }
         if let seekMs = soughtMs ?? pendingSeekMs ?? seekingToMs, seekMs > 0,
            !hasRemainingForSwap(item, atPositionSec: Double(seekMs) / 1000) {
             cancelSwap()
-            return swapRefused("too close to track end; staying on the playing copy")
+            return swapRefusedAtEnd()
         }
         if listener?.canCommitSourceSwap() == false {
             cancelSwap()
@@ -1664,7 +1664,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         reportProgress()
         updateNowPlayingTiming()
         nativeLog("AudioEngine: source swapped directly before opening copy sounded")
-        listener?.onSourceSwap(applied: true)
+        listener?.onSourceSwap(applied: true, windowMissed: false)
     }
 
     /// Cues the copy a moment ahead of the playing one and starts it at the host time the old one gets there.
@@ -1672,7 +1672,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         guard gen == swapGen, let old = currentItem, player.currentItem === old else { return }
         if !hasRemainingForSwap(old) {
             cancelSwap()
-            return swapRefused("too close to track end; staying on the playing copy")
+            return swapRefusedAtEnd()
         }
         let rate = max(speed, 0.1)
         let running = player.timeControlStatus == .playing
@@ -1715,7 +1715,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         guard gen == swapGen, swapItem === item else { return }
         if let oldItem = currentItem, !hasRemainingForSwap(oldItem) {
             cancelSwap()
-            return swapRefused("too close to track end; staying on the playing copy")
+            return swapRefusedAtEnd()
         }
         if listener?.canCommitSourceSwap() == false {
             cancelSwap()
@@ -1768,7 +1768,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         reportProgress()
         updateNowPlayingTiming()
         nativeLog("AudioEngine: source swapped at \(player.currentTime().seconds)s")
-        listener?.onSourceSwap(applied: true)
+        listener?.onSourceSwap(applied: true, windowMissed: false)
     }
 
     private func finishRetiringSwapDeck(placePendingNext: Bool = true) {
@@ -1790,9 +1790,13 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     /// The asked-for copy will not play: Kotlin puts its record of the playing source back (what the player shows,
     /// the failure memory), which it had already moved to the copy when it asked.
-    private func swapRefused(_ why: String, warn: Bool = false) {
+    private func swapRefusedAtEnd() {
+        swapRefused("too close to track end; staying on the playing copy", windowMissed: true)
+    }
+
+    private func swapRefused(_ why: String, warn: Bool = false, windowMissed: Bool = false) {
         nativeLog("AudioEngine: source swap \(why)", warn: warn)
-        listener?.onSourceSwap(applied: false)
+        listener?.onSourceSwap(applied: false, windowMissed: windowMissed)
         if let item = currentItem, item === player.currentItem, item.status == .readyToPlay {
             reportAudioFormat(item)
         }

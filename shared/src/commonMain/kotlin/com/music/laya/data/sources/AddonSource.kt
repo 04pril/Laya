@@ -1,5 +1,7 @@
 package com.music.laya.data.sources
 
+import com.music.laya.data.sources.lossless.missReasonOf
+
 import com.music.laya.data.TrackLog
 import com.music.laya.data.model.Song
 import com.music.laya.data.settings.AppSettings
@@ -206,6 +208,7 @@ class AddonSource(
             }
             val tier = request?.tier ?: AddonClient.TIER_LOSSLESS
             val tracks = client.search(query, tier).getOrElse { failure ->
+                currentCoroutineContext()[SourceResolver.OutcomeFailure]?.report(missReasonOf(failure))
                 TrackLog.w(TAG, "${config.displayName}: search failed — ${failure.message}")
                 currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
                 return@withContext emptyList()
@@ -272,6 +275,7 @@ class AddonSource(
                 // search row had, else null so [SourceResolver] moves on.
                 val failure = result.exceptionOrNull()
                 if (failure !is AddonNotFound) {
+                    currentCoroutineContext()[SourceResolver.OutcomeFailure]?.report(failure?.let(::missReasonOf))
                     TrackLog.w(TAG, "${config.displayName}: stream failed for $trackId — ${failure?.message}")
                     currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
                 }

@@ -74,6 +74,7 @@ import io.ktor.client.engine.darwin.DarwinHttpRequestException
 import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.ResponseException
 import com.music.laya.sharedui.resources.Res
+import com.music.laya.sharedui.resources.playback_info
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.sharedui.resources.connected
 import com.music.laya.sharedui.resources.sign_out
@@ -333,6 +334,7 @@ internal fun IosSongMenu(
     onLyricsOffset: (() -> Unit)? = null,
     pictureVisible: Boolean = false,
     onTogglePicture: (() -> Unit)? = null,
+    onPlaybackInfo: (() -> Unit)? = null,
     onCopyLog: (() -> Unit)? = null,
     onSharePlaybackLog: (() -> Unit)? = null,
     onShareSessionLog: (() -> Unit)? = null,
@@ -396,6 +398,7 @@ internal fun IosSongMenu(
             Action(Icons.Rounded.Videocam, label, it)
         }
         onLyricsOffset?.let { Action(Icons.Rounded.Tune, iosText("가사 싱크", "Lyrics offset"), it) }
+        onPlaybackInfo?.let { Action(Icons.Rounded.Info, stringResource(Res.string.playback_info), it) }
         onCopyLog?.let { Action(Icons.Rounded.BugReport, iosText("로그 복사", "Copy log"), it) }
         onSharePlaybackLog?.let { Action(Icons.Rounded.BugReport, iosText("곡 재생 로그 공유", "Share playback log"), it) }
         onShareSessionLog?.let { Action(Icons.Rounded.BugReport, iosText("전체 세션 로그 공유", "Share session log"), it) }

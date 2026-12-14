@@ -1222,4 +1222,31 @@
     <string name="spotify_like_no_match">Liked on YouTube Music only: no Spotify match</string>
     <string name="spotify_like_failed">Could not update Spotify Liked Songs</string>
     <string name="search_for_songs">Search for songs</string>
+    <!-- Audio source beside the quality badge, and why a track isn't lossless (#103) -->
+    <string name="show_audio_source">Show audio source</string>
+    <string name="show_audio_source_subtitle">Name the service playing the track next to the quality badge</string>
+    <string name="show_lossless_reason">Show why it isn’t lossless</string>
+    <string name="show_lossless_reason_subtitle">Tap the source name to see what each lossless service answered</string>
+    <string name="audio_source">Audio source</string>
+    <string name="playback_info">Playback info</string>
+    <string name="audio_source_unknown">Unknown</string>
+    <string name="audio_source_open">Show audio source details</string>
+    <string name="audio_source_lossless">Lossless</string>
+    <string name="audio_source_lossless_yes">Yes</string>
+    <string name="audio_source_lossless_no">No</string>
+    <string name="audio_source_reason">Reason</string>
+    <string name="audio_source_providers">Lossless services</string>
+    <string name="audio_source_no_outcome">No lossless lookup was recorded for this track.</string>
+    <string name="lossless_provider_delivered">Delivered</string>
+    <string name="lossless_reason_rate_limited">Rate limited</string>
+    <string name="lossless_reason_verify_required">Verification needed</string>
+    <string name="lossless_reason_not_found">Track not found</string>
+    <string name="lossless_reason_too_long">Over 15 minutes</string>
+    <string name="lossless_reason_timeout">Lookup timed out</string>
+    <string name="lossless_reason_swap_failed">Swap failed</string>
+    <string name="lossless_reason_swap_window_missed">Couldn’t confirm 20 seconds left to switch</string>
+    <string name="lossless_reason_provider_down">Service down</string>
+    <string name="lossless_reason_lookup_failed">Lookup failed</string>
+    <string name="lossless_reason_disabled">Turned off in Settings</string>
+    <string name="copy_track_log">Copy track log</string>
 </resources>

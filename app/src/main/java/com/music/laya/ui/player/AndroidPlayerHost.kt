@@ -2,6 +2,8 @@ package com.music.laya.ui.player
 
 import com.music.laya.data.settings.VideoScale
 import com.music.laya.wear.WearBridge
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.database.ContentObserver
 import android.media.AudioFormat
@@ -19,6 +21,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.laya.R
+import com.music.laya.data.NerdStats
+import com.music.laya.data.TrackLog
 import com.music.laya.data.canvas.CanvasArtwork
 import com.music.laya.data.canvas.CanvasRepository
 import com.music.laya.data.listentogether.ListenTogether
@@ -45,6 +49,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -81,6 +87,8 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val reduceDynamicBlur get() = AppSettings.reduceDynamicBlur
         override val reverbEnabled get() = AppSettings.reverbEnabled
         override val showNerdStats get() = AppSettings.showNerdStats
+        override val showAudioSource get() = AppSettings.showAudioSource
+        override val showLosslessReason get() = AppSettings.showLosslessReason
         override val showBestPart get() = AppSettings.showBestPart
         override val smartAnalysis get() = AppSettings.smartAnalysis
         override val smartFadeEnabled get() = AppSettings.smartFadeEnabled
@@ -245,6 +253,10 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
 
     override fun showMessage(message: String) {
         main.post { Toast.makeText(app, message, Toast.LENGTH_SHORT).show() }
+    }
+
+    override fun copyTrackLog(song: Song) {
+        scope.launch { copyTrackLogToClipboard(app, song) }
     }
 
     override val castState: StateFlow<CastUi> by lazy {
@@ -421,5 +433,22 @@ private class MusicStreamVolume(private val context: Context) : SystemVolume {
 
     override fun refresh() {
         _level.value = read()
+    }
+}
+
+/** "Copy log" from the player: [song]'s track log on the clipboard, and a notice with its line count. */
+suspend fun copyTrackLogToClipboard(context: Context, song: Song) {
+    val text = TrackLog.forTrack(song, NerdStats.current.value)
+    // The line count, not just "copied": it is the one thing the system's own
+    // paste confirmation doesn't say, and an empty log is a real outcome worth
+    // seeing rather than a silent one.
+    val lines = text.lineSequence().count()
+    withContext(Dispatchers.Main) {
+        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(null, text))
+        Toast.makeText(
+            context,
+            context.resources.getQuantityString(R.plurals.log_copied_line_count, lines, lines),
+            Toast.LENGTH_SHORT,
+        ).show()
     }
 }

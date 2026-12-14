@@ -753,6 +753,8 @@ fun NowPlayingScreen(
     lyricsUnavailable: Boolean,
     lyricsOffsetOpen: Boolean,
     onDismissLyricsOffset: () -> Unit,
+    playbackInfoOpen: Boolean,
+    onPlaybackInfoChange: (Boolean) -> Unit,
     /** The width of the window the player is in — see [fullBleedArtworkAvailable]. */
     windowWidth: Dp,
     /**
@@ -1137,6 +1139,7 @@ fun NowPlayingScreen(
     PlayerBackHandler(enabled = showAudioOutput) { showAudioOutput = false }
 
     PlayerBackHandler(enabled = showVideoQuality) { showVideoQuality = false }
+    PlayerBackHandler(enabled = playbackInfoOpen) { onPlaybackInfoChange(false) }
 
     PlayerBackHandler(enabled = showLyricsProviders) { showLyricsProviders = false }
 
@@ -1694,6 +1697,13 @@ fun NowPlayingScreen(
                 onDismiss = { showVideoQuality = false },
             )
         }
+        if (playbackInfoOpen) {
+            AudioSourceSheet(
+                hazeState = playerHaze,
+                song = song,
+                onDismiss = { onPlaybackInfoChange(false) },
+            )
+        }
         if (showAudioOutput) {
             key(audioOutputOpenings) {
                 AudioOutputSheet(
@@ -1941,13 +1951,16 @@ fun NowPlayingScreen(
                                 ?.let { it.start..it.end },
                             onScrub = onScrub,
                             onScrubFinished = onScrubFinished,
-                        ) {
+                        ) { elapsed, remaining ->
                             PlaybackQualityLabel(
                                 song = song,
                                 isLoading = isLoading,
+                                elapsed = elapsed,
+                                remaining = remaining,
                                 modifier = Modifier
                                     .align(Alignment.Center)
                                     .padding(horizontal = 8.dp),
+                                onOpenSource = { onPlaybackInfoChange(true) },
                             )
                         }
                     },
@@ -2182,13 +2195,16 @@ fun NowPlayingScreen(
                                         ?.let { it.start..it.end },
                                     onScrub = onScrub,
                                     onScrubFinished = onScrubFinished,
-                                ) {
+                                ) { elapsed, remaining ->
                                     PlaybackQualityLabel(
                                         song = song,
                                         isLoading = isLoading,
+                                        elapsed = elapsed,
+                                        remaining = remaining,
                                         modifier = Modifier
                                             .align(Alignment.Center)
                                             .padding(horizontal = 8.dp),
+                                        onOpenSource = { onPlaybackInfoChange(true) },
                                     )
                                 }
                             },
@@ -2461,7 +2477,7 @@ fun NowPlayingScreen(
                 // artwork, rather than changing the status-bar glyph colour per cover.
                 // A subview replaces that hero with an artwork-derived mesh, so it gets
                 // only a modest floor rather than an opaque status-bar surface.
-                val playerSubviewOpen = lyricsOpen || queueOpen || lyricsOffsetOpen ||
+                val playerSubviewOpen = lyricsOpen || queueOpen || lyricsOffsetOpen || playbackInfoOpen ||
                     showAudioPipeline || showCast || showAudioOutput || showVideoQuality || showLyricsProviders ||
                     lyricsShare != null
                 val topGradientAlpha = if (playerSubviewOpen) {
@@ -4037,13 +4053,16 @@ fun NowPlayingScreen(
                                     ?.let { it.start..it.end },
                                 onScrub = onScrub,
                                 onScrubFinished = onScrubFinished,
-                            ) {
+                            ) { elapsed, remaining ->
                                 PlaybackQualityLabel(
                                     song = song,
                                     isLoading = isLoading,
+                                    elapsed = elapsed,
+                                    remaining = remaining,
                                     modifier = Modifier
                                         .align(Alignment.Center)
                                         .padding(horizontal = 8.dp),
+                                    onOpenSource = { onPlaybackInfoChange(true) },
                                 )
                             }
                         },

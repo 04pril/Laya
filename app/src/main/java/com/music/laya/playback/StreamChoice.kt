@@ -1,5 +1,7 @@
 package com.music.laya.playback
 
+import com.music.laya.data.LosslessOutcomes
+
 import android.os.SystemClock
 import com.music.laya.data.sources.SourceStream
 import java.util.concurrent.ConcurrentHashMap
@@ -49,7 +51,9 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object StreamChoice {
 
-    private class Choice(val stream: SourceStream, val at: Long, val substituted: Boolean)
+    private class Choice(
+        val stream: SourceStream, val at: Long, val substituted: Boolean, val outcome: LosslessOutcomes.Track? = null,
+    )
 
     private val chosen = ConcurrentHashMap<String, Choice>()
 
@@ -109,9 +113,15 @@ object StreamChoice {
      * from another file. The playing track's own upgrade picks the better copy
      * up instead.
      */
-    fun rememberIfAbsent(videoId: String, stream: SourceStream, substituted: Boolean): Boolean {
+    fun rememberIfAbsent(
+        videoId: String, stream: SourceStream, substituted: Boolean, outcome: LosslessOutcomes.Track? = null,
+    ): Boolean {
         if (of(videoId) != null) return false
-        return chosen.putIfAbsent(videoId, Choice(stream, SystemClock.elapsedRealtime(), substituted)) == null
+        return chosen.putIfAbsent(videoId, Choice(stream, SystemClock.elapsedRealtime(), substituted, outcome)) == null
+    }
+
+    fun activateOutcome(videoId: String, stream: SourceStream) {
+        chosen[videoId]?.takeIf { it.stream === stream }?.outcome?.activate()
     }
 
     /**

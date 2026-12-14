@@ -213,6 +213,10 @@ internal object IosPlayerHost : PlayerHost {
     val messages = MutableStateFlow<String?>(null)
     override fun showMessage(message: String) { messages.value = message }
 
+    override fun copyTrackLog(song: Song) {
+        MainScope().launch { showMessage("Copied ${com.music.laya.ios.copyTrackLog(song)} log lines") }
+    }
+
     /** [showMessage] for a catalogue string, resolved off the caller's thread of control. */
     fun showMessage(res: StringResource, vararg args: Any) {
         MainScope().launch { messages.value = getString(res, *args) }
@@ -246,6 +250,8 @@ private object IosPlayerSettings : PlayerSettingsSource {
     override val reduceDynamicBlur get() = AppSettings.reduceDynamicBlur
     override val reverbEnabled get() = AppSettings.reverbEnabled
     override val showNerdStats get() = AppSettings.showNerdStats
+    override val showAudioSource get() = AppSettings.showAudioSource
+    override val showLosslessReason get() = AppSettings.showLosslessReason
     override val showBestPart get() = AppSettings.showBestPart
     override val smartAnalysis get() = AppSettings.smartAnalysis
     override val smartFadeEnabled get() = AppSettings.smartFadeEnabled

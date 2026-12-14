@@ -1,0 +1,343 @@
+package com.music.laya.ui.player
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import com.music.laya.data.LosslessMissReason
+import com.music.laya.data.LosslessOutcomes
+import com.music.laya.data.NerdStats
+import com.music.laya.data.model.Song
+import com.music.laya.data.settings.AudioQuality
+import com.music.laya.data.settings.MixBlend
+import com.music.laya.data.sources.StreamFormat
+import com.music.laya.sharedui.resources.Res
+import com.music.laya.sharedui.resources.audio_source_lossless_no
+import com.music.laya.sharedui.resources.audio_source_no_outcome
+import com.music.laya.sharedui.resources.audio_source_unknown
+import com.music.laya.sharedui.resources.copy_track_log
+import com.music.laya.sharedui.resources.hi_res_lossless
+import com.music.laya.sharedui.resources.lossless_provider_delivered
+import com.music.laya.sharedui.resources.lossless_reason_not_found
+import com.music.laya.sharedui.resources.lossless_reason_rate_limited
+import com.music.laya.sharedui.resources.lossless_reason_swap_window_missed
+import com.music.laya.ui.theme.LayaTheme
+import dev.chrisbanes.haze.HazeState
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.jetbrains.compose.resources.stringResource
+import java.lang.reflect.Proxy
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** #103: the audio source in the quality badge row, and the sheet it opens. */
+@OptIn(ExperimentalComposeUiApi::class)
+class AudioSourceBadgeLayoutTest {
+    private val song = Song("preview", "Snowman", "Sia", null)
+    private val showSource = MutableStateFlow(false)
+    private val showReason = MutableStateFlow(false)
+    private val copied = mutableListOf<Song>()
+
+    @BeforeTest fun installHost() {
+        val settings = Proxy.newProxyInstance(PlayerSettingsSource::class.java.classLoader, arrayOf(PlayerSettingsSource::class.java)) { _, method, _ ->
+            when (method.name) {
+                "getShowAudioSource" -> showSource
+                "getShowLosslessReason" -> showReason
+                "getAudioQualityWifi", "getAudioQualityCellular" -> MutableStateFlow(AudioQuality.LOSSLESS)
+                "getMeteredConnection" -> MutableStateFlow<Boolean?>(false)
+                "getSmartMixBlend" -> MutableStateFlow<MixBlend?>(null)
+                "getLyricsOffsetMs" -> MutableStateFlow(0)
+                else -> MutableStateFlow(false)
+            }
+        } as PlayerSettingsSource
+        val host = Proxy.newProxyInstance(PlayerHost::class.java.classLoader, arrayOf(PlayerHost::class.java)) { _, method, args ->
+            when (method.name) {
+                "getSettings" -> settings
+                "getParty" -> MutableStateFlow(PartyUi())
+                "getOutputFormat" -> MutableStateFlow(OutputFormatUi())
+                "copyTrackLog" -> { copied += args[0] as Song; Unit }
+                else -> null
+            }
+        } as PlayerHost
+        PlayerPlatform.install(host)
+        setPlayingSource("Qobuz")
+    }
+
+    private fun setPlayingSource(source: String, mediaId: String = song.videoId) {
+        NerdStats.current.value = NerdStats.Snapshot(
+            mimeType = "audio/flac",
+            bitrateKbps = null,
+            sampleRateHz = 96_000,
+            channels = 2,
+            bitDepth = 24,
+            sourceName = source,
+            mediaId = mediaId,
+        )
+    }
+
+    @AfterTest fun reset() {
+        NerdStats.forgetLastSession()
+        LosslessOutcomes.clear(song.videoId)
+    }
+
+    private class Frame(
+        val bounds: Map<String, Rect>,
+        /** Every text on screen, unmerged, with where it was drawn. */
+        val texts: List<Pair<String, Rect>>,
+    ) {
+        fun textBounds(text: String): Rect? = texts.firstOrNull { it.first == text }?.second
+    }
+
+    private fun nodes(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::nodes)
+
+    /** The portrait controls at an iPhone 15's width: scrubber with the badge, transport, volume. */
+    private fun renderControls(
+        width: Int = 1179,
+        fontScale: Float = 1f,
+        durationMs: Long = 225_000,
+        direction: LayoutDirection = LayoutDirection.Ltr,
+        opened: () -> Unit = {},
+        whileOpen: (List<SemanticsNode>) -> Unit = {},
+    ): Frame {
+        val bounds = mutableMapOf<String, Rect>()
+        val scene = ImageComposeScene(width, 1000, Density(3f, fontScale)) {
+            CompositionLocalProvider(LocalLayoutDirection provides direction) {
+            LayaTheme(darkTheme = true) {
+                hiResLossless = stringResource(Res.string.hi_res_lossless)
+                Box(Modifier.fillMaxSize().background(Color(0xff1b232b)).padding(horizontal = 28.dp)) {
+                    Box(
+                        Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(bottom = 40.dp)
+                            .onGloballyPositioned { bounds["controls"] = it.boundsInRoot() },
+                    ) {
+                        PortraitPlaybackControls(
+                            gap = 20.dp,
+                            scrubber = {
+                                Box(Modifier.onGloballyPositioned { bounds["scrubber"] = it.boundsInRoot() }) {
+                                    PlayerScrubber({ 0.17f }, durationMs, false, false, null, {}, {}) { elapsed, remaining ->
+                                        PlaybackQualityLabel(
+                                            song = song,
+                                            isLoading = false,
+                                            elapsed = elapsed,
+                                            remaining = remaining,
+                                            modifier = Modifier.align(Alignment.Center).padding(horizontal = 8.dp),
+                                            onOpenSource = opened,
+                                        )
+                                    }
+                                }
+                            },
+                            transport = {
+                                Box(Modifier.onGloballyPositioned { bounds["transport"] = it.boundsInRoot() }) {
+                                    TransportRow(
+                                        isPlaying = true,
+                                        isLoading = false,
+                                        previousEnabled = true,
+                                        nextEnabled = true,
+                                        onPrevious = {},
+                                        onPlayPause = {},
+                                        onNext = {},
+                                    )
+                                }
+                            },
+                            volume = {
+                                Box(Modifier.onGloballyPositioned { bounds["volume"] = it.boundsInRoot() }) {
+                                    VolumeRow({ 0.6f }, {}, {})
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+            }
+        }
+        return capture(scene, bounds, whileOpen)
+    }
+
+    /** Settles [scene] and hands [whileOpen] its merged nodes before closing it. */
+    private fun capture(
+        scene: ImageComposeScene,
+        bounds: Map<String, Rect>,
+        whileOpen: (List<SemanticsNode>) -> Unit,
+    ): Frame {
+        try {
+            repeat(6) { scene.render((it + 1) * 100_000_000L).close() }
+            val unmerged = scene.semanticsOwners.flatMap { nodes(it.unmergedRootSemanticsNode) }
+            val texts = unmerged.flatMap { node ->
+                node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text to node.boundsInRoot }
+            }
+            whileOpen(scene.semanticsOwners.flatMap { nodes(it.rootSemanticsNode) })
+            return Frame(bounds.toMap(), texts)
+        } finally {
+            scene.close()
+        }
+    }
+
+    private fun Frame.timestamps(): Pair<Rect, Rect> {
+        val times = texts.filter { Regex("^-?\\d+:\\d\\d$").matches(it.first) }
+        assertEquals(2, times.size, "Both timestamps under the scrubber: $times")
+        val (elapsed, remaining) = times.sortedBy { it.second.left }
+        return elapsed.second to remaining.second
+    }
+
+    private fun sourceButton(merged: List<SemanticsNode>) = merged.firstOrNull { node ->
+        node.config.getOrNull(SemanticsProperties.Role) == Role.Button &&
+            node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { "Qobuz" in it || "Unified" in it }
+    }
+
+    /** The quality badge's own words, as the catalogue has them in this locale. */
+    private var hiResLossless = ""
+
+    @Test fun sourceNameLeavesTheControlsWhereTheyWere() {
+        val off = renderControls()
+        showSource.value = true
+        NerdStats.recordSource(song.videoId, "YouTube")
+        val on = renderControls { merged ->
+            assertNull(sourceButton(merged), "With reasons off the name is plain text")
+        }
+        showReason.value = true
+        setPlayingSource("Unified Lossless Add-on With A Very Long Display Name")
+        var opened = 0
+        val reason = renderControls(opened = { opened++ }) { merged ->
+            val button = assertNotNull(sourceButton(merged), "With reasons on the name is a button")
+            button.config[SemanticsActions.OnClick].action!!.invoke()
+        }
+        assertEquals(1, opened)
+
+        assertNull(off.textBounds("Qobuz"), "Off draws no source")
+        val badge = assertNotNull(off.textBounds(hiResLossless), "The quality badge is drawn: ${off.texts}")
+        for ((name, frame) in listOf("source" to on, "reason" to reason)) {
+            assertEquals(off.bounds, frame.bounds, "$name: the scrubber, transport and volume rows keep their size and place")
+            assertEquals(off.timestamps(), frame.timestamps(), "$name: the timestamps stay put")
+            assertEquals(badge, frame.textBounds(hiResLossless), "$name: the quality badge stays put")
+        }
+
+        for ((frame, text) in listOf(on to "Qobuz", reason to "Unified Lossless Add-on With A Very Long Display Name")) {
+            val source = assertNotNull(frame.textBounds(text), "The source is drawn: ${frame.texts}")
+            val (_, remaining) = frame.timestamps()
+            assertTrue(source.left >= badge.right && source.right < remaining.left, "$text sits right of the badge, short of the time: $source")
+            assertEquals(remaining.center.y, source.center.y, 1.5f, "$text sits on the timestamps' line")
+        }
+    }
+
+    @Test fun theBadgeDoesNotIdentifyAStreamUntilTheCurrentTrackIsMeasured() {
+        showSource.value = true
+        NerdStats.recordSource(song.videoId, "YouTube")
+        setPlayingSource("Tidal", mediaId = "previous-track")
+        val frame = renderControls()
+        assertNull(frame.textBounds("YouTube"), "A previous lookup cannot identify the stream that is playing")
+        assertNull(frame.textBounds("Tidal"), "A snapshot from a previous track cannot identify the current stream")
+    }
+
+    @Test fun aLongRemainingTimeDoesNotOverlapTheSourceInARightToLeftPlayer() {
+        val longRecording = 130 * 60_000L
+        val sourceName = "Unified Lossless Add-on With A Very Long Display Name"
+        setPlayingSource(sourceName)
+        fun render(width: Int, sourceEnabled: Boolean): Frame {
+            showSource.value = sourceEnabled
+            showReason.value = sourceEnabled
+            return renderControls(width = width, fontScale = 1.35f, durationMs = longRecording, direction = LayoutDirection.Rtl)
+        }
+        val off = render(1290, false)
+        val on = render(1290, true)
+        val badge = assertNotNull(on.textBounds(hiResLossless))
+        val remaining = on.texts.single { it.first.matches(Regex("^-\\d{3}:\\d\\d$")) }.second
+        val source = assertNotNull(on.textBounds(sourceName))
+        assertEquals(off.textBounds(hiResLossless), badge)
+        assertEquals(off.bounds, on.bounds)
+        assertTrue(source.left > remaining.right && source.right <= badge.left, "$remaining | $source | $badge")
+
+        val narrowOff = render(1080, false)
+        val narrowOn = render(1080, true)
+        assertEquals(narrowOff.bounds, narrowOn.bounds)
+        assertEquals(narrowOff.textBounds(hiResLossless), narrowOn.textBounds(hiResLossless))
+        assertNull(narrowOn.textBounds(sourceName)?.takeIf { it.width > 0 }, "No inline name if it can't fit beside the timestamp")
+    }
+
+    @Test fun sheetSaysWhenNothingWasRecordedAndListsEachServiceWhenSomethingWas() {
+        showSource.value = true
+        showReason.value = true
+        NerdStats.current.value = NerdStats.Snapshot(
+            mimeType = "audio/aac", bitrateKbps = 128, sampleRateHz = 44_100, channels = 2,
+            sourceName = "Local Storage", mediaId = song.videoId,
+        )
+        NerdStats.recordSource(song.videoId, "YouTube")
+        var strings = emptyMap<String, String>()
+        fun renderSheet(whileOpen: (List<SemanticsNode>) -> Unit = {}): Frame {
+            val scene = ImageComposeScene(1179, 2556, Density(3f)) {
+                LayaTheme(darkTheme = true) {
+                    strings = mapOf(
+                        "none" to stringResource(Res.string.audio_source_no_outcome),
+                        "rate" to stringResource(Res.string.lossless_reason_rate_limited),
+                        "missing" to stringResource(Res.string.lossless_reason_not_found),
+                        "delivered" to stringResource(Res.string.lossless_provider_delivered),
+                        "copy" to stringResource(Res.string.copy_track_log),
+                        "unknown" to stringResource(Res.string.audio_source_unknown),
+                        "no" to stringResource(Res.string.audio_source_lossless_no),
+                        "swapWindow" to stringResource(Res.string.lossless_reason_swap_window_missed),
+                    )
+                    AudioSourceSheet(HazeState(), song, onDismiss = {})
+                }
+            }
+            return capture(scene, emptyMap(), whileOpen)
+        }
+
+        val empty = renderSheet()
+        assertNotNull(empty.textBounds(strings.getValue("none")), "No outcome says so: ${empty.texts}")
+        assertNotNull(empty.textBounds("Local Storage"), "The playing file takes precedence over the old network source")
+
+        LosslessOutcomes.recordProvider(song.videoId, "Tidal", LosslessMissReason.RATE_LIMITED)
+        LosslessOutcomes.recordProvider(song.videoId, "Qobuz", LosslessMissReason.NOT_FOUND)
+        val recorded = renderSheet { merged ->
+            val copy = merged.firstOrNull { node ->
+                node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == strings.getValue("copy") } &&
+                    node.config.getOrNull(SemanticsActions.OnClick) != null
+            }
+            assertNotNull(copy, "Copy track log is a button: ${merged.map { it.config }}")
+                .config[SemanticsActions.OnClick].action!!.invoke()
+        }
+        assertEquals(listOf(song), copied)
+        assertNull(recorded.textBounds(strings.getValue("none")))
+        assertNotNull(recorded.textBounds("Tidal"))
+        assertNotNull(recorded.textBounds(strings.getValue("rate")))
+        // The headline (the last service's answer) and Qobuz's own row.
+        assertEquals(2, recorded.texts.count { it.first == strings.getValue("missing") }, "${recorded.texts}")
+        assertNull(recorded.textBounds(strings.getValue("delivered")))
+
+        NerdStats.current.value = null
+        val beforeFormat = renderSheet()
+        assertNotNull(beforeFormat.textBounds(strings.getValue("unknown")))
+        assertNull(beforeFormat.textBounds(strings.getValue("no")))
+        assertEquals(2, beforeFormat.texts.count { it.first == strings.getValue("missing") })
+
+        LosslessOutcomes.recordSwapWindowMissed(song.videoId, StreamFormat(codec = "flac"))
+        val tooLateToSwap = renderSheet()
+        assertNotNull(tooLateToSwap.textBounds(strings.getValue("swapWindow")))
+
+        showReason.value = false
+        val sourceOnly = renderSheet()
+        assertNull(sourceOnly.textBounds("Tidal"))
+        assertNull(sourceOnly.textBounds(strings.getValue("missing")))
+    }
+}

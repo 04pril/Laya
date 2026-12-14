@@ -1,5 +1,6 @@
 package com.music.laya.data.sources.lossless
 
+import com.music.laya.data.LosslessMissReason
 import com.music.laya.data.TrackLog
 import com.music.laya.data.innertube.ExtractionPriority
 import com.music.laya.data.sources.SourceResolver
@@ -103,7 +104,8 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
                 body = "client_id=$CLIENT_ID&client_secret=${CLIENT_KEY.encodeURLParameter()}&grant_type=client_credentials",
                 contentType = "application/x-www-form-urlencoded",
             )
-            val body = response.second?.jsonObject ?: throw ZarzException("Tidal token request failed (HTTP ${response.first})")
+            val body = response.second?.jsonObject
+                ?: throw ZarzException("Tidal token request failed (HTTP ${response.first})", brokerMissReason(response.first))
             val token = body.str("access_token").ifBlank { throw ZarzException("Tidal gave no access token") }
             val lifetime = body["expires_in"]?.jsonPrimitive?.intOrNull ?: 3600
             TidalTokenCache.Token(token, Clock.System.now() + (lifetime - 60).coerceAtLeast(60).seconds)
@@ -115,7 +117,8 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
             val used = accessToken()
             val (code, body) = http(url, headers = mapOf("Authorization" to "Bearer ${used.value}"))
             if (code == 401) tokens.reject(used)
-            val items = body?.jsonObject?.get("items")?.jsonArray ?: throw ZarzException("Tidal search failed (HTTP $code)")
+            val items = body?.jsonObject?.get("items")?.jsonArray
+                ?: throw ZarzException("Tidal search failed (HTTP $code)", brokerMissReason(code))
             return items.mapNotNull { element ->
                 val track = element.jsonObject
                 if (track["streamReady"]?.jsonPrimitive?.contentOrNull == "false") return@mapNotNull null
@@ -221,7 +224,7 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
                     val foreground = currentCoroutineContext()[ExtractionPriority]?.isForeground != false
                     if (skipPublicFallbackOnCooldown && cooldownRemaining(foreground) != null) {
                         currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
-                        throw signedFailure ?: ZarzException("Qobuz: broker cooldown active")
+                        throw signedFailure ?: ZarzException("Qobuz: broker cooldown active", LosslessMissReason.RATE_LIMITED)
                     }
                     publicSearch(params)
                 }

@@ -1,7 +1,10 @@
 package com.music.laya.data.sources
 
+import com.music.laya.data.LosslessMissReason
+import com.music.laya.data.LosslessOutcomes
 import com.music.laya.data.TrackLog
 import com.music.laya.data.innertube.ExtractionPriority
+import com.music.laya.data.sources.lossless.missReasonOf
 import com.music.laya.data.model.Song
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.AudioQuality
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Duration
 
@@ -144,6 +148,25 @@ object SourceResolver {
         (target.durationSec ?: 0) > MAX_SUBSTITUTE_DURATION_SEC
 
     /**
+     * Starts [mediaId]'s recorded lossless outcome afresh for a new lookup, with any reason known up front.
+     * [substituteFor] is the target of a lookup that skips long tracks; null for a source row, which never does.
+     */
+    fun beginLosslessOutcome(
+        mediaId: String?, substituteFor: TrackMatcher.Target?, speculative: Boolean = false, retry: Boolean = false,
+    ): LosslessOutcomes.Track {
+        val lookup = LosslessOutcomes.track(mediaId)
+        when {
+            requestForNow() !is StreamRequest.Lossless ||
+                SourceRegistry.activeForPlayback().none { it.kind.canServeLossless } ->
+                lookup.overall(LosslessMissReason.DISABLED)
+            substituteFor != null && skipsLongTrackSubstitution(substituteFor) ->
+                lookup.overall(LosslessMissReason.TOO_LONG)
+        }
+        if (!speculative) lookup.activate(preserveDelivery = retry)
+        return lookup
+    }
+
+    /**
      * @param target is what a cross-source match is made on. Without it the
      *   only possible behaviour is "the pinned source or nothing", which is
      *   still a correct outcome — just a worse one.
@@ -195,19 +218,30 @@ object SourceResolver {
         }
 
         if (pinned != null) {
-            val own = attempt(pinned) {
-                if (picked) {
-                    pinned.stream(trackId, request, stereoOnly = pickedMix == MIX_STEREO)
-                } else {
-                    pinned.stream(trackId, request)
+            var failed: LosslessMissReason? = null
+            val evidence = OutcomeFailure { failed = it }
+            val own = withContext(evidence) {
+                attempt(pinned, evidence::report) {
+                    if (picked) {
+                        pinned.stream(trackId, request, stereoOnly = pickedMix == MIX_STEREO)
+                    } else {
+                        pinned.stream(trackId, request)
+                    }
                 }
+            }
+            val outcomeFor = LosslessOutcomes.currentLookup()
+            if ((own == null || own.format.isLossless == false && !own.format.isDolbyAtmos) &&
+                outcomeFor != null && request is StreamRequest.Lossless && pinned.kind.canServeLossless) {
+                val reason = failed ?: LosslessMissReason.VERIFY_REQUIRED.takeIf { pinned.unverified() }
+                    ?: LosslessMissReason.NOT_FOUND.takeUnless { evidence.unknown }
+                reason?.let { outcomeFor.provider(pinned.configId, pinned.displayName, it) }
             }
             if (own != null) {
                 if (late != null) {
                     if (upgrades.isEmpty() || own.format.isLossless == true || own.format.isDolbyAtmos) {
                         late.complete(null)
                     } else {
-                        searchLossless(upgrades, target, request, late)
+                        searchLossless(upgrades, target, request, late, outcomeFor ?: EmptyCoroutineContext)
                     }
                 }
                 return own.copy(sourceConfigId = pinned.configId)
@@ -243,8 +277,9 @@ object SourceResolver {
         target: TrackMatcher.Target,
         request: StreamRequest,
         late: CompletableDeferred<SourceStream?>,
+        outcomeTrack: CoroutineContext,
     ) {
-        val job = CoroutineScope(SupervisorJob() + ioDispatcher).launch(ExtractionPriority(false)) {
+        val job = CoroutineScope(SupervisorJob() + ioDispatcher).launch(ExtractionPriority(false) + outcomeTrack) {
             val found = runCatching {
                 bestAcross(sources, target, request) { _, stream ->
                     stream.format.isLossless == true || stream.format.isDolbyAtmos
@@ -451,6 +486,7 @@ object SourceResolver {
     ): DirectAnswer {
         if (target.title.isBlank() || target.isVideo || skipsLongTrackSubstitution(target)) {
             if (skipsLongTrackSubstitution(target)) {
+                LosslessOutcomes.currentLookup()?.overall(LosslessMissReason.TOO_LONG)
                 TrackLog.d(TAG, "skipping direct lossless lookup for '${target.title}' (${target.durationSec}s > ${MAX_SUBSTITUTE_DURATION_SEC}s)")
             }
             return DirectAnswer(null, errored = false)
@@ -467,6 +503,7 @@ object SourceResolver {
         rejects: suspend (SourceStream) -> Boolean = { false },
     ): DirectAnswer {
         if (target.title.isBlank() || target.isVideo || sources.isEmpty() || skipsLongTrackSubstitution(target)) {
+            if (skipsLongTrackSubstitution(target)) LosslessOutcomes.currentLookup()?.overall(LosslessMissReason.TOO_LONG)
             return DirectAnswer(null, errored = false)
         }
         val failures = SourceFailures()
@@ -497,9 +534,16 @@ object SourceResolver {
                 }
             }
             try {
+                var completed = false
                 withTimeoutOrNull(DIRECT_BUDGET_MS) {
-                    running.firstNotNullOfOrNull { it.await() }.also { everyoneAnswered = it == null }
-                } ?: running.firstNotNullOfOrNull { if (it.isCompleted && !it.isCancelled) it.await() else null }
+                    running.firstNotNullOfOrNull { it.await() }.also {
+                        everyoneAnswered = it == null
+                        completed = true
+                    }
+                } ?: run {
+                    if (!completed) LosslessOutcomes.currentLookup()?.overall(LosslessMissReason.TIMEOUT)
+                    running.firstNotNullOfOrNull { if (it.isCompleted && !it.isCancelled) it.await() else null }
+                }
             } finally {
                 running.forEach { it.cancel() }
             }
@@ -1509,15 +1553,24 @@ object SourceResolver {
         val needsArtistMatch = requireSharedArtist ||
             (source.kind.canServeLossless && TrackMatcher.hasArtist(target))
         val priority = currentCoroutineContext()[ExtractionPriority]
+        val outcomeFor = LosslessOutcomes.currentLookup()
+            ?.takeIf { request is StreamRequest.Lossless && source.kind.canServeLossless }
+        var failed: LosslessMissReason? = null
+        fun note(reason: LosslessMissReason) {
+            outcomeFor?.provider(source.configId, source.displayName, reason)
+        }
+        val onMiss: (LosslessMissReason) -> Unit = { failed = it }
+        val evidence = OutcomeFailure(onMiss)
         for (query in TrackMatcher.queries(target)) {
             source.brokerCooldownRemaining(priority?.isForeground != false)?.let { left ->
                 currentCoroutineContext()[SourceFailures]?.any = true
                 val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
                 TrackLog.d(TAG, "${source.displayName}: skipping lookup during broker cooldown (${leftMs}ms left)")
+                note(LosslessMissReason.RATE_LIMITED)
                 return null
             }
-            val candidates = attempt(source) {
-                source.search(
+            val candidates = attempt(source, onMiss) {
+                withContext(evidence) { source.search(
                     query,
                     limit = MATCH_CANDIDATES,
                     waitForAll = waitForAll,
@@ -1525,8 +1578,11 @@ object SourceResolver {
                     // catalogue that files its rows by tier should describe
                     // them at the tier this is about to ask for.
                     request = request,
-                )
-            } ?: return null
+                ) }
+            } ?: run {
+                note(failed ?: if (source.unverified()) LosslessMissReason.VERIFY_REQUIRED else LosslessMissReason.LOOKUP_FAILED)
+                return null
+            }
             var matches = TrackMatcher.ranked(candidates, target)
             if (needsArtistMatch) {
                 matches = matches.filter { TrackMatcher.sharesArtist(target, it.artist) }
@@ -1565,18 +1621,26 @@ object SourceResolver {
                 matches = matches.filter { TrackMatcher.withinSeconds(it, target, UPGRADE_DRIFT_SEC) }
             }
             if (matches.isEmpty()) continue
-            val opened = streamBest(source, matches, target, request)
+            val opened = withContext(evidence) { streamBest(source, matches, target, request, onMiss) }
             if (opened == null) currentCoroutineContext()[SourceFailures]?.any = true
+            when {
+                opened == null || opened.belowRequest ->
+                    note(failed ?: if (source.unverified()) LosslessMissReason.VERIFY_REQUIRED
+                        else if (evidence.unknown) LosslessMissReason.LOOKUP_FAILED else LosslessMissReason.NOT_FOUND)
+            }
             return opened
         }
         source.brokerCooldownRemaining(priority?.isForeground != false)?.let { left ->
             currentCoroutineContext()[SourceFailures]?.any = true
             val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
             TrackLog.d(TAG, "${source.displayName}: skipping lookup during broker cooldown (${leftMs}ms left)")
+            note(LosslessMissReason.RATE_LIMITED)
             return null
         }
         // Named: a silent miss read in the log exactly like a source never asked.
         TrackLog.d(TAG, "${source.displayName} has no match for '${target.title}' by '${target.artist}'")
+        note(failed ?: if (source.unverified()) LosslessMissReason.VERIFY_REQUIRED
+            else if (evidence.unknown) LosslessMissReason.LOOKUP_FAILED else LosslessMissReason.NOT_FOUND)
         return null
     }
 
@@ -1665,6 +1729,7 @@ object SourceResolver {
         matches: List<Song>,
         target: TrackMatcher.Target,
         request: StreamRequest,
+        onMiss: (LosslessMissReason) -> Unit,
     ): SourceStream? {
         val wantsLossless = request is StreamRequest.Lossless
         val ordered = preferred(matches, target, wantsLossless)
@@ -1675,10 +1740,11 @@ object SourceResolver {
                 currentCoroutineContext()[SourceFailures]?.any = true
                 val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
                 TrackLog.d(TAG, "${source.displayName}: skipping remaining matches during broker cooldown (${leftMs}ms left)")
+                onMiss(LosslessMissReason.RATE_LIMITED)
                 return settleFor
             }
             val trackId = SourceRegistry.parseTrackKey(match.videoId)?.second ?: match.videoId
-            val opened = attempt(source) { source.stream(trackId, request) } ?: continue
+            val opened = attempt(source, onMiss) { source.stream(trackId, request) } ?: continue
             // The row this URL came from knows how long the recording is; the
             // URL itself doesn't. Carried along so a caller swapping this into
             // a track already playing can check it — see [SourceStream.durationSec].
@@ -1769,14 +1835,32 @@ object SourceResolver {
      * swallowing it would keep walking sources for a track nobody is waiting
      * for any more.
      */
-    private suspend fun <T> attempt(source: MusicSource, block: suspend () -> T): T? = try {
+    private suspend fun <T> attempt(
+        source: MusicSource,
+        onMiss: (LosslessMissReason) -> Unit = {},
+        block: suspend () -> T,
+    ): T? = try {
         block()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         TrackLog.w(TAG, "${source.displayName} failed: ${e::class.simpleName}: ${e.message}")
         currentCoroutineContext()[SourceFailures]?.any = true
+        missReasonOf(e)?.let(onMiss) ?: currentCoroutineContext()[OutcomeFailure]?.report(null)
         null
+    }
+
+    private fun MusicSource.unverified(): Boolean =
+        (this as? LosslessSource)?.provider?.session?.verified?.value == false
+
+    internal class OutcomeFailure(private val onMiss: (LosslessMissReason) -> Unit) :
+        kotlin.coroutines.AbstractCoroutineContextElement(OutcomeFailure) {
+        companion object Key : CoroutineContext.Key<OutcomeFailure>
+        var unknown = false
+            private set
+        fun report(reason: LosslessMissReason?) {
+            if (reason == null) unknown = true else onMiss(reason)
+        }
     }
 
     /**

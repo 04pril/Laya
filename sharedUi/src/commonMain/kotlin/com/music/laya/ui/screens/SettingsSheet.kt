@@ -70,6 +70,7 @@ import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -265,6 +266,8 @@ fun SettingsScreen(
     val reverbEnabled by AppSettings.reverbEnabled.collectAsStateWithLifecycle()
     val reverb by AppSettings.reverb.collectAsStateWithLifecycle()
     val nerdStats by AppSettings.showNerdStats.collectAsStateWithLifecycle()
+    val showAudioSource by AppSettings.showAudioSource.collectAsStateWithLifecycle()
+    val showLosslessReason by AppSettings.showLosslessReason.collectAsStateWithLifecycle()
     val continuousSessionLog by AppSettings.continuousSessionLog.collectAsStateWithLifecycle()
     val bestPart by AppSettings.showBestPart.collectAsStateWithLifecycle()
     val reduceAnimation by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
@@ -692,6 +695,37 @@ fun SettingsScreen(
                         )
                     }
                 }
+            }
+            val showAudioSourceTitle = stringResource(Res.string.show_audio_source)
+            row(showAudioSourceTitle, "source", "tidal", "qobuz", "badge", "출처") {
+                SettingsRow(
+                    icon = Icons.Rounded.Info,
+                    title = showAudioSourceTitle,
+                    subtitle = stringResource(Res.string.show_audio_source_subtitle),
+                    trailing = {
+                        Switch(
+                            checked = showAudioSource,
+                            onCheckedChange = AppSettings::setShowAudioSource,
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedBorderColor = MaterialTheme.colorScheme.primary,
+                            ),
+                        )
+                    },
+                    onClick = { AppSettings.setShowAudioSource(!showAudioSource) },
+                )
+            }
+            // Only means anything with the source name on screen to tap, so it
+            // greys out and reads as off while that is off.
+            val showLosslessReasonTitle = stringResource(Res.string.show_lossless_reason)
+            row(showLosslessReasonTitle, "lossless", "reason", "source", "사유", divided = false) {
+                SettingsSubRow(
+                    title = showLosslessReasonTitle,
+                    checked = showLosslessReason && showAudioSource,
+                    onCheckedChange = AppSettings::setShowLosslessReason,
+                    subtitle = stringResource(Res.string.show_lossless_reason_subtitle),
+                    enabled = showAudioSource,
+                )
             }
         }
 
@@ -3435,11 +3469,13 @@ fun SettingsSubRow(
     onCheckedChange: (Boolean) -> Unit,
     badge: String? = null,
     subtitle: String? = null,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .alpha(if (enabled) 1f else 0.45f)
             .padding(start = ROW_INSET, end = ROW_INSET, top = 0.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -3469,6 +3505,7 @@ fun SettingsSubRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedTrackColor = MaterialTheme.colorScheme.primary,
                 checkedBorderColor = MaterialTheme.colorScheme.primary,

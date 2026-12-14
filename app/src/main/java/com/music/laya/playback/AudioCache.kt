@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.SystemClock
 import com.music.laya.R
+import com.music.laya.data.LosslessOutcomes
 import com.music.laya.data.TrackLog
 import com.music.laya.playback.smart.AutomixAnalysisSource
 import androidx.media3.common.C
@@ -1402,13 +1403,18 @@ object AudioCache {
                 val warmed = if (existing != null) {
                     existing.takeIf { StreamChoice.isSubstitute(next) }
                 } else if (substitutable && target != null && !pinnedToYouTube) {
+                    var outcome: LosslessOutcomes.Track? = null
                     runCatching {
                         // Direct Source Stream's lookup is the one the player's
                         // own resolve joins, held to its stricter match.
                         if (direct) {
-                            DirectSourceGate.lookup(next, target)
+                            DirectSourceGate.lookup(next, target) { outcome = it }
                         } else {
-                            SourceResolver.prefetchSubstitute(target, patient = true, respectSourceOrder = true)
+                            val lookup = SourceResolver.beginLosslessOutcome(next, target, speculative = true)
+                            outcome = lookup
+                            withContext(lookup) {
+                                SourceResolver.prefetchSubstitute(target, patient = true, respectSourceOrder = true)
+                            }
                         }
                     }
                         .onFailure {
@@ -1423,7 +1429,7 @@ object AudioCache {
                             StreamResolver.sessionEpoch == sessionEpoch &&
                                 mixSuffix == atmosKeySuffix() &&
                                 SourceResolver.canSubstituteForYouTube() &&
-                                StreamChoice.rememberIfAbsent(next, candidate, substituted = true)
+                                StreamChoice.rememberIfAbsent(next, candidate, substituted = true, outcome = outcome)
                         }
                         // A manifest (Tidal's usual answer) is pinned too, but its
                         // queued item is a progressive source that would fail on

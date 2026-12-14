@@ -466,6 +466,12 @@ object AppSettings {
     /** Put the playing track's codec, bitrate and sample rate on the player. */
     val showNerdStats = MutableStateFlow(false)
 
+    /** Name the source serving the track beside the player's quality badge. */
+    val showAudioSource = MutableStateFlow(false)
+
+    /** Let that name open why the track is or isn't lossless; only in force with [showAudioSource]. */
+    val showLosslessReason = MutableStateFlow(false)
+
     /** Keep recording playback and auth logs across tracks for the whole app session. Off by default. */
     val continuousSessionLog = MutableStateFlow(false)
 
@@ -1113,6 +1119,8 @@ object AppSettings {
         shuffleEnabled.value = prefs.getBoolean(KEY_SHUFFLE_ENABLED, false)
         repeatMode.value = prefs.getInt(KEY_REPEAT_MODE, REPEAT_MODE_OFF)
         showNerdStats.value = prefs.getBoolean(KEY_NERD_STATS, false)
+        showAudioSource.value = prefs.getBoolean(KEY_SHOW_AUDIO_SOURCE, false)
+        showLosslessReason.value = prefs.getBoolean(KEY_SHOW_LOSSLESS_REASON, false)
         continuousSessionLog.value = prefs.getBoolean(KEY_CONTINUOUS_SESSION_LOG, false)
         TrackLog.setSessionRecording(continuousSessionLog.value)
         showBestPart.value = prefs.getBoolean(KEY_BEST_PART, false)
@@ -1525,6 +1533,16 @@ object AppSettings {
     fun setShowNerdStats(value: Boolean) {
         showNerdStats.value = value
         prefs.edit().putBoolean(KEY_NERD_STATS, value).apply()
+    }
+
+    fun setShowAudioSource(value: Boolean) {
+        showAudioSource.value = value
+        prefs.edit().putBoolean(KEY_SHOW_AUDIO_SOURCE, value).apply()
+    }
+
+    fun setShowLosslessReason(value: Boolean) {
+        showLosslessReason.value = value
+        prefs.edit().putBoolean(KEY_SHOW_LOSSLESS_REASON, value).apply()
     }
 
     fun setContinuousSessionLog(value: Boolean) {
@@ -2698,6 +2716,8 @@ object AppSettings {
     private const val KEY_SHUFFLE_ENABLED = "shuffle_enabled"
     private const val KEY_REPEAT_MODE = "repeat_mode"
     private const val KEY_NERD_STATS = "show_nerd_stats"
+    private const val KEY_SHOW_AUDIO_SOURCE = "show_audio_source"
+    private const val KEY_SHOW_LOSSLESS_REASON = "show_lossless_reason"
     private const val KEY_CONTINUOUS_SESSION_LOG = "continuous_session_log"
     private const val KEY_BEST_PART = "show_best_part"
     private const val KEY_LOCK_SCREEN_PLAYER = "lock_screen_player"

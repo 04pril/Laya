@@ -121,8 +121,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.platform.ClipEntry
-import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -589,7 +587,6 @@ private fun LayaApp(
         if (carConnected && keepCarScreenOn) keepAwakeView.keepScreenOn = true
         onDispose { keepAwakeView.keepScreenOn = previous }
     }
-    val clipboard = LocalClipboard.current
     val hazeState = remember { HazeState() }
     val ambientBackground = com.music.laya.ui.theme.LocalAmbientBackground.current
     // A Tidal / Qobuz row a lost session switched off: its check is offered again each time the app comes to the
@@ -644,6 +641,7 @@ private fun LayaApp(
      * permanent pane.
      */
     var showNowPlaying by remember { mutableStateOf(false) }
+    var playbackInfoOpen by remember(showNowPlaying) { mutableStateOf(false) }
     // The full player has its own bar for the DAC volume, so the HUD stays out of its way.
     androidx.compose.runtime.SideEffect { VolumeHud.suppressed = showNowPlaying }
     // Where the two ends of opening and closing the player meet: the mini
@@ -2928,6 +2926,8 @@ private fun LayaApp(
             lyricsUnavailable = lyricsChecked && lyrics.isNullOrEmpty(),
             lyricsOffsetOpen = showLyricsOffset,
             onDismissLyricsOffset = { showLyricsOffset = false },
+            playbackInfoOpen = playbackInfoOpen,
+            onPlaybackInfoChange = { playbackInfoOpen = it },
             onListenTogether = {
                 // The player is a sheet over the page, so it has to come down
                 // for the page to be read at all.
@@ -4918,26 +4918,13 @@ private fun LayaApp(
                 // drops it for a local file via `isOffline`, this catches
                 // the rest.
                 onShare = share.takeIf { song.videoId.isNotBlank() },
+                onPlaybackInfo = if (fromPlayer && song.videoId == playerSong?.videoId && AppSettings.showAudioSource.value) {
+                    { songActions = null; playbackInfoOpen = true }
+                } else null,
                 onCopyLog = if (fromPlayer) {
                     {
                         songActions = null
-                        scope.launch {
-                            val text = TrackLog.forTrack(song, NerdStats.current.value)
-                            clipboard.setClipEntry(ClipEntry(android.content.ClipData.newPlainText(null, text)))
-                            // The line count, not just "copied": it is the
-                            // one thing the system's own paste confirmation
-                            // doesn't say, and an empty log is a real
-                            // outcome worth seeing rather than a silent one.
-                            Toast.makeText(
-                                context,
-                                context.resources.getQuantityString(
-                                    R.plurals.log_copied_line_count,
-                                    text.lineSequence().count(),
-                                    text.lineSequence().count(),
-                                ),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
+                        scope.launch { com.music.laya.ui.player.copyTrackLogToClipboard(context, song) }
                     }
                 } else {
                     null
@@ -5320,6 +5307,11 @@ private fun LayaApp(
                     {
                         browseActions = null
                         viewModel.deletePlaylist(p)
+                    }
+                } ?: target.browseId?.takeIf { it.startsWith("local:playlist:sp_local_") }?.let { id ->
+                    {
+                        browseActions = null
+                        viewModel.deleteLocalPlaylist(id)
                     }
                 },
                 onDeleteDownload = target.downloadId?.let { id ->

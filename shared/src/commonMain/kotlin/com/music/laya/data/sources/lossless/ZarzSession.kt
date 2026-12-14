@@ -1,5 +1,8 @@
 package com.music.laya.data.sources.lossless
 
+import com.music.laya.data.LosslessMissReason
+import com.music.laya.data.sources.addon.AddonUnavailable
+import com.music.laya.data.sources.addon.AddonNotFound
 import com.music.laya.data.TrackLog
 import com.music.laya.data.innertube.ExtractionGate
 import com.music.laya.platform.HttpRequest
@@ -67,9 +70,38 @@ object LosslessStore {
 /** The broker wants its one-time browser check (a captcha) before it will answer. */
 class VerificationRequired(val url: String = "") : Exception("Verification required")
 
-class ZarzException(message: String) : Exception(message)
+class ZarzException(message: String, val reason: LosslessMissReason? = null) : Exception(message)
 
 enum class VerificationLoss { Expired, Rejected }
+
+private val RATE_LIMIT_CODES = setOf(
+    "RATE_LIMITED", "RATE_LIMIT_EXCEEDED", "TOO_MANY_REQUESTS", "COOLDOWN_ACTIVE", "QUOTA_EXCEEDED", "TEMPORARILY_BLOCKED",
+)
+private val VERIFY_CODES = setOf(
+    "VERIFY_REQUIRED", "SESSION_EXPIRED", "SESSION_INVALID", "SESSION_REVOKED", "REQUEST_AUTH_INVALID",
+)
+private val PROVIDER_DOWN_CODES = setOf("PROVIDER_UNAVAILABLE", "SERVICE_UNAVAILABLE", "INTERNAL_ERROR")
+
+/** Why a broker (or catalogue) answer with [status] and error [code] kept lossless from playing; null when it says nothing. */
+internal fun brokerMissReason(status: Int, code: String = ""): LosslessMissReason? {
+    val c = code.uppercase()
+    return when {
+        status == 429 || c in RATE_LIMIT_CODES || c.endsWith("_RATE_LIMITED") -> LosslessMissReason.RATE_LIMITED
+        status == 428 || c in VERIFY_CODES -> LosslessMissReason.VERIFY_REQUIRED
+        status == 404 || c == "NOT_FOUND" -> LosslessMissReason.NOT_FOUND
+        status in 500..599 || c in PROVIDER_DOWN_CODES -> LosslessMissReason.PROVIDER_DOWN
+        else -> null
+    }
+}
+
+/** The reason a lossless provider's call failed with [failure], when the failure names one. */
+internal fun missReasonOf(failure: Throwable): LosslessMissReason? = when (failure) {
+    is VerificationRequired -> LosslessMissReason.VERIFY_REQUIRED
+    is ZarzException -> failure.reason
+    is AddonUnavailable -> failure.status?.let { brokerMissReason(it) }
+    is AddonNotFound -> LosslessMissReason.NOT_FOUND
+    else -> null
+}
 
 internal class BrokerThrottle(private val retryClock: TimeSource = TimeSource.Monotonic) {
     val requestGate = ExtractionGate(foregroundByDefault = true)
@@ -164,7 +196,9 @@ class ZarzSession internal constructor(
         fun sameCredentials(other: Record) = sessionId == other.sessionId && sessionSecret == other.sessionSecret
     }
 
-    private class BootstrapFailure(val generation: Long, val session: Record, val until: TimeMark, val reason: String)
+    private class BootstrapFailure(
+        val generation: Long, val session: Record, val until: TimeMark, val reason: String, val miss: LosslessMissReason?,
+    )
 
     private val key = "zarz_session_" + appVersion.substringBefore('@')
     private val mutex = Mutex()
@@ -405,7 +439,7 @@ class ZarzSession internal constructor(
             throttle.failFastRemaining(priority.isForeground)?.let { left ->
                 val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
                 TrackLog.d(TAG, "$appVersion: broker cooldown ${leftMs}ms; skipping")
-                throw ZarzException("Broker HTTP 429 cooldown (${leftMs}ms left)")
+                throw ZarzException("Broker HTTP 429 cooldown (${leftMs}ms left)", LosslessMissReason.RATE_LIMITED)
             }
             val result = requestGate.withPermit(priority) {
                 if (recordAt(expectedGeneration) == null) throw VerificationRequired()
@@ -413,7 +447,7 @@ class ZarzSession internal constructor(
                     is BrokerThrottle.CooldownAction.FailFast -> {
                         val leftMs = action.remaining.inWholeMilliseconds.coerceAtLeast(1L)
                         TrackLog.d(TAG, "$appVersion: broker cooldown ${leftMs}ms; skipping")
-                        throw ZarzException("Broker HTTP 429 cooldown (${leftMs}ms left)")
+                        throw ZarzException("Broker HTTP 429 cooldown (${leftMs}ms left)", LosslessMissReason.RATE_LIMITED)
                     }
                     is BrokerThrottle.CooldownAction.Wait -> {
                         val ms = action.duration.inWholeMilliseconds
@@ -472,7 +506,7 @@ class ZarzSession internal constructor(
                         return@withPermit null
                     }
                 }
-                throw ZarzException(broker.details(response.code))
+                throw ZarzException(broker.details(response.code), brokerMissReason(response.code, broker.code))
             }
             if (result != null) return result
             rejectedSession?.let {
@@ -505,10 +539,10 @@ class ZarzSession internal constructor(
             }
             record
         }
-        if (cooldownRemaining().isPositive()) throw ZarzException("Silent bootstrap deferred (HTTP 429 cooldown)")
+        if (cooldownRemaining().isPositive()) throw ZarzException("Silent bootstrap deferred (HTTP 429 cooldown)", LosslessMissReason.RATE_LIMITED)
         recentBootstrapFailure?.let {
             if (it.generation == expectedGeneration && it.session.sameCredentials(current) && !it.until.hasPassedNow()) {
-                throw ZarzException("Silent bootstrap failed: ${it.reason}")
+                throw ZarzException("Silent bootstrap failed: ${it.reason}", it.miss)
             }
         }
         recentBootstrapFailure = null
@@ -516,9 +550,11 @@ class ZarzSession internal constructor(
         var candidate: Record? = null
         var challenge: String? = null
         var transient: Boolean
+        var miss: LosslessMissReason? = null
         val failure = try {
             val response = bootstrap(latest)
             val fields = parseOrNull(response)
+            miss = brokerMissReason(response.code, BrokerError(fields).code)
             challenge = fields?.challengeUrl()
             transient = challenge == null && (response.code == 429 || response.code in 500..599 ||
                 (response.code in 200..299 && fields == null))
@@ -571,9 +607,9 @@ class ZarzSession internal constructor(
             TrackLog.w(TAG, "$appVersion: silent bootstrap did not recover the session: $failure")
             if (transient) {
                 if (!cooldownRemaining().isPositive()) {
-                    recentBootstrapFailure = BootstrapFailure(expectedGeneration, current, retryClock.markNow() + 2.seconds, failure)
+                    recentBootstrapFailure = BootstrapFailure(expectedGeneration, current, retryClock.markNow() + 2.seconds, failure, miss)
                 }
-                throw ZarzException("Silent bootstrap failed: $failure")
+                throw ZarzException("Silent bootstrap failed: $failure", miss)
             }
             throw VerificationRequired(challenge.orEmpty())
         }

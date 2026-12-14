@@ -138,6 +138,8 @@ import java.util.concurrent.atomic.AtomicLong
 import com.music.laya.data.Http
 import com.music.laya.auth.SignedIn
 import com.music.laya.data.LikeState
+import com.music.laya.data.LosslessMissReason
+import com.music.laya.data.LosslessOutcomes
 import com.music.laya.data.NerdStats
 import com.music.laya.data.TrackLog
 import com.music.laya.data.discord.DiscordRPC
@@ -827,12 +829,31 @@ class PlaybackService : MediaLibraryService() {
         val sessionEpoch: Long,
         val sourceConfigs: List<com.music.laya.data.sources.SourceConfig>,
     )
-    private data class ValidatedSource(val stream: SourceStream, val resolvedAt: Long)
+    private data class ValidatedSource(val stream: SourceStream, val resolvedAt: Long, val outcome: LosslessOutcomes.Track)
     private val sourceReopens = object : LinkedHashMap<String, ValidatedSource>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ValidatedSource>?) = size > 32
     }
     private var sourceRoute: SourceRoute? = null
     private var sourceEpoch = 0L
+
+    private fun sourceReopenKey(uri: Uri?): String? = uri?.takeIf {
+        it.authority == "source" && it.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) != "1" &&
+            it.getQueryParameter(AudioCache.WATCH_READ_PARAM) == null
+    }?.let {
+        "${it.getQueryParameter("s")}|${it.getQueryParameter("t")}|${it.getQueryParameter(SourceResolver.MIX_PARAM)}"
+    }
+
+    private fun resolvedSourceRow(uri: Uri?): ValidatedSource? =
+        sourceReopenKey(uri)?.let { key -> synchronized(sourceReopens) { sourceReopens[key] } }
+
+    private fun sourceRowName(uri: Uri, stream: SourceStream): String =
+        stream.configName() ?: uri.getQueryParameter("s")?.let { SourceRegistry.config(it)?.displayName } ?: "Source"
+
+    private fun recordAcceptedSourceRow(mediaId: String, uri: Uri, row: ValidatedSource) {
+        row.outcome.activate()
+        NerdStats.onSourceStream(mediaId, row.stream.format, sourceRowName(uri, row.stream))
+        recordServedLossless(mediaId, row.stream)
+    }
 
     private fun sourceRouteNow() = SourceRoute(
         SourceResolver.requestForNow(),
@@ -1600,6 +1621,7 @@ class PlaybackService : MediaLibraryService() {
             if (dataSpec.uri.authority == "source") {
                 val directYouTube =
                     dataSpec.uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1"
+                val watchRead = dataSpec.uri.getQueryParameter(AudioCache.WATCH_READ_PARAM) != null
                 val sourceMediaId = mediaIdIn(dataSpec.uri)
                 // Direct Source Stream: held until it is about to play, the
                 // same as a YouTube row — see [DirectSourceGate].
@@ -1609,7 +1631,7 @@ class PlaybackService : MediaLibraryService() {
                 // and every re-open has to arrive at the same bytes.
                 if (!directYouTube) {
                     QualityUpgrade.forcedStream(dataSpec.uri)?.let { upgraded ->
-                        if (sourceMediaId != null && !QualityUpgrade.isAuditioning(sourceMediaId)) {
+                        if (!watchRead && sourceMediaId != null && !QualityUpgrade.isAuditioning(sourceMediaId)) {
                             val name = upgraded.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
                                 ?: "Upgrade"
                             NerdStats.onSourceStream(sourceMediaId, upgraded.format, name)
@@ -1626,17 +1648,12 @@ class PlaybackService : MediaLibraryService() {
                             .build()
                     }
                 }
-                val sourceKey = dataSpec.uri.takeUnless {
-                    directYouTube || it.getQueryParameter(AudioCache.WATCH_READ_PARAM) != null
-                }?.let {
-                    "${it.getQueryParameter("s")}|${it.getQueryParameter("t")}|${it.getQueryParameter(SourceResolver.MIX_PARAM)}"
-                }
+                val sourceKey = sourceReopenKey(dataSpec.uri)
                 val route = sourceRouteNow()
                 val (epoch, reused) = synchronized(sourceReopens) {
                     if (sourceRoute != route) invalidateSourceReopens(route)
                     sourceEpoch to sourceKey?.let(sourceReopens::get)
                         ?.takeIf { SystemClock.elapsedRealtime() - it.resolvedAt < SOURCE_REOPEN_TTL_MS }
-                        ?.stream
                 }
                 // Lossless sources ranked above this row's own are searched in
                 // the background while it starts — see [SourceResolver.resolve].
@@ -1651,8 +1668,11 @@ class PlaybackService : MediaLibraryService() {
                 } else {
                     null
                 }
+                val outcome = if (reused == null && sourceKey != null) {
+                    SourceResolver.beginLosslessOutcome(sourceMediaId, substituteFor = null, speculative = true)
+                } else LosslessOutcomes.track(null)
                 val resolved = try {
-                    reused ?: runBlocking(about) {
+                    reused?.stream ?: runBlocking(about + outcome) {
                         withTimeout(RESOLVE_TIMEOUT_MS) {
                             if (directYouTube) {
                                 SourceResolver.youtubeFallback(
@@ -1665,6 +1685,10 @@ class PlaybackService : MediaLibraryService() {
                         }
                     }
                 } catch (e: Throwable) {
+                    if (e is TimeoutCancellationException) {
+                        outcome.overall(LosslessMissReason.TIMEOUT)
+                    }
+                    if (sourceMediaId != null && sourceMediaId == playingMediaId) outcome.activate()
                     late?.cancel()
                     throw e
                 }
@@ -1695,6 +1719,7 @@ class PlaybackService : MediaLibraryService() {
                     )
                     if (!handed) late.cancel()
                 }
+                if (resolved == null && sourceMediaId != null && sourceMediaId == playingMediaId) outcome.activate()
                 val stream = resolved ?: throw java.io.IOException(
                     if (directYouTube) {
                         "No YouTube audio fallback matched ${dataSpec.uri.getQueryParameter("n")}"
@@ -1702,26 +1727,18 @@ class PlaybackService : MediaLibraryService() {
                         "No enabled source could serve ${dataSpec.uri.getQueryParameter("n")}"
                     },
                 )
+                val row = reused ?: ValidatedSource(stream, SystemClock.elapsedRealtime(), outcome)
                 if (sourceKey != null && reused == null) synchronized(sourceReopens) {
                     if (sourceEpoch == epoch && sourceRouteNow() == route) {
-                        sourceReopens[sourceKey] = ValidatedSource(stream, SystemClock.elapsedRealtime())
+                        sourceReopens[sourceKey] = row
                     }
                 }
-                val configId = dataSpec.uri.getQueryParameter("s")
-                val sourceName = if (directYouTube) {
-                    "YouTube"
-                } else {
-                    stream.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
-                        ?: configId?.let { SourceRegistry.config(it)?.displayName }
-                        ?: "Source"
+                if (!watchRead && sourceMediaId != null && sourceMediaId == playingMediaId) {
+                    if (directYouTube) {
+                        NerdStats.onSourceStream(sourceMediaId, stream.format, "YouTube")
+                        LosslessOutcomes.withdrawDelivery(sourceMediaId)
+                    } else recordAcceptedSourceRow(sourceMediaId, dataSpec.uri, row)
                 }
-                val trackParam = dataSpec.uri.getQueryParameter("t")
-                val fullMediaId = mediaIdIn(dataSpec.uri)
-                NerdStats.onSourceStream(fullMediaId ?: trackParam, stream.format, sourceName)
-                if (fullMediaId != null) {
-                    NerdStats.recordSource(fullMediaId, sourceName)
-                }
-                NerdStats.recordSource(trackParam, sourceName)
                 return@Resolver dataSpec.buildUpon()
                     .setUri(Uri.parse(stream.url))
                     .setHttpRequestHeaders(
@@ -1765,6 +1782,7 @@ class PlaybackService : MediaLibraryService() {
                     throw java.io.IOException("Direct YouTube resolution timed out for $videoId", e)
                 }
                 val headers = StreamResolver.mediaHeadersFor(streamUrl)
+                if (videoId == playingMediaId) LosslessOutcomes.withdrawDelivery(videoId)
                 TrackLog.d("Laya", "serving original YouTube version for $videoId", about = videoId)
                 return@Resolver dataSpec.buildUpon()
                     .setUri(Uri.parse(streamUrl))
@@ -1778,7 +1796,6 @@ class PlaybackService : MediaLibraryService() {
                     dataSpec.uri.getQueryParameter(AutomixAnalysisSource.OPUS_QUERY_PARAMETER),
                 )
             ) {
-                NerdStats.recordSource(videoId, "YouTube")
                 val streamUrl = try {
                     runBlocking(about) {
                         withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(videoId, foreground = false) }
@@ -1872,6 +1889,7 @@ class PlaybackService : MediaLibraryService() {
                     NerdStats.onSourceStream(videoId, serving.format, sourceName)
                 }
                 NerdStats.recordSource(videoId, sourceName)
+                if (isCurrentItem(videoId)) recordServedLossless(videoId, serving)
                 // Read-ahead can pin JioSaavn's quick 320kbps answer before
                 // this track becomes current.  It is the right answer for an
                 // immediate start, but it is not the final quality verdict:
@@ -1907,6 +1925,8 @@ class PlaybackService : MediaLibraryService() {
             // something actually outranks YouTube; otherwise this is the
             // plain resolve every build before this one made.
             if (!SourceResolver.canSubstituteForYouTube()) {
+                LosslessOutcomes.clear(videoId)
+                LosslessOutcomes.recordOverall(videoId, LosslessMissReason.DISABLED)
                 val streamUrl = try {
                     runBlocking(about) {
                         withTimeout(RESOLVE_TIMEOUT_MS) { StreamResolver.resolve(videoId) }
@@ -1941,12 +1961,11 @@ class PlaybackService : MediaLibraryService() {
             }
             when (won) {
                 is Resolved.Module -> {
-                    val sourceName = won.stream.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
-                        ?: "Module"
-                    NerdStats.onSourceStream(videoId, won.stream.format, sourceName)
-                    NerdStats.recordSource(videoId, sourceName)
                     val serving = if (StreamChoice.rememberIfAbsent(videoId, won.stream, substituted = true)) won.stream
                         else StreamChoice.of(videoId) ?: won.stream
+                    NerdStats.onSourceStream(videoId, serving.format,
+                        serving.configName() ?: if (StreamChoice.isSubstitute(videoId)) "Module" else "YouTube")
+                    if (isCurrentItem(videoId)) recordServedLossless(videoId, serving)
                     dataSpec.buildUpon()
                         .setUri(Uri.parse(serving.url))
                         .setHttpRequestHeaders(serving.headers)
@@ -1961,11 +1980,13 @@ class PlaybackService : MediaLibraryService() {
                 // no such deadline, so what was nearly in hand is asked for
                 // again while the fallback plays.
                 is Resolved.YouTube -> {
-                    NerdStats.recordSource(videoId, "YouTube")
                     val headers = StreamResolver.mediaHeadersFor(won.url)
                     val youtube = SourceStream(won.url, headers = headers)
                     val serving = if (StreamChoice.rememberIfAbsent(videoId, youtube, substituted = false)) youtube
                         else StreamChoice.of(videoId) ?: youtube
+                    NerdStats.onSourceStream(videoId, serving.format,
+                        serving.configName() ?: if (StreamChoice.isSubstitute(videoId)) "Module" else "YouTube")
+                    if (isCurrentItem(videoId)) recordServedLossless(videoId, serving)
                     dataSpec.buildUpon()
                         .setUri(Uri.parse(serving.url))
                         .setHttpRequestHeaders(serving.headers)
@@ -4075,6 +4096,16 @@ class PlaybackService : MediaLibraryService() {
         }
         currentAudioInputFormat = null
         NerdStats.onTrackTransition(mediaItem?.mediaId)
+        mediaItem?.let { item ->
+            val uri = item.localConfiguration?.uri
+            if (isLocalPlayback(item.mediaId, item) || uri?.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1") {
+                LosslessOutcomes.withdrawDelivery(item.mediaId)
+            } else if (uri?.authority == "source") {
+                resolvedSourceRow(uri)?.let { recordAcceptedSourceRow(item.mediaId, uri, it) }
+            } else {
+                StreamChoice.of(item.mediaId)?.let { recordServedLossless(item.mediaId, it) }
+            }
+        }
         // A rendition discarded and fetched again comes back under the same
         // URI, so a size measured for the last track isn't kept past it.
         measuredBitrateCache.clear()
@@ -4456,6 +4487,7 @@ class PlaybackService : MediaLibraryService() {
         // again. Rebuild it as an explicit YouTube request instead. This also
         // clears a DASH/HLS MIME left on an upgraded item, which otherwise makes
         // Media3 parse YouTube's WebM bytes as a manifest forever.
+        LosslessOutcomes.withdrawDelivery(mediaId)
         if (fallbackFailedAlternativeToYouTube(item, uri, position, error)) return
         // Giving up on the *retry*, not on everything below it.
         //
@@ -5262,6 +5294,7 @@ class PlaybackService : MediaLibraryService() {
     private suspend fun swapIn(mediaId: String, stream: SourceStream) {
         val at = withContext(Dispatchers.Main) { swapPointFor(mediaId) } ?: return
         if (at.duration > 0 && at.duration - at.position < UPGRADE_MIN_REMAINING_MS) {
+            LosslessOutcomes.recordSwapWindowMissed(mediaId, stream.format)
             TrackLog.d("Laya", "upgrade abandoned: only ${at.duration - at.position}ms of the track left")
             return
         }
@@ -5284,6 +5317,7 @@ class PlaybackService : MediaLibraryService() {
             QualityUpgrade.endAudition(mediaId)
         }
         if (warmedThrough == null) {
+            LosslessOutcomes.recordSwapFailed(mediaId, stream.configName(), stream.format, stream.sourceConfigId)
             // Nothing was cut, so there is nothing to put back: the listener
             // keeps the stream they already had and never learns this
             // happened. Which is the point — this is the failure that used to
@@ -5389,6 +5423,7 @@ class PlaybackService : MediaLibraryService() {
             }
             val player = player ?: return@withContext
             if (now.duration > 0 && now.duration - now.position < UPGRADE_MIN_REMAINING_MS) {
+                LosslessOutcomes.recordSwapWindowMissed(mediaId, stream.format)
                 TrackLog.d("Laya", "upgrade abandoned: only ${now.duration - now.position}ms of the track left")
                 QualityUpgrade.forget(mediaId)
                 return@withContext
@@ -5420,6 +5455,7 @@ class PlaybackService : MediaLibraryService() {
                 .withResolvedStreamType(stream.url)
                 .build()
             if (!applyRendition(player, upgradedItem, now.position)) {
+                LosslessOutcomes.recordSwapFailed(mediaId, stream.configName(), stream.format, stream.sourceConfigId)
                 swapCutAt = null
                 QualityUpgrade.shelve(mediaId, stream)
                 return@withContext
@@ -5428,9 +5464,10 @@ class PlaybackService : MediaLibraryService() {
                 ?: "Upgrade"
             NerdStats.onSourceStream(mediaId, stream.format, upgradedSourceName)
             NerdStats.recordSource(mediaId, upgradedSourceName)
+            recordServedLossless(mediaId, stream)
             QualityUpgrade.unshelve(mediaId)
             TrackLog.d("Laya", "upgraded to ${stream.format.summary} at ${now.position}ms ($upgradedSourceName)")
-            watchUpgrade(now, upgradedItem, previousFormat)
+            watchUpgrade(now, upgradedItem, previousFormat, stream)
             if (QualityUpgrade.continueAfterLossySwap(mediaId)) {
                 // The immediate JioSaavn improvement stays audible while a
                 // slower lossless source is checked against its higher-quality
@@ -5656,6 +5693,13 @@ class PlaybackService : MediaLibraryService() {
     private fun MediaItem.Builder.withResolvedStreamType(streamUrl: String): MediaItem.Builder =
         StreamContainer.manifestMimeOf(streamUrl)?.let(::setMimeType) ?: this
 
+    private fun SourceStream.configName(): String? = sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
+
+    private fun recordServedLossless(mediaId: String, stream: SourceStream) {
+        StreamChoice.activateOutcome(mediaId, stream)
+        LosslessOutcomes.recordDelivered(mediaId, stream.configName(), stream.format, stream.sourceConfigId)
+    }
+
     /** How an audition in progress is coming along — see [auditionUpgrade]. */
     private sealed interface Audition {
         data object Waiting : Audition
@@ -5792,6 +5836,7 @@ class PlaybackService : MediaLibraryService() {
         original: SwapPoint,
         replacement: MediaItem,
         previousFormat: StreamFormat?,
+        stream: SourceStream,
     ) {
         val mediaId = original.item.mediaId
         val previousDuration = original.duration
@@ -5836,6 +5881,7 @@ class PlaybackService : MediaLibraryService() {
                     "${previousDuration}ms (state=${player.playbackState}, " +
                     "buffered=${player.bufferedPosition}ms)",
             )
+            LosslessOutcomes.recordSwapFailed(mediaId, stream.configName(), stream.format, stream.sourceConfigId)
             QualityUpgrade.forget(mediaId)
             // The FLAC/whatever claim recorded when the swap went out is no
             // longer what's playing — restore what was declared before it
@@ -5961,10 +6007,12 @@ class PlaybackService : MediaLibraryService() {
             return Resolved.YouTube(StreamResolver.resolve(videoId))
         }
         if (SourceResolver.skipsLongTrackSubstitution(target)) {
+            SourceResolver.beginLosslessOutcome(videoId, target)
             TrackLog.d("Laya", "skipping lossless lookup for '${target.title}' (${target.durationSec}s > ${SourceResolver.MAX_SUBSTITUTE_DURATION_SEC}s)", about = videoId)
             return Resolved.YouTube(StreamResolver.resolve(videoId))
         }
         if (DirectSourceGate.isActive()) return resolveDirect(videoId, target)
+        val outcome = SourceResolver.beginLosslessOutcome(videoId, target)
         NerdStats.onLosslessRaceStart(videoId)
         // Both legs are parented to the service's scope rather than to the
         // caller, so neither inherits whose track this is — see
@@ -5975,13 +6023,14 @@ class PlaybackService : MediaLibraryService() {
         // [SourceResolver.bestAcross]. Handed to [QualityUpgrade] so the FLAC
         // swaps in the moment it lands, with no wait before the first note.
         val late = CompletableDeferred<SourceStream?>()
-        val lookup = scope.async(Dispatchers.IO + TrackLog.about(videoId)) {
+        val lookup = scope.async(Dispatchers.IO + TrackLog.about(videoId) + outcome) {
             var completed = false
             val stream = withTimeoutOrNull(SUBSTITUTE_TIMEOUT_MS) {
                 SourceResolver.substituteForYouTube(target, late, respectSourceOrder = true).also { completed = true }
             }
             if (!completed) {
                 TrackLog.d("Laya", "Lossless lookup timed out after ${SUBSTITUTE_TIMEOUT_MS}ms", about = videoId)
+                outcome.overall(LosslessMissReason.TIMEOUT)
             }
             stream
         }
@@ -6280,40 +6329,23 @@ class PlaybackService : MediaLibraryService() {
         // 1. Forced upgrade stream on active playback URI
         val uri = mediaItem?.localConfiguration?.uri
         if (uri != null) {
+            if (uri.getQueryParameter(DIRECT_YOUTUBE_PARAMETER) == "1") return "YouTube"
             QualityUpgrade.forcedStream(uri)?.let { upgraded ->
                 val name = upgraded.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
                 if (!name.isNullOrBlank()) return name
             }
         }
 
-        // 2. Exact recorded source for this media item
-        val exactRecorded = NerdStats.exactSourceFor(id)
-        if (!exactRecorded.isNullOrBlank()) return exactRecorded
-
-        // 3. Source-backed track key (e.g. src:<configId>::<trackId>)
-        val sourceTrack = SourceRegistry.parseTrackKey(id)
-        if (sourceTrack != null) {
-            val config = SourceRegistry.config(sourceTrack.first)
-            if (config != null) return config.displayName
-            return "Unknown"
-        }
-
-        // 4. Stream substitution (e.g. YouTube substituted by addon)
         StreamChoice.of(id)?.let { serving ->
-            val name = serving.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
-                ?: if (StreamChoice.isSubstitute(id)) "Module" else null
-            if (!name.isNullOrBlank()) return name
+            return serving.configName() ?: if (StreamChoice.isSubstitute(id)) "Module" else "YouTube"
         }
 
-        // 5. Virtual laya://source?s=... playback URI
         if (uri?.authority == "source") {
-            val configId = uri.getQueryParameter("s")
-            val name = configId?.let { SourceRegistry.config(it)?.displayName }
-            if (!name.isNullOrBlank()) return name
-            return "Unknown"
+            resolvedSourceRow(uri)?.let { return sourceRowName(uri, it.stream) }
+            return NerdStats.current.value?.takeIf { it.mediaId == id }?.sourceName
         }
 
-        // 6. Non-prefixed mediaId fallback to recorded source if any
+        NerdStats.current.value?.takeIf { it.mediaId == id }?.sourceName?.let { return it }
         val recorded = NerdStats.sourceFor(id)
         if (!recorded.isNullOrBlank()) return recorded
 
