@@ -116,6 +116,7 @@ class AudioSourceBadgeLayoutTest {
     /** The portrait controls at an iPhone 15's width: scrubber with the badge, transport, volume. */
     private fun renderControls(
         width: Int = 1179,
+        playhead: Float = 0.17f,
         fontScale: Float = 1f,
         durationMs: Long = 225_000,
         direction: LayoutDirection = LayoutDirection.Ltr,
@@ -136,7 +137,7 @@ class AudioSourceBadgeLayoutTest {
                             gap = 20.dp,
                             scrubber = {
                                 Box(Modifier.onGloballyPositioned { bounds["scrubber"] = it.boundsInRoot() }) {
-                                    PlayerScrubber({ 0.17f }, durationMs, false, false, null, {}, {}) { elapsed, remaining ->
+                                    PlayerScrubber({ playhead }, durationMs, false, false, null, {}, {}) { elapsed, remaining ->
                                         PlaybackQualityLabel(
                                             song = song,
                                             isLoading = false,
@@ -201,6 +202,19 @@ class AudioSourceBadgeLayoutTest {
         return elapsed.second to remaining.second
     }
 
+    /** The middle of the scrubber, as the two timestamps at its ends mark it. */
+    private fun Frame.axis(): Float = timestamps().let { (first, last) -> (first.left + last.right) / 2 }
+
+    /**
+     * The badge's glyph and gap ahead of its words, read off a frame where the
+     * badge is drawn alone and so centred whole on [axis].
+     */
+    private fun Frame.badgeLead(): Float {
+        val words = assertNotNull(textBounds(hiResLossless))
+        val axis = axis()
+        return 2 * maxOf(words.right - axis, axis - words.left) - words.width
+    }
+
     private fun sourceButton(merged: List<SemanticsNode>) = merged.firstOrNull { node ->
         node.config.getOrNull(SemanticsProperties.Role) == Role.Button &&
             node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { "Qobuz" in it || "Unified" in it }
@@ -226,19 +240,35 @@ class AudioSourceBadgeLayoutTest {
         assertEquals(1, opened)
 
         assertNull(off.textBounds("Qobuz"), "Off draws no source")
-        val badge = assertNotNull(off.textBounds(hiResLossless), "The quality badge is drawn: ${off.texts}")
+        val alone = assertNotNull(off.textBounds(hiResLossless), "The quality badge is drawn: ${off.texts}")
+        val lead = off.badgeLead()
         for ((name, frame) in listOf("source" to on, "reason" to reason)) {
             assertEquals(off.bounds, frame.bounds, "$name: the scrubber, transport and volume rows keep their size and place")
             assertEquals(off.timestamps(), frame.timestamps(), "$name: the timestamps stay put")
-            assertEquals(badge, frame.textBounds(hiResLossless), "$name: the quality badge stays put")
         }
 
         for ((frame, text) in listOf(on to "Qobuz", reason to "Unified Lossless Add-on With A Very Long Display Name")) {
+            val badge = assertNotNull(frame.textBounds(hiResLossless))
             val source = assertNotNull(frame.textBounds(text), "The source is drawn: ${frame.texts}")
-            val (_, remaining) = frame.timestamps()
+            val (elapsed, remaining) = frame.timestamps()
+            assertEquals(alone.top, badge.top, "$text: the badge stays on its line")
             assertTrue(source.left >= badge.right && source.right < remaining.left, "$text sits right of the badge, short of the time: $source")
+            assertTrue(badge.left - lead > elapsed.right, "$text: the badge clears the elapsed time: $badge")
+            assertEquals(frame.axis(), (badge.left - lead + source.right) / 2, 1.5f, "$text and the badge are centred together")
             assertEquals(remaining.center.y, source.center.y, 1.5f, "$text sits on the timestamps' line")
         }
+    }
+
+    @Test fun aShortenedSourceHoldsStillAsTheTimeTicks() {
+        val sourceName = "Unified Lossless Add-on With A Very Long Display Name"
+        showSource.value = true
+        setPlayingSource(sourceName)
+        // 225 s: "0:34 / -3:11", then "0:45 / -3:00" — the same digit count, different figures.
+        val frames = listOf(34f, 45f).map { renderControls(playhead = it / 225f) }
+        val (first, second) = frames
+        assertTrue(first.timestamps().second.width != second.timestamps().second.width, "The figures differ in width: ${frames.map { it.timestamps() }}")
+        assertEquals(first.textBounds(hiResLossless), second.textBounds(hiResLossless), "The badge holds still")
+        assertEquals(first.textBounds(sourceName), second.textBounds(sourceName), "The shortened name holds still")
     }
 
     @Test fun theBadgeDoesNotIdentifyAStreamUntilTheCurrentTrackIsMeasured() {
@@ -264,9 +294,9 @@ class AudioSourceBadgeLayoutTest {
         val badge = assertNotNull(on.textBounds(hiResLossless))
         val remaining = on.texts.single { it.first.matches(Regex("^-\\d{3}:\\d\\d$")) }.second
         val source = assertNotNull(on.textBounds(sourceName))
-        assertEquals(off.textBounds(hiResLossless), badge)
         assertEquals(off.bounds, on.bounds)
         assertTrue(source.left > remaining.right && source.right <= badge.left, "$remaining | $source | $badge")
+        assertEquals(on.axis(), (source.left + badge.right + off.badgeLead()) / 2, 1.5f, "Read right to left, still centred together")
 
         val narrowOff = render(1080, false)
         val narrowOn = render(1080, true)

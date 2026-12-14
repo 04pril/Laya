@@ -270,8 +270,10 @@ internal fun PlayerScrubber(
             }
             // Pinned to the box's own centre rather than squeezed into the gap
             // between the two timestamps: that gap's width changes by a digit's
-            // worth every time a minute rolls over. Cross-faded with "Mixing"
-            // for as long as a blend holds the bar.
+            // worth every time a minute rolls over. [PlaybackQualityLabel]
+            // measures that gap itself, digit-independently, when it shows the
+            // source too. Cross-faded with "Mixing" for as long as a blend
+            // holds the bar.
             Box(
                 modifier = Modifier
                     .matchParentSize()
@@ -413,52 +415,60 @@ internal fun PlaybackQualityLabel(
         ?: stringResource(Res.string.audio_source_unknown)
     val measurer = rememberTextMeasurer()
     val timeStyle = MaterialTheme.typography.labelMedium
-    val remainingWidth = measurer.measure(remaining, timeStyle).size.width
+    // The timestamps' figures are proportional, so their width changes every
+    // second; measured with each digit as the widest one, the room left for
+    // the group only changes when a timestamp gains or loses a digit.
+    val widestDigit = remember(measurer, timeStyle) {
+        ('0'..'9').maxBy { measurer.measure(it.toString(), timeStyle).size.width }
+    }
+    fun timeWidth(time: String) = measurer.measure(
+        time.map { if (it.isDigit()) widestDigit else it }.joinToString(""),
+        timeStyle,
+    ).size.width
+    val timeWidth = maxOf(timeWidth(elapsed), timeWidth(remaining))
     val badgeStyle = sourceBadgeTextStyle()
     val separator = " · "
     val nameWidth = measurer.measure(source, badgeStyle).size.width
     val abbreviatedWidth = measurer.measure(source.take(1) + "…", badgeStyle).size.width
     val minSourceWidth = minOf(nameWidth, abbreviatedWidth) +
         if (badge == null) 0 else measurer.measure(separator, badgeStyle).size.width
+    val shines = badge?.shines == true
     Layout(
         modifier = modifier,
         content = {
             badge?.let { QualityBadgeLabel(it) }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (badge != null) BadgeText(separator, alpha = 0.45f)
+                if (badge != null) BadgeText(separator, alpha = 0.45f, shimmer = shines)
                 AudioSourceName(
                     name = source,
                     onClick = onOpenSource.takeIf { showReason },
+                    shimmer = shines,
                     modifier = Modifier.weight(1f, fill = false),
                 )
             }
         },
     ) { measurables, constraints ->
-        // The badge keeps the exact place and height it has with the source
-        // off — centred, as [Alignment.Center] rounds — and the source only
-        // takes what is left before the remaining timestamp.
+        // Badge and source are centred as one label, inside the gap the
+        // longer timestamp leaves on both sides. A name that cannot fit even
+        // as "X…" is left out, and the badge then sits exactly where it does
+        // with the source off — centred, as [Alignment.Center] rounds.
         val width = constraints.maxWidth
         val loose = constraints.copy(minWidth = 0, minHeight = 0)
         val badgePlaceable = if (badge != null) measurables[0].measure(loose) else null
-        val badgeLeft = badgePlaceable?.let { ((width - it.width) / 2f).roundToInt() } ?: 0
-        val badgeEnd = badgePlaceable?.let {
-            if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) width - badgeLeft else badgeLeft + it.width
-        }
-        val sourceRoom = if (badgeEnd != null) {
-            width - remainingWidth - badgeEnd
-        } else {
-            width - 2 * maxOf(measurer.measure(elapsed, timeStyle).size.width, remainingWidth)
-        }
+        val badgeWidth = badgePlaceable?.width ?: 0
+        val sourceRoom = width - 2 * timeWidth - badgeWidth
         val sourcePlaceable = if (sourceRoom >= minSourceWidth) {
             measurables.last().measure(loose.copy(maxWidth = sourceRoom))
         } else null
+        val left = ((width - badgeWidth - (sourcePlaceable?.width ?: 0)) / 2f).roundToInt()
         val height = badgePlaceable?.height ?: sourcePlaceable?.height ?: 0
         layout(width, height) {
-            badgePlaceable?.place(badgeLeft, 0)
-            sourcePlaceable?.placeRelative(
-                x = badgeEnd ?: (width - sourcePlaceable.width) / 2,
-                y = (height - sourcePlaceable.height) / 2,
-            )
+            if (sourcePlaceable == null) {
+                badgePlaceable?.place(left, 0)
+            } else {
+                badgePlaceable?.placeRelative(left, 0)
+                sourcePlaceable.placeRelative(left + badgeWidth, (height - sourcePlaceable.height) / 2)
+            }
         }
     }
 }
@@ -472,9 +482,15 @@ private fun sourceBadgeTextStyle(): TextStyle = MaterialTheme.typography.labelMe
     fontSize = (MaterialTheme.typography.labelMedium.fontSize.value + BADGE_SIZE_BUMP).sp,
 )
 
-/** Text in the quality badge's own type. */
+/** Text in the quality badge's own type; with [shimmer], in its sweep too. */
 @Composable
-private fun BadgeText(text: String, alpha: Float, modifier: Modifier = Modifier) {
+private fun BadgeText(text: String, alpha: Float, modifier: Modifier = Modifier, shimmer: Boolean = false) {
+    if (shimmer) {
+        // Never dimmer than the badge's own sweep, and still a little brighter
+        // where the name is a button.
+        ShimmerText(text = text, modifier = modifier, baseAlpha = maxOf(alpha, 0.55f))
+        return
+    }
     Text(
         text = text,
         style = sourceBadgeTextStyle(),
@@ -490,9 +506,14 @@ private fun BadgeText(text: String, alpha: Float, modifier: Modifier = Modifier)
  * lossless lookup's outcome: a little brighter, and a button to accessibility.
  */
 @Composable
-private fun AudioSourceName(name: String, onClick: (() -> Unit)?, modifier: Modifier = Modifier) {
+private fun AudioSourceName(
+    name: String,
+    onClick: (() -> Unit)?,
+    shimmer: Boolean,
+    modifier: Modifier = Modifier,
+) {
     if (onClick == null) {
-        BadgeText(name, alpha = 0.45f, modifier = modifier)
+        BadgeText(name, alpha = 0.45f, modifier = modifier, shimmer = shimmer)
         return
     }
     val openLabel = stringResource(Res.string.audio_source_open)
@@ -500,6 +521,7 @@ private fun AudioSourceName(name: String, onClick: (() -> Unit)?, modifier: Modi
     BadgeText(
         text = name,
         alpha = 0.7f,
+        shimmer = shimmer,
         modifier = modifier
             .semantics { contentDescription = "$sourceLabel: $name" }
             .clickable(onClickLabel = openLabel, role = Role.Button, onClick = onClick),
@@ -2056,7 +2078,12 @@ private fun qualityBadge(
         else -> null
     }
 
-private enum class QualityBadge { UPGRADING, LOSSLESS, HI_RES_LOSSLESS, DOLBY_ATMOS, HIGH_QUALITY }
+private enum class QualityBadge(
+    /** Drawn with [ShimmerText]: asked for and confirmed. */
+    val shines: Boolean,
+) {
+    UPGRADING(false), LOSSLESS(true), HI_RES_LOSSLESS(true), DOLBY_ATMOS(true), HIGH_QUALITY(false),
+}
 
 @Composable
 private fun QualityBadgeLabel(badge: QualityBadge, modifier: Modifier = Modifier) {
