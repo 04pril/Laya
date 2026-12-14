@@ -6,14 +6,21 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.music.laya.data.settings.IosCustomization
+import com.music.laya.data.settings.ProxyServerAddress
 import com.music.laya.data.settings.IosPlaybackMode
 import com.music.laya.ui.onboarding.OnboardingTitle
 import com.music.laya.ui.onboarding.OnboardingPillButton
@@ -61,7 +68,9 @@ internal fun ColumnScope.IosProxyWelcome(
         else -> IosAppProxyMode.AllTraffic
     }
     val direct = mode == IosAppProxyMode.Off
-    val serverSaved = native?.proxyKind()?.let { it != "wireguard" } == true
+    var linkSaved by remember { mutableStateOf(false) }
+    var linkDialog by remember { mutableStateOf(false) }
+    val serverSaved = linkSaved || native?.proxyKind()?.let { it != "wireguard" } == true
     var problem by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -123,8 +132,8 @@ internal fun ColumnScope.IosProxyWelcome(
                     style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.7f),
                 )
                 Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SetupButton(iosText("파일에서 가져오기", "From a file"), Modifier.weight(1f)) {
+                Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SetupButton(iosText("파일에서", "From file"), Modifier.weight(1f)) {
                         native?.pickWireGuardFile { error ->
                             problem = error
                             if (error == null) wireGuard = native.wireGuardSummary()
@@ -135,8 +144,17 @@ internal fun ColumnScope.IosProxyWelcome(
                         problem = error
                         if (error == null) wireGuard = native?.wireGuardSummary()
                     }
+                    SetupButton(iosText("링크로", "From a link"), Modifier.weight(1f)) {
+                        problem = null
+                        linkDialog = true
+                    }
                 }
             } } }
+        if (linkDialog && native != null) ProxyLinkDialog(
+            native,
+            onSaved = { linkDialog = false; linkSaved = true },
+            onDismiss = { linkDialog = false },
+        )
         if (!direct && serverSaved) SetupCard {
             Text(
                 iosText("저장된 프록시 서버를 사용합니다.", "Uses the saved proxy server."),
@@ -228,14 +246,72 @@ private fun ChoiceButton(label: String, selected: Boolean, modifier: Modifier, o
     ) { Text(label, maxLines = 1) }
 }
 
+/** Three share a row on a 375pt phone: narrow padding, and a long label wraps to a second line instead of clipping. */
 @Composable
 private fun SetupButton(label: String, modifier: Modifier, onClick: () -> Unit) {
     Button(
         onClick = onClick,
-        modifier = modifier,
+        modifier = modifier.fillMaxHeight(),
         shape = RoundedCornerShape(percent = 50),
         colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.16f), contentColor = Color.White),
-    ) { Text(label, maxLines = 1) }
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+    ) { Text(label, maxLines = 2, textAlign = TextAlign.Center) }
+}
+
+/** One proxy link with its credentials, e.g. socks5h://user:pass@host:1080, saved as the external proxy server. */
+@Composable
+private fun ProxyLinkDialog(native: IosCustomizationNative, onSaved: () -> Unit, onDismiss: () -> Unit) {
+    var link by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val invalid = iosText("포트를 포함한 올바른 프록시 링크를 입력해 주세요.", "Enter a valid proxy link, including its port.")
+    val saveFailed = iosText("저장하지 못했어요.", "Couldn't save it.")
+    val save: () -> Unit = {
+        val address = ProxyServerAddress.parse(link)
+        val reason = if (address == null) invalid
+        else native.saveProxyServer(address.scheme, address.host, address.port, address.username, address.password)
+        if (reason == null) onSaved() else { error = reason.ifEmpty { saveFailed } }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF1C1C1E),
+        title = { Text(iosText("링크로 가져오기", "Import from a link"), color = Color.White) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    iosText("socks5h://사용자:비밀번호@호스트:1080 같은 프록시 링크를 붙여 넣으세요.",
+                        "Paste a proxy link such as socks5h://user:password@host:1080."),
+                    style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.7f),
+                )
+                OutlinedTextField(
+                    value = link,
+                    onValueChange = { link = it; error = null },
+                    singleLine = true,
+                    isError = error != null,
+                    placeholder = { Text("socks5h://user:password@host:1080", maxLines = 1) },
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None,
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { save() }),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White, unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color.White, unfocusedBorderColor = Color.White.copy(alpha = 0.4f),
+                        cursorColor = Color.White,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                error?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFFF6B6B)) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = save) { Text(iosText("저장", "Save"), color = Color.White) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(iosText("취소", "Cancel"), color = Color.White.copy(alpha = 0.7f)) }
+        },
+    )
 }
 
 /**

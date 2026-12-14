@@ -22,6 +22,7 @@ import com.music.laya.data.AppProxyScope
 import com.music.laya.data.Http
 import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.IosPlaybackMode
+import com.music.laya.data.settings.ProxyServerAddress
 import com.music.laya.ui.androidText
 import com.music.laya.ui.onboarding.OnboardingPillButton
 import com.music.laya.ui.onboarding.OnboardingTitle
@@ -45,6 +46,7 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
     var hasProfile by remember { mutableStateOf(WireGuardProfileStore.hasProfile(context)) }
     var error by remember { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var showLinkImport by remember { mutableStateOf(false) }
     val latestContinue by rememberUpdatedState(onContinue)
     LaunchedEffect(autoContinue) {
         if (autoContinue && AppProxyStore.configured(context) &&
@@ -90,15 +92,21 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
                 Spacer(Modifier.height(8.dp))
                 Text(if (hasProfile) androidText("저장된 WireGuard 프로필", "Saved WireGuard profile") else androidText("아직 가져온 프로필이 없어요. 표준 .conf 파일을 가져오세요.", "No profile yet. Import a standard .conf file."),
                     style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = .7f))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = importer.openConf, enabled = !importer.importing, modifier = Modifier.weight(1f),
+                FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val buttonPadding = PaddingValues(horizontal = 12.dp)
+                    Button(onClick = importer.openConf, enabled = !importer.importing, contentPadding = buttonPadding,
                         shape = RoundedCornerShape(percent = 50), colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = .16f), contentColor = Color.White)) {
-                        Text(androidText("파일에서 가져오기", "From a file"), color = Color.White)
+                        Text(androidText("파일에서", "From file"), color = Color.White)
                     }
                     Button(onClick = { error = null; importer.importClipboard() },
-                        enabled = !importer.importing && !importer.restartRequired,
-                        modifier = Modifier.weight(1f), shape = RoundedCornerShape(percent = 50),
+                        enabled = !importer.importing && !importer.restartRequired, contentPadding = buttonPadding,
+                        shape = RoundedCornerShape(percent = 50),
                         colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = .16f), contentColor = Color.White)) { Text(androidText("클립보드에서", "From clipboard"), color = Color.White) }
+                    Button(onClick = { error = null; showLinkImport = true },
+                        enabled = !importer.importing && !importer.restartRequired, contentPadding = buttonPadding,
+                        shape = RoundedCornerShape(percent = 50),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = .16f), contentColor = Color.White)) { Text(androidText("링크로", "From a link"), color = Color.White) }
                 }
             }
         }
@@ -171,7 +179,57 @@ fun ColumnScope.ProxyWelcome(autoContinue: Boolean = true, onContinue: () -> Uni
         }) { Text(name, color = Color.White) }
     }
     if (showDiagnostics) ProxyConnectionDiagnostics(scope, onDismiss = { showDiagnostics = false })
+    if (showLinkImport) ProxyLinkImportDialog(onDismiss = { showLinkImport = false }) { route ->
+        savedRoute = route
+        showLinkImport = false
+    }
     Spacer(Modifier.height(16.dp))
+}
+
+/** Saves the proxy server a pasted link names, with the login it carries. */
+@Composable
+private fun ProxyLinkImportDialog(onDismiss: () -> Unit, onSaved: (AppProxyRoute) -> Unit) {
+    val context = LocalContext.current
+    var link by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val invalid = androidText("링크를 확인해 주세요. 예: socks5h://user:pass@host:1080", "Check the link. Example: socks5h://user:pass@host:1080")
+    val saveFailed = androidText("프록시를 저장하지 못했어요. 다시 시도해 주세요.", "Couldn't save the proxy. Try again.")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(androidText("링크로 프록시 가져오기", "Import a proxy from a link")) },
+        text = {
+            OutlinedTextField(
+                link, { link = it; error = null },
+                placeholder = { Text("socks5h://user:pass@host:1080") },
+                isError = error != null,
+                supportingText = error?.let { { Text(it) } },
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri,
+                ),
+                singleLine = true, modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val address = ProxyServerAddress.parse(link)
+                if (address == null) {
+                    error = invalid
+                    return@TextButton
+                }
+                val kind = AppProxyKind.valueOf(address.scheme.uppercase())
+                val saved = AppProxyStore.read(context)
+                // A link with a user name but no password keeps the stored password of the same login, as iOS does.
+                val sameLogin = address.username.isNotEmpty() && kind == saved.kind &&
+                    address.host.equals(saved.host, ignoreCase = true) && address.port == saved.port && address.username == saved.username
+                val route = AppProxyRoute(kind, address.host, address.port, username = address.username,
+                    password = address.password.ifEmpty { if (sameLogin) saved.password else "" })
+                runCatching { AppProxyStore.save(context, route) }
+                    .onSuccess { onSaved(route) }
+                    .onFailure { error = if (it is IllegalArgumentException) invalid else saveFailed }
+            }) { Text(androidText("저장", "Save")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(androidText("취소", "Cancel")) } },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

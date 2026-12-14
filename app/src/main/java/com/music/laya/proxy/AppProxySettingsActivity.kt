@@ -32,7 +32,7 @@ class AppProxySettingsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         val requestedScope = AppProxyScope.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_PROXY_SCOPE) }
         setContent { LayaTheme {
-            val initial = remember { AppProxyStore.read(this) }
+            var initial by remember { mutableStateOf(AppProxyStore.read(this)) }
             val hasServer = initial.kind in setOf(AppProxyKind.HTTP, AppProxyKind.HTTPS, AppProxyKind.SOCKS5)
             val defaultKind = if (initial.kind == AppProxyKind.DIRECT) AppProxyKind.HTTP else initial.kind
             var kind by remember { mutableStateOf(defaultKind) }
@@ -116,10 +116,13 @@ class AppProxySettingsActivity : AppCompatActivity() {
                             AppProxyKind.DIRECT -> AppProxyRoute.DIRECT
                             AppProxyKind.WIREGUARD_LOCAL -> AppProxyRoute(kind, "127.0.0.1", 9)
                             else -> {
-                                val user = username.trim()
-                                val pass = when {
+                                val linkLogin = serverAddress?.takeIf { it.username.isNotEmpty() }
+                                val user = linkLogin?.username ?: username.trim()
+                                val keepSaved = serverKind == initial.kind && serverHost.equals(initial.host, ignoreCase = true) &&
+                                    serverPort == initial.port && user.isNotEmpty() && user == initial.username
+                                val pass = linkLogin?.password?.takeIf { it.isNotEmpty() } ?: when {
                                     password.isNotEmpty() -> password
-                                    sameLogin -> initial.password
+                                    keepSaved -> initial.password
                                     else -> ""
                                 }
                                 AppProxyRoute(serverKind, serverHost, serverPort ?: 0, username = user, password = pass)
@@ -137,7 +140,16 @@ class AppProxySettingsActivity : AppCompatActivity() {
                                 AppProxyScope.ALL -> IosCustomization.setPlaybackMode(IosPlaybackMode.YOUTUBE_MUSIC)
                                 AppProxyScope.OFF -> Unit
                             }
-                        }.onSuccess { restart = true }.onFailure { error = true }
+                        }.onSuccess {
+                            if (serverAddress != null && serverAddress.username.isNotEmpty()) {
+                                host = serverAddress.toString()
+                                username = route.username
+                            }
+                            // As iOS does: the stored password stays behind the "saved" placeholder, never in the field.
+                            initial = AppProxyStore.read(this@AppProxySettingsActivity)
+                            password = ""
+                            restart = true
+                        }.onFailure { error = true }
                     }, modifier = Modifier.fillMaxWidth().padding(24.dp).height(56.dp)) { Text(androidText("저장하고 다시 열기", "Save and reopen")) }
                 }
             }

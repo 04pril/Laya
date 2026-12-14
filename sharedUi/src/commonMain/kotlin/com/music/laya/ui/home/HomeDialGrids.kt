@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -186,7 +187,7 @@ fun SpeedDialSkeleton(rows: Int, modifier: Modifier = Modifier, maxGridHeight: D
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val m = dialMetrics(maxWidth, safeRows, maxGridHeight)
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = DIAL_EDGE + m.sideInset),
+            Modifier.fillMaxWidth().padding(horizontal = DIAL_EDGE),
             verticalArrangement = Arrangement.spacedBy(DIAL_GAP),
         ) {
             repeat(safeRows) {
@@ -207,7 +208,7 @@ private val DIAL_GAP = 8.dp
 private val DIAL_EDGE = 16.dp
 private val DIAL_SHAPE = RoundedCornerShape(10.dp)
 private const val DIAL_MIN_SCALE = 0.8f
-/** A tile's widest: a phone's third of the width (about 130dp on the largest) stays as it is; an iPad's is centred. */
+/** A tile's widest: a phone's third of the width (about 130dp on the largest) stays as it is; an iPad dial stops here. */
 private val DIAL_MAX_SIDE = 160.dp
 private val DIAL_DOTS_HEIGHT = 16.dp
 /** Between the pager's pages: the next page's first column peeks in at the edge. */
@@ -256,16 +257,20 @@ internal fun speedDialSlots(
     return slots
 }
 
-private class DialMetrics(val side: Dp, val gridHeight: Dp, val sideInset: Dp)
+/** [width]: the dial with its gutters, the pager's width, so the next page peeks in beside the tiles. */
+private class DialMetrics(val side: Dp, val gridHeight: Dp, val width: Dp)
+
+private fun dialWidth(side: Dp): Dp = DIAL_EDGE * 2 + side * SpeedDial.COLUMNS + DIAL_GAP * (SpeedDial.COLUMNS - 1)
+
+/** Whether Speed Dial and Artists go side by side: both fit in [width] at their widest tiles. */
+fun dialsSideBySide(width: Dp): Boolean = width >= dialWidth(DIAL_MAX_SIDE) * 2
 
 /** Square tiles a third of the content width, shrunk to no less than 80% only on a page too short for them. */
 private fun dialMetrics(maxWidth: Dp, rows: Int, maxGridHeight: Dp?): DialMetrics {
-    val contentWidth = maxWidth - DIAL_EDGE * 2
-    val full = minOf((contentWidth - DIAL_GAP * (SpeedDial.COLUMNS - 1)) / SpeedDial.COLUMNS, DIAL_MAX_SIDE)
+    val full = minOf((maxWidth - DIAL_EDGE * 2 - DIAL_GAP * (SpeedDial.COLUMNS - 1)) / SpeedDial.COLUMNS, DIAL_MAX_SIDE)
     val fit = maxGridHeight?.let { (it - DIAL_GAP * (rows - 1)) / rows }
     val side = fit?.let { minOf(full, maxOf(it, full * DIAL_MIN_SCALE)) } ?: full
-    val inset = ((contentWidth - side * SpeedDial.COLUMNS - DIAL_GAP * (SpeedDial.COLUMNS - 1)) / 2).coerceAtLeast(0.dp)
-    return DialMetrics(side, side * rows + DIAL_GAP * (rows - 1), inset)
+    return DialMetrics(side, side * rows + DIAL_GAP * (rows - 1), dialWidth(side))
 }
 
 @Composable
@@ -307,13 +312,13 @@ private fun DialGrid(
         Column(Modifier.fillMaxWidth()) {
             HorizontalPager(
                 state = pagerState,
-                modifier = Modifier.fillMaxWidth().height(m.gridHeight),
+                modifier = Modifier.width(m.width).height(m.gridHeight),
                 contentPadding = PaddingValues(horizontal = DIAL_EDGE),
                 pageSpacing = DIAL_PAGE_SPACING,
                 verticalAlignment = Alignment.Top,
             ) { page ->
                 Column(
-                    Modifier.fillMaxSize().padding(horizontal = m.sideInset),
+                    Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(DIAL_GAP),
                 ) {
                     repeat(safeRows) { rowIndex ->
@@ -343,8 +348,14 @@ private fun DialGrid(
                     }
                 }
             }
-            if (pageCount > 1) DialDots(pagerState.currentPage, pageCount)
-            if (onScrollToFeed != null) DialMoreHint(onScrollToFeed, moreLabel, Modifier.align(Alignment.CenterHorizontally))
+            // Centred under the tiles, not the page they may leave room beside.
+            Column(
+                Modifier.width(m.width),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (pageCount > 1) DialDots(pagerState.currentPage, pageCount)
+                if (onScrollToFeed != null) DialMoreHint(onScrollToFeed, moreLabel)
+            }
         }
     }
 }

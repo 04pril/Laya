@@ -181,6 +181,10 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
         _ = YTMUWGSaveConnection(YTMUWGKindWireGuard, nil, nil, nil, nil, &kindReason)
         return nil
     }
+    func saveProxyServer(kind: String, host: String, port: Int32, username: String, password: String) -> String? {
+        YTMUWGSettingsController.saveProxyKind(kind, host: host, port: String(port), username: username, password: password)
+    }
+
     func quitApp() {
         // Closed on purpose: not a launch that failed, so it must not count towards the crash-loop guard.
         UserDefaults.standard.removeObject(forKey: "LayaProxyLaunchGuard")
@@ -192,7 +196,7 @@ final class CustomizationNative: NSObject, IosCustomizationNative {
             controller.openDiagnostics = openDiagnostics
             controller.parseServerAddress = { text in
                 guard let address = ProxyServerAddress.companion.parse(text: text) else { return nil }
-                return [address.scheme, address.host, String(address.port)]
+                return [address.scheme, address.host, String(address.port), address.username, address.password]
             }
             if let mode {
                 controller.requestedCatalogOnly = NSNumber(value: mode == .listsonly)

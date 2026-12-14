@@ -99,6 +99,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.launch
 import com.music.laya.ui.home.homeDialItems
+import com.music.laya.ui.home.dialsSideBySide
 import com.music.laya.ui.home.rememberHomeDials
 import com.music.laya.data.home.HomeDialRounds
 import com.music.laya.data.settings.AppSettings
@@ -208,15 +209,6 @@ fun HomeScreen(
     }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val pageKeys = buildList { if (dealt != null) add(SPEED_DIAL_KEY); if (showArtists) add(ARTIST_DIAL_KEY) }
-    val dialFling = rememberDialFling(
-        listState = listState,
-        pageKeys = pageKeys,
-        restOffsetPx = { key -> listState.layoutInfo.mainAxisItemSpacing + if (key == SPEED_DIAL_KEY) chipsPx() else 0 },
-        nextOffsetPx = { with(density) { 8.dp.roundToPx() } },
-    )
-    // The feed's first item: what follows the banner, the chips and the dial pages.
-    val feedIndex = listOf(!signedIn && onSignIn != null, hasChips, dealt != null, showArtists).count { it }
 
     PullToRefresh(
         refreshing = refreshing,
@@ -228,6 +220,18 @@ fun HomeScreen(
         modifier = modifier,
     ) {
       BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Side by side, the Artists page shares the Speed Dial's item.
+        val sideBySide = showArtists && dialsSideBySide(maxWidth)
+        val artistItem = showArtists && !sideBySide
+        val pageKeys = buildList { if (dealt != null) add(SPEED_DIAL_KEY); if (artistItem) add(ARTIST_DIAL_KEY) }
+        val dialFling = rememberDialFling(
+            listState = listState,
+            pageKeys = pageKeys,
+            restOffsetPx = { key -> listState.layoutInfo.mainAxisItemSpacing + if (key == SPEED_DIAL_KEY) chipsPx() else 0 },
+            nextOffsetPx = { with(density) { 8.dp.roundToPx() } },
+        )
+        // The feed's first item: what follows the banner, the chips and the dial pages.
+        val feedIndex = listOf(!signedIn && onSignIn != null, hasChips, dealt != null, artistItem).count { it }
         // Pinned, the title sits in the top bar's own row (level with the profile picture), as
         // Melo's does: the content padding is the bar's inset + height + gap, so the row starts at the inset.
         val titleTop = if (pinnedTitle) {
@@ -281,6 +285,7 @@ fun HomeScreen(
                     maxGridHeight = null,
                     onScrollToFeed = { scope.launch { listState.animateScrollToItem(feedIndex) } },
                     withArtists = withArtists,
+                    sideBySide = sideBySide,
                 )
             }
             when (val state = feed) {
