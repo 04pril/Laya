@@ -102,25 +102,46 @@ class ExternalControllerPolicyTest {
 
     @Test
     fun `an app the listener installed is refused while trusted ones are served`() {
-        assertFalse(ExternalControllerPolicy.acceptsConnection(trusted = false, isPreinstalled = false))
-        assertTrue(ExternalControllerPolicy.acceptsConnection(trusted = true, isPreinstalled = false))
+        assertFalse(ExternalControllerPolicy.acceptsConnection(trusted = false, isPreinstalled = false, hasNotificationAccess = false))
+        assertTrue(ExternalControllerPolicy.acceptsConnection(trusted = true, isPreinstalled = false, hasNotificationAccess = false))
     }
 
     @Test
     fun `a preinstalled routine or assistant without full access can still connect to start playback`() {
         // #106: Bixby Routines starting playback on a car's Bluetooth connection.
-        assertTrue(ExternalControllerPolicy.acceptsConnection(trusted = false, isPreinstalled = true))
+        assertTrue(ExternalControllerPolicy.acceptsConnection(trusted = false, isPreinstalled = true, hasNotificationAccess = false))
         assertTrue(ExternalControllerPolicy.untrustedMayUse(Player.COMMAND_PLAY_PAUSE))
+    }
+
+    @Test
+    fun `an installed watch plugin the listener granted notification access can control playback`() {
+        // #107: com.samsung.wearable.watch7plugin, installed from Galaxy Store, was refused.
+        assertTrue(ExternalControllerPolicy.acceptsConnection(trusted = false, isPreinstalled = false, hasNotificationAccess = true))
+        assertTrue(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = false, hasNotificationAccess = true, callerUid = 10_686))
+    }
+
+    @Test
+    fun `notification access is read from the caller's own packages, and from the reported name only when they are hidden`() {
+        val plugin = "com.samsung.wearable.watch7plugin"
+        val listeners = setOf(plugin)
+        assertTrue(ExternalControllerPolicy.hasNotificationAccess(listOf(plugin), plugin, listeners))
+        // A visible caller claiming the plugin's name is judged by the packages its uid owns.
+        assertFalse(ExternalControllerPolicy.hasNotificationAccess(listOf("com.attacker.remote"), plugin, listeners))
+        // A listener whose service is not exported stays hidden from the package manager.
+        assertTrue(ExternalControllerPolicy.hasNotificationAccess(emptyList(), plugin, listeners))
+        assertFalse(ExternalControllerPolicy.hasNotificationAccess(emptyList(), "com.attacker.remote", listeners))
+        // Access the listener revoked.
+        assertFalse(ExternalControllerPolicy.hasNotificationAccess(listOf(plugin), plugin, emptySet()))
     }
 
     @Test
     fun `binding the service with the app closed gets a preinstalled routine through to the connection check`() {
         // #106: with no live session, a routine has to bind the service first.
-        assertTrue(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = true, callerUid = 10_050))
+        assertTrue(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = true, hasNotificationAccess = false, callerUid = 10_050))
         // A legacy MediaBrowserCompat bind only names the caller later, in the connection check.
-        assertTrue(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = false, callerUid = -1))
-        assertFalse(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = false, callerUid = attackerUid))
-        assertTrue(ExternalControllerPolicy.servesSession(trusted = true, isPreinstalled = false, callerUid = 10_077))
+        assertTrue(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = false, hasNotificationAccess = false, callerUid = -1))
+        assertFalse(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = false, hasNotificationAccess = false, callerUid = attackerUid))
+        assertTrue(ExternalControllerPolicy.servesSession(trusted = true, isPreinstalled = false, hasNotificationAccess = false, callerUid = 10_077))
     }
 
     @Test

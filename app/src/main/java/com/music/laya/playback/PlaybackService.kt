@@ -8300,6 +8300,7 @@ class PlaybackService : MediaLibraryService() {
         if (!ExternalControllerPolicy.servesSession(
                 trusted = trusted,
                 isPreinstalled = !trusted && isPreinstalledUid(controllerInfo.uid),
+                hasNotificationAccess = !trusted && isNotificationListener(controllerInfo),
                 callerUid = controllerInfo.uid,
             )
         ) {
@@ -9169,6 +9170,13 @@ class PlaybackService : MediaLibraryService() {
 
     private fun isPreinstalledUid(uid: Int): Boolean = packagesForUid(uid).any(::isSystemPackage)
 
+    private fun isNotificationListener(controller: MediaSession.ControllerInfo): Boolean =
+        ExternalControllerPolicy.hasNotificationAccess(
+            callerPackages = packagesForUid(controller.uid),
+            claimedPackage = controller.packageName,
+            enabledListeners = androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(this),
+        )
+
     private fun isSystemPackage(pkg: String): Boolean = runCatching {
         val flags = packageManager.getApplicationInfo(pkg, 0).flags
         flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or
@@ -9209,7 +9217,8 @@ class PlaybackService : MediaLibraryService() {
         ): MediaSession.ConnectionResult {
             val trusted = hasFullAccess(session, controller)
             val preinstalled = !trusted && isPreinstalledUid(controller.uid)
-            if (!ExternalControllerPolicy.acceptsConnection(trusted, preinstalled)) {
+            val listener = !trusted && !preinstalled && isNotificationListener(controller)
+            if (!ExternalControllerPolicy.acceptsConnection(trusted, preinstalled, listener)) {
                 TrackLog.d("Laya", "untrusted media controller ${controller.packageName} (uid=${controller.uid}) refused")
                 return MediaSession.ConnectionResult.reject()
             }
@@ -10615,9 +10624,33 @@ internal object ExternalControllerPolicy {
      * metadata such as local mediaIds. So besides trusted controllers, only
      * apps shipped with the firmware are let in — for transport controls,
      * which is what routines and voice assistants such as Bixby use to start
-     * playback. An app the listener installed is still refused.
+     * playback. So are apps the listener granted notification access, such as
+     * the Galaxy Watch plugin: that grant is what Android itself requires to
+     * list and control media sessions, and it already hands them this session's
+     * token through the media notification. Any other installed app is refused.
      */
-    fun acceptsConnection(trusted: Boolean, isPreinstalled: Boolean): Boolean = trusted || isPreinstalled
+    fun acceptsConnection(trusted: Boolean, isPreinstalled: Boolean, hasNotificationAccess: Boolean): Boolean =
+        trusted || isPreinstalled || hasNotificationAccess
+
+    /**
+     * [callerPackages] is what the package manager lists for the caller's uid;
+     * the manifest's NotificationListenerService query makes listeners visible,
+     * but only where their listener service is exported. A listener that stays
+     * hidden can only be reached on the platform session, whose token a caller
+     * gets from the media notification or getActiveSessions — both behind
+     * notification access — so there the package name the platform reports is
+     * taken. Binding the service makes a caller visible, so a bind is always
+     * judged by its uid.
+     */
+    fun hasNotificationAccess(
+        callerPackages: Collection<String>,
+        claimedPackage: String?,
+        enabledListeners: Set<String>,
+    ): Boolean = if (callerPackages.isNotEmpty()) {
+        callerPackages.any { it in enabledListeners }
+    } else {
+        claimedPackage != null && claimedPackage in enabledListeners
+    }
 
     /**
      * Whether a bind gets the session at all. A legacy MediaBrowserCompat bind
@@ -10625,8 +10658,8 @@ internal object ExternalControllerPolicy {
      * caller is known; it is let through so [acceptsConnection] can judge the
      * real caller. A Media3 bind carries its Binder uid and is judged here.
      */
-    fun servesSession(trusted: Boolean, isPreinstalled: Boolean, callerUid: Int): Boolean =
-        callerUid < 0 || acceptsConnection(trusted, isPreinstalled)
+    fun servesSession(trusted: Boolean, isPreinstalled: Boolean, hasNotificationAccess: Boolean, callerUid: Int): Boolean =
+        callerUid < 0 || acceptsConnection(trusted, isPreinstalled, hasNotificationAccess)
 
     fun untrustedMayUse(command: Int): Boolean = command !in UNTRUSTED_WITHHELD_PLAYER_COMMANDS
 
