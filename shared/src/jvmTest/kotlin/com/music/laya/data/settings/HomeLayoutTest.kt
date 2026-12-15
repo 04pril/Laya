@@ -46,6 +46,46 @@ class HomeLayoutTest {
     }
 
     @Test
+    fun hidesRecentsOnRequestAndRestoresItAtTheTop() {
+        val layout = HomeLayout(order = listOf("FOR_YOU", "QUICK_PICKS"))
+        assertEquals(listOf("Recents", "나를 위한 추천", "Quick picks", "Artists on the rise"),
+            layout.applyTo(feed, null).map { it.title })
+
+        val hidden = layout.copy(hidden = setOf("RECENTS"))
+        assertFalse(hidden.isVisible("RECENTS", null))
+        assertEquals(listOf("나를 위한 추천", "Quick picks", "Artists on the rise"),
+            hidden.applyTo(feed, null).map { it.title })
+        assertFalse("RECENTS" in hidden.editorOrder(feed))
+
+        val shown = hidden.copy(hidden = emptySet())
+        assertEquals("Recents", shown.applyTo(feed, null).first().title)
+    }
+
+    @Test
+    fun recentsHiddenFlagPersistsAndOlderLayoutsKeepRecentsVisible() {
+        val settings = MapSettings()
+        try {
+            settings.putString("home_layout_v1", """{"order":["QUICK_PICKS"],"hidden":["FOR_YOU"]}""")
+            HomeLayoutPreferences.install(settings)
+            HomeLayoutPreferences.reload()
+            val legacy = HomeLayoutPreferences.layout.value
+            assertTrue(legacy.isVisible("RECENTS", null))
+            assertEquals(listOf("Recents", "Quick picks", "Artists on the rise"), legacy.applyTo(feed, null).map { it.title })
+
+            HomeLayoutPreferences.setVisible("RECENTS", false)
+            HomeLayoutPreferences.install(MapSettings())
+            HomeLayoutPreferences.reload()
+            HomeLayoutPreferences.install(settings)
+            HomeLayoutPreferences.reload()
+            assertEquals(listOf("Quick picks", "Artists on the rise"),
+                HomeLayoutPreferences.layout.value.applyTo(feed, null).map { it.title })
+        } finally {
+            HomeLayoutPreferences.install(MapSettings())
+            HomeLayoutPreferences.reload()
+        }
+    }
+
+    @Test
     fun usesTheSameKeysAcrossEnglishAndKorean() {
         val pairs = listOf(
             "RecentLY played" to "최근 재생",

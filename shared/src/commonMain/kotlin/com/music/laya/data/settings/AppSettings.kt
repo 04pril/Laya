@@ -472,6 +472,9 @@ object AppSettings {
     /** Let that name open why the track is or isn't lossless; only in force with [showAudioSource]. */
     val showLosslessReason = MutableStateFlow(false)
 
+    /** The player's right-hand timestamp shows the track's length instead of the time left. */
+    val showTotalDuration = MutableStateFlow(false)
+
     /** Keep recording playback and auth logs across tracks for the whole app session. Off by default. */
     val continuousSessionLog = MutableStateFlow(false)
 
@@ -1121,6 +1124,7 @@ object AppSettings {
         showNerdStats.value = prefs.getBoolean(KEY_NERD_STATS, false)
         showAudioSource.value = prefs.getBoolean(KEY_SHOW_AUDIO_SOURCE, false)
         showLosslessReason.value = prefs.getBoolean(KEY_SHOW_LOSSLESS_REASON, false)
+        showTotalDuration.value = prefs.getBoolean(KEY_SHOW_TOTAL_DURATION, false)
         continuousSessionLog.value = prefs.getBoolean(KEY_CONTINUOUS_SESSION_LOG, false)
         TrackLog.setSessionRecording(continuousSessionLog.value)
         showBestPart.value = prefs.getBoolean(KEY_BEST_PART, false)
@@ -1543,6 +1547,11 @@ object AppSettings {
     fun setShowLosslessReason(value: Boolean) {
         showLosslessReason.value = value
         prefs.edit().putBoolean(KEY_SHOW_LOSSLESS_REASON, value).apply()
+    }
+
+    fun setShowTotalDuration(value: Boolean) {
+        showTotalDuration.value = value
+        prefs.edit().putBoolean(KEY_SHOW_TOTAL_DURATION, value).apply()
     }
 
     fun setContinuousSessionLog(value: Boolean) {
@@ -2718,6 +2727,7 @@ object AppSettings {
     private const val KEY_NERD_STATS = "show_nerd_stats"
     private const val KEY_SHOW_AUDIO_SOURCE = "show_audio_source"
     private const val KEY_SHOW_LOSSLESS_REASON = "show_lossless_reason"
+    private const val KEY_SHOW_TOTAL_DURATION = "show_total_duration"
     private const val KEY_CONTINUOUS_SESSION_LOG = "continuous_session_log"
     private const val KEY_BEST_PART = "show_best_part"
     private const val KEY_LOCK_SCREEN_PLAYER = "lock_screen_player"

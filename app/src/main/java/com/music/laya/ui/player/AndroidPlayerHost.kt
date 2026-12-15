@@ -89,6 +89,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val showNerdStats get() = AppSettings.showNerdStats
         override val showAudioSource get() = AppSettings.showAudioSource
         override val showLosslessReason get() = AppSettings.showLosslessReason
+        override val showTotalDuration get() = AppSettings.showTotalDuration
         override val showBestPart get() = AppSettings.showBestPart
         override val smartAnalysis get() = AppSettings.smartAnalysis
         override val smartFadeEnabled get() = AppSettings.smartFadeEnabled
@@ -105,6 +106,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override fun setLastPlayerScreen(value: LastPlayerScreen) = AppSettings.setLastPlayerScreen(value)
         override fun setLyricsOffsetMs(value: Int) = AppSettings.setLyricsOffsetMs(value)
         override fun setReverbEnabled(value: Boolean) = AppSettings.setReverbEnabled(value)
+        override fun setShowTotalDuration(value: Boolean) = AppSettings.setShowTotalDuration(value)
     }
 
     override fun cachedCanvas(song: Song): CanvasArtwork? = CanvasRepository.cached(song)

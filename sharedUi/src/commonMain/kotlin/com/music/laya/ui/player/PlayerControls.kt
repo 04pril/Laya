@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.isSpecified
+import androidx.compose.ui.zIndex
 import com.music.laya.data.model.ArtistCredit
 import com.music.laya.data.model.CreditSegment
 import com.music.laya.data.model.creditSegments
@@ -200,7 +201,8 @@ internal fun PlaybackOriginCaption(
 
 /**
  * The seek bar, with elapsed and remaining either side under it and
- * [centerLabel] — the quality badge — between them.
+ * [centerLabel] — the quality badge — between them. Tapping the remaining
+ * time swaps it for the track's length and back, remembered in settings.
  */
 @Composable
 internal fun PlayerScrubber(
@@ -217,11 +219,16 @@ internal fun PlayerScrubber(
     transitionWindow: ClosedFloatingPointRange<Float>?,
     onScrub: (Float) -> Unit,
     onScrubFinished: () -> Unit,
-    centerLabel: @Composable BoxScope.(elapsed: String, remaining: String) -> Unit = { _, _ -> },
+    /** Given the two times exactly as drawn, so it can centre itself between them. */
+    centerLabel: @Composable BoxScope.(elapsed: String, end: String) -> Unit = { _, _ -> },
 ) {
     val shown = shown()
+    val showTotal by PlayerSettings.showTotalDuration.collectAsStateWithLifecycle()
     val elapsed = formatTime((shown * durationMs).toLong())
-    val remaining = "-" + formatTime(durationMs - (shown * durationMs).toLong())
+    val end = if (showTotal) formatTime(durationMs) else "-" + formatTime(durationMs - (shown * durationMs).toLong())
+    val endToggleLabel = stringResource(
+        if (showTotal) Res.string.player_time_show_remaining else Res.string.player_time_show_total,
+    )
     // Held as a State and read only inside the bar's draw: the blend republishes
     // every fade tick, and collecting it by value here would recompose the
     // scrubber and its labels thirty times a second for a change only the
@@ -239,7 +246,9 @@ internal fun PlayerScrubber(
             mixing = mixing,
             mixPulse = mixPulse,
             transitionWindow = transitionWindow,
-            modifier = Modifier.layout { measurable, constraints ->
+            // Above the labels pulled up under it, so its whole touch target
+            // keeps seeking where the tappable right-hand time overlaps it.
+            modifier = Modifier.zIndex(1f).layout { measurable, constraints ->
                 val slider = measurable.measure(constraints)
                 layout(slider.width, slider.height, mapOf(SeekTrackCenter to slider.height / 2)) {
                     slider.placeRelative(0, 0)
@@ -263,9 +272,12 @@ internal fun PlayerScrubber(
                     color = LocalPlayerTint.current.copy(alpha = 0.55f),
                 )
                 Text(
-                    text = remaining,
+                    text = end,
                     style = MaterialTheme.typography.labelMedium,
                     color = LocalPlayerTint.current.copy(alpha = 0.55f),
+                    modifier = Modifier.clickable(onClickLabel = endToggleLabel, role = Role.Button) {
+                        PlayerSettings.setShowTotalDuration(!showTotal)
+                    },
                 )
             }
             // Pinned to the box's own centre rather than squeezed into the gap
@@ -279,7 +291,7 @@ internal fun PlayerScrubber(
                     .matchParentSize()
                     .graphicsLayer { alpha = 1f - mixPulse.cover },
             ) {
-                centerLabel(elapsed, remaining)
+                centerLabel(elapsed, end)
             }
             val mixingShown by remember { derivedStateOf { mixPulse.cover > 0f } }
             if (mixingShown) {

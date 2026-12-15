@@ -337,6 +337,8 @@ interface PlayerSettingsSource {
     val showAudioSource: StateFlow<Boolean>
     /** That name opening the lossless lookup's outcome; only in force with [showAudioSource]. */
     val showLosslessReason: StateFlow<Boolean>
+    /** The scrubber's right-hand time reads the track's length rather than what is left of it. */
+    val showTotalDuration: StateFlow<Boolean>
     /** Whether the "Best Part" button is offered on the artwork. */
     val showBestPart: StateFlow<Boolean>
     val smartAnalysis: StateFlow<SmartAnalysis>
@@ -358,6 +360,7 @@ interface PlayerSettingsSource {
     fun setLastPlayerScreen(value: LastPlayerScreen)
     fun setLyricsOffsetMs(value: Int)
     fun setReverbEnabled(value: Boolean)
+    fun setShowTotalDuration(value: Boolean)
 }
 
 /** The player's name for the installed host's settings, read where AppSettings used to be. */

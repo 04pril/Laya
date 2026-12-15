@@ -10,8 +10,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -40,6 +43,8 @@ import com.music.laya.sharedui.resources.lossless_provider_delivered
 import com.music.laya.sharedui.resources.lossless_reason_not_found
 import com.music.laya.sharedui.resources.lossless_reason_rate_limited
 import com.music.laya.sharedui.resources.lossless_reason_swap_window_missed
+import com.music.laya.sharedui.resources.player_time_show_remaining
+import com.music.laya.sharedui.resources.player_time_show_total
 import com.music.laya.ui.theme.LayaTheme
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,6 +54,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -59,13 +65,16 @@ class AudioSourceBadgeLayoutTest {
     private val song = Song("preview", "Snowman", "Sia", null)
     private val showSource = MutableStateFlow(false)
     private val showReason = MutableStateFlow(false)
+    private val showTotal = MutableStateFlow(false)
     private val copied = mutableListOf<Song>()
 
     @BeforeTest fun installHost() {
-        val settings = Proxy.newProxyInstance(PlayerSettingsSource::class.java.classLoader, arrayOf(PlayerSettingsSource::class.java)) { _, method, _ ->
+        val settings = Proxy.newProxyInstance(PlayerSettingsSource::class.java.classLoader, arrayOf(PlayerSettingsSource::class.java)) { _, method, args ->
             when (method.name) {
                 "getShowAudioSource" -> showSource
                 "getShowLosslessReason" -> showReason
+                "getShowTotalDuration" -> showTotal
+                "setShowTotalDuration" -> { showTotal.value = args[0] as Boolean; Unit }
                 "getAudioQualityWifi", "getAudioQualityCellular" -> MutableStateFlow(AudioQuality.LOSSLESS)
                 "getMeteredConnection" -> MutableStateFlow<Boolean?>(false)
                 "getSmartMixBlend" -> MutableStateFlow<MixBlend?>(null)
@@ -121,6 +130,8 @@ class AudioSourceBadgeLayoutTest {
         durationMs: Long = 225_000,
         direction: LayoutDirection = LayoutDirection.Ltr,
         opened: () -> Unit = {},
+        onScrub: (Float) -> Unit = {},
+        touch: (Frame) -> List<Offset> = { emptyList() },
         whileOpen: (List<SemanticsNode>) -> Unit = {},
     ): Frame {
         val bounds = mutableMapOf<String, Rect>()
@@ -128,6 +139,8 @@ class AudioSourceBadgeLayoutTest {
             CompositionLocalProvider(LocalLayoutDirection provides direction) {
             LayaTheme(darkTheme = true) {
                 hiResLossless = stringResource(Res.string.hi_res_lossless)
+                showTotalLabel = stringResource(Res.string.player_time_show_total)
+                showRemainingLabel = stringResource(Res.string.player_time_show_remaining)
                 Box(Modifier.fillMaxSize().background(Color(0xff1b232b)).padding(horizontal = 28.dp)) {
                     Box(
                         Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(bottom = 40.dp)
@@ -137,7 +150,7 @@ class AudioSourceBadgeLayoutTest {
                             gap = 20.dp,
                             scrubber = {
                                 Box(Modifier.onGloballyPositioned { bounds["scrubber"] = it.boundsInRoot() }) {
-                                    PlayerScrubber({ playhead }, durationMs, false, false, null, {}, {}) { elapsed, remaining ->
+                                    PlayerScrubber({ playhead }, durationMs, false, false, null, onScrub, {}) { elapsed, remaining ->
                                         PlaybackQualityLabel(
                                             song = song,
                                             isLoading = false,
@@ -173,23 +186,41 @@ class AudioSourceBadgeLayoutTest {
             }
             }
         }
-        return capture(scene, bounds, whileOpen)
+        return capture(scene, bounds, whileOpen, touch)
     }
 
-    /** Settles [scene] and hands [whileOpen] its merged nodes before closing it. */
+    /**
+     * Settles [scene] and hands [whileOpen] its merged nodes before closing it.
+     * Where [touch] traces a path on the settled frame, a finger goes down at
+     * its first point, moves through the rest and lifts at the last, and the
+     * frame after it is the one returned.
+     */
     private fun capture(
         scene: ImageComposeScene,
         bounds: Map<String, Rect>,
         whileOpen: (List<SemanticsNode>) -> Unit,
+        touch: (Frame) -> List<Offset> = { emptyList() },
     ): Frame {
         try {
-            repeat(6) { scene.render((it + 1) * 100_000_000L).close() }
-            val unmerged = scene.semanticsOwners.flatMap { nodes(it.unmergedRootSemanticsNode) }
-            val texts = unmerged.flatMap { node ->
-                node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text to node.boundsInRoot }
+            var time = 0L
+            fun settle(): Frame {
+                repeat(6) { time += 100_000_000L; scene.render(time).close() }
+                val unmerged = scene.semanticsOwners.flatMap { nodes(it.unmergedRootSemanticsNode) }
+                val texts = unmerged.flatMap { node ->
+                    node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text to node.boundsInRoot }
+                }
+                return Frame(bounds.toMap(), texts)
+            }
+            var frame = settle()
+            val path = touch(frame)
+            if (path.isNotEmpty()) {
+                scene.sendPointerEvent(PointerEventType.Press, path.first(), type = PointerType.Touch)
+                path.drop(1).forEach { scene.sendPointerEvent(PointerEventType.Move, it, type = PointerType.Touch) }
+                scene.sendPointerEvent(PointerEventType.Release, path.last(), type = PointerType.Touch)
+                frame = settle()
             }
             whileOpen(scene.semanticsOwners.flatMap { nodes(it.rootSemanticsNode) })
-            return Frame(bounds.toMap(), texts)
+            return frame
         } finally {
             scene.close()
         }
@@ -222,6 +253,85 @@ class AudioSourceBadgeLayoutTest {
 
     /** The quality badge's own words, as the catalogue has them in this locale. */
     private var hiResLossless = ""
+    private var showTotalLabel = ""
+    private var showRemainingLabel = ""
+
+    /** The right-hand time's merged node, a button labelled with what a tap will show. */
+    private fun endTimeButton(merged: List<SemanticsNode>, label: String): SemanticsNode? = merged.firstOrNull { node ->
+        node.config.getOrNull(SemanticsActions.OnClick)?.label == label &&
+            node.config.getOrNull(SemanticsProperties.Role) == Role.Button &&
+            node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { Regex("^-?\\d+:\\d\\d$").matches(it.text) }
+    }
+
+    @Test fun tappingTheRightTimeSwapsRemainingForTheTrackLengthAndBack() {
+        val sourceName = "Unified Lossless Add-on With A Very Long Display Name"
+        setPlayingSource(sourceName)
+        val lead = renderControls().badgeLead()
+        showSource.value = true
+        fun Frame.end() = texts.filter { Regex("^-?\\d+:\\d\\d$").matches(it.first) }.maxBy { it.second.left }.first
+        // ThinSlider's touch target: activeHeight + 22.dp, at the test's density of 3.
+        fun Frame.sliderBottom() = bounds.getValue("scrubber").top + (12 + 22) * 3f
+        val onEnd = { frame: Frame ->
+            val end = frame.timestamps().second
+            assertTrue(end.top < frame.sliderBottom() && frame.sliderBottom() < end.bottom, "The time runs up into the slider's touch target: $end")
+            listOf(Offset(end.center.x, (frame.sliderBottom() + end.bottom) / 2))
+        }
+
+        val remaining = renderControls { merged ->
+            assertNotNull(endTimeButton(merged, showTotalLabel), "The remaining time offers the total: ${merged.map { it.config }}")
+        }
+        assertTrue(remaining.end().startsWith("-"), "Untouched, the right time counts down: ${remaining.end()}")
+
+        val pressOverTime = { frame: Frame ->
+            val end = frame.timestamps().second
+            listOf(Offset(end.center.x, (end.top + frame.sliderBottom()) / 2))
+        }
+        val dragFromTime = { frame: Frame ->
+            val start = pressOverTime(frame).single()
+            listOf(start, start - Offset(60f, 0f), start - Offset(240f, 0f))
+        }
+        for ((name, gesture) in listOf(
+            "a press on the bar above the time" to { frame: Frame ->
+                val end = frame.timestamps().second
+                listOf(Offset(end.center.x, (frame.bounds.getValue("scrubber").top + end.top) / 2))
+            },
+            "a press where the time meets the slider" to pressOverTime,
+            "a drag started where the time meets the slider" to dragFromTime,
+        )) {
+            val scrubs = mutableListOf<Float>()
+            renderControls(onScrub = { scrubs += it }, touch = gesture)
+            assertTrue(scrubs.isNotEmpty(), "$name seeks")
+            assertFalse(showTotal.value, "$name leaves the time as it was")
+            if (gesture === dragFromTime) assertTrue(scrubs.last() < scrubs.first(), "$name follows the finger: $scrubs")
+        }
+
+        val total = renderControls(touch = onEnd) { merged ->
+            assertNotNull(endTimeButton(merged, showRemainingLabel), "The total offers the remaining time back")
+        }
+        assertTrue(showTotal.value, "The choice is stored")
+        // 225 s.
+        assertEquals("3:45", total.end())
+        assertEquals("3:45", renderControls(playhead = 0.6f).end(), "A fresh player keeps showing the length")
+
+        val back = renderControls(touch = onEnd)
+        assertFalse(showTotal.value)
+        assertEquals(remaining.end(), back.end())
+
+        for ((name, frame) in listOf("total" to total, "back" to back)) {
+            assertEquals(remaining.bounds, frame.bounds, "$name: the scrubber, transport and volume rows keep their size and place")
+            assertEquals(remaining.timestamps().first, frame.timestamps().first, "$name: the elapsed time stays put")
+            val (before, after) = remaining.timestamps().second to frame.timestamps().second
+            assertEquals(before.right, after.right, 0.5f, "$name: the right time keeps its edge")
+            assertEquals(before.top to before.bottom, after.top to after.bottom, "$name: and its line")
+        }
+
+        val badge = assertNotNull(total.textBounds(hiResLossless))
+        val source = assertNotNull(total.textBounds(sourceName), "The source is drawn: ${total.texts}")
+        val (elapsed, end) = total.timestamps()
+        assertTrue(badge.left - lead > elapsed.right, "The badge clears the elapsed time: $badge")
+        assertTrue(source.left >= badge.right && source.right < end.left, "The source stays short of the total: $source")
+        assertEquals(total.axis(), (badge.left - lead + source.right) / 2, 1.5f, "Badge and source stay centred together")
+    }
 
     @Test fun sourceNameLeavesTheControlsWhereTheyWere() {
         val off = renderControls()

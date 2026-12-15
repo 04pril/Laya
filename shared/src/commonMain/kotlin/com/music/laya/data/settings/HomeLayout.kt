@@ -99,7 +99,7 @@ data class HomeLayout(
     fun applyTo(feed: List<HomeShelf>, profile: String?): List<HomeShelf> {
         val playlistId = HomeSection.MY_PLAYLIST.id
         val regular = feed.map { HomeSection.idFor(it) to it }
-        val recents = regular.filter { it.first == HomeSection.RECENTS.id }.map { it.second }
+        val recents = regular.filter { it.first == HomeSection.RECENTS.id && it.first !in hidden }.map { it.second }
         val custom = playlists(profile).takeIf { isVisible(playlistId, profile) }?.let {
             playlistId to HomeShelf(HomeSection.MY_PLAYLIST.english, it.map(HomePlaylist::asCard))
         }

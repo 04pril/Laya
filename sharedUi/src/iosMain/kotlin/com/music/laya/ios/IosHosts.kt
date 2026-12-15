@@ -252,6 +252,7 @@ private object IosPlayerSettings : PlayerSettingsSource {
     override val showNerdStats get() = AppSettings.showNerdStats
     override val showAudioSource get() = AppSettings.showAudioSource
     override val showLosslessReason get() = AppSettings.showLosslessReason
+    override val showTotalDuration get() = AppSettings.showTotalDuration
     override val showBestPart get() = AppSettings.showBestPart
     override val smartAnalysis get() = AppSettings.smartAnalysis
     override val smartFadeEnabled get() = AppSettings.smartFadeEnabled
@@ -268,4 +269,5 @@ private object IosPlayerSettings : PlayerSettingsSource {
     override fun setLastPlayerScreen(value: LastPlayerScreen) = AppSettings.setLastPlayerScreen(value)
     override fun setLyricsOffsetMs(value: Int) = AppSettings.setLyricsOffsetMs(value)
     override fun setReverbEnabled(value: Boolean) = AppSettings.setReverbEnabled(value)
+    override fun setShowTotalDuration(value: Boolean) = AppSettings.setShowTotalDuration(value)
 }

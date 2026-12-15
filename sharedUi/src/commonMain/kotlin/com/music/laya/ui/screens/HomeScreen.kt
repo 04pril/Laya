@@ -174,6 +174,7 @@ fun HomeScreen(
     playlistProfile: String? = null,
 ) {
     val layout = if (customizeSections) HomeLayoutPreferences.layout.collectAsStateWithLifecycle().value else null
+    val recentsLoading = recentlyPlayedLoading && layout?.isVisible(HomeSection.RECENTS.id, playlistProfile) != false
     val recentsViewType by AppUi.host.homeRecentsViewType.collectAsStateWithLifecycle()
     // The listener's choice of a large or ordinary first shelf, on top of the layout's own (desktop never leads large).
     val leadLarge by AppSettings.homeLeadHero.collectAsStateWithLifecycle()
@@ -290,7 +291,7 @@ fun HomeScreen(
             }
             when (val state = feed) {
                 is UiState.Loading -> {
-                    if (recentlyPlayedLoading) {
+                    if (recentsLoading) {
                         recentlyPlayedSkeleton(listLayout = recentsViewType == LibraryViewType.LIST)
                         // Recents owns the leading layout while its request is
                         // pending, so the feed behind it starts with ordinary
@@ -308,7 +309,7 @@ fun HomeScreen(
                     }
                 }
                 is UiState.Success -> {
-                    if (recentlyPlayedLoading) {
+                    if (recentsLoading) {
                         recentlyPlayedSkeleton(listLayout = recentsViewType == LibraryViewType.LIST)
                     }
                     // The loading skeleton already owns the hero slot. Until
@@ -320,7 +321,7 @@ fun HomeScreen(
                         onItemLongPress = onItemLongPress,
                         currentSong = currentSong,
                         isPlaying = isPlaying,
-                        firstIsHero = leadHero && leadLarge && !recentlyPlayedLoading,
+                        firstIsHero = leadHero && leadLarge && !recentsLoading,
                         recentsViewType = recentsViewType,
                         onRecentsViewTypeToggle = {
                             AppUi.host.setHomeRecentsViewType(

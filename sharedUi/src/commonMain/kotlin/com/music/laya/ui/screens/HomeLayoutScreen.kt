@@ -5,6 +5,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
@@ -95,7 +97,7 @@ fun HomeLayoutScreen(
                 modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp),
             )
             Text(
-                stringResource(Res.string.home_sections_recents_pinned),
+                stringResource(Res.string.home_sections_subtitle),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
@@ -144,6 +146,28 @@ fun HomeLayoutScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = GROUP_INSET + 4.dp, end = GROUP_INSET, top = 26.dp, bottom = 8.dp),
             )
+            val recentsId = HomeSection.RECENTS.id
+            val recentsTitle = if (korean) HomeSection.RECENTS.korean else HomeSection.RECENTS.english
+            val recentsVisible = layout.isVisible(recentsId, profile)
+            SettingsGroup(topSpacing = 0.dp) {
+                SettingsRow(
+                    title = recentsTitle,
+                    subtitle = stringResource(Res.string.home_sections_recents_pinned),
+                    onClick = { HomeLayoutPreferences.setVisible(recentsId, !recentsVisible) },
+                    trailing = {
+                        Switch(
+                            checked = recentsVisible,
+                            onCheckedChange = { HomeLayoutPreferences.setVisible(recentsId, it) },
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedBorderColor = MaterialTheme.colorScheme.primary,
+                            ),
+                            modifier = Modifier.semantics { contentDescription = recentsTitle },
+                        )
+                    },
+                )
+            }
+            Spacer(Modifier.height(10.dp))
         }
         items(reorder.order, key = { it }) { id ->
             val section = known[id]

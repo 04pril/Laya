@@ -101,11 +101,26 @@ class ExternalControllerPolicyTest {
     }
 
     @Test
-    fun `untrusted controllers (legacy and Media3) are refused while trusted ones are served`() {
-        assertFalse(ExternalControllerPolicy.acceptsConnection(trusted = false, isLegacyController = true))
-        assertFalse(ExternalControllerPolicy.acceptsConnection(trusted = false, isLegacyController = false))
-        assertTrue(ExternalControllerPolicy.acceptsConnection(trusted = true, isLegacyController = true))
-        assertTrue(ExternalControllerPolicy.acceptsConnection(trusted = true, isLegacyController = false))
+    fun `an app the listener installed is refused while trusted ones are served`() {
+        assertFalse(ExternalControllerPolicy.acceptsConnection(trusted = false, isPreinstalled = false))
+        assertTrue(ExternalControllerPolicy.acceptsConnection(trusted = true, isPreinstalled = false))
+    }
+
+    @Test
+    fun `a preinstalled routine or assistant without full access can still connect to start playback`() {
+        // #106: Bixby Routines starting playback on a car's Bluetooth connection.
+        assertTrue(ExternalControllerPolicy.acceptsConnection(trusted = false, isPreinstalled = true))
+        assertTrue(ExternalControllerPolicy.untrustedMayUse(Player.COMMAND_PLAY_PAUSE))
+    }
+
+    @Test
+    fun `binding the service with the app closed gets a preinstalled routine through to the connection check`() {
+        // #106: with no live session, a routine has to bind the service first.
+        assertTrue(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = true, callerUid = 10_050))
+        // A legacy MediaBrowserCompat bind only names the caller later, in the connection check.
+        assertTrue(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = false, callerUid = -1))
+        assertFalse(ExternalControllerPolicy.servesSession(trusted = false, isPreinstalled = false, callerUid = attackerUid))
+        assertTrue(ExternalControllerPolicy.servesSession(trusted = true, isPreinstalled = false, callerUid = 10_077))
     }
 
     @Test

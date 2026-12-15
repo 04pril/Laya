@@ -8296,7 +8296,13 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
         val session = mediaSession ?: return null
-        if (!hasFullAccess(session, controllerInfo)) {
+        val trusted = hasFullAccess(session, controllerInfo)
+        if (!ExternalControllerPolicy.servesSession(
+                trusted = trusted,
+                isPreinstalled = !trusted && isPreinstalledUid(controllerInfo.uid),
+                callerUid = controllerInfo.uid,
+            )
+        ) {
             TrackLog.d("Laya", "untrusted media controller ${controllerInfo.packageName} (uid=${controllerInfo.uid}) denied session")
             return null
         }
@@ -9161,6 +9167,8 @@ class PlaybackService : MediaLibraryService() {
         )
     }
 
+    private fun isPreinstalledUid(uid: Int): Boolean = packagesForUid(uid).any(::isSystemPackage)
+
     private fun isSystemPackage(pkg: String): Boolean = runCatching {
         val flags = packageManager.getApplicationInfo(pkg, 0).flags
         flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or
@@ -9200,8 +9208,8 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
             val trusted = hasFullAccess(session, controller)
-            val isLegacy = controller.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
-            if (!ExternalControllerPolicy.acceptsConnection(trusted, isLegacy)) {
+            val preinstalled = !trusted && isPreinstalledUid(controller.uid)
+            if (!ExternalControllerPolicy.acceptsConnection(trusted, preinstalled)) {
                 TrackLog.d("Laya", "untrusted media controller ${controller.packageName} (uid=${controller.uid}) refused")
                 return MediaSession.ConnectionResult.reject()
             }
@@ -10604,9 +10612,21 @@ internal object ExternalControllerPolicy {
     /**
      * Media3 1.11.0 includes the platform session token in every accepted
      * ConnectionState (legacy and Media3 alike), exposing unfiltered platform
-     * metadata such as local mediaIds. Only trusted controllers are accepted.
+     * metadata such as local mediaIds. So besides trusted controllers, only
+     * apps shipped with the firmware are let in — for transport controls,
+     * which is what routines and voice assistants such as Bixby use to start
+     * playback. An app the listener installed is still refused.
      */
-    fun acceptsConnection(trusted: Boolean, isLegacyController: Boolean): Boolean = trusted
+    fun acceptsConnection(trusted: Boolean, isPreinstalled: Boolean): Boolean = trusted || isPreinstalled
+
+    /**
+     * Whether a bind gets the session at all. A legacy MediaBrowserCompat bind
+     * arrives with Media3's placeholder controller (uid -1) before the real
+     * caller is known; it is let through so [acceptsConnection] can judge the
+     * real caller. A Media3 bind carries its Binder uid and is judged here.
+     */
+    fun servesSession(trusted: Boolean, isPreinstalled: Boolean, callerUid: Int): Boolean =
+        callerUid < 0 || acceptsConnection(trusted, isPreinstalled)
 
     fun untrustedMayUse(command: Int): Boolean = command !in UNTRUSTED_WITHHELD_PLAYER_COMMANDS
 

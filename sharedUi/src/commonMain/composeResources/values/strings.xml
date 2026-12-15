@@ -877,8 +877,8 @@
     <string name="lossless_verified_until">Verified · until %1$s</string>
     <string name="settings_connections">Connections</string>
     <string name="home_sections">Home sections</string>
-    <string name="home_sections_subtitle">Show, hide, and reorder the sections below Recents.</string>
-    <string name="home_sections_recents_pinned">Recents stays at the top.</string>
+    <string name="home_sections_subtitle">Show, hide, and reorder Home's sections.</string>
+    <string name="home_sections_recents_pinned">Recents stays at the top. You can hide it, but not move it.</string>
     <string name="home_select_playlists">Choose playlists</string>
     <string name="home_selected_playlists">%1$d selected</string>
     <string name="home_playlists_sign_in">Sign in to choose playlists from your library.</string>
@@ -1231,6 +1231,8 @@
     <string name="playback_info">Playback info</string>
     <string name="audio_source_unknown">Unknown</string>
     <string name="audio_source_open">Show audio source details</string>
+    <string name="player_time_show_total">Show total duration</string>
+    <string name="player_time_show_remaining">Show remaining time</string>
     <string name="audio_source_lossless">Lossless</string>
     <string name="audio_source_lossless_yes">Yes</string>
     <string name="audio_source_lossless_no">No</string>
