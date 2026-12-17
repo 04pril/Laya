@@ -117,6 +117,7 @@
   <string name="overridden">덮어써짐</string>
   <string name="add_module_source">모듈 소스 추가</string>
   <string name="remove_source">이 소스 삭제</string>
+  <string name="addon_api_key">API 키</string>
   <string name="test">테스트</string>
   <string name="testing">테스트 중…</string>
   <string name="connected">연결됨</string>

@@ -613,13 +613,16 @@ fun AddonEditorAlert(
     userAgent: String? = null,
     onUserAgentChange: (String) -> Unit = {},
     defaultUserAgent: String = "",
+    /** A keyed addon's API key (Muzo), as typed. Null leaves the field off; when shown, the agent row is not. */
+    apiKey: String? = null,
+    onApiKeyChange: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     ServerEditorAlert(
         hazeState = hazeState,
         title = title,
         description = description,
-        extra = userAgent?.let { agent ->
+        extra = userAgent?.takeIf { apiKey == null }?.let { agent ->
             {
                 UserAgentRow(
                     value = agent,
@@ -629,13 +632,22 @@ fun AddonEditorAlert(
                 )
             }
         },
-        fields = listOf(
+        fields = listOfNotNull(
             EditorField(
                 value = urlValue,
                 onChange = onUrlChange,
                 placeholder = urlPlaceholder,
                 keyboardType = KeyboardType.Uri,
             ),
+            apiKey?.let {
+                EditorField(
+                    value = it,
+                    onChange = onApiKeyChange,
+                    placeholder = stringResource(R.string.addon_api_key),
+                    keyboardType = KeyboardType.Password,
+                    isPassword = true,
+                )
+            },
         ),
         status = status,
         statusIsGood = statusIsGood,

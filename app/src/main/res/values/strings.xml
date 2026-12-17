@@ -119,6 +119,7 @@
     <string name="add_module_source">Add a module source</string>
     <string name="user_agent">User-Agent</string>
     <string name="remove_source">Remove this source</string>
+    <string name="addon_api_key">API key</string>
     <string name="test">Test</string>
     <string name="testing">Testing…</string>
     <string name="connected">Connected</string>

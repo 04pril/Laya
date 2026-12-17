@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import LayaKit
 
 /// Serves AVPlayer's byte-range requests from googlevideo in bounded chunks,
 /// sending the minting client's headers on each.
@@ -29,7 +30,9 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                         bitDepth: Int((b[20] & 1) << 4 | b[21] >> 4) + 1, totalSamples: samples)
     }
 
-    private let source: URL
+    private var source: URL
+    /// Other hosts serving the same file (StreamMirrors), tried in turn when this one refuses it.
+    private var mirrors: [URL]
     private let headers: [String: String]
     let mimeType: String
     private(set) var knownLength: Int64?
@@ -194,6 +197,7 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     init(source: URL, headers: [String: String], mimeType: String, knownLength: Int64?, chunkBytes: Int64,
          fastProxyOpening: Bool = false) {
         self.source = source
+        self.mirrors = StreamMirrors.shared.of(url: source.absoluteString).compactMap(URL.init(string:))
         self.headers = headers
         self.mimeType = mimeType
         self.knownLength = knownLength
@@ -706,6 +710,10 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         noteFailure("HTTP \(status) at \(start)")
         if status == 429 || status >= 500 || status == 0,
            retry(loadingRequest, from: start, end: end, attempt: attempt) { return }
+        if [403, 404, 410].contains(status), nextMirror() {
+            fetch(loadingRequest, from: start, end: end, attempt: 0)
+            return
+        }
         if [403, 404, 410].contains(status) { reportTerminalFailure(status) }
         loadingRequest.finishLoading(with: NSError(domain: "Laya", code: status,
                                                     userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"]))
@@ -818,10 +826,14 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             s.end = min(s.end, length - 1)
         }
         if s.request.contentInformationRequest != nil, knownLength == nil, !st.complete {
-            if st.status != 0 { return fail(s, st.status) }
+            if st.status != 0 {
+                if switchedMirror(written: st.written) { return }
+                return fail(s, st.status)
+            }
             return waitFor(s, entry, need: nil)
         }
         let refused = st.status != 0 && st.written <= s.next
+        if refused, switchedMirror(written: st.written) { return }
         if refused { return fail(s, st.status) }
         guard let data = s.request.dataRequest else { return finish(s) } // only the type-and-length ask
         let from = s.next
@@ -850,6 +862,25 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             }
         }
         waitFor(s, entry, need: s.next + 1)
+    }
+
+    private func nextMirror() -> Bool {
+        guard !mirrors.isEmpty else { return false }
+        let from = source.host ?? ""
+        source = mirrors.removeFirst()
+        nativeLog("Loader: \(from) refused; trying \(source.host ?? "")", warn: true)
+        return true
+    }
+
+    /// Moves every waiting serve onto the next mirror, when this host refused the file before sending any of it.
+    private func switchedMirror(written: Int64) -> Bool {
+        guard written == 0, let entry, nextMirror() else { return false }
+        let waiting = Array(serves.values)
+        waiting.forEach { o in o.token.map { entry.cancelWait($0) }; o.token = nil }
+        entry.release()
+        self.entry = StreamCache.shared.acquire(source, headers: headers)
+        waiting.forEach { pump($0) }
+        return true
     }
 
     private func seekRange(_ s: Serve) {

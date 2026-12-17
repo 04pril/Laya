@@ -76,6 +76,8 @@ import com.music.laya.sharedui.resources.pipeline_resampler
 import com.music.laya.sharedui.resources.pipeline_route
 import com.music.laya.sharedui.resources.pipeline_sample_rate
 import com.music.laya.sharedui.resources.pipeline_source
+import com.music.laya.sharedui.resources.pipeline_upgrade
+import com.music.laya.sharedui.resources.pipeline_upgrade_not_used
 import com.music.laya.sharedui.resources.pipeline_stereo_expand
 import com.music.laya.sharedui.resources.pipeline_surround_channels
 import com.music.laya.sharedui.resources.pipeline_track_info
@@ -102,6 +104,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun IosAudioPipeline(hazeState: HazeState, isPlaying: Boolean = false, onDismiss: () -> Unit) {
     val stats by NerdStats.current.collectAsStateWithLifecycle()
+    val upgradeMisses by NerdStats.upgradeMisses.collectAsStateWithLifecycle()
     val eqEnabled by AppSettings.equalizerEnabled.collectAsStateWithLifecycle()
     val eqPreset by AppSettings.equalizerPreset.collectAsStateWithLifecycle()
     val spatial by AppSettings.spatialAudio.collectAsStateWithLifecycle()
@@ -164,6 +167,9 @@ internal fun IosAudioPipeline(hazeState: HazeState, isPlaying: Boolean = false, 
                         2 -> stringResource(Res.string.stereo)
                         else -> stringResource(Res.string.pipeline_surround_channels, c)
                     })
+                    stats?.mediaId?.let { upgradeMisses[it] }?.let { why ->
+                        Row2(stringResource(Res.string.pipeline_upgrade), stringResource(Res.string.pipeline_upgrade_not_used, why))
+                    }
                 }
                 Rule()
                 Stage(1, Icons.Rounded.Memory, stringResource(Res.string.pipeline_decoder), column, activation, placed) {
