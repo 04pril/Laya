@@ -16,6 +16,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import io.ktor.http.URLBuilder
 import io.ktor.http.appendPathSegments
 
@@ -162,12 +165,18 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "", apiKey: String = "
 
     // ── Keyed ─────────────────────────────────────────────────────────────
 
-    /** A right key gets 400 ("missing id") from the endpoint; a wrong or missing one gets 401. */
+    /**
+     * Whether the key is accepted, asked of the account endpoint: Muzo bills every resolver call, a bare
+     * one without an id included, while `/api/v1/user/me` is quota-exempt.
+     */
     suspend fun probeBase(): Result<Unit> = runCatching {
-        parseHttpUrl(baseUrl) ?: throw AddonException("That is not a usable address")
+        // The account endpoint answers even with the quota spent; lookups stay paused until the reset regardless.
+        if (apiKey.isNotBlank() && quietUntilMs > currentTimeMillis()) throw AddonUnavailable(QUOTA_SPENT, 429)
+        val base = parseHttpUrl(baseUrl) ?: throw AddonException("That is not a usable address")
         val response = NetHttp.executeSuspend(
             HttpRequest(
-                url = baseUrl,
+                url = "${base.protocol.name}://${base.host}" +
+                    (if (base.port == base.protocol.defaultPort) "" else ":${base.port}") + "/api/v1/user/me",
                 headers = buildMap {
                     put("User-Agent", userAgent)
                     if (apiKey.isNotBlank()) {
@@ -179,7 +188,9 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "", apiKey: String = "
             ),
         )
         when {
-            response.code == 401 || response.code == 403 -> throw AddonException("The addon refused its key (HTTP ${response.code})")
+            response.code == 401 || response.code == 403 ->
+                throw AddonException("The addon refused its key (HTTP ${response.code}${serverSaid(response.text())})")
+            response.code == 404 -> throw AddonException("This server has no account endpoint to check the key against")
             response.code == 429 -> {
                 quietUntilMs = quotaResetMs(response.header("Retry-After"))
                 throw AddonUnavailable(QUOTA_SPENT, 429)
@@ -445,7 +456,9 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "", apiKey: String = "
                     // painting a transient outage as a configuration error
                     // sends people to re-paste a URL that was always correct.
                     response.code >= 500 -> throw AddonUnavailable("HTTP ${response.code}", response.code)
-                    response.code != 429 -> throw AddonException("HTTP ${response.code}")
+                    response.code != 429 -> throw AddonException(
+                        "HTTP ${response.code}" + if (apiKey.isNotBlank()) serverSaid(response.text()) else "",
+                    )
                     apiKey.isNotBlank() -> {
                         quietUntilMs = quotaResetMs(response.header("Retry-After"))
                         TrackLog.w(TAG, "  ⏳ keyed addon's daily quota is spent; quiet for ${quietUntilMs - currentTimeMillis()}ms")
@@ -463,6 +476,12 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "", apiKey: String = "
         @Suppress("UNREACHABLE_CODE")
         throw AddonException("unreachable")
     }
+
+    /** The `error` line of a JSON refusal, as ": …", so a 401 says whether the key was missing or refused. */
+    private fun serverSaid(body: String): String =
+        runCatching { json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.contentOrNull }
+            .getOrNull()?.let { if (apiKey.isBlank()) it else it.replace(apiKey, "***") }
+            ?.trim()?.take(120)?.ifBlank { null }?.let { ": $it" }.orEmpty()
 
     /** A keyed addon's 429 is its daily quota (Muzo's resets at 00:00 UTC): quiet until the stated time or then. */
     private fun quotaResetMs(header: String?): Long {

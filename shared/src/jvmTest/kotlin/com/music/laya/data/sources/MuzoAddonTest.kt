@@ -50,6 +50,11 @@ class MuzoAddonTest {
             ex.sendResponseHeaders(200, body.length.toLong())
             ex.responseBody.use { it.write(body.toByteArray()) }
         }
+        server.createContext("/api/v1/user/me") { ex ->
+            val keyed = ex.requestHeaders.getFirst("X-API-Key") == "k"
+            ex.sendResponseHeaders(if (keyed) 200 else 401, -1)
+            ex.close()
+        }
         server.createContext("/api/v1/stream/lossless") { ex ->
             val keyed = ex.requestHeaders.getFirst("X-API-Key") == "k"
             val id = ex.requestURI.query?.substringAfter("id=")
@@ -118,6 +123,7 @@ class MuzoAddonTest {
         assertNull(best(muzo, track.copy(videoId = "bcdefghijkl")))
 
         assertEquals(listOf("abcdefghijk"), asked)
+        assertTrue(runBlocking { muzo.health() } is SourceHealth.Unreachable)
     }
 
     private val track = TrackMatcher.Target(title = "Song", artist = "Artist", durationSec = 207, videoId = "abcdefghijk")

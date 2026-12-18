@@ -60,23 +60,35 @@ class KeyedAddonProbeTest {
     }
 
     @Test
-    fun `health asks the endpoint itself with both key headers`() {
+    fun `health asks the quota-free account endpoint, never the billed resolver, and says why a key is refused`() {
+        val resolverCalls = mutableListOf<String>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/api/v1/stream/lossless") { ex ->
+        server.createContext("/api/v1/user/me") { ex ->
             val ok = ex.requestHeaders.getFirst("X-API-Key") == "k" &&
                 ex.requestHeaders.getFirst("Authorization") == "Bearer k"
-            ex.sendResponseHeaders(if (ok) 400 else 401, -1) // 400: key taken, no `id` given
+            val body = if (ok) """{"dailyLimit":100}""" else """{"error":"Invalid or inactive API key."}"""
+            ex.sendResponseHeaders(if (ok) 200 else 401, body.length.toLong())
+            ex.responseBody.use { it.write(body.toByteArray()) }
+        }
+        server.createContext("/api/v1/stream/lossless") { ex ->
+            resolverCalls += ex.requestURI.toString()
+            ex.sendResponseHeaders(400, -1)
             ex.close()
         }
-        server.createContext("/down") { ex -> ex.sendResponseHeaders(503, -1); ex.close() }
         server.start()
+        val down = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        down.createContext("/") { ex -> ex.sendResponseHeaders(503, -1); ex.close() }
+        down.start()
         try {
-            val base = "http://127.0.0.1:${server.address.port}"
-            assertTrue(runBlocking { AddonClient("$base/api/v1/stream/lossless", apiKey = "k").probeBase() }.isSuccess)
-            assertTrue(runBlocking { AddonClient("$base/api/v1/stream/lossless", apiKey = "wrong").probeBase() }.isFailure)
-            assertTrue(runBlocking { AddonClient("$base/down", apiKey = "k").probeBase() }.isFailure)
+            val base = "http://127.0.0.1:${server.address.port}/api/v1/stream/lossless"
+            assertTrue(runBlocking { AddonClient(base, apiKey = "k").probeBase() }.isSuccess)
+            val refused = runBlocking { AddonClient(base, apiKey = "wrong").probeBase() }.exceptionOrNull()
+            assertEquals("The addon refused its key (HTTP 401: Invalid or inactive API key.)", refused?.message)
+            assertTrue(runBlocking { AddonClient("http://127.0.0.1:${down.address.port}/x", apiKey = "k").probeBase() }.isFailure)
+            assertTrue(resolverCalls.isEmpty())
         } finally {
             server.stop(0)
+            down.stop(0)
         }
     }
 
