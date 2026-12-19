@@ -1254,4 +1254,10 @@
     <string name="lossless_reason_lookup_failed">Lookup failed</string>
     <string name="lossless_reason_disabled">Turned off in Settings</string>
     <string name="copy_track_log">Copy track log</string>
+    <string name="autoplay_paused_by_repeat">AutoPlay paused while repeat is on</string>
+    <string name="autoplay_paused_by_repeat_description">Paused while repeat is on</string>
+    <string name="fast_cover_transition">Fast cover transition</string>
+    <string name="fast_cover_transition_subtitle">Shortens track cover changes to 0.3s and shows the current cover immediately on app resume</string>
+    <string name="show_add_to_end_of_queue">Show “Add to end of current list”</string>
+    <string name="show_add_to_end_of_queue_subtitle">Adds a menu option to place songs after the current album or playlist instead of before it</string>
 </resources>

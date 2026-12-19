@@ -78,6 +78,8 @@ interface SettingsHost {
     /** false hides "Show cache folder": only Android lists cached songs as a library folder. */
     val hasCacheFolder: Boolean get() = false
     val hasBackgroundService: Boolean get() = false
+    /** Whether song and collection menus offer the optional "Add to end of current list" action. */
+    val hasAppendToCurrentList: Boolean get() = false
     /**
      * false hides the rows that only drive Android's playback service: streaming quality ceilings,
      * prefer music only, loudness, crossfade / automix, don't repeat, hide status bar, version alignment.

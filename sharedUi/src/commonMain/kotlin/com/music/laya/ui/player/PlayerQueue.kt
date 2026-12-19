@@ -350,6 +350,7 @@ internal fun InlineQueue(
     queue: List<Song>,
     currentIndex: Int,
     autoplayEnabled: Boolean,
+    autoplayPausedByRepeat: Boolean = false,
     /**
      * Read-only: the party's running order is the host's while this is set, so
      * the queue is here to be looked at and scrolled, not worked.
@@ -667,7 +668,7 @@ internal fun InlineQueue(
                     "autoplay-heading", autoplayEnabled || tracks.autoplay.isNotEmpty(), reduceAnimation,
                     hasPreviousSection = tracks.history.isNotEmpty() || tracks.user.isNotEmpty() || tracks.context.isNotEmpty(),
                 ) {
-                    AutoplayHeading(hasTracks = tracks.autoplay.isNotEmpty()) {
+                    AutoplayHeading(hasTracks = tracks.autoplay.isNotEmpty(), pausedByRepeat = autoplayPausedByRepeat) {
                         if (canAddAll && !selectionState.active && tracks.autoplay.isNotEmpty()) {
                             QueueAddAllButton(controlsLocked) { addAll(tracks.autoplay) }
                         }
@@ -904,11 +905,13 @@ private fun QueueClearButton(style: TextStyle, locked: Boolean, onClear: () -> U
 }
 
 @Composable
-private fun AutoplayHeading(
+internal fun AutoplayHeading(
     hasTracks: Boolean,
+    pausedByRepeat: Boolean = false,
     modifier: Modifier = Modifier,
     trailing: @Composable () -> Unit = {},
 ) {
+    val paused = pausedByRepeat && !hasTracks
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -918,7 +921,7 @@ private fun AutoplayHeading(
         Icon(
             LayaIcons.Infinity,
             contentDescription = null,
-            tint = Color.White.copy(alpha = 0.75f),
+            tint = Color.White.copy(alpha = if (paused) 0.42f else 0.75f),
             modifier = Modifier.size(18.dp),
         )
         Spacer(Modifier.width(8.dp))
@@ -926,11 +929,15 @@ private fun AutoplayHeading(
             Text(
                 text = stringResource(Res.string.autoplay),
                 style = MaterialTheme.typography.titleMedium,
-                color = Color.White,
+                color = Color.White.copy(alpha = if (paused) 0.65f else 1f),
             )
             Text(
                 text = stringResource(
-                    if (hasTracks) Res.string.autoplay_queue_description else Res.string.autoplay_empty_description,
+                    when {
+                        hasTracks -> Res.string.autoplay_queue_description
+                        pausedByRepeat -> Res.string.autoplay_paused_by_repeat_description
+                        else -> Res.string.autoplay_empty_description
+                    },
                 ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color.White.copy(alpha = 0.55f),

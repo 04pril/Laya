@@ -209,6 +209,7 @@ object AndroidSettingsHost : SettingsHost {
     override val hasSongCache get() = true
     override val hasCacheFolder get() = true
     override val hasBackgroundService get() = true
+    override val hasAppendToCurrentList get() = true
 
     override val appIconRow: (@Composable () -> Unit) = { AppIconPicker() }
     override val lockScreenRow: (@Composable () -> Unit) = { LockScreenPlayerRow() }

@@ -239,6 +239,117 @@ class BoundedQueuePlannerTest {
         }
     }
 
+    @Test
+    fun `appended tail waits until end of 40 track playlist without skipping tracks`() {
+        for (shuffled in listOf(false, true)) {
+            val window = QueueWindow(40, shuffleSeed = 77L).startAt(0, shuffle = shuffled)
+            val pendingTail = mutableListOf(song("appended-1"), song("appended-2"))
+            val materialized = window.upcoming(WINDOW_AHEAD, repeatAll = false).toMutableList()
+            assertEquals(WINDOW_AHEAD, materialized.size)
+
+            // At track 0, tracks 26..39 are still unmaterialized: tail must stay pending.
+            assertTrue(
+                BoundedQueuePlanner.tailToMaterialize(
+                    window = window,
+                    materializedCanonical = materialized,
+                    materializedTailCount = 0,
+                    pendingTail = pendingTail,
+                    continuationState = ContinuationState.EXHAUSTED,
+                ).isEmpty(),
+            )
+            assertFalse(
+                BoundedQueuePlanner.autoplayEligible(
+                    window = window,
+                    continuationState = ContinuationState.EXHAUSTED,
+                    repeatAll = false,
+                    hasPendingTail = pendingTail.isNotEmpty(),
+                ),
+            )
+
+            // Advance 15 tracks so remaining canonical list fits within WINDOW_AHEAD.
+            val playedOrder = mutableListOf(requireNotNull(window.current).canonicalIndex)
+            repeat(15) {
+                val next = requireNotNull(window.advanceAutomatically(repeatAll = false))
+                playedOrder += next.canonicalIndex
+                assertEquals(next, materialized.removeAt(0))
+            }
+            assertEquals(10, materialized.size)
+
+            // Canonical top-up still matches prefix and fills every remaining canonical track.
+            val canonicalAdditions = BoundedQueuePlanner.topUpEntries(
+                window = window,
+                materialized = materialized,
+                repeatAll = false,
+                force = true,
+            )
+            assertEquals(14, canonicalAdditions.size)
+            materialized += canonicalAdditions
+            assertEquals(24, materialized.size)
+
+            // With 24 canonical tracks left (< 25) and all materialized, room = 1 takes appended-1.
+            val firstBatch = BoundedQueuePlanner.tailToMaterialize(
+                window = window,
+                materializedCanonical = materialized,
+                materializedTailCount = 0,
+                pendingTail = pendingTail,
+                continuationState = ContinuationState.EXHAUSTED,
+            )
+            assertEquals(listOf("appended-1"), firstBatch.map(Song::videoId))
+            pendingTail.removeAt(0)
+
+            // Advance one more track -> room opens for appended-2; all 40 canonical tracks are accounted for.
+            val next = requireNotNull(window.advanceAutomatically(repeatAll = false))
+            playedOrder += next.canonicalIndex
+            assertEquals(next, materialized.removeAt(0))
+            val secondBatch = BoundedQueuePlanner.tailToMaterialize(
+                window = window,
+                materializedCanonical = materialized,
+                materializedTailCount = 1,
+                pendingTail = pendingTail,
+                continuationState = ContinuationState.EXHAUSTED,
+            )
+            assertEquals(listOf("appended-2"), secondBatch.map(Song::videoId))
+            pendingTail.removeAt(0)
+
+            // Verify zero canonical tracks were skipped across the 40-track collection.
+            val totalCanonicalSeen = (playedOrder + materialized.map { it.canonicalIndex }).toSet()
+            assertEquals(40, totalCanonicalSeen.size)
+        }
+    }
+
+    @Test
+    fun `appended tail waits while continuation is still loading and materializes once terminal`() {
+        val window = QueueWindow(5).startAt(0)
+        val materialized = window.upcoming(WINDOW_AHEAD, repeatAll = false)
+        val pendingTail = listOf(song("appended-1"))
+
+        for (state in listOf(ContinuationState.AVAILABLE, ContinuationState.IN_FLIGHT)) {
+            assertFalse(BoundedQueuePlanner.canMaterializePendingTail(window, materialized, state))
+            assertTrue(
+                BoundedQueuePlanner.tailToMaterialize(
+                    window = window,
+                    materializedCanonical = materialized,
+                    materializedTailCount = 0,
+                    pendingTail = pendingTail,
+                    continuationState = state,
+                ).isEmpty(),
+            )
+        }
+
+        // Once continuation finishes, tail materializes right after the final canonical track.
+        assertTrue(BoundedQueuePlanner.canMaterializePendingTail(window, materialized, ContinuationState.EXHAUSTED))
+        assertEquals(
+            listOf("appended-1"),
+            BoundedQueuePlanner.tailToMaterialize(
+                window = window,
+                materializedCanonical = materialized,
+                materializedTailCount = 0,
+                pendingTail = pendingTail,
+                continuationState = ContinuationState.EXHAUSTED,
+            ).map(Song::videoId),
+        )
+    }
+
     private fun traverse(window: QueueWindow): List<QueueWindowEntry> = buildList {
         add(requireNotNull(window.current))
         while (true) add(window.advanceAutomatically(false) ?: break)

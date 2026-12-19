@@ -36,6 +36,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.core.net.toUri
+import androidx.core.os.bundleOf
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.SonicAudioProcessor
@@ -165,6 +166,7 @@ import com.music.laya.data.sources.targetIn
 import com.music.laya.data.sources.SourceStream
 import com.music.laya.data.sources.StreamFormat
 import com.music.laya.data.sources.TrackMatcher
+import com.music.laya.playback.QueueCoordinator.asQueueEntry
 import com.music.laya.playback.smart.AutomixAnalysisSource
 import com.music.laya.playback.smart.VersionAudioAligner
 import com.music.laya.widget.MediaWidget
@@ -218,6 +220,10 @@ private val BOUNDED_CONTINUATION_RETRIES_MS = longArrayOf(2_000L, 5_000L, 15_000
 /** Session command used by album/playlist playback to install a bounded context. */
 const val ACTION_START_BOUNDED_CONTEXT = "com.music.laya.action.START_BOUNDED_CONTEXT"
 internal const val ACTION_START_FULL_QUEUE = "com.music.laya.action.START_FULL_QUEUE"
+internal const val ACTION_APPEND_TO_CURRENT_LIST = "com.music.laya.action.APPEND_TO_CURRENT_LIST"
+internal const val EXTRA_APPEND_REQUEST_ID = "laya.appendContext.requestId"
+internal const val EXTRA_APPEND_COUNT = "laya.appendContext.count"
+internal const val EXTRA_APPEND_PARTY_FULL = "laya.appendContext.partyFull"
 const val EXTRA_BOUNDED_CONTEXT_SONGS = "laya.boundedContext.songs"
 const val EXTRA_BOUNDED_CONTEXT_START_INDEX = "laya.boundedContext.startIndex"
 const val EXTRA_BOUNDED_CONTEXT_SOURCE_TITLE = "laya.boundedContext.sourceTitle"
@@ -890,6 +896,8 @@ class PlaybackService : MediaLibraryService() {
     private var boundedTopUpJob: Job? = null
     /** Coalesced bounded edits waiting for CrossfadeController settlement. */
     private var boundedEditState = BoundedQueueEditState()
+    /** User-appended tracks waiting to materialize after the active bounded collection ends. */
+    private val boundedPendingTail = mutableListOf<Song>()
 
     private val localBitrateCache = ConcurrentHashMap<String, Int>()
 
@@ -939,6 +947,7 @@ class PlaybackService : MediaLibraryService() {
     /** Commands exposed as the secondary buttons on the media notification. */
     private val boundedContextCommand = SessionCommand(ACTION_START_BOUNDED_CONTEXT, Bundle.EMPTY)
     private val startFullQueueCommand = SessionCommand(ACTION_START_FULL_QUEUE, Bundle.EMPTY)
+    private val appendToCurrentListCommand = SessionCommand(ACTION_APPEND_TO_CURRENT_LIST, Bundle.EMPTY)
     private var queueStartGeneration = 0L
     private var latestQueueTapId = 0L
     private class PendingFullQueueFill(
@@ -1187,6 +1196,7 @@ class PlaybackService : MediaLibraryService() {
                 mediaItem.mediaId == swappingMediaId
             ) {
                 swappingMediaId = null
+                rearmAutoplayAfterSwap(mediaItem.mediaId)
                 return
             }
             // A different track: what the last one's versions were playing is no longer wanted.
@@ -1299,18 +1309,20 @@ class PlaybackService : MediaLibraryService() {
             // back off is left with a queue that simply stops after the playing
             // track.
             when {
-                repeatMode == Player.REPEAT_MODE_ALL -> {
+                isAutoplayPausedByRepeat(repeatMode) -> {
                     stashAutoplayTracks()
                     // A bounded context may retain physical history before its
                     // final current item. Materialise the logical next cycle
                     // before native repeat-all can wrap into that history.
                     // The scheduler defers this append while crossfade owns
                     // the players and applies it at settlement.
-                    if (boundedContextWindow != null) scheduleBoundedContextTopUp()
+                    if (repeatMode == Player.REPEAT_MODE_ALL && boundedContextWindow != null) {
+                        scheduleBoundedContextTopUp()
+                    }
                 }
-                previous == Player.REPEAT_MODE_ALL -> restoreAutoplayTracks()
+                isAutoplayPausedByRepeat(previous) -> restoreAutoplayTracks()
             }
-            // Turning repeat-all back off can leave the current item at the end
+            // Turning repeat back off can leave the current item at the end
             // of the queue, which is the same trigger as a normal transition.
             loadAutoplayForCurrentTrack()
         }
@@ -2101,6 +2113,9 @@ class PlaybackService : MediaLibraryService() {
             restoreBoundedQueueOrLast(exoPlayer)
         }
         if (restored) {
+            if (isAutoplayPausedByRepeat(exoPlayer.repeatMode)) {
+                stashAutoplayTracks()
+            }
             publishWidgetState()
         } else {
             MediaWidgetSnapshot.save(this, MediaWidgetSnapshot.EMPTY)
@@ -2885,6 +2900,7 @@ class PlaybackService : MediaLibraryService() {
             reason = Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED,
             alreadyAudible = true,
         )
+        rearmAutoplayAfterSwap(incoming.currentMediaItem?.mediaId)
     }
 
     /** Reopens the current song through YouTube and remembers that choice. */
@@ -3024,18 +3040,47 @@ class PlaybackService : MediaLibraryService() {
         val existing = (from until exoPlayer.mediaItemCount).map(exoPlayer::getMediaItemAt)
         val users = existing.filter { it.queueTier == QueueTier.USER_QUEUE }
         val autoplay = existing.filter { it.queueTier == QueueTier.AUTOPLAY }
-        val existingContext = existing.filter { it.queueTier == QueueTier.CONTEXT }
+        val existingAppended = existing.filter { it.isAppendedTail }
+        val existingContext = existing.filter { it.queueTier == QueueTier.CONTEXT && !it.isAppendedTail }
             .associateBy { QueueWindowEntry(it.canonicalIndex ?: -1, it.contextCycleId ?: window.cycleId) }
-        val context = BoundedQueuePlanner.physicalUpcoming(
+        val upcomingEntries = BoundedQueuePlanner.physicalUpcoming(
             window = window,
             repeatAll = exoPlayer.repeatMode == Player.REPEAT_MODE_ALL &&
                 BoundedQueuePlanner.canRepeat(snapshot.continuationState),
-        ).map { entry ->
+        )
+        val activeEntries = upcomingEntries.filter { it.cycleId == window.cycleId }
+        val activeContext = activeEntries.map { entry ->
             existingContext[entry] ?: boundedMediaItem(
                 snapshot.songs[entry.canonicalIndex], entry.canonicalIndex, entry.cycleId,
             )
         }
-        QueueShuffle.replaceChanged(exoPlayer, from, exoPlayer.mediaItemCount, users + context + autoplay)
+        val nextCycleContext = upcomingEntries.filter { it.cycleId > window.cycleId }.map { entry ->
+            existingContext[entry] ?: boundedMediaItem(
+                snapshot.songs[entry.canonicalIndex], entry.canonicalIndex, entry.cycleId,
+            )
+        }
+        val tailItems = if (BoundedQueuePlanner.canMaterializePendingTail(window, activeEntries, snapshot.continuationState)) {
+            val promoted = BoundedQueuePlanner.tailToMaterialize(
+                window = window,
+                materializedCanonical = activeEntries,
+                materializedTailCount = existingAppended.size,
+                pendingTail = boundedPendingTail,
+                continuationState = snapshot.continuationState,
+            )
+            repeat(promoted.size) { boundedPendingTail.removeAt(0) }
+            existingAppended + promoted.map { it.toAppendedTailMediaItem() }
+        } else {
+            if (existingAppended.isNotEmpty()) {
+                boundedPendingTail.addAll(0, existingAppended.map(MediaItem::toSong))
+            }
+            emptyList()
+        }
+        QueueShuffle.replaceChanged(
+            exoPlayer,
+            from,
+            exoPlayer.mediaItemCount,
+            users + activeContext + tailItems + nextCycleContext + autoplay,
+        )
     }
 
     /**
@@ -3098,6 +3143,7 @@ class PlaybackService : MediaLibraryService() {
         boundedContextToken = contextToken
         boundedContextSource = source
         boundedContextRequest = request
+        boundedPendingTail.clear()
         BoundedContextRequests.publish(request, registered)
 
         val currentIndex = exoPlayer.currentMediaItemIndex
@@ -3228,6 +3274,7 @@ class PlaybackService : MediaLibraryService() {
         boundedContextToken = null
         boundedContextSource = null
         boundedContextRequest = null
+        boundedPendingTail.clear()
         QueueShuffle.clearCanonicalContext()
     }
 
@@ -3268,7 +3315,10 @@ class PlaybackService : MediaLibraryService() {
                     request,
                     ContinuationPage(songs = songs, continuationToken = page.continuation),
                 )
-                if (result.status != ContinuationResultStatus.COMPLETED) return@launch
+                if (result.status != ContinuationResultStatus.COMPLETED) break
+            }
+            if (boundedContextToken == contextToken && boundedPendingTail.isNotEmpty()) {
+                scheduleBoundedContextTopUp()
             }
         }
     }
@@ -3302,27 +3352,100 @@ class PlaybackService : MediaLibraryService() {
             (now + 1 until exoPlayer.mediaItemCount).map { exoPlayer.getMediaItemAt(it) }
         } else emptyList()
         val existingEntries = afterCurrent
-            .filter { it.queueTier == QueueTier.CONTEXT }
+            .filter { it.queueTier == QueueTier.CONTEXT && !it.isAppendedTail }
             .mapNotNull { item ->
                 val canonicalIndex = QueueShuffle.getCanonicalIndex(item) ?: return@mapNotNull null
                 QueueWindowEntry(canonicalIndex, item.contextCycleId ?: window.cycleId)
             }
         val repeatAll = exoPlayer.repeatMode == Player.REPEAT_MODE_ALL &&
             BoundedQueuePlanner.canRepeat(snapshot.continuationState)
+        val forceCanonical = boundedPendingTail.isNotEmpty() &&
+            BoundedQueuePlanner.canRepeat(snapshot.continuationState) &&
+            window.upcoming(WINDOW_AHEAD, repeatAll = false).size < WINDOW_AHEAD
         val additions = BoundedQueuePlanner.topUpEntries(
             window = window,
             materialized = existingEntries,
             repeatAll = repeatAll,
+            force = forceCanonical,
         )
-        if (additions.isEmpty()) return
-        val autoplayIndex = (now + 1 until exoPlayer.mediaItemCount)
-            .firstOrNull { exoPlayer.getMediaItemAt(it).queueTier == QueueTier.AUTOPLAY }
-            ?: exoPlayer.mediaItemCount
-        val items = additions.map { entry ->
-            boundedMediaItem(snapshot.songs[entry.canonicalIndex], entry.canonicalIndex, entry.cycleId)
+        var mutated = false
+        if (additions.isNotEmpty()) {
+            val activeAdditions = additions.filter { it.cycleId == window.cycleId }
+            val nextCycleAdditions = additions.filter { it.cycleId > window.cycleId }
+            if (activeAdditions.isNotEmpty()) {
+                val insertAt = (now + 1 until exoPlayer.mediaItemCount).firstOrNull { i ->
+                    val item = exoPlayer.getMediaItemAt(i)
+                    item.isAppendedTail ||
+                        item.queueTier == QueueTier.AUTOPLAY ||
+                        (item.queueTier == QueueTier.CONTEXT &&
+                            item.contextCycleId != null &&
+                            item.contextCycleId!! > window.cycleId)
+                } ?: exoPlayer.mediaItemCount
+                exoPlayer.addMediaItems(
+                    insertAt,
+                    activeAdditions.map { entry ->
+                        boundedMediaItem(snapshot.songs[entry.canonicalIndex], entry.canonicalIndex, entry.cycleId)
+                    },
+                )
+                mutated = true
+            }
+            if (nextCycleAdditions.isNotEmpty()) {
+                val autoplayIndex = (now + 1 until exoPlayer.mediaItemCount)
+                    .firstOrNull { exoPlayer.getMediaItemAt(it).queueTier == QueueTier.AUTOPLAY }
+                    ?: exoPlayer.mediaItemCount
+                exoPlayer.addMediaItems(
+                    autoplayIndex,
+                    nextCycleAdditions.map { entry ->
+                        boundedMediaItem(snapshot.songs[entry.canonicalIndex], entry.canonicalIndex, entry.cycleId)
+                    },
+                )
+                mutated = true
+            }
         }
-        exoPlayer.addMediaItems(autoplayIndex, items)
+        if (boundedPendingTail.isNotEmpty()) {
+            val liveAfter = if (now in 0 until exoPlayer.mediaItemCount) {
+                (now + 1 until exoPlayer.mediaItemCount).map { exoPlayer.getMediaItemAt(it) }
+            } else emptyList()
+            val liveCanonical = liveAfter
+                .filter { it.queueTier == QueueTier.CONTEXT && !it.isAppendedTail }
+                .mapNotNull { item ->
+                    val canonicalIndex = QueueShuffle.getCanonicalIndex(item) ?: return@mapNotNull null
+                    QueueWindowEntry(canonicalIndex, item.contextCycleId ?: window.cycleId)
+                }
+            val liveTailCount = liveAfter.count { it.isAppendedTail }
+            val tailToAdd = BoundedQueuePlanner.tailToMaterialize(
+                window = window,
+                materializedCanonical = liveCanonical,
+                materializedTailCount = liveTailCount,
+                pendingTail = boundedPendingTail,
+                continuationState = snapshot.continuationState,
+            )
+            if (tailToAdd.isNotEmpty()) {
+                repeat(tailToAdd.size) { boundedPendingTail.removeAt(0) }
+                val insertAt = (now + 1 until exoPlayer.mediaItemCount).firstOrNull { i ->
+                    val item = exoPlayer.getMediaItemAt(i)
+                    item.queueTier == QueueTier.AUTOPLAY ||
+                        (item.queueTier == QueueTier.CONTEXT &&
+                            !item.isAppendedTail &&
+                            item.contextCycleId != null &&
+                            item.contextCycleId!! > window.cycleId)
+                } ?: exoPlayer.mediaItemCount
+                exoPlayer.addMediaItems(insertAt, tailToAdd.map { it.toAppendedTailMediaItem() })
+                mutated = true
+            }
+        }
+        if (mutated) saveBoundedContextSnapshot(exoPlayer)
     }
+
+    private fun Song.toAppendedTailMediaItem(): MediaItem =
+        QueueShuffle.withQueueMetadata(
+            toMediaItem(),
+            newEntryId = queueEntryId,
+            newCanonicalIndex = null,
+            newTier = QueueTier.CONTEXT,
+            newContextCycleId = null,
+            newAppendedTail = true,
+        )
 
     private fun boundedContextAnchor(exoPlayer: ExoPlayer): Int? {
         val current = exoPlayer.currentMediaItem
@@ -3400,22 +3523,37 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun toggleAutoplayFromNotification() {
+        val exoPlayer = player
         val party = ListenTogether.state.value
-        val enabled = if (party.inParty) !party.playback.autoplayEnabled else !AppSettings.autoplay.value
-        AppSettings.setAutoplay(enabled)
+        val currentlyEnabled = autoplayEnabled(party)
+        val repeatMode = exoPlayer?.repeatMode ?: Player.REPEAT_MODE_OFF
+        val decision = resolveAutoplayToggle(currentlyEnabled, repeatMode)
+        AppSettings.setAutoplay(decision.autoplayEnabled)
+        if (decision.clearRepeat) {
+            AppSettings.setRepeatMode(Player.REPEAT_MODE_OFF)
+            if (exoPlayer != null) {
+                // onRepeatModeChanged(REPEAT_MODE_OFF) restores any stashed AutoPlay
+                // tail and calls loadAutoplayForCurrentTrack().
+                exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
+            }
+        }
         if (party.inParty) {
             // The party owns this setting while connected. The state frame
             // wakes whichever connected member currently won the supplier
             // election, including after the host has become unreachable.
-            ListenTogether.setAutoplay(enabled)
+            if (party.playback.autoplayEnabled != decision.autoplayEnabled) {
+                ListenTogether.setAutoplay(decision.autoplayEnabled)
+            }
             refreshCustomLayouts()
             return
         }
-        if (enabled) {
-            autoplayLoadJob?.cancel()
-            autoplayLoadJob = null
-            autoplaySeed = null
-            loadAutoplayForCurrentTrack()
+        if (decision.autoplayEnabled) {
+            if (!decision.clearRepeat || exoPlayer == null) {
+                autoplayLoadJob?.cancel()
+                autoplayLoadJob = null
+                autoplaySeed = null
+                loadAutoplayForCurrentTrack()
+            }
         } else {
             autoplayLoadJob?.cancel()
             autoplayLoadJob = null
@@ -3423,7 +3561,7 @@ class PlaybackService : MediaLibraryService() {
             dropAutoplayTracksFromQueue()
             // Switching AutoPlay off is the listener saying they don't want
             // those tracks; leaving a stash behind would put them back the next
-            // time repeat-all ended.
+            // time repeat ended.
             repeatAllStash = emptyList()
             repeatAllStashSeed = null
         }
@@ -3442,7 +3580,7 @@ class PlaybackService : MediaLibraryService() {
         val exoPlayer = player ?: return
         val party = ListenTogether.state.value
         if (!autoplayEnabled(party) ||
-            exoPlayer.repeatMode == Player.REPEAT_MODE_ALL ||
+            isAutoplayPausedByRepeat(exoPlayer.repeatMode) ||
             (party.inParty && autoplaySupplierId(party) != party.you?.memberId)
         ) {
             return
@@ -3471,7 +3609,7 @@ class PlaybackService : MediaLibraryService() {
                 val activePlayer = player ?: return@launch
                 val activeParty = ListenTogether.state.value
                 if (!autoplayEnabled(activeParty) ||
-                    activePlayer.repeatMode == Player.REPEAT_MODE_ALL ||
+                    isAutoplayPausedByRepeat(activePlayer.repeatMode) ||
                     activePlayer.currentMediaItem?.mediaId != current.videoId ||
                     activePlayer.currentMediaItem?.queueEntryId != current.queueEntryId ||
                     (activeParty.inParty && autoplaySupplierId(activeParty) != activeParty.you?.memberId)
@@ -3498,7 +3636,7 @@ class PlaybackService : MediaLibraryService() {
                 val latestPlayer = player ?: return@launch
                 val latestParty = ListenTogether.state.value
                 if (!autoplayEnabled(latestParty) ||
-                    latestPlayer.repeatMode == Player.REPEAT_MODE_ALL ||
+                    isAutoplayPausedByRepeat(latestPlayer.repeatMode) ||
                     latestPlayer.currentMediaItem?.mediaId != current.videoId ||
                     latestPlayer.currentMediaItem?.queueEntryId != current.queueEntryId ||
                     (latestParty.inParty && autoplaySupplierId(latestParty) != latestParty.you?.memberId)
@@ -3610,7 +3748,7 @@ class PlaybackService : MediaLibraryService() {
         val exoPlayer = player ?: return
         if (!autoplayQueueNeedsRefresh(
                 enabled = autoplayEnabled(ListenTogether.state.value),
-                repeatAll = exoPlayer.repeatMode == Player.REPEAT_MODE_ALL,
+                repeatAll = isAutoplayPausedByRepeat(exoPlayer.repeatMode),
                 currentIndex = exoPlayer.currentMediaItemIndex,
                 itemCount = exoPlayer.mediaItemCount,
                 loadInProgress = autoplayLoadJob?.isActive == true,
@@ -3623,6 +3761,106 @@ class PlaybackService : MediaLibraryService() {
         loadAutoplayForCurrentTrack()
     }
 
+    /**
+     * Re-arms AutoPlay after a version swap (such as music video to audio-only)
+     * changes the playing media id without firing the normal track-change path.
+     */
+    private fun rearmAutoplayAfterSwap(mediaId: String?) {
+        if (!shouldRearmAutoplayAfterSwap(
+                currentMediaId = mediaId,
+                lastSeed = autoplaySeed,
+            )
+        ) {
+            return
+        }
+        autoplayLoadJob?.cancel()
+        autoplayLoadJob = null
+        autoplaySeed = null
+        loadAutoplayForCurrentTrack()
+    }
+
+    /** Appends [songs] after the current playing list (CONTEXT), ahead of AutoPlay. */
+    private suspend fun appendToCurrentList(sessionPlayer: Player, songs: List<Song>): SessionResult {
+        val exoPlayer = player ?: return SessionResult(SessionResult.RESULT_ERROR_UNKNOWN)
+        val party = ListenTogether.state.value
+        if (party.controlsLocked) return SessionResult(SessionResult.RESULT_ERROR_PERMISSION_DENIED)
+        if (songs.isEmpty()) return SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(EXTRA_APPEND_COUNT to 0))
+        val queueLabel = getString(R.string.queue)
+        if (party.inParty) {
+            val upcoming = (exoPlayer.mediaItemCount - (exoPlayer.currentMediaItemIndex + 1)).coerceAtLeast(0)
+            val slotsLeft = (25 - upcoming).coerceAtLeast(0)
+            if (slotsLeft <= 0) {
+                return SessionResult(
+                    SessionResult.RESULT_SUCCESS,
+                    bundleOf(EXTRA_APPEND_COUNT to 0, EXTRA_APPEND_PARTY_FULL to true),
+                )
+            }
+            val toAdd = songs.take(slotsLeft)
+            val current = exoPlayer.currentMediaItem?.toSong()
+            val timeline = (0 until exoPlayer.mediaItemCount).map { exoPlayer.getMediaItemAt(it).toSong() }
+            val at = QueueCoordinator.findContextEndInsertionIndex(timeline, exoPlayer.currentMediaItemIndex)
+            sessionPlayer.addMediaItems(
+                at,
+                toAdd.map {
+                    it.copy(
+                        radioName = current?.radioName,
+                        setVideoId = null,
+                        playbackSource = queueLabel,
+                        playbackSourceType = PlaybackSourceType.QUEUE,
+                        playbackSourceId = null,
+                    ).asQueueEntry(QueueTier.USER_QUEUE).toMediaItem()
+                },
+            )
+            return SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(EXTRA_APPEND_COUNT to toAdd.size))
+        }
+
+        val window = boundedContextWindow
+        val token = boundedContextToken
+        val snapshot = boundedContextRegistry.snapshot()
+        if (window != null && token != null && snapshot != null && snapshot.contextToken == token) {
+            // Keep canonical album/playlist state untouched so continuation loading,
+            // detail-page mirroring and "Remove from this playlist" stay intact.
+            val appended = songs.map {
+                it.copy(
+                    radioName = null,
+                    setVideoId = null,
+                    playbackSource = queueLabel,
+                    playbackSourceType = PlaybackSourceType.QUEUE,
+                    playbackSourceId = null,
+                    queueEntryId = null,
+                ).asQueueEntry(QueueTier.CONTEXT)
+            }
+            boundedPendingTail.addAll(appended)
+            if (crossfade?.isTransitioning() != true) {
+                applyBoundedContextTopUp()
+            } else {
+                scheduleBoundedContextTopUp()
+            }
+            saveBoundedContextSnapshot(exoPlayer)
+            return SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(EXTRA_APPEND_COUNT to appended.size))
+        }
+
+        if (pendingFullQueueFill != null) {
+            if (!finishFullQueueFill()) return SessionResult(SessionResult.RESULT_ERROR_UNKNOWN)
+        }
+        val active = player ?: return SessionResult(SessionResult.RESULT_ERROR_UNKNOWN)
+        val current = active.currentMediaItem?.toSong()
+        val timeline = (0 until active.mediaItemCount).map { active.getMediaItemAt(it).toSong() }
+        val at = QueueCoordinator.findContextEndInsertionIndex(timeline, active.currentMediaItemIndex)
+        val items = songs.map {
+            it.copy(
+                radioName = current?.radioName,
+                setVideoId = null,
+                playbackSource = queueLabel,
+                playbackSourceType = PlaybackSourceType.QUEUE,
+                playbackSourceId = null,
+                queueEntryId = null,
+            ).asQueueEntry(QueueTier.CONTEXT).toMediaItem()
+        }
+        active.addMediaItems(at, items)
+        return SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(EXTRA_APPEND_COUNT to items.size))
+    }
+
     private fun boundedAutoplayEligible(exoPlayer: ExoPlayer): Boolean {
         val window = boundedContextWindow ?: return true
         val snapshot = boundedContextRegistry.snapshot() ?: return false
@@ -3633,7 +3871,8 @@ class PlaybackService : MediaLibraryService() {
         return BoundedQueuePlanner.autoplayEligible(
             window = window,
             continuationState = snapshot.continuationState,
-            repeatAll = exoPlayer.repeatMode == Player.REPEAT_MODE_ALL,
+            repeatAll = isAutoplayPausedByRepeat(exoPlayer.repeatMode),
+            hasPendingTail = boundedPendingTail.isNotEmpty(),
         )
     }
 
@@ -6572,10 +6811,12 @@ class PlaybackService : MediaLibraryService() {
         if (range.isEmpty()) return
         val entries = range.map { index ->
             val item = player.getMediaItemAt(index)
+            val appended = item.isAppendedTail && item.queueTier == QueueTier.CONTEXT
             BoundedContextPersistence.Entry(
                 song = item.toSong(),
-                canonicalIndex = if (item.queueTier == QueueTier.CONTEXT) item.canonicalIndex else null,
-                cycleId = if (item.queueTier == QueueTier.CONTEXT) item.contextCycleId else null,
+                canonicalIndex = if (item.queueTier == QueueTier.CONTEXT && !appended) item.canonicalIndex else null,
+                cycleId = if (item.queueTier == QueueTier.CONTEXT && !appended) item.contextCycleId else null,
+                appendedTail = appended,
             )
         }
         val state = BoundedContextPersistence.State(
@@ -6585,10 +6826,10 @@ class PlaybackService : MediaLibraryService() {
             entries = entries,
             currentIndex = currentIndex - range.first,
             positionMs = player.currentPosition,
+            pendingTail = boundedPendingTail.toList(),
         )
         BoundedContextPersistence.save(state)
     }
-
     /** Drop every service-side reference that could resurrect the former queue. */
     private fun beginRadioQueue() {
         crossfade?.onSkipRequested()
@@ -6659,10 +6900,10 @@ class PlaybackService : MediaLibraryService() {
         val contextToken = restoredContext.contextToken
         val items = projected.entries.map { entry ->
             val canonicalIndex = entry.canonicalIndex
-            if (canonicalIndex == null) {
-                entry.song.toMediaItem()
-            } else {
-                boundedMediaItem(
+            when {
+                entry.appendedTail -> entry.song.toAppendedTailMediaItem()
+                canonicalIndex == null -> entry.song.toMediaItem()
+                else -> boundedMediaItem(
                     entry.song.copy(queueTier = QueueTier.CONTEXT),
                     canonicalIndex,
                     entry.cycleId ?: restoredWindow.cycleId,
@@ -6674,6 +6915,8 @@ class PlaybackService : MediaLibraryService() {
         boundedContextWindow = restoredWindow
         boundedContextToken = contextToken
         boundedContextSource = persisted.source
+        boundedPendingTail.clear()
+        boundedPendingTail.addAll(projected.pendingTail)
         boundedContextRequest = BoundedContextRequests.restore(
             BoundedContextRequests.Request(
                 songs = restoredContext.songs,
@@ -6950,6 +7193,7 @@ class PlaybackService : MediaLibraryService() {
             newCanonicalIndex = queued.canonicalIndex,
             newTier = queued.queueTier,
             newContextCycleId = queued.contextCycleId,
+            newAppendedTail = queued.isAppendedTail,
         )
         TrackLog.d("Laya", "music-only: queued '${audio.title}' (${audio.videoId}) in place of the video", about = video.videoId)
         live.replaceMediaItem(index, keptVersion(queued, item))
@@ -9234,6 +9478,7 @@ class PlaybackService : MediaLibraryService() {
                 .add(favoriteCommand)
                 .add(boundedContextCommand)
                 .add(startFullQueueCommand)
+                .add(appendToCurrentListCommand)
                 .add(autoplayCommand)
                 .add(shuffleCommand)
                 .add(startStationCommand)
@@ -9291,6 +9536,13 @@ class PlaybackService : MediaLibraryService() {
                     return scope.future {
                         startFullQueue(session.player, request)
                         SessionResult(SessionResult.RESULT_SUCCESS)
+                    }
+                }
+                ACTION_APPEND_TO_CURRENT_LIST -> {
+                    val songs = appendToCurrentListRequests.remove(args.getLong(EXTRA_APPEND_REQUEST_ID))
+                        ?: return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE))
+                    return scope.future(start = CoroutineStart.UNDISPATCHED) {
+                        appendToCurrentList(session.player, songs)
                     }
                 }
                 ACTION_START_BOUNDED_CONTEXT -> startBoundedContext(args)

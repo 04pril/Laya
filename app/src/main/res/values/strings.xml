@@ -1346,4 +1346,10 @@
     <string name="crop_photo">Crop photo</string>
     <string name="add_songs">Add songs</string>
     <string name="search_for_songs">Search for songs</string>
+    <string name="add_to_end_of_queue">Add to end of current list</string>
+    <string name="song_added_to_end_of_queue">Added to end of current list</string>
+    <plurals name="songs_added_to_end_of_queue">
+        <item quantity="one">Added %1$d song to end of current list</item>
+        <item quantity="other">Added %1$d songs to end of current list</item>
+    </plurals>
 </resources>

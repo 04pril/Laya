@@ -83,6 +83,8 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.Storage
@@ -319,6 +321,8 @@ fun SettingsScreen(
     val hideSongStatus by AppSettings.hideSongStatus.collectAsStateWithLifecycle()
     val showQueueHistory by AppSettings.showQueueHistory.collectAsStateWithLifecycle()
     val swipeToPlayNext by AppSettings.swipeToPlayNext.collectAsStateWithLifecycle()
+    val showAddToEndOfQueue by AppSettings.showAddToEndOfQueue.collectAsStateWithLifecycle()
+    val fastCoverTransition by AppSettings.fastCoverTransition.collectAsStateWithLifecycle()
     val hideAiSongs by AppSettings.hideAiSongs.collectAsStateWithLifecycle()
     val dontRepeatSuggestions by AppSettings.dontRepeatSuggestions.collectAsStateWithLifecycle()
     val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
@@ -1351,6 +1355,25 @@ fun SettingsScreen(
                     )
                 }
             }
+            val fastCoverTransitionTitle = stringResource(Res.string.fast_cover_transition)
+            row(fastCoverTransitionTitle, "artwork", "cover", "speed", "transition", "앨범 커버", "전환") {
+                SettingsRow(
+                    icon = Icons.Rounded.Speed,
+                    title = fastCoverTransitionTitle,
+                    subtitle = stringResource(Res.string.fast_cover_transition_subtitle),
+                    trailing = {
+                        Switch(
+                            checked = fastCoverTransition,
+                            onCheckedChange = AppSettings::setFastCoverTransition,
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedBorderColor = MaterialTheme.colorScheme.primary,
+                            ),
+                        )
+                    },
+                    onClick = { AppSettings.setFastCoverTransition(!fastCoverTransition) },
+                )
+            }
             val legacyMeshGradientTitle = stringResource(Res.string.legacy_mesh_gradient)
             row(legacyMeshGradientTitle, "background", "player") {
                 SettingsRow(
@@ -2036,6 +2059,33 @@ fun SettingsScreen(
                         )
                     },
                     onClick = { AppSettings.setSwipeToPlayNext(!swipeToPlayNext) },
+                )
+            }
+            val showAddToEndOfQueueTitle = stringResource(Res.string.show_add_to_end_of_queue)
+            row(
+                showAddToEndOfQueueTitle,
+                "queue",
+                "playlist",
+                "end",
+                "현재 재생목록 끝에 추가",
+                "대기열",
+                available = host.hasAppendToCurrentList,
+            ) {
+                SettingsRow(
+                    icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                    title = showAddToEndOfQueueTitle,
+                    subtitle = stringResource(Res.string.show_add_to_end_of_queue_subtitle),
+                    trailing = {
+                        Switch(
+                            checked = showAddToEndOfQueue,
+                            onCheckedChange = AppSettings::setShowAddToEndOfQueue,
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedBorderColor = MaterialTheme.colorScheme.primary,
+                            ),
+                        )
+                    },
+                    onClick = { AppSettings.setShowAddToEndOfQueue(!showAddToEndOfQueue) },
                 )
             }
             val hideAiSongsTitle = stringResource(Res.string.hide_ai_songs)

@@ -146,6 +146,70 @@ class AutoMixCoverTest {
         assertSame(next, full.framesFor(incoming, enabled.gate(automix = true))?.incoming)
     }
 
+    @Test
+    fun songChangeRevealUsesFastDurationAndCutsImmediatelyAfterBackgroundReturn() {
+        val tracker = SongChangeRevealTracker()
+
+        // First cover never animates.
+        assertEquals(SongChangeTransition(null, 0), tracker.plan("coverA", reducedMotion = false, fastCoverTransition = false, foreground = true))
+        tracker.commit("coverA", foreground = true)
+
+        // Default setting preserves the 2600ms dissolve.
+        assertEquals(
+            SongChangeTransition("coverA", SONG_CHANGE_REVEAL_MS),
+            tracker.plan("coverB", reducedMotion = false, fastCoverTransition = false, foreground = true),
+        )
+        tracker.commit("coverB", foreground = true)
+
+        // Fast setting uses 300ms in the foreground.
+        assertEquals(
+            SongChangeTransition("coverB", FAST_SONG_CHANGE_REVEAL_MS),
+            tracker.plan("coverC", reducedMotion = false, fastCoverTransition = true, foreground = true),
+        )
+        tracker.commit("coverC", foreground = true)
+
+        // Leaving foreground synchronously latches away state even if Compose never runs while stopped.
+        tracker.onLeftForeground()
+        assertEquals(
+            SongChangeTransition(null, 0),
+            tracker.plan("coverD", reducedMotion = false, fastCoverTransition = true, foreground = true),
+        )
+        tracker.commit("coverD", foreground = true)
+
+        // Subsequent foreground change animates at 300ms again.
+        assertEquals(
+            SongChangeTransition("coverD", FAST_SONG_CHANGE_REVEAL_MS),
+            tracker.plan("coverE", reducedMotion = false, fastCoverTransition = true, foreground = true),
+        )
+        tracker.commit("coverE", foreground = true)
+
+        // Returning to foreground on the same cover clears away state so the next foreground skip animates.
+        tracker.onLeftForeground()
+        assertEquals(
+            SongChangeTransition(null, 0),
+            tracker.plan("coverE", reducedMotion = false, fastCoverTransition = true, foreground = true),
+        )
+        tracker.commit("coverE", foreground = true)
+        assertEquals(
+            SongChangeTransition("coverE", FAST_SONG_CHANGE_REVEAL_MS),
+            tracker.plan("coverF", reducedMotion = false, fastCoverTransition = true, foreground = true),
+        )
+        tracker.commit("coverF", foreground = true)
+
+        // Reduced motion always cuts immediately regardless of fastCoverTransition.
+        assertEquals(
+            SongChangeTransition(null, 0),
+            tracker.plan("coverG", reducedMotion = true, fastCoverTransition = false, foreground = true),
+        )
+
+        // With fastCoverTransition off, leaving foreground does not shorten or suppress the default 2600ms dissolve.
+        tracker.onLeftForeground()
+        assertEquals(
+            SongChangeTransition("coverF", SONG_CHANGE_REVEAL_MS),
+            tracker.plan("coverH", reducedMotion = false, fastCoverTransition = false, foreground = true),
+        )
+    }
+
     private fun cover() = DecodedAutoMixCover(object : Image {
         override val width = 1
         override val height = 1

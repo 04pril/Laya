@@ -537,6 +537,12 @@ object AppSettings {
     /** Swiping a song row plays it next instead of adding it to the end of the queue. */
     val swipeToPlayNext = MutableStateFlow(false)
 
+    /** Offers an "Add to end of current list" menu action alongside "Add to queue". */
+    val showAddToEndOfQueue = MutableStateFlow(false)
+
+    /** Shortens cover changes outside Automix blends to 300ms and cuts immediately on app resume. */
+    val fastCoverTransition = MutableStateFlow(false)
+
     /** Keeps AI-generated songs out of feeds, search and radio; on unless turned off. See [com.music.laya.data.aifilter.AiSongs]. */
     val hideAiSongs = com.music.laya.data.aifilter.AiSongs.hide
 
@@ -1145,6 +1151,8 @@ object AppSettings {
         lyricsCardLogo.value = prefs.getBoolean(KEY_LYRICS_CARD_LOGO, true)
         showQueueHistory.value = prefs.getBoolean(KEY_SHOW_QUEUE_HISTORY, false)
         swipeToPlayNext.value = prefs.getBoolean(KEY_SWIPE_TO_PLAY_NEXT, false)
+        showAddToEndOfQueue.value = prefs.getBoolean(KEY_SHOW_ADD_TO_END_OF_QUEUE, false)
+        fastCoverTransition.value = prefs.getBoolean(KEY_FAST_COVER_TRANSITION, false)
         hideAiSongs.value = prefs.getBoolean(KEY_HIDE_AI_SONGS, true)
         dontRepeatSuggestions.value = prefs.getBoolean(KEY_DONT_REPEAT_SUGGESTIONS, false)
         autoplayQueueSize.value = prefs.getInt(KEY_AUTOPLAY_QUEUE_SIZE, DEFAULT_AUTOPLAY_QUEUE_SIZE)
@@ -1641,6 +1649,16 @@ object AppSettings {
     fun setSwipeToPlayNext(value: Boolean) {
         swipeToPlayNext.value = value
         prefs.edit().putBoolean(KEY_SWIPE_TO_PLAY_NEXT, value).apply()
+    }
+
+    fun setShowAddToEndOfQueue(value: Boolean) {
+        showAddToEndOfQueue.value = value
+        prefs.edit().putBoolean(KEY_SHOW_ADD_TO_END_OF_QUEUE, value).apply()
+    }
+
+    fun setFastCoverTransition(value: Boolean) {
+        fastCoverTransition.value = value
+        prefs.edit().putBoolean(KEY_FAST_COVER_TRANSITION, value).apply()
     }
 
     fun setAutoplayQueueSize(value: Int) {
@@ -2745,6 +2763,8 @@ object AppSettings {
     private const val KEY_HIDE_SONG_STATUS = "hide_song_status"
     private const val KEY_SHOW_QUEUE_HISTORY = "show_queue_history"
     private const val KEY_SWIPE_TO_PLAY_NEXT = "swipe_to_play_next"
+    private const val KEY_SHOW_ADD_TO_END_OF_QUEUE = "show_add_to_end_of_queue"
+    private const val KEY_FAST_COVER_TRANSITION = "fast_cover_transition"
     private const val KEY_HIDE_AI_SONGS = "hide_ai_songs"
     private const val KEY_LYRICS_CARD_LOGO = "lyrics_card_logo"
     private const val KEY_DONT_REPEAT_SUGGESTIONS = "dont_repeat_suggestions"

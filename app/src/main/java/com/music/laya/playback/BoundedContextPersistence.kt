@@ -28,6 +28,7 @@ object BoundedContextPersistence {
         val song: Song,
         val canonicalIndex: Int? = null,
         val cycleId: Long? = null,
+        val appendedTail: Boolean = false,
     )
 
     data class State(
@@ -37,6 +38,7 @@ object BoundedContextPersistence {
         val entries: List<Entry>,
         val currentIndex: Int,
         val positionMs: Long,
+        val pendingTail: List<Song> = emptyList(),
     )
 
     private lateinit var prefs: SharedPreferences
@@ -222,10 +224,12 @@ object BoundedContextPersistence {
         val userTail = state.entries
             .subList(state.currentIndex + 1, state.entries.size)
             .filter { it.song.queueTier == QueueTier.USER_QUEUE }
+        val appendedTail = state.entries
+            .subList(state.currentIndex + 1, state.entries.size)
+            .filter { it.appendedTail }
         val autoplayTail = state.entries
             .subList(state.currentIndex + 1, state.entries.size)
             .filter { it.song.queueTier == QueueTier.AUTOPLAY }
-
         val anchoredEntries = state.entries.drop(state.currentIndex + 1)
             .asSequence()
             .filter { it.canonicalIndex != null && it.cycleId != null }
@@ -239,8 +243,9 @@ object BoundedContextPersistence {
                 count = MAX_CONTEXT_UPCOMING,
             )
         }.getOrNull() ?: return null
-        val usedIds = (history + current + userTail + autoplayTail)
+        val usedIds = (history + current + userTail + appendedTail + autoplayTail)
             .mapTo(HashSet()) { it.song.queueEntryId!! }
+            .apply { state.pendingTail.mapNotNullTo(this) { it.queueEntryId } }
         val retainedAnchors = (history + current)
             .mapNotNull { entry ->
                 val canonicalIndex = entry.canonicalIndex
@@ -271,7 +276,9 @@ object BoundedContextPersistence {
                 )
             }
 
-        val projectedEntries = history + current + userTail + contextUpcoming + autoplayTail
+        val activeContextUpcoming = contextUpcoming.filter { it.cycleId == restoredWindow.cycleId }
+        val nextCycleContextUpcoming = contextUpcoming.filter { it.cycleId != null && it.cycleId > restoredWindow.cycleId }
+        val projectedEntries = history + current + userTail + activeContextUpcoming + appendedTail + nextCycleContextUpcoming + autoplayTail
         if (projectedEntries.isEmpty()) return null
         val projected = state.copy(
             window = restoredWindow.snapshot(),
@@ -288,6 +295,7 @@ object BoundedContextPersistence {
         entries = entries.map(StoredEntry::from),
         currentIndex = currentIndex,
         positionMs = positionMs.coerceAtLeast(0L),
+        pendingTail = pendingTail.map(StoredSong::from),
     )
 
     @Serializable
@@ -298,6 +306,7 @@ object BoundedContextPersistence {
         val entries: List<StoredEntry>,
         val currentIndex: Int,
         val positionMs: Long,
+        val pendingTail: List<StoredSong> = emptyList(),
     ) {
         fun toState(): State? {
             if (schemaVersion != SCHEMA_VERSION) return null
@@ -330,6 +339,7 @@ object BoundedContextPersistence {
             val restoredWindow = window.toSnapshot() ?: return null
             if (entries.isEmpty() || currentIndex !in entries.indices || positionMs < 0L) return null
             val restoredEntries = entries.map { it.toEntry(contextSongs) ?: return null }
+            val restoredPendingTail = pendingTail.map { it.toSong() ?: return null }
             val restored = State(
                 context = restoredContext,
                 source = source,
@@ -337,6 +347,7 @@ object BoundedContextPersistence {
                 entries = restoredEntries,
                 currentIndex = currentIndex,
                 positionMs = positionMs,
+                pendingTail = restoredPendingTail,
             )
             return restored.takeIf { validateState(it) != null }
         }
@@ -439,10 +450,15 @@ object BoundedContextPersistence {
         val song: StoredSong,
         val canonicalIndex: Int?,
         val cycleId: Long?,
+        val appendedTail: Boolean = false,
     ) {
         fun toEntry(contextSongs: List<Song>): Entry? {
             val resolvedSong = song.toSong() ?: return null
             val index = canonicalIndex
+            if (appendedTail) {
+                if (index != null || cycleId != null || resolvedSong.queueTier != QueueTier.CONTEXT) return null
+                return Entry(resolvedSong, null, null, appendedTail = true)
+            }
             if (index != null) {
                 if (index !in contextSongs.indices) return null
                 if (resolvedSong.contextEntryKey() != contextSongs[index].contextEntryKey()) return null
@@ -450,7 +466,7 @@ object BoundedContextPersistence {
             } else if (cycleId != null) {
                 return null
             }
-            return Entry(resolvedSong, canonicalIndex, cycleId)
+            return Entry(resolvedSong, canonicalIndex, cycleId, appendedTail = false)
         }
 
         companion object {
@@ -458,6 +474,7 @@ object BoundedContextPersistence {
                 song = StoredSong.from(entry.song),
                 canonicalIndex = entry.canonicalIndex,
                 cycleId = entry.cycleId,
+                appendedTail = entry.appendedTail,
             )
         }
     }
@@ -612,7 +629,10 @@ object BoundedContextPersistence {
             if (entry.song.videoId.isBlank()) return null
 
             val canonicalIndex = entry.canonicalIndex
-            if (canonicalIndex == null) {
+            if (entry.appendedTail) {
+                if (canonicalIndex != null || entry.cycleId != null) return null
+                if (entry.song.queueTier != QueueTier.CONTEXT) return null
+            } else if (canonicalIndex == null) {
                 if (entry.cycleId != null) return null
                 // An unanchored CONTEXT row is safe only as old physical history.
                 if (entry.song.queueTier == QueueTier.CONTEXT && index >= state.currentIndex) {
@@ -634,9 +654,15 @@ object BoundedContextPersistence {
                 if (entry.song.contextEntryKey() != expected.contextEntryKey()) return null
             }
         }
+        if (state.pendingTail.size > MAX_CANONICAL_SONGS) return null
+        state.pendingTail.forEach { song ->
+            if (song.videoId.isBlank() || song.queueTier != QueueTier.CONTEXT) return null
+            val entryId = song.queueEntryId?.takeIf { it.isNotBlank() } ?: return null
+            if (!entryIds.add(entryId)) return null
+        }
 
         val current = state.entries[state.currentIndex]
-        if (current.song.queueTier == QueueTier.CONTEXT) {
+        if (current.song.queueTier == QueueTier.CONTEXT && !current.appendedTail) {
             val canonicalIndex = current.canonicalIndex ?: return null
             val cycleId = current.cycleId ?: return null
             if (canonicalIndex != window.currentCanonicalIndex || cycleId != window.cycleId) {

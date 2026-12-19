@@ -53,6 +53,7 @@ import androidx.compose.material.icons.rounded.ThumbDown
 import androidx.compose.material.icons.rounded.ThumbDownOffAlt
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VerticalAlignBottom
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -141,6 +142,7 @@ fun SongActionsSheet(
     spotifyLikes: Boolean = false,
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
+    onAddToEndOfQueue: (() -> Unit)? = null,
     onStartRadio: (() -> Unit)?,
     onDownload: () -> Unit,
     /**
@@ -369,6 +371,14 @@ fun SongActionsSheet(
             accent = palette.accent,
             onClick = onAddToQueue,
         )
+        onAddToEndOfQueue?.let { addToEnd ->
+            ActionRow(
+                icon = Icons.Rounded.VerticalAlignBottom,
+                label = stringResource(R.string.add_to_end_of_queue),
+                accent = palette.accent,
+                onClick = addToEnd,
+            )
+        }
         when (val id = song.albumId) {
             null -> if (resolvingLinks) {
                 LoadingActionRow(Icons.Rounded.Album, stringResource(R.string.open_album), palette)

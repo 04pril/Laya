@@ -900,6 +900,7 @@ internal fun TabletPlayerActionRow(
     onToggleLyrics: () -> Unit, onToggleQueue: () -> Unit, onToggleAutoplay: () -> Unit,
     onOpenOutput: () -> Unit, onListenTogether: () -> Unit, onOpenMembers: () -> Unit,
     videoToggle: VideoToggle? = null,
+    autoplayPausedByRepeat: Boolean = false,
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
@@ -912,9 +913,19 @@ internal fun TabletPlayerActionRow(
             }
         }
         Spacer(Modifier.width(16.dp))
+        val autoplayActive = autoplayEnabled && !autoplayPausedByRepeat
+        val autoplayPaused = autoplayEnabled && autoplayPausedByRepeat
         BottomGlyph(icon = LayaIcons.Infinity,
-            contentDescription = stringResource(if (autoplayEnabled) Res.string.autoplay_on else Res.string.autoplay_off),
-            onClick = onToggleAutoplay, highlighted = autoplayEnabled, tapWindowMs = AUTOPLAY_TAP_WINDOW_MS)
+            contentDescription = stringResource(
+                when {
+                    autoplayPaused -> Res.string.autoplay_paused_by_repeat
+                    autoplayEnabled -> Res.string.autoplay_on
+                    else -> Res.string.autoplay_off
+                },
+            ),
+            onClick = onToggleAutoplay, highlighted = autoplayActive, dimmed = autoplayPaused,
+            haptic = if (autoplayActive) Haptic.ToggleOff else Haptic.ToggleOn,
+            tapWindowMs = AUTOPLAY_TAP_WINDOW_MS)
         Spacer(Modifier.width(12.dp))
         BottomGlyph(icon = LayaIcons.LyricsQuote,
             contentDescription = stringResource(if (lyricsOpen) Res.string.close_lyrics else Res.string.open_lyrics),
@@ -983,6 +994,7 @@ internal fun PlayerActionRow(
     shuffleEnabled: Boolean,
     repeatMode: Int,
     autoplayEnabled: Boolean,
+    autoplayPausedByRepeat: Boolean = false,
     onToggleLyrics: () -> Unit,
     onToggleQueue: () -> Unit,
     onToggleShuffle: () -> Unit,
@@ -1100,14 +1112,21 @@ internal fun PlayerActionRow(
                             width = queueModeSegment,
                         )
                         PillDivider()
+                        val autoplayActive = autoplayEnabled && !autoplayPausedByRepeat
+                        val autoplayPaused = autoplayEnabled && autoplayPausedByRepeat
                         PillSegment(
                             icon = LayaIcons.Infinity,
                             contentDescription = stringResource(
-                                if (autoplayEnabled) Res.string.autoplay_on else Res.string.autoplay_off,
+                                when {
+                                    autoplayPaused -> Res.string.autoplay_paused_by_repeat
+                                    autoplayEnabled -> Res.string.autoplay_on
+                                    else -> Res.string.autoplay_off
+                                },
                             ),
                             onClick = onToggleAutoplay,
-                            highlighted = autoplayEnabled,
-                            haptic = if (autoplayEnabled) Haptic.ToggleOff else Haptic.ToggleOn,
+                            highlighted = autoplayActive,
+                            dimmed = autoplayPaused,
+                            haptic = if (autoplayActive) Haptic.ToggleOff else Haptic.ToggleOn,
                             tapWindowMs = AUTOPLAY_TAP_WINDOW_MS,
                             width = queueModeSegment,
                         )
@@ -1465,6 +1484,7 @@ private fun PillSegment(
     label: String? = null,
     trailingLabel: String? = null,
     highlighted: Boolean = false,
+    dimmed: Boolean = false,
     haptic: Haptic = Haptic.Tap,
     loading: Boolean = false,
     /** See [BottomGlyph], where the same window means the same thing. */
@@ -1494,7 +1514,13 @@ private fun PillSegment(
             .semantics { this.contentDescription = contentDescription },
         contentAlignment = Alignment.Center,
     ) {
-        val tint = LocalPlayerTint.current.copy(alpha = if (highlighted) 1f else 0.75f)
+        val tint = LocalPlayerTint.current.copy(
+            alpha = when {
+                highlighted -> 1f
+                dimmed -> 0.38f
+                else -> 0.75f
+            },
+        )
         Crossfade(
             targetState = loading,
             animationSpec = tween(durationMillis = 200),
@@ -1678,6 +1704,7 @@ private fun BottomGlyph(
     contentDescription: String,
     onClick: () -> Unit,
     highlighted: Boolean = false,
+    dimmed: Boolean = false,
     haptic: Haptic = Haptic.Tap,
     label: String? = null,
     /**
@@ -1716,7 +1743,13 @@ private fun BottomGlyph(
             .semantics { this.contentDescription = contentDescription },
         contentAlignment = Alignment.Center,
     ) {
-        val tint = LocalPlayerTint.current.copy(alpha = if (highlighted) 1f else 0.75f)
+        val tint = LocalPlayerTint.current.copy(
+            alpha = when {
+                highlighted -> 1f
+                dimmed -> 0.38f
+                else -> 0.75f
+            },
+        )
         if (icon != null) {
             Icon(
                 imageVector = icon,

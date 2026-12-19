@@ -1042,6 +1042,33 @@ suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int, tap: P
     }
 }
 
+data class AppendToCurrentListResult(
+    val addedCount: Int,
+    val partyFull: Boolean = false,
+)
+
+private val appendRequestIds = java.util.concurrent.atomic.AtomicLong(0L)
+internal val appendToCurrentListRequests = ConcurrentHashMap<Long, List<Song>>()
+
+/** Appends [songs] to the end of the current playing list (after CONTEXT, ahead of AutoPlay). */
+suspend fun MediaController.appendToCurrentList(songs: List<Song>): AppendToCurrentListResult {
+    if (songs.isEmpty()) return AppendToCurrentListResult(0)
+    val id = appendRequestIds.incrementAndGet()
+    appendToCurrentListRequests[id] = songs.toList()
+    return try {
+        val result = sendCustomCommand(
+            SessionCommand(ACTION_APPEND_TO_CURRENT_LIST, Bundle.EMPTY),
+            bundleOf(EXTRA_APPEND_REQUEST_ID to id),
+        ).await()
+        AppendToCurrentListResult(
+            addedCount = result.extras.getInt(EXTRA_APPEND_COUNT, 0),
+            partyFull = result.extras.getBoolean(EXTRA_APPEND_PARTY_FULL, false),
+        )
+    } finally {
+        appendToCurrentListRequests.remove(id)
+    }
+}
+
 internal class FullQueuePlan(songs: List<Song>, index: Int, private val shuffled: Boolean) {
     private val selected = index.coerceIn(songs.indices)
     private val records = songs.map { song ->

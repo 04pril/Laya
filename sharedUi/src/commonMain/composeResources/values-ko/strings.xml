@@ -1250,4 +1250,10 @@
     <string name="lossless_reason_lookup_failed">음원 조회 실패</string>
     <string name="lossless_reason_disabled">설정에서 꺼짐</string>
     <string name="copy_track_log">트랙 로그 복사</string>
+    <string name="autoplay_paused_by_repeat">반복 재생 중 자동 재생 일시 중단</string>
+    <string name="autoplay_paused_by_repeat_description">반복 재생 중 일시 중단됨</string>
+    <string name="fast_cover_transition">빠른 앨범 커버 전환</string>
+    <string name="fast_cover_transition_subtitle">곡이 바뀔 때 앨범 커버 전환을 0.3초로 줄이고 앱으로 돌아오면 바로 표시합니다</string>
+    <string name="show_add_to_end_of_queue">현재 재생목록 끝에 추가 메뉴 표시</string>
+    <string name="show_add_to_end_of_queue_subtitle">곡과 앨범 메뉴에 현재 재생 중인 목록 맨 뒤에 추가하는 항목을 표시합니다</string>
 </resources>

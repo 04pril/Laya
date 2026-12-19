@@ -1264,4 +1264,10 @@
     <string name="crop_photo">사진 자르기</string>
     <string name="add_songs">곡 추가</string>
     <string name="search_for_songs">곡 검색</string>
+    <string name="add_to_end_of_queue">현재 재생목록 끝에 추가</string>
+    <string name="song_added_to_end_of_queue">현재 재생목록 끝에 추가했습니다</string>
+    <plurals name="songs_added_to_end_of_queue">
+        <item quantity="one">%1$d곡을 현재 재생목록 끝에 추가했습니다</item>
+        <item quantity="other">%1$d곡을 현재 재생목록 끝에 추가했습니다</item>
+    </plurals>
 </resources>

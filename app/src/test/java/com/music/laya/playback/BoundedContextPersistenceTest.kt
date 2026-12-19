@@ -425,6 +425,80 @@ class BoundedContextPersistenceTest {
         }
     }
 
+    @Test
+    fun `appended tail and pending tail round trip without contaminating canonical album songs`() {
+        val source = QueueSource("Album A", PlaybackSourceType.BROWSE, "VL-owned-playlist")
+        val canonical = List(3) { i ->
+            song("track-$i").copy(
+                playbackSource = source.title,
+                playbackSourceType = source.type,
+                playbackSourceId = source.id,
+            )
+        }
+        val window = QueueWindow(canonical.size).startAt(2)
+        val materializedTailSong = Song(
+            videoId = "foreign-1",
+            title = "Foreign 1",
+            artist = "Other Artist",
+            thumbnailUrl = null,
+            queueTier = QueueTier.CONTEXT,
+            queueEntryId = "tail-entry-1",
+            playbackSource = "Queue",
+            playbackSourceType = PlaybackSourceType.QUEUE,
+            playbackSourceId = null,
+            setVideoId = null,
+        )
+        val pendingTailSong = Song(
+            videoId = "foreign-2",
+            title = "Foreign 2",
+            artist = "Other Artist",
+            thumbnailUrl = null,
+            queueTier = QueueTier.CONTEXT,
+            queueEntryId = "tail-entry-2",
+            playbackSource = "Queue",
+            playbackSourceType = PlaybackSourceType.QUEUE,
+            playbackSourceId = null,
+            setVideoId = null,
+        )
+        val initial = state(
+            canonical = canonical,
+            source = source,
+            window = window.snapshot(),
+            entries = listOf(
+                entry("current", QueueTier.CONTEXT, 2, 0L),
+                BoundedContextPersistence.Entry(materializedTailSong, appendedTail = true),
+                entry("auto-1", QueueTier.AUTOPLAY),
+            ),
+            currentIndex = 0,
+            sourceSnapshot = context(canonical, source),
+        ).copy(pendingTail = listOf(pendingTailSong))
+
+        val encoded = requireNotNull(BoundedContextPersistence.encode(initial))
+        val decoded = requireNotNull(BoundedContextPersistence.decode(encoded))
+        val projected = requireNotNull(BoundedContextPersistence.restoreProjection(decoded, repeatAll = true))
+
+        // Canonical context stays strictly the album/playlist tracks, never foreign appended songs.
+        assertEquals(listOf("track-0", "track-1", "track-2"), projected.context.songs.map(Song::videoId))
+        // Materialized appended tail stays after active cycle (track-2), before cycle 1 and AutoPlay.
+        assertEquals(
+            listOf("track-2", "foreign-1", "track-0", "track-1", "track-2", "auto-1-song"),
+            projected.entries.map { it.song.videoId },
+        )
+        assertTrue(projected.entries[1].appendedTail)
+        assertNull(projected.entries[1].song.playbackSourceId)
+        assertNull(projected.entries[1].song.setVideoId)
+        assertEquals(listOf("foreign-2"), projected.pendingTail.map(Song::videoId))
+
+        // Non-tail unanchored CONTEXT at or after currentIndex is still rejected.
+        val illegalUnanchored = initial.copy(
+            entries = listOf(
+                entry("current", QueueTier.CONTEXT, 2, 0L),
+                BoundedContextPersistence.Entry(materializedTailSong, appendedTail = false),
+            ),
+        )
+        assertNull(BoundedContextPersistence.encode(illegalUnanchored))
+    }
+
     private fun context(
         songs: List<Song>,
         source: QueueSource,

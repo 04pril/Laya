@@ -1,5 +1,6 @@
 package com.music.laya.playback
 
+import androidx.media3.common.Player
 import com.music.laya.data.innertube.RegularYouTube
 import com.music.laya.data.AppProxyScope
 import com.music.laya.data.Http
@@ -76,6 +77,50 @@ fun autoplayQueueNeedsRefresh(
     !loadInProgress &&
     currentIndex >= 0 &&
     currentIndex == itemCount - 1
+
+/**
+ * Whether [repeatMode] suspends AutoPlay. Both repeat-all and repeat-one loop
+ * instead of advancing into AutoPlay suggestions.
+ */
+fun isAutoplayPausedByRepeat(repeatMode: Int): Boolean =
+    repeatMode != Player.REPEAT_MODE_OFF
+
+/** Outcome of pressing the AutoPlay toggle given the current playback mode. */
+data class AutoplayToggleDecision(
+    val autoplayEnabled: Boolean,
+    val clearRepeat: Boolean,
+)
+
+/**
+ * Resolves a press of the AutoPlay control. While repeat is suspending AutoPlay,
+ * tapping AutoPlay turns repeat off and leaves AutoPlay enabled instead of
+ * silently turning off a setting that was only paused.
+ */
+fun resolveAutoplayToggle(
+    currentlyEnabled: Boolean,
+    repeatMode: Int,
+): AutoplayToggleDecision =
+    if (isAutoplayPausedByRepeat(repeatMode)) {
+        AutoplayToggleDecision(autoplayEnabled = true, clearRepeat = true)
+    } else {
+        AutoplayToggleDecision(autoplayEnabled = !currentlyEnabled, clearRepeat = false)
+    }
+
+/**
+ * Whether a swallowed in-place swap (such as a music-video to audio-only switch)
+ * should re-arm AutoPlay for [currentMediaId]. A same-id quality upgrade whose
+ * seed already matches keeps its in-flight load; a version swap changes the id
+ * and invalidated the old job, so AutoPlay must be re-armed for the new id.
+ */
+fun shouldRearmAutoplayAfterSwap(
+    currentMediaId: String?,
+    lastSeed: String?,
+): Boolean {
+    if (currentMediaId == null) return false
+    if (lastSeed == null) return true
+    if (currentMediaId != lastSeed) return true
+    return false
+}
 
 /**
  * Loads, de-duplicates and resolves one AutoPlay batch. The playback service is

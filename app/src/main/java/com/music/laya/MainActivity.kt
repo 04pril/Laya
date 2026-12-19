@@ -217,6 +217,8 @@ import com.music.laya.playback.QueueSource
 import com.music.laya.playback.cast.CastController
 import com.music.laya.data.model.QueueTier
 import com.music.laya.playback.autoplayEnabledFor
+import com.music.laya.playback.appendToCurrentList
+import com.music.laya.playback.isAutoplayPausedByRepeat
 import com.music.laya.playback.autoplaySectionStart
 import com.music.laya.playback.beginRadioQueue
 import com.music.laya.playback.commitRadioQueue
@@ -815,6 +817,7 @@ private fun LayaApp(
     // suggestions, and pressing the button appeared to do nothing, because it
     // turned the party's setting on while the label already said so.
     val autoplayEnabled = autoplayEnabledFor(partyState, autoplay)
+    val showAddToEndOfQueue by AppSettings.showAddToEndOfQueue.collectAsStateWithLifecycle()
     val partyServerStatus by ListenTogether.serverConnectionState.collectAsStateWithLifecycle()
     val listenBrainzToken by AppSettings.listenBrainzToken.collectAsStateWithLifecycle()
     // Set each time the search tab is tapped, which SearchScreen uses as a
@@ -2155,6 +2158,34 @@ private fun LayaApp(
     }
     val addSongsToQueue: (List<Song>) -> Unit = { songs -> queueSongs(songs, false) }
     val playSongsNext: (List<Song>) -> Unit = { songs -> queueSongs(songs, true) }
+    val addSongsToEndOfQueue: (List<Song>) -> Unit = { songs ->
+        if (songs.isNotEmpty()) {
+            scope.launch {
+                if (refusedByHost()) return@launch
+                val c = controller
+                if (c == null || c.mediaItemCount == 0) {
+                    play(songs, 0)
+                } else {
+                    val result = c.appendToCurrentList(songs)
+                    if (result.partyFull) {
+                        showQueueNotice(context.getString(R.string.party_queue_full, 25))
+                    } else if (result.addedCount > 0) {
+                        val message = if (songs.size == 1 && result.addedCount == 1) {
+                            context.getString(R.string.song_added_to_end_of_queue)
+                        } else {
+                            context.resources.getQuantityString(
+                                R.plurals.songs_added_to_end_of_queue,
+                                result.addedCount,
+                                result.addedCount,
+                            )
+                        }
+                        showQueueNotice(message)
+                    }
+                }
+            }
+        }
+    }
+    val addToEndOfQueue: (Song) -> Unit = { song -> addSongsToEndOfQueue(listOf(song)) }
 
     // ---- Links from outside the app ----
 
@@ -2793,6 +2824,7 @@ private fun LayaApp(
             repeatMode = player.repeatMode,
             shuffleEnabled = shuffleEnabled,
             autoplayEnabled = autoplayEnabled,
+            autoplayPausedByRepeat = autoplayEnabled && isAutoplayPausedByRepeat(player.repeatMode),
             // Only the heart reads this; with Spotify like sync on it is offered signed out of YouTube too.
             signedIn = (signedIn || spotifyLikes) && !song.isRegularYouTube,
             likeStatus = likeStatuses[song.videoId] ?: LikeStatus.INDIFFERENT,
@@ -4758,6 +4790,7 @@ private fun LayaApp(
                 spotifyLikes = spotifyLikes && !song.isRegularYouTube,
                 onPlayNext = { playNext(song); songActions = null },
                 onAddToQueue = { addToQueue(song); songActions = null },
+                onAddToEndOfQueue = if (showAddToEndOfQueue) ({ addToEndOfQueue(song); songActions = null }) else null,
                 onStartRadio = if (song.isRegularYouTube) null else ({ startRadio(song); songActions = null }),
                 // Stays open: the row it replaces itself with is the
                 // progress, and closing the sheet would hide the only
@@ -5178,6 +5211,7 @@ private fun LayaApp(
                 startRenaming = browseRenameInSheet,
                 onPlayNext = act(playSongsNext),
                 onAddToQueue = act(addSongsToQueue),
+                onAddToEndOfQueue = if (showAddToEndOfQueue) act(addSongsToEndOfQueue) else null,
                 onPlay = act { songs -> play(songs, 0) }.takeIf { target.fromCard },
                 onShuffle = act { songs ->
                     // As on a release page: shuffle goes on before the queue

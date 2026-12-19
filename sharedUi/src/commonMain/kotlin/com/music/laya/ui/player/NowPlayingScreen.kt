@@ -677,6 +677,7 @@ fun NowPlayingScreen(
     repeatMode: Int,
     shuffleEnabled: Boolean,
     autoplayEnabled: Boolean,
+    autoplayPausedByRepeat: Boolean = false,
     signedIn: Boolean,
     accountName: String?,
     likeStatus: LikeStatus,
@@ -1653,7 +1654,7 @@ fun NowPlayingScreen(
         if (tabletPlayer) {
             TabletPlayerActionRow(lyricsOpen, queueOpen, autoplayEnabled, accountName,
                 toggleLyrics, toggleQueue, onToggleAutoplay, openAudioOutput, onListenTogether,
-                openListenTogetherMembers, videoToggle)
+                openListenTogetherMembers, videoToggle, autoplayPausedByRepeat = autoplayPausedByRepeat)
         } else {
             PlayerActionRow(
                 lyricsOpen = lyricsOpen,
@@ -1661,6 +1662,7 @@ fun NowPlayingScreen(
                 shuffleEnabled = shuffleEnabled,
                 repeatMode = repeatMode,
                 autoplayEnabled = autoplayEnabled,
+                autoplayPausedByRepeat = autoplayPausedByRepeat,
                 onToggleLyrics = toggleLyrics,
                 onToggleQueue = toggleQueue,
                 onToggleShuffle = onToggleShuffle,
@@ -2314,6 +2316,7 @@ fun NowPlayingScreen(
                             queue = queue,
                             currentIndex = queueIndex,
                             autoplayEnabled = autoplayEnabled,
+                            autoplayPausedByRepeat = autoplayPausedByRepeat,
                             controlsLocked = controlsLocked,
                             onJumpTo = onJumpTo,
                             onRemove = onRemoveFromQueue,
@@ -3930,6 +3933,7 @@ fun NowPlayingScreen(
                                     queue = queue,
                                     currentIndex = queueIndex,
                                     autoplayEnabled = autoplayEnabled,
+                                    autoplayPausedByRepeat = autoplayPausedByRepeat,
                                     controlsLocked = controlsLocked,
                                     onJumpTo = onJumpTo,
                                     onRemove = onRemoveFromQueue,

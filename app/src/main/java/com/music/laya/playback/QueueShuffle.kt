@@ -129,6 +129,7 @@ object QueueShuffle {
         newCanonicalIndex: Int? = item.canonicalIndex,
         newTier: QueueTier = item.queueTier,
         newContextCycleId: Long? = item.contextCycleId,
+        newAppendedTail: Boolean = item.isAppendedTail,
     ): MediaItem {
         val currentExtras = item.mediaMetadata.extras ?: Bundle()
         val newExtras = Bundle(currentExtras).apply {
@@ -136,6 +137,11 @@ object QueueShuffle {
             if (newCanonicalIndex != null) putInt(EXTRA_CANONICAL_INDEX, newCanonicalIndex)
             if (newContextCycleId != null) putLong(EXTRA_CONTEXT_CYCLE_ID, newContextCycleId)
             putString(EXTRA_QUEUE_TIER, newTier.name)
+            if (newAppendedTail && newTier == QueueTier.CONTEXT) {
+                putBoolean(EXTRA_APPENDED_TAIL, true)
+            } else {
+                remove(EXTRA_APPENDED_TAIL)
+            }
         }
         val newMetadata = item.mediaMetadata.buildUpon().setExtras(newExtras).build()
         val newItem = item.buildUpon().setMediaMetadata(newMetadata).build()
@@ -550,3 +556,9 @@ val MediaItem.contextCycleId: Long?
     get() = mediaMetadata.extras
         ?.takeIf { it.containsKey(EXTRA_CONTEXT_CYCLE_ID) }
         ?.getLong(EXTRA_CONTEXT_CYCLE_ID)
+
+/** Marks a user-appended CONTEXT item placed after the active bounded collection. */
+const val EXTRA_APPENDED_TAIL = "laya.appendedTail"
+
+val MediaItem.isAppendedTail: Boolean
+    get() = mediaMetadata.extras?.getBoolean(EXTRA_APPENDED_TAIL) == true
