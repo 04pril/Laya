@@ -23,6 +23,7 @@ import com.music.laya.data.stats.ArtistFacts
 import com.music.laya.data.stats.ListeningStats
 import com.music.laya.data.TrackLog
 import com.music.laya.data.innertube.InnerTubeXResolver
+import com.music.laya.data.lyrics.DownloadedLyricsStore
 import com.music.laya.data.lyrics.LyricsTranslation
 import com.music.laya.data.sources.lossless.VerificationLoss
 import com.music.laya.ui.AppUi
@@ -55,7 +56,7 @@ private const val KEYCHAIN_GEMINI_API_KEY = "gemini_api_key"
 private const val KEYCHAIN_CLAUDE_API_KEY = "claude_api_key"
 
 /** Entry point called from Swift: hosts the UI with the Swift-side AVFoundation [engine]; [onStatusBarLight] tells the host VC which status bar icon colour the screen needs. */
-@OptIn(ExperimentalComposeUiApi::class)
+@OptIn(ExperimentalComposeUiApi::class, kotlinx.cinterop.ExperimentalForeignApi::class)
 fun MainViewController(
     engine: AudioEngine,
     cast: CastNative,
@@ -146,6 +147,12 @@ fun MainViewController(
     // The device's own listening record (Replay), under Application Support the way Android keeps it in filesDir.
     ListeningStats.init(dir.toPath() / ListeningStats.DIRECTORY)
     ArtistFacts.init(dir.toPath() / ArtistFacts.FILE_NAME)
+    // Beside Downloads, not inside it: IosDownloads.readIndex deletes files its index doesn't name.
+    val lyricsDir = (dir.toPath() / "DownloadedLyrics").also {
+        runCatching { okio.FileSystem.SYSTEM.createDirectories(it) }
+        platform.Foundation.NSURL.fileURLWithPath(it.toString()).setResourceValue(true, platform.Foundation.NSURLIsExcludedFromBackupKey, null)
+    }
+    DownloadedLyricsStore.init(lyricsDir)
     watchIosConnection()
     IosParty.install()
     com.music.laya.ui.screens.PartyPlatform.host = IosPartyPlatform

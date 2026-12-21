@@ -10,6 +10,13 @@ import com.music.laya.data.innertube.StreamResolver
 import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.durationMillis
+import com.music.laya.data.lyrics.Alsong
+import com.music.laya.data.lyrics.DownloadedLyricsStore
+import com.music.laya.data.lyrics.LyricsPicks
+import com.music.laya.data.lyrics.LyricsRepository
+import com.music.laya.data.lyrics.LyricsSource
+import com.music.laya.data.lyrics.SavedTrackLyrics
 import com.music.laya.data.model.UiState
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.DownloadQuality
@@ -120,6 +127,7 @@ internal object IosDownloads {
     private const val SOURCE_LOOKUP_MS = 20_000L
     private const val CHUNK_BYTES = 2L * 1024 * 1024
     private const val DASH_PLAN_LIMIT = 64
+    private const val LYRICS_LOOKUP_MS = 30_000L
 
     @Serializable
     private data class Entry(
@@ -235,7 +243,11 @@ internal object IosDownloads {
     /** file:// URL of the saved copy of [videoId], or null (and the stale record dropped) when it is gone. */
     fun fileUrl(videoId: String): String? = withIndexLock {
         val e = saved.value[videoId] ?: return@withIndexLock null
-        if (!onDisk(e)) { writeIndex(saved.value - videoId); return@withIndexLock null }
+        if (!onDisk(e)) {
+            writeIndex(saved.value - videoId)
+            DownloadedLyricsStore.delete(videoId)
+            return@withIndexLock null
+        }
         "file://${fileOf(e)}"
     }
 
@@ -386,6 +398,7 @@ internal object IosDownloads {
         writeIndex(saved.value - videoId)
         fs.delete(fileOf(e), mustExist = false)
         e.artwork?.let { fs.delete(dir / it, mustExist = false) }
+        DownloadedLyricsStore.delete(videoId)
     }
 
     private fun set(id: String, state: IosDownloadState) = _active.update { it + (id to state) }
@@ -408,6 +421,21 @@ internal object IosDownloads {
             song
         }
         val savedId = track.videoId
+        coroutineScope {
+            // Alongside the transfer; best effort, so a miss or failure never costs the audio.
+            val lyricsDeferred = async { fetchLyricsSnapshot(track) }
+            try {
+                transfer(id, song, track, savedId, quality, lyricsDeferred)
+            } finally {
+                lyricsDeferred.cancel()
+            }
+        }
+    }
+
+    private suspend fun transfer(
+        id: String, song: Song, track: Song, savedId: String, quality: DownloadQuality,
+        lyricsDeferred: kotlinx.coroutines.Deferred<SavedTrackLyrics?>,
+    ) {
         val route = routeFor(track, quality)
         val name = savedId.map { if (it.isLetterOrDigit() || it == '-' || it == '_') it else '_' }.joinToString("") + "-" + savedId.hashCode().toUInt().toString(16)
         val target = dir / "$name.${route.ext}"
@@ -427,6 +455,7 @@ internal object IosDownloads {
         }
         val artwork = track.thumbnailUrl?.takeIf { it.startsWith("http") }?.let { saveArtwork(it, dir / "$name.jpg") }
         val duration = track.durationText ?: route.streamDurationMs?.let { format(it / 1000.0) } ?: fileDuration(target)
+        val lyricsSnapshot = lyricsDeferred.await()
         withIndexLock {
             writeIndex(
                 saved.value + (savedId to Entry(
@@ -436,8 +465,55 @@ internal object IosDownloads {
                 )),
             )
         }
+        // After the index names the track, so a delete that lands first leaves no orphaned snapshot.
+        lyricsSnapshot?.let { snapshot ->
+            if (!DownloadedLyricsStore.save(snapshot, allowWrite = { savedId in saved.value }, overwrite = false)) {
+                TrackLog.w("Laya", "lyrics snapshot for $savedId not saved", about = id)
+            }
+        }
         IosDownloadSession.noteSaved(id, savedId)
         TrackLog.d("Laya", "downloaded $id as $savedId, ${target.name} (${route.badge ?: route.ext})", about = id)
+    }
+
+    /** The lyrics the player would show for [track], in its order of preference, or null on a miss, failure, or timeout. */
+    private suspend fun fetchLyricsSnapshot(track: Song): SavedTrackLyrics? {
+        if (!AppSettings.syncedLyrics.value) return null
+        val sources = AppSettings.lyricsSources.value.let { if (track.isRegularYouTube) it - LyricsSource.YOUTUBE_MUSIC else it }
+        if (sources.isEmpty()) return null
+        return try {
+            withTimeoutOrNull(LYRICS_LOOKUP_MS) {
+                val pinned = AppSettings.alsongPin(track.videoId)?.takeIf { LyricsSource.ALSONG in sources }
+                if (pinned != null) {
+                    Alsong.lyricsById(pinned)?.takeIf { lines -> lines.any { it.text.isNotBlank() } }?.let { lines ->
+                        return@withTimeoutOrNull DownloadedLyricsStore.snapshotFor(
+                            track.videoId, track.isVideo, LyricsSource.ALSONG, lines, alsongId = pinned,
+                        )
+                    }
+                }
+                val durationMs = track.durationMillis()
+                val full = suspend {
+                    LyricsRepository.lyrics(
+                        track.videoId, track.title, track.artist, durationMs, track.albumName, sources,
+                        AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+                    )
+                }
+                val pick = LyricsPicks[track.videoId]?.takeIf { it in sources }
+                val result = (if (pick != null) {
+                    LyricsRepository.lyrics(
+                        track.videoId, track.title, track.artist, durationMs, track.albumName, setOf(pick), listOf(pick), false,
+                    ) ?: full()
+                } else {
+                    full()
+                }) ?: return@withTimeoutOrNull null
+                if (result.lines.none { it.text.isNotBlank() }) return@withTimeoutOrNull null
+                DownloadedLyricsStore.snapshotFor(track.videoId, track.isVideo, result.source, result.lines)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            TrackLog.w("Laya", "lyrics lookup for download ${track.videoId} failed: ${e.message}", about = track.videoId)
+            null
+        }
     }
 
     private suspend fun saveArtwork(url: String, to: Path): Path? = runCatching {

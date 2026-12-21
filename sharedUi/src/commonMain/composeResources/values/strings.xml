@@ -63,6 +63,7 @@
     <string name="lyrics_already_in_language">These lyrics are already in %1$s</string>
     <string name="lyrics_already_romanized">These lyrics already use Latin characters</string>
     <string name="lyrics_by">Lyrics by %1$s</string>
+    <string name="lyrics_by_saved">Lyrics by %1$s · Saved</string>
     <string-array name="lyrics_intro_lines">
         <item>The beat is landing</item>
         <item>The song is starting</item>
@@ -96,6 +97,8 @@
     <string name="lyrics_offset_description">Positive values show lyrics later</string>
     <string name="lyrics_offset_reset">Reset</string>
     <string name="lyrics_provider_current">Current provider</string>
+    <string name="lyrics_provider_current_saved">Current provider · Saved</string>
+    <string name="lyrics_provider_saved">Saved · Tap to use</string>
     <string name="lyrics_provider_fetching">Fetching lyrics…</string>
     <string name="lyrics_provider_found">Lyrics found · Tap to use</string>
     <string name="lyrics_provider_not_fetched">Tap to fetch</string>
@@ -103,6 +106,9 @@
     <string name="lyrics_romanization_unavailable">Romanization is unavailable for these lyrics</string>
     <string name="lyrics_romanized">Romanized pronunciation</string>
     <string name="lyrics_saved_with_download">Lyrics saved with this download</string>
+    <string name="lyrics_saved_embedded_title">Saved with download</string>
+    <string name="lyrics_save_to_download">Save lyrics to download</string>
+    <string name="lyrics_saved_badge">Saved</string>
     <string name="lyrics_share_pick_limit">Card is full</string>
     <string name="lyrics_translated_to">Translated to %1$s</string>
     <string name="lyrics_translation_unavailable">Translation is unavailable right now</string>

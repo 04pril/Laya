@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import com.music.laya.data.innertube.StreamResolver
 import com.music.laya.data.model.Song
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.lyrics.DownloadedLyricsStore
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.settings.DownloadQuality
 import com.music.laya.data.sources.SourceResolver
@@ -337,6 +338,26 @@ object Downloads {
 
     private fun forget(videoId: String) {
         record(saved = { it - videoId }, meta = { it - videoId })
+        DownloadedLyricsStore.delete(videoId)
+    }
+
+    /** An adopted file gets a snapshot only when it has none; its audio is never touched. */
+    private fun needsLyricsSnapshot(track: Song): Boolean =
+        AppSettings.syncedLyrics.value && DownloadedLyricsStore.load(track.videoId) == null
+
+    private fun saveLyricsSnapshot(track: Song, fetched: LyricsTag.Fetched?) {
+        fetched ?: return
+        DownloadedLyricsStore.save(
+            DownloadedLyricsStore.snapshotFor(
+                track.videoId,
+                track.isVideo,
+                fetched.result.source,
+                fetched.result.lines,
+                fetched.alsongId,
+            ),
+            allowWrite = { track.videoId in _saved.value },
+            overwrite = false,
+        )
     }
 
     /**
@@ -609,6 +630,7 @@ object Downloads {
             uri = uri.toString(),
             downloadFormat = downloadFormat,
             dateAddedSeconds = dateAddedSeconds,
+            isVideo = fetched.isVideo,
         )
         record(
             saved = { it + ids.associateWith { id -> uri.toString() } },
@@ -686,6 +708,7 @@ object Downloads {
                         downloadFormat = downloadFormat,
                         localDateAddedSeconds = dateAddedSeconds,
                         localDateModifiedSeconds = dateModifiedSeconds,
+                        isVideo = meta.isVideo,
                     )
                 )
             } else {
@@ -765,6 +788,7 @@ object Downloads {
                     downloadFormat = meta.downloadFormat ?: legacyYoutubeDownloadBadge(context, uri),
                     localDateAddedSeconds = dateAddedSeconds,
                     localDateModifiedSeconds = dateModifiedSeconds,
+                    isVideo = meta.isVideo,
                 )
             }
         }
@@ -981,6 +1005,7 @@ object Downloads {
         // rather than writing a second copy beside it.
         plan.alreadyAt?.let { uri ->
             remember(song, track, uri)
+            if (needsLyricsSnapshot(track)) saveLyricsSnapshot(track, LyricsTag.fetchForTrack(track))
             DownloadSession.done(id)
             clear(id)
             return
@@ -988,7 +1013,7 @@ object Downloads {
         val route = plan.route ?: error("Nothing to download")
 
         var pending: DownloadStore.Pending? = null
-        var lyrics: Deferred<LyricsTag.Embeddable?>? = null
+        var lyrics: Deferred<LyricsTag.Fetched?>? = null
         var artwork: Deferred<MediaTagger.Artwork?>? = null
         try {
             coroutineScope {
@@ -1007,8 +1032,14 @@ object Downloads {
                 // download it was only meant to decorate.
                 // HLS has no tag container, but its private offline package has
                 // sidecars for exactly the same lyrics and full-resolution cover.
-                if (route.taggable && (route.offlineHls != null || MediaTagger.carriesTags(route.extension))) {
-                    lyrics = async { LyricsTag.forTrack(track) }
+                // Lyrics are fetched for every container: the app-managed snapshot
+                // keeps them even where nothing can be embedded.
+                val tagged = route.taggable &&
+                    (route.offlineHls != null || MediaTagger.carriesTags(route.extension))
+                if (AppSettings.syncedLyrics.value) {
+                    lyrics = async { LyricsTag.fetchForTrack(track) }
+                }
+                if (tagged) {
                     artwork = async { MediaTagger.artworkFor(context, track) }
                 }
 
@@ -1017,6 +1048,7 @@ object Downloads {
                 if (alreadyThere != null) {
                     Log.d(TAG, "$name is already in Music; adopting it")
                     remember(song, track, alreadyThere)
+                    if (needsLyricsSnapshot(track)) saveLyricsSnapshot(track, lyrics?.await())
                     DownloadSession.done(id)
                     clear(id)
                     return@coroutineScope
@@ -1029,6 +1061,8 @@ object Downloads {
                         _active.update { it + (id to DownloadState.Running(fraction)) }
                         DownloadSession.running(id, fraction)
                     }
+                    val fetchedLyrics = lyrics?.await()
+                    val embedded = fetchedLyrics?.embeddable?.takeIf { tagged }
                     val savedUri = if (manifest.dash) {
                         OfflineDash.save(
                             context = context,
@@ -1036,7 +1070,7 @@ object Downloads {
                             url = manifest.url,
                             headers = manifest.headers,
                             onProgress = onSegment,
-                            lyrics = lyrics?.await(),
+                            lyrics = embedded,
                             artwork = artwork?.await(),
                         )
                     } else {
@@ -1046,11 +1080,12 @@ object Downloads {
                             url = manifest.url,
                             headers = manifest.headers,
                             onProgress = onSegment,
-                            lyrics = lyrics?.await(),
+                            lyrics = embedded,
                             artwork = artwork?.await(),
                         )
                     }
                     remember(song, track, savedUri, route.downloadFormat)
+                    saveLyricsSnapshot(track, fetchedLyrics)
                     DownloadSession.done(id)
                     clear(id)
                     Log.d(TAG, "saved offline ${if (manifest.dash) "DASH" else "HLS"} package for $name")
@@ -1066,7 +1101,8 @@ object Downloads {
                         DownloadSession.running(id, fraction)
                     }
                 }
-                val words = lyrics?.await()
+                val fetchedLyrics = lyrics?.await()
+                val words = fetchedLyrics?.embeddable?.takeIf { tagged }
                 val cover = artwork?.await()
                 // Publish only after metadata is part of the file. This keeps
                 // concurrent album workers from exposing untagged tracks.
@@ -1075,6 +1111,7 @@ object Downloads {
                 val savedUri = destination.commit()
                 pending = null
                 remember(song, track, savedUri, route.downloadFormat, artworkUri)
+                saveLyricsSnapshot(track, fetchedLyrics)
                 DownloadSession.done(id)
                 clear(id)
                 Log.d(TAG, "saved $name")
@@ -1408,6 +1445,8 @@ internal data class SavedSongMetadata(
     val downloadFormat: String? = null,
     /** Stable creation time for downloads that MediaStore does not index. */
     val dateAddedSeconds: Long? = null,
+    /** Whether the saved track is a music video, which keys its lyric offset; absent in older records. */
+    val isVideo: Boolean = false,
 )
 
 /**

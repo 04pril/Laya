@@ -16,6 +16,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -28,11 +30,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,7 +50,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.laya.sharedui.resources.*
 import com.music.laya.data.lyrics.Alsong
 import com.music.laya.data.lyrics.LyricsSource
+import com.music.laya.data.lyrics.SavedLyricsStatus
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import com.music.laya.ui.LyricsProviderState
 import com.music.laya.ui.haptics.Haptic
@@ -90,30 +96,43 @@ internal fun LyricsProviderSheet(
      * the next time the sheet opens, rather than the credits it started from.
      */
     searchKey: String? = null,
+    /** What the downloaded track has saved, marked on its row. */
+    savedLyricsStatus: SavedLyricsStatus = SavedLyricsStatus(),
+    /** The lyrics on screen are the very snapshot saved with the download. */
+    displayedMatchesSaved: Boolean = false,
+    /** Saves the lyrics now shown into the download; null hides the action. */
+    onSaveCurrentLyrics: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val typed = remember(searchKey) { searchKey?.let(LyricsSearchMemory::typed) }
     val startTitle = typed?.first ?: searchTitle
     val startArtist = typed?.second ?: searchArtist
-    // null = not searched yet; the list survives until the sheet closes.
-    var alsongResults by remember { mutableStateOf<List<Alsong.Candidate>?>(null) }
-    var alsongSearching by remember { mutableStateOf(false) }
-    var alsongJob by remember { mutableStateOf<Job?>(null) }
+    // null = not searched yet; the list survives until the sheet closes or the track changes.
+    var alsongResults by remember(searchKey) { mutableStateOf<List<Alsong.Candidate>?>(null) }
+    var alsongSearching by remember(searchKey) { mutableStateOf(false) }
+    var alsongJob by remember(searchKey) { mutableStateOf<Job?>(null) }
+    val activeSearchKey by rememberUpdatedState(searchKey)
+    DisposableEffect(searchKey) {
+        onDispose { alsongJob?.cancel() }
+    }
     fun searchAlsong(title: String, artist: String) {
         alsongJob?.cancel()
+        val key = searchKey
         alsongSearching = true
         alsongJob = scope.launch {
-            alsongResults = Alsong.candidates(title, artist)
+            val found = Alsong.candidates(title, artist)
+            if (!isActive || key != activeSearchKey) return@launch
+            alsongResults = found
             alsongSearching = false
         }
     }
     // The track's own credits are listed as soon as the sheet opens; a typed search replaces them.
-    LaunchedEffect(Unit) {
+    LaunchedEffect(searchKey, startTitle, startArtist) {
         if (onPickAlsong != null && startTitle.isNotBlank()) searchAlsong(startTitle, startArtist)
     }
     val savedOrder by PlayerSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
     val sources = remember(savedOrder) { LyricsSource.ordered(savedOrder) }
-    var requestedSource by remember { mutableStateOf<LyricsSource?>(null) }
+    var requestedSource by remember(searchKey) { mutableStateOf<LyricsSource?>(null) }
     LaunchedEffect(currentSource, requestedSource) {
         if (requestedSource != null && currentSource == requestedSource) onDismiss()
     }
@@ -128,11 +147,17 @@ internal fun LyricsProviderSheet(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (savedLyricsStatus.hasSavedLyrics && savedLyricsStatus.savedSource == null) {
+                SavedEmbeddedLyricsRow(current = currentSource == null)
+            }
             sources.forEach { source ->
                 LyricsProviderRow(
                     source = source,
                     state = states[source] ?: LyricsProviderState.NOT_FETCHED,
                     current = source == currentSource,
+                    isSavedRow = savedLyricsStatus.hasSavedLyrics && savedLyricsStatus.savedSource == source,
+                    displayedMatchesSaved = displayedMatchesSaved,
+                    onSave = onSaveCurrentLyrics?.takeIf { savedLyricsStatus.isDownloaded },
                     onClick = {
                         val wasFound = states[source] == LyricsProviderState.FOUND
                         requestedSource = source
@@ -143,6 +168,7 @@ internal fun LyricsProviderSheet(
             }
             if (onSearch != null || onPickAlsong != null) {
                 LyricsSearchForm(
+                    searchKey = searchKey,
                     initialTitle = startTitle,
                     initialArtist = startArtist,
                     onSearch = { title, artist ->
@@ -157,9 +183,69 @@ internal fun LyricsProviderSheet(
                     results = alsongResults.orEmpty(),
                     searching = alsongSearching,
                     pickedId = pickedAlsongId,
+                    savedId = savedLyricsStatus.savedAlsongId.takeIf {
+                        savedLyricsStatus.hasSavedLyrics && savedLyricsStatus.savedSource == LyricsSource.ALSONG
+                    },
                     onPick = onPickAlsong,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SavedEmbeddedLyricsRow(current: Boolean) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ROW_SHAPE)
+            .background(Color.White.copy(alpha = if (current) 0.10f else 0.05f))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = if (current) 0.16f else 0.08f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.DownloadDone,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = if (current) 1f else 0.75f),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Spacer(Modifier.width(13.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = stringResource(Res.string.lyrics_saved_embedded_title),
+                style = MaterialTheme.typography.bodyLarge.copy(
+                    fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                ),
+                color = Color.White.copy(alpha = if (current) 1f else 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = stringResource(
+                    if (current) Res.string.lyrics_provider_current_saved else Res.string.lyrics_saved_badge,
+                ),
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = if (current) 0.7f else 0.5f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (current) {
+            Spacer(Modifier.width(10.dp))
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = null,
+                tint = Color(0xFF4ADE80),
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
@@ -169,14 +255,21 @@ private fun LyricsProviderRow(
     source: LyricsSource,
     state: LyricsProviderState,
     current: Boolean,
+    isSavedRow: Boolean,
+    displayedMatchesSaved: Boolean,
+    onSave: (() -> Unit)?,
     onClick: () -> Unit,
 ) {
     val haptics = rememberHaptics()
+    val currentMatchesSaved = current && displayedMatchesSaved
     // A running automatic request can still be selected: it is marked as the
     // requested source and applied when that same in-flight call completes.
-    val enabled = !current && state != LyricsProviderState.NOT_FOUND
+    // The saved snapshot stays selectable even after a manual search missed.
+    val enabled = !current && (state != LyricsProviderState.NOT_FOUND || isSavedRow)
     val status = when {
+        currentMatchesSaved -> stringResource(Res.string.lyrics_provider_current_saved)
         current -> stringResource(Res.string.lyrics_provider_current)
+        isSavedRow -> stringResource(Res.string.lyrics_provider_saved)
         state == LyricsProviderState.FOUND -> stringResource(Res.string.lyrics_provider_found)
         state == LyricsProviderState.NOT_FOUND -> stringResource(Res.string.lyrics_provider_not_found)
         state == LyricsProviderState.FETCHING -> stringResource(Res.string.lyrics_provider_fetching)
@@ -251,17 +344,47 @@ private fun LyricsProviderRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (currentMatchesSaved || (!current && isSavedRow)) {
+            Spacer(Modifier.width(10.dp))
+            Icon(
+                imageVector = Icons.Rounded.DownloadDone,
+                contentDescription = stringResource(Res.string.lyrics_saved_badge),
+                tint = Color(0xFF4ADE80),
+                modifier = Modifier.size(20.dp),
+            )
+        } else if (current && onSave != null) {
+            Spacer(Modifier.width(10.dp))
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .clickable {
+                        haptics.play(Haptic.Select)
+                        onSave()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = stringResource(Res.string.lyrics_save_to_download),
+                    tint = Color.White.copy(alpha = 0.9f),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
     }
 }
 
 @Composable
 private fun LyricsSearchForm(
+    searchKey: String?,
     initialTitle: String,
     initialArtist: String,
     onSearch: (title: String, artist: String) -> Unit,
 ) {
-    var title by remember(initialTitle) { mutableStateOf(initialTitle) }
-    var artist by remember(initialArtist) { mutableStateOf(initialArtist) }
+    var title by remember(searchKey, initialTitle) { mutableStateOf(initialTitle) }
+    var artist by remember(searchKey, initialArtist) { mutableStateOf(initialArtist) }
     val submit = { if (title.isNotBlank()) onSearch(title.trim(), artist.trim()) }
     val colors = OutlinedTextFieldDefaults.colors(
         focusedTextColor = Color.White,
@@ -319,6 +442,7 @@ private fun AlsongResults(
     results: List<Alsong.Candidate>,
     searching: Boolean,
     pickedId: String?,
+    savedId: String?,
     onPick: (Alsong.Candidate) -> Unit,
 ) {
     Row(
@@ -348,12 +472,17 @@ private fun AlsongResults(
         )
     }
     results.forEach { candidate ->
-        AlsongResultRow(candidate, picked = candidate.id == pickedId, onClick = { onPick(candidate) })
+        AlsongResultRow(
+            candidate,
+            picked = candidate.id == pickedId,
+            saved = savedId != null && candidate.id == savedId,
+            onClick = { onPick(candidate) },
+        )
     }
 }
 
 @Composable
-private fun AlsongResultRow(candidate: Alsong.Candidate, picked: Boolean, onClick: () -> Unit) {
+private fun AlsongResultRow(candidate: Alsong.Candidate, picked: Boolean, saved: Boolean, onClick: () -> Unit) {
     val haptics = rememberHaptics()
     Row(
         modifier = Modifier
@@ -396,8 +525,17 @@ private fun AlsongResultRow(candidate: Alsong.Candidate, picked: Boolean, onClic
                 )
             }
         }
-        if (picked) {
+        if (saved) {
             Spacer(Modifier.width(10.dp))
+            Icon(
+                imageVector = Icons.Rounded.DownloadDone,
+                contentDescription = stringResource(Res.string.lyrics_saved_badge),
+                tint = Color(0xFF4ADE80),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        if (picked) {
+            Spacer(Modifier.width(if (saved) 6.dp else 10.dp))
             Icon(
                 imageVector = Icons.Rounded.Check,
                 contentDescription = null,

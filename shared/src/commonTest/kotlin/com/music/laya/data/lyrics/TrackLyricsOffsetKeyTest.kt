@@ -26,4 +26,25 @@ class TrackLyricsOffsetKeyTest {
         assertNull(trackLyricsOffsetKey(track, null, timeline))
         assertNull(trackLyricsOffsetKey(track, LyricsSource.LRC_RED, listOf(LyricLine(0, "Unsynced"))))
     }
+
+    @Test
+    fun embeddedLyricsGetTheirOwnStableTrackOffset() {
+        val embedded = assertNotNull(trackLyricsOffsetKeyForTag(track, EMBEDDED_LYRICS_OFFSET_SOURCE, timeline))
+        assertEquals(embedded, trackLyricsOffsetKeyForTag(track, EMBEDDED_LYRICS_OFFSET_SOURCE, timeline))
+        assertNotEquals(embedded, trackLyricsOffsetKeyForTag(track.copy(videoId = "alt"), EMBEDDED_LYRICS_OFFSET_SOURCE, timeline))
+        assertNotEquals(embedded, trackLyricsOffsetKeyForTag(track.copy(isVideo = true), EMBEDDED_LYRICS_OFFSET_SOURCE, timeline))
+        assertNotEquals(
+            embedded,
+            trackLyricsOffsetKeyForTag(track, EMBEDDED_LYRICS_OFFSET_SOURCE, timeline.map { it.copy(timeMs = it.timeMs + 500) }),
+        )
+        for (source in LyricsSource.entries) assertNotEquals(embedded, trackLyricsOffsetKey(track, source, timeline))
+    }
+
+    @Test
+    fun unsyncedEmbeddedLyricsHaveNoTrackOffset() {
+        assertNull(trackLyricsOffsetKeyForTag(track, EMBEDDED_LYRICS_OFFSET_SOURCE, listOf(LyricLine(0, "Unsynced"))))
+        assertNull(trackLyricsOffsetKeyForTag(track, EMBEDDED_LYRICS_OFFSET_SOURCE, emptyList()))
+        assertNull(trackLyricsOffsetKeyForTag(track, EMBEDDED_LYRICS_OFFSET_SOURCE, listOf(LyricLine(1200, ""))))
+        assertNull(trackLyricsOffsetKeyForTag(track, "", timeline))
+    }
 }

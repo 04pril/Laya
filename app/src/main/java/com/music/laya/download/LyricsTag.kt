@@ -1,7 +1,10 @@
 package com.music.laya.download
 
 import com.music.laya.data.DebugLog as Log
+import com.music.laya.data.lyrics.Alsong
+import com.music.laya.data.lyrics.LyricsPicks
 import com.music.laya.data.lyrics.LyricsRepository
+import com.music.laya.data.lyrics.LyricsSource
 import com.music.laya.data.lyrics.toEnhancedLrc
 import com.music.laya.data.lyrics.toLrc
 import com.music.laya.data.model.Song
@@ -55,9 +58,20 @@ internal object LyricsTag {
      */
     internal class Embeddable(val plain: String, val enhanced: String?)
 
-    suspend fun forTrack(track: Song): Embeddable? {
+    /** One lookup's lossless result, its embeddable form (null when unfit for the container), and a pinned ALSong id. */
+    internal class Fetched(
+        val result: LyricsRepository.Result,
+        val embeddable: Embeddable?,
+        val alsongId: String? = null,
+    )
+
+    suspend fun forTrack(track: Song): Embeddable? = fetchForTrack(track)?.embeddable
+
+    suspend fun fetchForTrack(track: Song): Fetched? {
         val sources = if (AppSettings.syncedLyrics.value) {
-            AppSettings.lyricsSources.value
+            AppSettings.lyricsSources.value.let { all ->
+                if (track.isRegularYouTube) all - LyricsSource.YOUTUBE_MUSIC else all
+            }
         } else {
             emptySet()
         }
@@ -74,18 +88,32 @@ internal object LyricsTag {
             Log.d(TAG, "no duration for ${track.videoId}; looking up lyrics by title and artist")
         }
 
+        suspend fun ask(from: Set<LyricsSource>, order: List<LyricsSource>, syllables: Boolean) =
+            LyricsRepository.lyrics(
+                videoId = track.videoId,
+                title = track.title,
+                artist = track.artist,
+                durationMs = durationMs,
+                album = track.albumName,
+                sources = from,
+                order = order,
+                prioritizeSyllableSync = syllables,
+            )
+
+        var alsongId: String? = null
         val found = try {
             withTimeoutOrNull(LOOKUP_MS) {
-                LyricsRepository.lyrics(
-                    videoId = track.videoId,
-                    title = track.title,
-                    artist = track.artist,
-                    durationMs = durationMs,
-                    album = track.albumName,
-                    sources = sources,
-                    order = AppSettings.lyricsSourceOrder.value,
-                    prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
-                )
+                val pinned = AppSettings.alsongPin(track.videoId)
+                    ?.takeIf { LyricsSource.ALSONG in sources }
+                val pinnedLines = pinned?.let { Alsong.lyricsById(it) }?.takeIf { it.isNotEmpty() }
+                if (pinned != null && pinnedLines != null) {
+                    alsongId = pinned
+                    LyricsRepository.Result(LyricsSource.ALSONG, pinnedLines)
+                } else {
+                    val pick = LyricsPicks[track.videoId]?.takeIf { it in sources }
+                    pick?.let { ask(setOf(it), listOf(it), false) }
+                        ?: ask(sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value)
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -100,6 +128,10 @@ internal object LyricsTag {
         // not blank either, so the length check below would let it through.
         if (found.lines.none { it.text.isNotBlank() }) return null
 
+        return Fetched(found, embeddableFor(track, found), alsongId)
+    }
+
+    private fun embeddableFor(track: Song, found: LyricsRepository.Result): Embeddable? {
         val lrc = found.lines.toLrc()
         if (lrc.length > MAX_LRC_CHARS) {
             // Every byte of this is about to be copied into a file the user

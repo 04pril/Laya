@@ -3303,6 +3303,8 @@ internal fun rememberLyricsTranslation(
     /** What the status line says while the lyrics are still being looked up. */
     loadingText: String,
     haptics: Haptics,
+    /** The lyrics shown are the snapshot saved with the download. */
+    lyricsSaved: Boolean = false,
 ): LyricsTranslationUi {
     val settings = PlayerSettings
     val reduceTranslationMotion by settings.reduceAnimation.collectAsStateWithLifecycle()
@@ -3478,6 +3480,7 @@ internal fun rememberLyricsTranslation(
             stringResource(Res.string.lyrics_already_in_language, translationLanguageName)
         romanizationState is LyricsTranslationUiState.SameLanguage ->
             stringResource(Res.string.lyrics_already_romanized)
+        lyricsSource != null && lyricsSaved -> stringResource(Res.string.lyrics_by_saved, lyricsSource.label)
         lyricsSource != null -> stringResource(Res.string.lyrics_by, lyricsSource.label)
         lyricsUnavailable -> stringResource(Res.string.no_lyrics_found)
         lyrics.isNullOrEmpty() -> loadingText

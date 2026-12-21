@@ -128,6 +128,11 @@ import kotlinx.coroutines.flow.first
 import com.music.laya.data.lyrics.LyricsPicks
 import com.music.laya.data.lyrics.LyricsRepository
 import com.music.laya.data.lyrics.LyricsSource
+import com.music.laya.data.lyrics.lyricsContentHash
+import kotlinx.coroutines.sync.withLock
+import com.music.laya.data.lyrics.DownloadedLyricsStore
+import com.music.laya.data.lyrics.SavedLyricsStatus
+import com.music.laya.data.lyrics.SavedTrackLyrics
 import com.music.laya.data.model.HomeShelf
 import com.music.laya.data.model.LikeStatus
 import com.music.laya.data.model.MoodGenreSection
@@ -1529,12 +1534,77 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     // A title and artist typed into the provider sheet's search, overriding the track's own credits
     // (a cover, a mislabelled upload, a catalogue such as ALSong that spells the artist differently).
     var lyricsQuery by remember(song?.videoId) { mutableStateOf<Pair<String, String>?>(null) }
-    // Bumped by every manual search, so answers from the lookup it replaced are dropped.
-    val lyricsGeneration = remember(song?.videoId) { intArrayOf(0) }
-    // The ALSong lyric picked by hand from the provider sheet's result list, ticked there.
+    // Monotonic across track switches so an in-flight lookup from a previous visit to the same track is always dropped.
+    val lyricsGeneration = remember { intArrayOf(0) }
+    // The ALSong lyric currently shown from the provider sheet's result list, ticked there.
     var pickedAlsongId by remember(song?.videoId) { mutableStateOf<String?>(null) }
-    // The fetch behind that pick, cancelled when another provider is chosen before it answers.
-    val alsongPick = remember(song?.videoId) { arrayOfNulls<kotlinx.coroutines.Job>(1) }
+    // The ALSong candidate currently being fetched, kept separate from pickedAlsongId until its lines load.
+    var pendingAlsongId by remember(song?.videoId) { mutableStateOf<String?>(null) }
+    // The fetch behind that pick, cancelled on track switch or when another provider is chosen before it answers.
+    val alsongPick = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
+    DisposableEffect(song?.videoId) {
+        onDispose {
+            lyricsGeneration[0]++
+            alsongPick[0]?.cancel()
+            alsongPick[0] = null
+        }
+    }
+    val songIsDownloaded = song != null && song.videoId in downloaded
+    var savedLyricsStatus by remember(song?.videoId) { mutableStateOf(SavedLyricsStatus()) }
+    // Set by a provider tap or a manual search, so only what the listener asked for overwrites a download's saved lyrics.
+    var persistNextPick by remember(song?.videoId) { mutableStateOf(false) }
+    var loadedOfflineForSong by remember(song?.videoId) { mutableStateOf(false) }
+    // The ALSong document behind providerHits[ALSONG], kept while another provider is shown so switching back keeps it.
+    var cachedAlsongId by remember(song?.videoId) { mutableStateOf<String?>(null) }
+    // Snapshot writes one at a time, and only the latest request per track lands.
+    val snapshotWriteLock = remember { kotlinx.coroutines.sync.Mutex() }
+    val snapshotWriteSeq = remember { longArrayOf(0L) }
+    val snapshotWriteSeqByTrack = remember { mutableMapOf<String, Long>() }
+    fun statusOf(snapshot: SavedTrackLyrics) = SavedLyricsStatus(
+        isDownloaded = true, hasSavedLyrics = true, savedSource = snapshot.source,
+        savedAlsongId = snapshot.alsongId, savedOffsetKey = snapshot.offsetKey,
+        savedContentHash = lyricsContentHash(snapshot.lines),
+    )
+    fun showSnapshot(snapshot: SavedTrackLyrics) {
+        lyrics = snapshot.lines
+        lyricsSource = snapshot.source
+        pickedAlsongId = snapshot.alsongId
+        if (snapshot.source == LyricsSource.ALSONG) cachedAlsongId = snapshot.alsongId
+        selectedProvider = snapshot.source
+        snapshot.source?.let { source ->
+            providerHits[source] = LyricsRepository.Result(source, snapshot.lines)
+            providerStates = providerStates + (source to LyricsProviderState.FOUND)
+        }
+        lyricsChecked = true
+        savedLyricsStatus = statusOf(snapshot)
+    }
+    fun persistDownloadLyrics(targetSong: Song, generation: Int, result: LyricsRepository.Result, alsongId: String? = null) {
+        if (targetSong.videoId !in IosDownloads.savedIds.value || result.lines.none { it.text.isNotBlank() }) return
+        val snapshot = DownloadedLyricsStore.snapshotFor(targetSong.videoId, targetSong.isVideo, result.source, result.lines, alsongId)
+        val seq = ++snapshotWriteSeq[0]
+        snapshotWriteSeqByTrack[targetSong.videoId] = seq
+        scope.launch {
+            snapshotWriteLock.withLock {
+                if (snapshotWriteSeqByTrack[targetSong.videoId] != seq) return@withLock
+                val saved = withContext(ioDispatcher) {
+                    DownloadedLyricsStore.save(snapshot, allowWrite = { targetSong.videoId in IosDownloads.savedIds.value })
+                }
+                if (saved && snapshotWriteSeqByTrack[targetSong.videoId] == seq && generation == lyricsGeneration[0] &&
+                    song?.videoId == targetSong.videoId && targetSong.videoId in IosDownloads.savedIds.value
+                ) savedLyricsStatus = statusOf(snapshot)
+            }
+        }
+    }
+    fun saveCurrentLyrics() {
+        val sg = song ?: return
+        val src = lyricsSource ?: return
+        val currentLines = lyrics?.takeIf { it.any { line -> line.text.isNotBlank() } } ?: return
+        if (sg.videoId !in IosDownloads.savedIds.value) return
+        persistDownloadLyrics(
+            sg, lyricsGeneration[0], LyricsRepository.Result(src, currentLines),
+            alsongId = if (src == LyricsSource.ALSONG) cachedAlsongId else null,
+        )
+    }
     fun showLyrics(r: LyricsRepository.Result) { lyrics = r.lines; lyricsSource = r.source; lyricsChecked = true }
     fun fetchProvider(s: LyricsSource?) { // null = the automatic lookup across all enabled providers
         val sg = song ?: return
@@ -1542,33 +1612,70 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         val generation = lyricsGeneration[0]
         val (queryTitle, queryArtist) = lyricsQuery ?: (sg.title to sg.artist)
         scope.launch {
-            val sources = if (all) lyricsSourceSet.takeIf { syncedLyrics }.orEmpty() else setOf(s!!)
+            val sources = if (all) lyricsSourceSet.takeIf { syncedLyrics }.orEmpty() else setOf(s)
             val availableSources = if (sg.isRegularYouTube) sources - LyricsSource.YOUTUBE_MUSIC else sources
             // Switched off (or every source unticked): nothing to look up, as MainViewModel.loadLyrics.
-            if (availableSources.isEmpty()) { lyrics = null; lyricsSource = null; lyricsChecked = true; return@launch }
+            if (availableSources.isEmpty()) {
+                lyrics = null
+                lyricsSource = null
+                lyricsChecked = true
+                if (all && syncedLyrics && generation == lyricsGeneration[0] && sg.videoId in IosDownloads.savedIds.value) {
+                    val savedSnapshot = withContext(ioDispatcher) { DownloadedLyricsStore.load(sg.videoId) }
+                    if (savedSnapshot != null && generation == lyricsGeneration[0] && song?.videoId == sg.videoId) showSnapshot(savedSnapshot)
+                }
+                return@launch
+            }
             val found = LyricsRepository.lyrics(
                 sg.videoId, queryTitle, queryArtist, player.durationMs, sg.albumName, availableSources,
-                if (all) AppSettings.lyricsSourceOrder.value else listOf(s!!), all && AppSettings.prioritizeSyllableSync.value,
-                onSourceStarted = {
-                    if (generation == lyricsGeneration[0]) providerStates = providerStates + (it to LyricsProviderState.FETCHING)
+                if (all) AppSettings.lyricsSourceOrder.value else listOf(s), all && AppSettings.prioritizeSyllableSync.value,
+                onSourceStarted = { p ->
+                    scope.launch {
+                        if (generation == lyricsGeneration[0]) providerStates = providerStates + (p to LyricsProviderState.FETCHING)
+                    }
                 },
                 onSourceResult = { p, r ->
-                    if (generation != lyricsGeneration[0]) return@lyrics
-                    providerStates = providerStates + (p to if (r == null) LyricsProviderState.NOT_FOUND else LyricsProviderState.FOUND)
-                    if (r != null) { providerHits[p] = r; if (selectedProvider == p) showLyrics(r) }
+                    // Hand off to the main-thread scope so IO callbacks serialize with taps and write sequence allocation.
+                    scope.launch {
+                        if (generation != lyricsGeneration[0]) return@launch
+                        providerStates = providerStates + (p to if (r == null) LyricsProviderState.NOT_FOUND else LyricsProviderState.FOUND)
+                        if (r != null) {
+                            providerHits[p] = r
+                            if (p == LyricsSource.ALSONG) cachedAlsongId = null
+                            if (selectedProvider == p) {
+                                showLyrics(r)
+                                if (persistNextPick) { persistNextPick = false; persistDownloadLyrics(sg, generation, r) }
+                            }
+                        }
+                    }
                 },
                 onSourceCancelled = { p ->
-                    if (generation != lyricsGeneration[0]) return@lyrics
-                    if (providerStates[p] == LyricsProviderState.FETCHING) providerStates = providerStates + (p to LyricsProviderState.NOT_FETCHED)
-                    // A tap during the priority race: honour it with a dedicated request.
-                    if (selectedProvider == p) fetchProvider(p)
+                    scope.launch {
+                        if (generation != lyricsGeneration[0]) return@launch
+                        if (providerStates[p] == LyricsProviderState.FETCHING) providerStates = providerStates + (p to LyricsProviderState.NOT_FETCHED)
+                        // A tap during the priority race: honour it with a dedicated request.
+                        if (selectedProvider == p) fetchProvider(p)
+                    }
                 },
             )
             if (all && generation == lyricsGeneration[0]) {
+                val waitingForSelected = selectedProvider?.let {
+                    !(sg.isRegularYouTube && it == LyricsSource.YOUTUBE_MUSIC) &&
+                        it !in providerHits &&
+                        providerStates[it] != LyricsProviderState.NOT_FOUND
+                } == true
                 val chosen = selectedProvider?.takeIf { it in availableSources }?.let(providerHits::get) ?: found
                 lyrics = chosen?.lines
                 lyricsSource = chosen?.source
                 lyricsChecked = true
+                if (chosen != null && persistNextPick && !waitingForSelected) {
+                    persistNextPick = false
+                    persistDownloadLyrics(sg, generation, chosen)
+                }
+                // A missed search leaves the download's saved lyrics on screen rather than nothing.
+                if (chosen == null && sg.videoId in IosDownloads.savedIds.value) {
+                    val savedSnapshot = withContext(ioDispatcher) { DownloadedLyricsStore.load(sg.videoId) }
+                    if (savedSnapshot != null && generation == lyricsGeneration[0] && song?.videoId == sg.videoId) showSnapshot(savedSnapshot)
+                }
             }
         }
     }
@@ -1585,47 +1692,104 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         val generation = ++lyricsGeneration[0]
         alsongPick[0]?.cancel()
         resetFetchingProviders()
-        pickedAlsongId = id
+        pendingAlsongId = id
         selectedProvider = LyricsSource.ALSONG
         providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.FETCHING)
         alsongPick[0] = scope.launch {
             val lines = com.music.laya.data.lyrics.Alsong.lyricsById(id)
             if (generation != lyricsGeneration[0] || song?.videoId != sg.videoId ||
-                selectedProvider != LyricsSource.ALSONG || pickedAlsongId != id
+                selectedProvider != LyricsSource.ALSONG || pendingAlsongId != id
             ) return@launch
+            pendingAlsongId = null
             if (lines == null) {
-                pickedAlsongId = null
                 selectedProvider = null
                 providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.NOT_FETCHED)
                 fetchProvider(null)
                 return@launch
             }
             val result = LyricsRepository.Result(LyricsSource.ALSONG, lines)
+            pickedAlsongId = id
+            cachedAlsongId = id
             providerHits[LyricsSource.ALSONG] = result
             providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.FOUND)
             showLyrics(result)
         }
     }
-    LaunchedEffect(song?.videoId, durationKnown, syncedLyrics, lyricsSourceSet) {
-        if (song == null || !durationKnown) return@LaunchedEffect
+    val savedLyricsVersion by DownloadedLyricsStore.version.collectAsState()
+    LaunchedEffect(song?.videoId, songIsDownloaded, savedLyricsVersion) {
+        val sg = song ?: return@LaunchedEffect
+        if (!songIsDownloaded) return@LaunchedEffect
+        val snapshot = withContext(ioDispatcher) { DownloadedLyricsStore.load(sg.videoId) }
+        val nextStatus = snapshot?.let(::statusOf) ?: SavedLyricsStatus(isDownloaded = true)
+        if (savedLyricsStatus != nextStatus) savedLyricsStatus = nextStatus
+        if (snapshot != null && syncedLyrics && lyrics == null && !loadedOfflineForSong) {
+            lyricsGeneration[0]++
+            alsongPick[0]?.cancel()
+            alsongPick[0] = null
+            pendingAlsongId = null
+            resetFetchingProviders()
+            loadedOfflineForSong = true
+            showSnapshot(snapshot)
+        }
+    }
+    LaunchedEffect(song?.videoId, songIsDownloaded, durationKnown, syncedLyrics, lyricsSourceSet) {
+        if (song == null) return@LaunchedEffect
         val disabled = LyricsSource.entries.filterNot { syncedLyrics && it in lyricsSourceSet }
         if (disabled.isNotEmpty()) {
             disabled.forEach(providerHits::remove)
             if (LyricsSource.ALSONG in disabled) {
                 alsongPick[0]?.cancel()
                 alsongPick[0] = null
+                pendingAlsongId = null
                 pickedAlsongId = null
+                cachedAlsongId = null
             }
             if (selectedProvider in disabled) selectedProvider = null
             if (lyricsSource in disabled) {
                 lyrics = null
                 lyricsSource = null
+                loadedOfflineForSong = false
             }
             lyricsGeneration[0]++
             providerStates = providerStates.mapValues { (p, state) ->
                 if (p in disabled || state == LyricsProviderState.FETCHING) LyricsProviderState.NOT_FETCHED else state
             }
         }
+        if (!syncedLyrics) {
+            lyrics = null
+            lyricsSource = null
+            lyricsChecked = true
+            loadedOfflineForSong = false
+            savedLyricsStatus = SavedLyricsStatus(isDownloaded = songIsDownloaded)
+            return@LaunchedEffect
+        }
+        if (songIsDownloaded) {
+            if (!loadedOfflineForSong && lyrics == null) {
+                // Offline first, and without waiting for the player to learn the length.
+                val snapshot = withContext(ioDispatcher) { DownloadedLyricsStore.load(song.videoId) }
+                if (snapshot != null) {
+                    lyricsGeneration[0]++
+                    alsongPick[0]?.cancel()
+                    alsongPick[0] = null
+                    resetFetchingProviders()
+                    loadedOfflineForSong = true
+                    showSnapshot(snapshot)
+                    return@LaunchedEffect
+                }
+                savedLyricsStatus = SavedLyricsStatus(isDownloaded = true)
+            } else if (!savedLyricsStatus.isDownloaded) {
+                // Saved while it plays: what is on screen stays, only the saved state is read.
+                val snapshot = withContext(ioDispatcher) { DownloadedLyricsStore.load(song.videoId) }
+                savedLyricsStatus = snapshot?.let(::statusOf) ?: SavedLyricsStatus(isDownloaded = true)
+                if (lyrics != null) return@LaunchedEffect
+            }
+            if (lyrics != null && (loadedOfflineForSong || savedLyricsStatus.hasSavedLyrics)) return@LaunchedEffect
+        } else {
+            val wasDownloaded = savedLyricsStatus.isDownloaded
+            savedLyricsStatus = SavedLyricsStatus(isDownloaded = false)
+            if (wasDownloaded && lyrics != null) return@LaunchedEffect
+        }
+        if (!durationKnown) return@LaunchedEffect
         val pinned = AppSettings.alsongPin(song.videoId)
         if (pinned != null && syncedLyrics && LyricsSource.ALSONG in lyricsSourceSet) {
             showPinnedAlsong(pinned)
@@ -1641,63 +1805,102 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         fetchProvider(null)
     }
     fun searchLyrics(title: String, artist: String) {
-        if (song == null || title.isBlank()) return
+        val sg = song ?: return
+        if (title.isBlank()) return
+        val available = lyricsSourceSet.takeIf { syncedLyrics }.orEmpty()
+            .let { if (sg.isRegularYouTube) it - LyricsSource.YOUTUBE_MUSIC else it }
+        if (available.isEmpty()) return
         lyricsGeneration[0]++
+        persistNextPick = true
         alsongPick[0]?.cancel()
         alsongPick[0] = null
+        pendingAlsongId = null
         lyricsQuery = title.trim() to artist.trim()
         providerStates = LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
         providerHits.clear()
         selectedProvider = null
         pickedAlsongId = null
-        AppSettings.setAlsongPin(song.videoId, null)
+        cachedAlsongId = null
+        AppSettings.setAlsongPin(sg.videoId, null)
         lyrics = null
         lyricsSource = null
         lyricsChecked = false
         fetchProvider(null)
     }
     fun pickAlsong(candidate: com.music.laya.data.lyrics.Alsong.Candidate) {
-        if (song == null) return
+        val sg = song ?: return
         // Answers still coming from the automatic lookup must not replace the listener's pick.
         val generation = ++lyricsGeneration[0]
         resetFetchingProviders()
-        pickedAlsongId = candidate.id
+        pendingAlsongId = candidate.id
         selectedProvider = LyricsSource.ALSONG
         providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.FETCHING)
         alsongPick[0]?.cancel()
         alsongPick[0] = scope.launch {
             val lines = com.music.laya.data.lyrics.Alsong.lyricsById(candidate.id)
-            if (generation != lyricsGeneration[0] || selectedProvider != LyricsSource.ALSONG || pickedAlsongId != candidate.id) return@launch
+            if (generation != lyricsGeneration[0] || song?.videoId != sg.videoId ||
+                selectedProvider != LyricsSource.ALSONG || pendingAlsongId != candidate.id
+            ) return@launch
+            pendingAlsongId = null
             if (lines == null) {
-                providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.NOT_FETCHED)
-                if (pickedAlsongId == candidate.id) pickedAlsongId = null
+                val restored = if (LyricsSource.ALSONG in providerHits) LyricsProviderState.FOUND else LyricsProviderState.NOT_FETCHED
+                providerStates = providerStates + (LyricsSource.ALSONG to restored)
                 IosPlayerHost.showMessage(if (com.music.laya.data.settings.IosCustomization.language.value == "ko") "이 항목의 가사를 불러오지 못했어요" else "Couldn't load that lyric")
                 return@launch
             }
             val result = LyricsRepository.Result(LyricsSource.ALSONG, lines)
+            pickedAlsongId = candidate.id
+            cachedAlsongId = candidate.id
             providerHits[LyricsSource.ALSONG] = result
             providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.FOUND)
             showLyrics(result)
             // Remembered for the track, so it opens on this lyric next time too.
-            AppSettings.setAlsongPin(song.videoId, candidate.id)
+            AppSettings.setAlsongPin(sg.videoId, candidate.id)
+            persistDownloadLyrics(sg, generation, result, alsongId = candidate.id)
         }
     }
     fun selectProvider(s: LyricsSource) {
+        val sg = song ?: return
         selectedProvider = s
-        song?.let { LyricsPicks[it.videoId] = s }
+        persistNextPick = true
+        LyricsPicks[sg.videoId] = s
         if (s != LyricsSource.ALSONG) {
             alsongPick[0]?.takeIf { it.isActive }?.let {
                 it.cancel()
-                providerStates = providerStates + (LyricsSource.ALSONG to LyricsProviderState.NOT_FETCHED)
+                val restored = if (LyricsSource.ALSONG in providerHits) LyricsProviderState.FOUND else LyricsProviderState.NOT_FETCHED
+                providerStates = providerStates + (LyricsSource.ALSONG to restored)
             }
             alsongPick[0] = null
+            pendingAlsongId = null
             pickedAlsongId = null
-            song?.let { AppSettings.setAlsongPin(it.videoId, null) }
+            AppSettings.setAlsongPin(sg.videoId, null)
         }
         when (providerStates[s]) {
-            LyricsProviderState.FOUND -> providerHits[s]?.let(::showLyrics)
+            LyricsProviderState.FOUND -> providerHits[s]?.let { hit ->
+                if (s == LyricsSource.ALSONG) {
+                    pickedAlsongId = cachedAlsongId
+                    cachedAlsongId?.let { AppSettings.setAlsongPin(sg.videoId, it) }
+                }
+                showLyrics(hit)
+                persistDownloadLyrics(sg, lyricsGeneration[0], hit, alsongId = if (s == LyricsSource.ALSONG) cachedAlsongId else null)
+            }
             LyricsProviderState.NOT_FETCHED, null -> fetchProvider(s)
-            else -> Unit // FETCHING applies on completion; NOT_FOUND is inert
+            LyricsProviderState.NOT_FOUND -> if (savedLyricsStatus.hasSavedLyrics && savedLyricsStatus.savedSource == s) {
+                // A search that missed this provider still has its saved copy on disk.
+                val generation = lyricsGeneration[0]
+                scope.launch {
+                    val savedSnapshot = withContext(ioDispatcher) { DownloadedLyricsStore.load(sg.videoId) }
+                    if (savedSnapshot == null || savedSnapshot.source != s || generation != lyricsGeneration[0] ||
+                        song?.videoId != sg.videoId || selectedProvider != s
+                    ) return@launch
+                    providerHits[s] = LyricsRepository.Result(s, savedSnapshot.lines)
+                    providerStates = providerStates + (s to LyricsProviderState.FOUND)
+                    pickedAlsongId = savedSnapshot.alsongId
+                    if (s == LyricsSource.ALSONG) cachedAlsongId = savedSnapshot.alsongId
+                    showLyrics(LyricsRepository.Result(s, savedSnapshot.lines))
+                }
+            }
+            else -> Unit // FETCHING applies on completion
         }
     }
 
@@ -3324,6 +3527,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         onSearchLyrics = ::searchLyrics,
                                         onPickAlsongLyrics = ::pickAlsong,
                                         pickedAlsongId = pickedAlsongId,
+                                        savedLyricsStatus = savedLyricsStatus,
+                                        onSaveCurrentLyrics = ::saveCurrentLyrics,
                                         lyricsUnavailable = lyricsChecked && lyrics == null,
                                         lyricsOffsetOpen = lyricsOffsetPicker,
                                         onDismissLyricsOffset = { lyricsOffsetPicker = false },

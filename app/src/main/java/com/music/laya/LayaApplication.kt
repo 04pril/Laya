@@ -122,6 +122,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         }
         registerShortcuts()
         LyricsTranslation.cacheDir = cacheDir.toOkioPath()
+        com.music.laya.data.lyrics.DownloadedLyricsStore.init(java.io.File(filesDir, "downloaded_lyrics").toOkioPath())
         com.music.laya.data.aifilter.AiSongs.warmUp()
         // PlaybackService shares this process, so seeding the cookie here means
         // stream resolution is authenticated from the first play onwards.

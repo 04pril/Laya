@@ -25,7 +25,11 @@ import com.music.laya.data.spotify.SpotifyAccount
 import com.music.laya.data.spotify.SpotifyPlaylist
 import com.music.laya.data.spotify.asPendingSong
 import com.music.laya.data.spotify.rowId
+import com.music.laya.data.lyrics.DownloadedLyricsStore
 import com.music.laya.data.lyrics.EmbeddedLyrics
+import com.music.laya.data.lyrics.SavedLyricsStatus
+import com.music.laya.data.lyrics.SavedTrackLyrics
+import com.music.laya.data.lyrics.lyricsContentHash
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsPicks
 import com.music.laya.playback.ServiceLyrics
@@ -94,7 +98,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import com.music.laya.data.sources.SourceKind
 import com.music.laya.data.sources.SourceRegistry
@@ -419,15 +425,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val durationMs: Long,
         val album: String?,
         val regularYouTube: Boolean = false,
+        val isVideo: Boolean = false,
+        val localUri: String? = null,
+        val isDownloaded: Boolean = false,
     )
 
     private var currentLyricsRequest: LyricsRequest? = null
     private var lyricsGeneration = 0L
     private var selectedLyricsSource: LyricsSource? = null
 
+    /** Whether a provider result arriving for [selectedLyricsSource] was asked for by the listener, so it may be saved. */
+    private var persistSelectedProvider = false
+
+    /** What the downloaded track's saved lyrics snapshot holds, for the player's save affordance. */
+    private val _savedLyricsStatus = MutableStateFlow(SavedLyricsStatus())
+    val savedLyricsStatus: StateFlow<SavedLyricsStatus> = _savedLyricsStatus.asStateFlow()
+
+    /** Keeps snapshot writes in the order they were asked for, so the last pick is the one on disk. */
+    private val snapshotWriteLock = Mutex()
+
+    /** The newest snapshot write asked for per track; an older one for the same track is dropped. */
+    private var snapshotWriteSeq = 0L
+    private val snapshotWriteSeqByTrack = mutableMapOf<String, Long>()
+
+    /** The hand-picked ALSong candidate fetch, kept apart so a later provider choice can cancel it. */
+    private var alsongPickJob: Job? = null
+
+    /** The ALSong candidate currently being fetched, kept separate from [_pickedAlsongId] until its lines load. */
+    private var pendingAlsongId: String? = null
+
+    /** The candidate id behind the ALSong hit held in [lyricsProviderResults], so switching back to it keeps its pin. */
+    private var cachedAlsongId: String? = null
+
     /** The ALSong lyric picked by hand from the provider drawer's result list, ticked there. */
     private val _pickedAlsongId = MutableStateFlow<String?>(null)
     val pickedAlsongId: StateFlow<String?> = _pickedAlsongId.asStateFlow()
+
+    private data class LyricsKey(
+        val videoId: String,
+        val sources: Set<LyricsSource>,
+        val regularYouTube: Boolean,
+        val isVideo: Boolean,
+    )
 
     /**
      * What the loaded lyrics are for. Both the track *and* the settings that
@@ -435,7 +474,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * than leaving the last answer sitting on a player that would now find a
      * different one.
      */
-    private var lyricsFor: Triple<String, Set<LyricsSource>, Boolean>? = null
+    private var lyricsFor: LyricsKey? = null
 
     /**
      * Called as the playing track changes; cheap no-op when already loaded.
@@ -455,14 +494,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         album: String? = null,
         localUri: String? = null,
         regularYouTube: Boolean = false,
+        isVideo: Boolean = false,
+        isDownloaded: Boolean = Downloads.verifiedSavedUri(videoId) != null,
     ) {
         val sources = if (AppSettings.syncedLyrics.value) {
             AppSettings.lyricsSources.value.let { if (regularYouTube) it - LyricsSource.YOUTUBE_MUSIC else it }
         } else {
             emptySet()
         }
-        val key = Triple(videoId, sources, regularYouTube)
-        if (lyricsFor == key) return
+        val effectiveLocalUri = localUri ?: Downloads.verifiedSavedUri(videoId)
+        val key = LyricsKey(videoId, sources, regularYouTube, isVideo)
+        if (lyricsFor == key) {
+            val current = currentLyricsRequest?.takeIf { it.videoId == videoId } ?: return
+            // A downloaded track loads from disk before its duration is known;
+            // the drawer's later provider taps still need the real length.
+            if (durationMs > 0L && current.durationMs <= 0L) {
+                currentLyricsRequest = currentLyricsRequest?.copy(durationMs = durationMs)
+            }
+            if (current.isDownloaded != isDownloaded) {
+                currentLyricsRequest = currentLyricsRequest?.copy(isDownloaded = isDownloaded, localUri = effectiveLocalUri)
+                currentLyricsRequest?.let(::refreshSavedLyricsStatus)
+            }
+            return
+        }
         // The duration lands a beat after the track, and a database match needs
         // it. Turned away here rather than inside the job below: claiming the
         // lookup first and giving it up asynchronously means the very re-trigger
@@ -470,14 +524,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // dropped as a duplicate, and leave the track marked as being looked up
         // by nobody — which is what left a paused track loading for ever, since
         // pausing is when the duration is most likely to arrive a frame late.
-        if (localUri == null && durationMs <= 0L) return
+        if (!isDownloaded && effectiveLocalUri == null && durationMs <= 0L) return
         lyricsFor = key
         lyricsGeneration += 1
         val generation = lyricsGeneration
-        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album, regularYouTube)
+        currentLyricsRequest = LyricsRequest(
+            videoId, title, artist, durationMs, album, regularYouTube,
+            isVideo = isVideo, localUri = effectiveLocalUri, isDownloaded = isDownloaded,
+        )
         // A provider picked by hand for this track earlier, kept across leaving it and coming back.
         selectedLyricsSource = LyricsPicks[videoId]?.takeIf { it in sources }
+        persistSelectedProvider = false
         _pickedAlsongId.value = null
+        pendingAlsongId = null
+        cachedAlsongId = null
+        alsongPickJob?.cancel()
+        alsongPickJob = null
         manualLyricsJobs.values.forEach(Job::cancel)
         manualLyricsJobs.clear()
         lyricsProviderResults.clear()
@@ -485,6 +547,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
         _lyrics.value = null
         _lyricsSource.value = null
+        _savedLyricsStatus.value = SavedLyricsStatus(isDownloaded = isDownloaded)
         lyricsJob?.cancel()
         if (sources.isEmpty()) {
             // Switched off, or every source unticked. Nothing to look up, and
@@ -495,21 +558,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         _lyricsChecked.value = false
         lyricsJob = viewModelScope.launch {
-            // The file first, and without the duration gate below: a length is
-            // only needed to *match* a track against a stranger's database, and
-            // nothing is being matched here — these lyrics were written into
-            // this exact file, for this exact recording.
-            if (localUri != null) {
-                EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
-                    _lyrics.value = embedded
-                    // No source to name: what the file records is the lyrics,
-                    // not which of the eight services they came from months ago.
-                    _lyricsSource.value = null
-                    _lyricsChecked.value = true
+            // The snapshot saved with the download first: exactly the lyrics the
+            // listener kept, needing neither the network nor the duration.
+            if (isDownloaded) {
+                val snapshot = withContext(Dispatchers.IO) { DownloadedLyricsStore.load(videoId) }
+                if (generation != lyricsGeneration) return@launch
+                if (snapshot != null) {
+                    applySavedSnapshot(snapshot)
                     return@launch
                 }
             }
-            if (durationMs <= 0L) {
+            // Then the file itself, for downloads made before snapshots existed:
+            // these lyrics were written into this exact file, for this exact
+            // recording, so nothing needs matching.
+            if (effectiveLocalUri != null) {
+                val embedded = EmbeddedLyrics.forUri(getApplication(), effectiveLocalUri)
+                if (generation != lyricsGeneration) return@launch
+                if (embedded != null) {
+                    applyEmbeddedLyrics(embedded, isDownloaded)
+                    return@launch
+                }
+            }
+            _savedLyricsStatus.value = SavedLyricsStatus(isDownloaded = isDownloaded)
+            // The duration may have landed while the disk was being read.
+            val effectiveDurationMs = currentLyricsRequest?.takeIf { it.videoId == videoId }
+                ?.durationMs?.takeIf { it > 0L } ?: durationMs
+            if (effectiveDurationMs <= 0L) {
                 // Duration arrives a beat after the track does; wait for it.
                 lyricsFor = null
                 return@launch
@@ -526,7 +600,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             suspend fun ask(from: Set<LyricsSource>, order: List<LyricsSource>, syllables: Boolean) =
                 LyricsRepository.lyrics(
-                    videoId, title, artist, durationMs, album, from, order, syllables,
+                    videoId, title, artist, effectiveDurationMs, album, from, order, syllables,
                     onSourceStarted = { source -> providerStarted(generation, source) },
                     onSourceResult = { source, result ->
                         providerFinished(generation, source, result)
@@ -561,7 +635,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val generation = lyricsGeneration
         currentLyricsRequest = request
         selectedLyricsSource = null
+        persistSelectedProvider = true
         _pickedAlsongId.value = null
+        pendingAlsongId = null
+        cachedAlsongId = null
+        alsongPickJob?.cancel()
+        alsongPickJob = null
         AppSettings.setAlsongPin(request.videoId, null)
         manualLyricsJobs.values.forEach(Job::cancel)
         manualLyricsJobs.clear()
@@ -581,9 +660,42 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 onSourceCancelled = { source -> providerCancelled(generation, source) },
             )
             if (generation != lyricsGeneration) return@launch
+            val waitingForSelected = selectedLyricsSource?.let {
+                !(request.regularYouTube && it == LyricsSource.YOUTUBE_MUSIC) &&
+                    !lyricsProviderResults.containsKey(it) &&
+                    _lyricsProviderStates.value[it] != LyricsProviderState.NOT_FOUND
+            } == true
             val selected = selectedLyricsSource?.let(lyricsProviderResults::get) ?: found
-            _lyrics.value = selected?.lines
-            _lyricsSource.value = selected?.source
+            if (selected != null) {
+                _lyrics.value = selected.lines
+                _lyricsSource.value = selected.source
+                _lyricsChecked.value = true
+                clearEmbeddedFallback()
+                if (!waitingForSelected) {
+                    persistSelectedProvider = false
+                    persistDownloadedLyricsIfEligible(request, generation, selected)
+                }
+                return@launch
+            }
+            // Nothing under the typed words: the lyrics this track already keeps on disk stand.
+            if (request.isDownloaded) {
+                val snapshot = withContext(Dispatchers.IO) { DownloadedLyricsStore.load(request.videoId) }
+                if (generation != lyricsGeneration) return@launch
+                if (snapshot != null) {
+                    applySavedSnapshot(snapshot)
+                    return@launch
+                }
+            }
+            request.localUri?.let { uri ->
+                val embedded = EmbeddedLyrics.forUri(getApplication(), uri)
+                if (generation != lyricsGeneration) return@launch
+                if (embedded != null) {
+                    applyEmbeddedLyrics(embedded, request.isDownloaded)
+                    return@launch
+                }
+            }
+            _lyrics.value = null
+            _lyricsSource.value = null
             _lyricsChecked.value = true
         }
     }
@@ -597,23 +709,63 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (request.regularYouTube && source == LyricsSource.YOUTUBE_MUSIC) return
         LyricsPicks[request.videoId] = source
         if (source != LyricsSource.ALSONG) {
+            val wasFetchingAlsong = alsongPickJob?.isActive == true
+            alsongPickJob?.cancel()
+            alsongPickJob = null
+            pendingAlsongId = null
+            if (wasFetchingAlsong && _lyricsProviderStates.value[LyricsSource.ALSONG] == LyricsProviderState.FETCHING) {
+                val restored = if (lyricsProviderResults.containsKey(LyricsSource.ALSONG)) {
+                    LyricsProviderState.FOUND
+                } else {
+                    LyricsProviderState.NOT_FETCHED
+                }
+                _lyricsProviderStates.update { it + (LyricsSource.ALSONG to restored) }
+            }
             _pickedAlsongId.value = null
             AppSettings.setAlsongPin(request.videoId, null)
         }
         when (_lyricsProviderStates.value[source]) {
             LyricsProviderState.FOUND -> {
                 selectedLyricsSource = source
-                lyricsProviderResults[source]?.let(::showLyricsResult)
+                lyricsProviderResults[source]?.let { result ->
+                    val alsongId = if (source == LyricsSource.ALSONG) cachedAlsongId else null
+                    if (source == LyricsSource.ALSONG) {
+                        _pickedAlsongId.value = alsongId
+                        alsongId?.let { AppSettings.setAlsongPin(request.videoId, it) }
+                    }
+                    showLyricsResult(result)
+                    persistDownloadedLyricsIfEligible(request, lyricsGeneration, result, alsongId = alsongId)
+                }
             }
             LyricsProviderState.FETCHING -> {
                 // Apply it as soon as the already-running automatic attempt completes.
                 selectedLyricsSource = source
+                persistSelectedProvider = true
             }
             LyricsProviderState.NOT_FETCHED, null -> {
                 selectedLyricsSource = source
+                persistSelectedProvider = true
                 fetchLyricsProvider(request, lyricsGeneration, source)
             }
-            LyricsProviderState.NOT_FOUND -> Unit
+            LyricsProviderState.NOT_FOUND -> {
+                // A manual search may have missed the provider whose lyrics the download keeps.
+                val status = _savedLyricsStatus.value
+                if (request.isDownloaded && status.hasSavedLyrics && status.savedSource == source) {
+                    selectedLyricsSource = source
+                    val generation = lyricsGeneration
+                    viewModelScope.launch {
+                        val snapshot = withContext(Dispatchers.IO) { DownloadedLyricsStore.load(request.videoId) }
+                            ?: return@launch
+                        if (generation != lyricsGeneration || selectedLyricsSource != source || snapshot.source != source) {
+                            return@launch
+                        }
+                        applySavedSnapshot(snapshot)
+                        if (source == LyricsSource.ALSONG) {
+                            snapshot.alsongId?.let { AppSettings.setAlsongPin(request.videoId, it) }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -636,23 +788,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } + (LyricsSource.ALSONG to LyricsProviderState.FETCHING)
         }
         selectedLyricsSource = LyricsSource.ALSONG
-        _pickedAlsongId.value = candidate.id
-        lyricsJob = viewModelScope.launch {
+        pendingAlsongId = candidate.id
+        alsongPickJob?.cancel()
+        alsongPickJob = viewModelScope.launch {
             val lines = com.music.laya.data.lyrics.Alsong.lyricsById(candidate.id)
-            if (generation != lyricsGeneration) return@launch
-            if (lines == null) {
-                _lyricsProviderStates.update { it + (LyricsSource.ALSONG to LyricsProviderState.NOT_FETCHED) }
-                if (_pickedAlsongId.value == candidate.id) _pickedAlsongId.value = null
+            if (generation != lyricsGeneration ||
+                selectedLyricsSource != LyricsSource.ALSONG ||
+                pendingAlsongId != candidate.id
+            ) {
                 return@launch
             }
-            showPickedAlsong(candidate.id, LyricsRepository.Result(LyricsSource.ALSONG, lines))
+            pendingAlsongId = null
+            if (lines == null) {
+                val restored = if (lyricsProviderResults.containsKey(LyricsSource.ALSONG)) {
+                    LyricsProviderState.FOUND
+                } else {
+                    LyricsProviderState.NOT_FETCHED
+                }
+                _lyricsProviderStates.update { it + (LyricsSource.ALSONG to restored) }
+                return@launch
+            }
+            val result = LyricsRepository.Result(LyricsSource.ALSONG, lines)
+            showPickedAlsong(candidate.id, result)
             AppSettings.setAlsongPin(request.videoId, candidate.id)
+            persistDownloadedLyricsIfEligible(request, generation, result, alsongId = candidate.id)
         }
     }
 
     private fun showPickedAlsong(id: String, result: LyricsRepository.Result) {
         selectedLyricsSource = LyricsSource.ALSONG
         _pickedAlsongId.value = id
+        cachedAlsongId = id
         lyricsProviderResults[LyricsSource.ALSONG] = result
         _lyricsProviderStates.update { it + (LyricsSource.ALSONG to LyricsProviderState.FOUND) }
         showLyricsResult(result)
@@ -700,7 +866,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         lyricsProviderResults[source] = result
         _lyricsProviderStates.update { it + (source to LyricsProviderState.FOUND) }
-        if (selectedLyricsSource == source) showLyricsResult(result)
+        // Selection and save ordering stay on the main thread so IO callbacks can never outrun a newer tap.
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (generation != lyricsGeneration) return@launch
+            // A provider fetch answers with ALSong's own match, not a hand-picked candidate.
+            if (source == LyricsSource.ALSONG) cachedAlsongId = null
+            if (selectedLyricsSource == source) {
+                if (source == LyricsSource.ALSONG) _pickedAlsongId.value = null
+                showLyricsResult(result)
+                if (persistSelectedProvider) {
+                    persistSelectedProvider = false
+                    currentLyricsRequest?.let { request ->
+                        persistDownloadedLyricsIfEligible(request, generation, result)
+                    }
+                }
+            }
+        }
     }
 
     private fun providerCancelled(generation: Long, source: LyricsSource) {
@@ -724,6 +905,122 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _lyrics.value = result.lines
         _lyricsSource.value = result.source
         _lyricsChecked.value = true
+        clearEmbeddedFallback()
+    }
+
+    /** A provider's lyrics now cover the file's own; the status stops describing them as shown. */
+    private fun clearEmbeddedFallback() {
+        _savedLyricsStatus.update { if (it.showingEmbeddedFallback) it.copy(showingEmbeddedFallback = false) else it }
+    }
+
+    private fun savedStatusOf(snapshot: SavedTrackLyrics) = SavedLyricsStatus(
+        isDownloaded = true,
+        hasSavedLyrics = true,
+        savedSource = snapshot.source,
+        savedAlsongId = snapshot.alsongId,
+        showingEmbeddedFallback = false,
+        savedOffsetKey = snapshot.offsetKey,
+        savedContentHash = lyricsContentHash(snapshot.lines),
+    )
+
+    /** Shows a download's saved snapshot as the current lyrics, its provider marked found. */
+    private fun applySavedSnapshot(snapshot: SavedTrackLyrics) {
+        // Legacy download records omit isVideo; keep the existing snapshot's video flag in both directions so re-saving preserves its offset key.
+        if (currentLyricsRequest?.videoId == snapshot.videoId) {
+            currentLyricsRequest = currentLyricsRequest?.copy(isVideo = snapshot.isVideo)
+        }
+        _lyrics.value = snapshot.lines
+        _lyricsSource.value = snapshot.source
+        _pickedAlsongId.value = snapshot.alsongId
+        snapshot.source?.let { source ->
+            if (source == LyricsSource.ALSONG) cachedAlsongId = snapshot.alsongId
+            lyricsProviderResults[source] = LyricsRepository.Result(source, snapshot.lines)
+            _lyricsProviderStates.update { it + (source to LyricsProviderState.FOUND) }
+            selectedLyricsSource = source
+        }
+        _savedLyricsStatus.value = savedStatusOf(snapshot)
+        _lyricsChecked.value = true
+    }
+
+    /** Shows the lyrics written into the file itself, which name no provider. */
+    private fun applyEmbeddedLyrics(lines: List<LyricLine>, isDownloaded: Boolean) {
+        _lyrics.value = lines
+        // No source to name: what the file records is the lyrics,
+        // not which of the eight services they came from months ago.
+        _lyricsSource.value = null
+        _savedLyricsStatus.value = SavedLyricsStatus(
+            isDownloaded = isDownloaded,
+            hasSavedLyrics = isDownloaded,
+            showingEmbeddedFallback = true,
+        )
+        _lyricsChecked.value = true
+    }
+
+    /** Re-reads the playing download's snapshot after the track was downloaded or deleted, leaving the shown lyrics alone. */
+    private fun refreshSavedLyricsStatus(request: LyricsRequest) {
+        if (!request.isDownloaded) {
+            _savedLyricsStatus.value = SavedLyricsStatus()
+            return
+        }
+        val generation = lyricsGeneration
+        viewModelScope.launch {
+            val snapshot = withContext(Dispatchers.IO) { DownloadedLyricsStore.load(request.videoId) }
+            val current = currentLyricsRequest
+            if (generation != lyricsGeneration || current?.videoId != request.videoId || current.isDownloaded != true) return@launch
+            _savedLyricsStatus.value = snapshot?.let(::savedStatusOf)
+                ?: _savedLyricsStatus.value.copy(isDownloaded = true)
+        }
+    }
+
+    /**
+     * Saves lyrics the listener chose for a downloaded track as its snapshot,
+     * so the download plays with them offline and on the lock screen. The
+     * audio file itself is never re-tagged.
+     */
+    private fun persistDownloadedLyricsIfEligible(
+        request: LyricsRequest,
+        generation: Long,
+        result: LyricsRepository.Result,
+        alsongId: String? = null,
+    ) {
+        if (!request.isDownloaded || Downloads.verifiedSavedUri(request.videoId) == null) return
+        if (result.lines.none { it.text.isNotBlank() }) return
+        val seq = ++snapshotWriteSeq
+        snapshotWriteSeqByTrack[request.videoId] = seq
+        viewModelScope.launch {
+            val (snapshot, saved) = snapshotWriteLock.withLock {
+                if (snapshotWriteSeqByTrack[request.videoId] != seq) return@launch
+                withContext(Dispatchers.IO) {
+                    val effectiveIsVideo = DownloadedLyricsStore.load(request.videoId)?.isVideo ?: request.isVideo
+                    val snapshot = DownloadedLyricsStore.snapshotFor(
+                        request.videoId, effectiveIsVideo, result.source, result.lines, alsongId,
+                    )
+                    // Checked under the store's own lock, so a delete can never be undone by this write.
+                    snapshot to DownloadedLyricsStore.save(
+                        snapshot,
+                        allowWrite = { request.videoId in Downloads.saved.value },
+                    )
+                }
+            }
+            if (!saved || snapshotWriteSeqByTrack[request.videoId] != seq || generation != lyricsGeneration) return@launch
+            if (currentLyricsRequest?.videoId != request.videoId) return@launch
+            if (Downloads.verifiedSavedUri(request.videoId) == null) return@launch
+            _savedLyricsStatus.value = savedStatusOf(snapshot)
+            LyricsPicks.notifyChanged()
+        }
+    }
+
+    /** The player's inline save, for a downloaded track showing lyrics it has no snapshot of. */
+    fun saveCurrentLyricsToDownload() {
+        val request = currentLyricsRequest?.takeIf { it.isDownloaded } ?: return
+        val source = _lyricsSource.value ?: return
+        val lines = _lyrics.value?.takeIf { it.isNotEmpty() } ?: return
+        persistDownloadedLyricsIfEligible(
+            request,
+            lyricsGeneration,
+            LyricsRepository.Result(source, lines),
+            alsongId = if (source == LyricsSource.ALSONG) cachedAlsongId else null,
+        )
     }
 
     private val _account = MutableStateFlow<Account?>(null)
@@ -1790,6 +2087,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val id = currentLyricsRequest?.videoId ?: return@collect
                     ServiceLyrics.shown.value = if (checked) ServiceLyrics.Shown(id, lines) else null
                 }
+        }
+        // A track downloaded while playing gets its snapshot just after the record lands.
+        viewModelScope.launch {
+            DownloadedLyricsStore.version.drop(1).collect {
+                val request = currentLyricsRequest ?: return@collect
+                if (request.isDownloaded && !_savedLyricsStatus.value.hasSavedLyrics) refreshSavedLyricsStatus(request)
+            }
         }
         // The library widget's liked row follows the account: its first few
         // Liked Music tracks while signed in, nothing once signed out.

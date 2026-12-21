@@ -88,6 +88,9 @@ private class IosUploadMinter private constructor() : PoTokenMinter {
     private suspend fun setup() {
         view.navigationDelegate = navigation
         UIApplication.sharedApplication.keyWindow?.addSubview(view)
+        if (IosNative.host?.configureBrowser(view.configuration.websiteDataStore) == false) {
+            throw PoTokenException("Upload token proxy configuration failed")
+        }
         view.loadHTMLString(PO_TOKEN_HTML, baseURL = NSURL.URLWithString(ORIGIN))
         val challenge = parseChallengeData(request("Create"))
         ready.await()

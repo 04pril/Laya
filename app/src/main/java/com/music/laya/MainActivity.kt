@@ -954,6 +954,7 @@ private fun LayaApp(
     val lyricsChecked by viewModel.lyricsChecked.collectAsStateWithLifecycle()
     val lyricsProviderStates by viewModel.lyricsProviderStates.collectAsStateWithLifecycle()
     val pickedAlsongId by viewModel.pickedAlsongId.collectAsStateWithLifecycle()
+    val savedLyricsStatus by viewModel.savedLyricsStatus.collectAsStateWithLifecycle()
     val youtubeSearchHistory by viewModel.youtubeSearchHistory.collectAsStateWithLifecycle()
     val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
     val searchSuggestions by viewModel.suggestions.collectAsStateWithLifecycle()
@@ -1253,7 +1254,11 @@ private fun LayaApp(
     // the track already playing rather than only the next one.
     val syncedLyricsEnabled by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
     val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
-    LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, player.durationMs, syncedLyricsEnabled, lyricsSources) {
+    val currentSongDownloaded = player.song?.videoId?.let { it in savedDownloads } == true
+    LaunchedEffect(
+        player.song?.videoId, player.song?.isRegularYouTube, player.song?.isVideo, player.durationMs,
+        syncedLyricsEnabled, lyricsSources, currentSongDownloaded,
+    ) {
         player.song?.let {
             viewModel.loadLyrics(
                 it.videoId,
@@ -1268,6 +1273,8 @@ private fun LayaApp(
                 it.albumName,
                 it.localUri,
                 regularYouTube = it.isRegularYouTube,
+                isVideo = it.isVideo,
+                isDownloaded = currentSongDownloaded,
             )
         }
     }
@@ -2955,6 +2962,8 @@ private fun LayaApp(
             onSearchLyrics = viewModel::searchLyrics,
             onPickAlsongLyrics = viewModel::pickAlsongLyrics,
             pickedAlsongId = pickedAlsongId,
+            savedLyricsStatus = savedLyricsStatus,
+            onSaveCurrentLyrics = viewModel::saveCurrentLyricsToDownload,
             lyricsUnavailable = lyricsChecked && lyrics.isNullOrEmpty(),
             lyricsOffsetOpen = showLyricsOffset,
             onDismissLyricsOffset = { showLyricsOffset = false },

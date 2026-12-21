@@ -118,6 +118,7 @@ import com.music.laya.R
 import com.music.laya.data.LocalMediaRepository
 import com.music.laya.data.innertube.InnertubeParser
 import com.music.laya.data.YtMusicRepository
+import com.music.laya.data.lyrics.DownloadedLyricsStore
 import com.music.laya.data.lyrics.EmbeddedLyrics
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsPicks
@@ -8706,10 +8707,17 @@ class PlaybackService : MediaLibraryService() {
 
         serviceLyricsJob?.cancel()
         serviceLyricsJob = scope.launch(Dispatchers.IO) {
-            val localUri = currentSong.localUri
-            var lines: List<LyricLine>? = null
-            if (localUri != null) {
-                lines = EmbeddedLyrics.forUri(this@PlaybackService, localUri)
+            val isDownloaded = Downloads.verifiedSavedUri(currentSong.videoId) != null
+            var lines: List<LyricLine>? = if (isDownloaded) {
+                DownloadedLyricsStore.load(currentSong.videoId)?.lines
+            } else {
+                null
+            }
+            if (lines == null) {
+                val localUri = currentSong.localUri ?: Downloads.verifiedSavedUri(currentSong.videoId)
+                if (localUri != null) {
+                    lines = EmbeddedLyrics.forUri(this@PlaybackService, localUri)
+                }
             }
             if (lines == null) {
                 suspend fun ask(sources: Set<LyricsSource>, order: List<LyricsSource>, syllables: Boolean) =

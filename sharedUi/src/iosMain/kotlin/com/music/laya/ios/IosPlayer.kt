@@ -1214,8 +1214,22 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             IosRegularYouTube.resolve(song, AppSettings.effectiveAudioQuality == AudioQuality.LOW)
         } catch (unavailable: StreamResolver.PermanentlyUnplayableException) {
             TrackLog.w("Laya", "Regular YouTube: ${unavailable.message}", about = song.videoId)
+            val signedIn = !Innertube.cookie.isNullOrBlank()
+            // In YouTube Music mode this track only took the guest path for being a regular YouTube result; the guest
+            // player can be bot-challenged on a proxy IP, so try the ordinary signed-in resolver before guessing upload.
+            if (signedIn && !IosCustomization.playbackMode.value.usesRegularYouTube) {
+                try {
+                    return youtube(song.videoId, foreground).also {
+                        TrackLog.d("Laya", "Regular YouTube: playing via signed-in YouTube Music resolver", about = song.videoId)
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    TrackLog.w("Laya", "Regular YouTube: signed-in YouTube Music fallback failed (${failure::class.simpleName})", about = song.videoId)
+                }
+            }
             // Signed in, a refused video may be an upload the list it came from never flagged: ask once as one.
-            if (!Innertube.cookie.isNullOrBlank() && UPLOAD_ID.matches(song.videoId)) {
+            if (signedIn && UPLOAD_ID.matches(song.videoId)) {
                 UploadedTracks.mark(song.videoId)
                 try {
                     return youtube(song.videoId, foreground).also {

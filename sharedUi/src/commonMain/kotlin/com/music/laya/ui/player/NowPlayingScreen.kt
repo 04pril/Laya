@@ -167,6 +167,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.laya.data.canvas.CanvasSource
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsSource
+import com.music.laya.data.lyrics.SavedLyricsStatus
+import com.music.laya.data.lyrics.lyricsContentHash
 import com.music.laya.data.settings.LastPlayerScreen
 import com.music.laya.data.settings.MusicVideoChoice
 import com.music.laya.data.model.LikeStatus
@@ -770,6 +772,8 @@ fun NowPlayingScreen(
     onSearchLyrics: ((title: String, artist: String) -> Unit)? = null,
     onPickAlsongLyrics: ((com.music.laya.data.lyrics.Alsong.Candidate) -> Unit)? = null,
     pickedAlsongId: String? = null,
+    savedLyricsStatus: SavedLyricsStatus = SavedLyricsStatus(),
+    onSaveCurrentLyrics: (() -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val haptics = rememberHaptics()
@@ -830,7 +834,19 @@ fun NowPlayingScreen(
 
     val showLyricsProvider by com.music.laya.data.settings.IosCustomization.showLyricsProvider.collectAsStateWithLifecycle()
     val syncedLyricsEnabled by PlayerSettings.syncedLyrics.collectAsStateWithLifecycle()
-    val trackOffsetKey = rememberTrackLyricsOffsetKey(song, lyricsSource, lyrics)
+    val displayedContentHash = remember(lyrics) { lyrics?.let(::lyricsContentHash) }
+    val showingSavedSnapshot = savedLyricsStatus.hasSavedLyrics &&
+        lyricsSource != null &&
+        lyricsSource == savedLyricsStatus.savedSource &&
+        (lyricsSource != LyricsSource.ALSONG || savedLyricsStatus.savedAlsongId == null || pickedAlsongId == savedLyricsStatus.savedAlsongId) &&
+        (savedLyricsStatus.savedContentHash == null || displayedContentHash == savedLyricsStatus.savedContentHash)
+    val trackOffsetKey = rememberTrackLyricsOffsetKey(
+        song,
+        lyricsSource,
+        lyrics,
+        savedOffsetKey = savedLyricsStatus.savedOffsetKey.takeIf { showingSavedSnapshot },
+        embeddedFallback = savedLyricsStatus.showingEmbeddedFallback,
+    )
     val lyricsOffset = effectiveLyricsOffset(trackOffsetKey)
     // A lambda, not a value: read by the lyric strip and panel in scopes of
     // their own, so a tick recomposes them and not the player around them.
@@ -1070,6 +1086,7 @@ fun NowPlayingScreen(
         lyricsUnavailable = lyricsUnavailable,
         loadingText = lyricsLoadingText,
         haptics = haptics,
+        lyricsSaved = showingSavedSnapshot,
     )
     // Handed to the lock screens, which show the same version under the same lines.
     LaunchedEffect(song.videoId, lyricsTranslation.subLines) {
@@ -1730,6 +1747,9 @@ fun NowPlayingScreen(
                 onPickAlsong = onPickAlsongLyrics,
                 pickedAlsongId = pickedAlsongId,
                 searchKey = song.videoId,
+                savedLyricsStatus = savedLyricsStatus,
+                displayedMatchesSaved = showingSavedSnapshot,
+                onSaveCurrentLyrics = onSaveCurrentLyrics,
             )
         }
         if (showAudioPipeline) {
