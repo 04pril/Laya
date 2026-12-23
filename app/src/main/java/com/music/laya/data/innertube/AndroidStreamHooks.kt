@@ -12,6 +12,7 @@ import com.music.laya.data.innertube.potoken.PoTokenGenerator
 import com.music.laya.data.innertube.potoken.PoTokenWebView
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.sources.SourceResolver
+import com.music.laya.playback.PlaybackStartupDiagnostics
 import okio.Path.Companion.toOkioPath
 
 /**
@@ -42,7 +43,7 @@ object AndroidStreamHooks {
             listOf(
                 "build: ${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_TYPE})",
                 "device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}",
-            )
+            ) + PlaybackStartupDiagnostics.previousProcessSummaryLines()
         }
         StreamResolver.externalResolve = RegularYouTube::stream
         StreamResolver.externalRefused = RegularYouTube::refused

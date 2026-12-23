@@ -12,6 +12,8 @@
 
 package com.my.kizzy.rpc
 
+import com.my.kizzy.gateway.DiscordPresencePush
+import com.my.kizzy.gateway.DiscordPushStage
 import com.my.kizzy.gateway.DiscordWebSocket
 import com.my.kizzy.gateway.entities.presence.Activity
 import com.my.kizzy.gateway.entities.presence.Assets
@@ -37,9 +39,13 @@ open class KizzyRPC(
     device: String = "Generic Android Device",
     private val userAgent: String = "Discord-Android/314013;RNA",
     private val superPropertiesBase64: String? = null,
+    gatewayDiagnostics: ((String) -> Unit)? = null,
 ) {
-    private val discordWebSocket = DiscordWebSocket(token, os, browser, device)
+    private val discordWebSocket = DiscordWebSocket(token, os, browser, device, gatewayDiagnostics)
     private val discordApiClient = HttpClient()
+
+    fun beginPresencePush(id: Long, log: (String) -> Unit): DiscordPresencePush =
+        DiscordPresencePush(id, log).also { it.started(discordWebSocket.presenceSnapshot()) }
 
     fun closeRPC() {
         discordWebSocket.close()
@@ -93,6 +99,7 @@ open class KizzyRPC(
         applicationId: String? = null,
         status: String? = "online",
         since: Long? = null,
+        diagnostic: DiscordPresencePush? = null,
     ) {
         // Kicked off before the artwork is mirrored below, so a handshake the
         // push is going to need anyway overlaps the round trip to Discord's CDN
@@ -111,10 +118,12 @@ open class KizzyRPC(
                     imageUrl = image,
                     userAgent = userAgent,
                     superPropertiesBase64 = superPropertiesBase64,
+                    onFallback = diagnostic?.let { it::assetFallback },
                 )
             }
         }
 
+        diagnostic?.stage = DiscordPushStage.ASSET_UPLOAD
         val presence = Presence(
             activities = listOf(
                 Activity(
@@ -142,7 +151,7 @@ open class KizzyRPC(
             since = since,
             status = status ?: "online",
         )
-        discordWebSocket.sendActivity(presence)
+        discordWebSocket.sendActivity(presence, diagnostic)
     }
 
     enum class Type(val value: Int) {

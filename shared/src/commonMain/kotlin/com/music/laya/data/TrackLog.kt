@@ -335,7 +335,7 @@ object TrackLog {
         }
     }
 
-    internal fun sanitizeForExport(text: String): String {
+    fun sanitizeForExport(text: String): String {
         var out = URL_SENSITIVE_REGEX.replace(text) { m ->
             val scheme = m.groupValues[1]
             val host = m.groupValues[2]

@@ -2,8 +2,10 @@ package com.music.laya.data.discord
 
 import android.content.Context
 import com.music.laya.R
+import com.music.laya.data.TrackLog
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
+import com.my.kizzy.gateway.DiscordPresencePush
 import com.my.kizzy.rpc.KizzyRPC
 import com.my.kizzy.rpc.RpcImage
 import java.util.Locale
@@ -40,6 +42,7 @@ class DiscordRPC(
     device = android.os.Build.DEVICE,
     userAgent = SuperProperties.userAgent,
     superPropertiesBase64 = SuperProperties.superPropertiesBase64,
+    gatewayDiagnostics = { TrackLog.i("Laya", it, about = null) },
 ) {
     /**
      * Pushes [song] to Discord as the current activity.
@@ -67,6 +70,7 @@ class DiscordRPC(
         activityType: String = "listening",
         activityName: String = "",
         audioQuality: String? = null,
+        diagnostic: DiscordPresencePush? = null,
     ) = runCatching {
         val currentTime = System.currentTimeMillis()
 
@@ -136,6 +140,7 @@ class DiscordRPC(
             endTime = currentTime + adjustedRemainingDuration,
             applicationId = DiscordApplication.ID,
             status = status,
+            diagnostic = diagnostic,
         )
     }
 

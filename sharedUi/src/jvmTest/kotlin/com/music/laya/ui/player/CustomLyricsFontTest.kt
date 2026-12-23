@@ -15,6 +15,13 @@ class CustomLyricsFontTest {
         assertEquals(28f / 34f, lyricFontScale(16f, 28, true))
     }
 
+    @Test fun oneLineStripKeepsItsSizeWhateverTheLyricSizeSetting() {
+        for (size in 18..52) {
+            assertEquals(1f, lyricFontScale(16f, size, customized = true, followSizeSetting = false))
+            assertEquals(1f, lyricFontScale(16f, size, customized = false, followSizeSetting = false))
+        }
+    }
+
     @Test fun automaticLineHeightRemainsAutomaticAtEverySupportedFontSize() {
         // The one-line lyric strip supplies no lineHeight. Its first timed lyric crashed build 38.
         val strip = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Bold)

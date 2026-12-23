@@ -16,9 +16,12 @@ import android.media.MediaMetadataRetriever
 import android.media.audiofx.AudioEffect
 import android.net.Uri
 import android.widget.Toast
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.Process
 import android.os.SystemClock
+import android.view.KeyEvent
 import com.music.laya.data.TelemetryProvenance
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -35,6 +38,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.core.content.IntentCompat
 import androidx.core.net.toUri
 import androidx.core.os.bundleOf
 import androidx.media3.common.MediaMetadata
@@ -173,6 +177,7 @@ import com.music.laya.playback.smart.VersionAudioAligner
 import com.music.laya.widget.MediaWidget
 import com.music.laya.widget.MediaWidgetSnapshot
 import com.music.laya.wear.WearBridge
+import com.my.kizzy.gateway.DiscordPresencePush
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -816,6 +821,8 @@ class PlaybackService : MediaLibraryService() {
      * finish in, leaving the profile on a track the listener passed seconds ago.
      */
     private var discordUpdateJob: Job? = null
+    private var discordPush: DiscordPresencePush? = null
+    private var discordPushId = 0L
 
     /**
      * Whether a presence has been published and not yet taken down.
@@ -828,6 +835,79 @@ class PlaybackService : MediaLibraryService() {
     private var discordPresenceUp = false
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val startupStallProbe = PlaybackStartupStallProbe()
+    private val startupAudioTracksOf = java.util.IdentityHashMap<ExoPlayer, AudioTrackLifecycleTracker>()
+    private var startupUnderruns = 0
+
+    private fun resetStartupAudioDiagnostics() {
+        startupStallProbe.reset()
+        startupUnderruns = 0
+    }
+
+    private fun startupForegroundState(): String {
+        val type = if (Build.VERSION.SDK_INT >= 29) runCatching { foregroundServiceType }.getOrNull() else null
+        return "svcFg=${isPlaybackOngoing()} fgType=${type ?: "unknown"}"
+    }
+
+    private fun startupOutput(): String = runCatching {
+        val device = resolveActiveOutputDevice()
+        "${device?.type?.let(PlaybackStartupNames::deviceType) ?: "unknown"}/${resolveActiveRouteKind(device).name}"
+    }.getOrDefault("unknown")
+
+    private fun watchStartupAudio(active: ExoPlayer, baselinePosMs: Long = active.currentPosition) {
+        val id = active.currentMediaItem?.mediaId
+        startupStallProbe.watch(
+            scope,
+            SystemClock::elapsedRealtime,
+            id,
+            baselinePosMs,
+            sample = {
+                if (player !== active) null else PlaybackStartupStallProbe.Sample(
+                    mediaId = active.currentMediaItem?.mediaId,
+                    isPlaying = active.isPlaying,
+                    positionMs = active.currentPosition,
+                    playbackSpeed = active.playbackParameters.speed,
+                )
+            },
+            onRecovery = { logStartupAudioAdvancing(id, it, recovered = true, source = "position") },
+        ) { elapsedMs, positionMs ->
+            val manager = audioManager
+            val musicActive = runCatching { manager?.isMusicActive }.getOrNull()
+            val mode = runCatching { manager?.mode?.let(PlaybackStartupNames::audioMode) }.getOrNull()
+            val volume = runCatching {
+                manager?.let { "${it.getStreamVolume(AudioManager.STREAM_MUSIC)}/${it.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}" }
+            }.getOrNull()
+            val track = startupAudioTracksOf[active]?.describe(SystemClock.elapsedRealtime()) ?: "none"
+            val bt = bluetoothTracker.telemetry.value
+            val codec = if (bt.isConnected) PlaybackStartupNames.bluetoothCodec(bt.codecName) else "disconnected"
+            PlaybackStartupDiagnostics.log(
+                "audio stall +${elapsedMs / 1_000}s: mediaId=${PlaybackStartupNames.mediaId(id)} " +
+                    "posMs=$positionMs state=${PlaybackStartupNames.state(active.playbackState)} " +
+                    "playWhenReady=${active.playWhenReady} suppression=${PlaybackStartupNames.suppression(active.playbackSuppressionReason)} " +
+                    "underruns=$startupUnderruns audioTrack=$track ${PlaybackStartupDiagnostics.processState()} " +
+                    "${startupForegroundState()} musicActive=${musicActive ?: "unknown"} audioMode=${mode ?: "unknown"} " +
+                    "musicVol=${volume ?: "unknown"} output=${startupOutput()} btCodec=$codec",
+                about = id,
+                persistence = StartupPersistence.ALWAYS,
+                warning = true,
+            )
+        }
+    }
+
+    private fun logStartupAudioAdvancing(id: String?, posMs: Long, recovered: Boolean, source: String) {
+        PlaybackStartupDiagnostics.log(
+            "audio advancing: mediaId=${PlaybackStartupNames.mediaId(id)} posMs=$posMs source=$source recovered=$recovered " +
+                "${PlaybackStartupDiagnostics.processState()} ${startupForegroundState()} output=${startupOutput()}",
+            about = id,
+            persistence = if (recovered) StartupPersistence.ALWAYS else StartupPersistence.WINDOW,
+        )
+    }
+
+    private fun watchAdoptedStartupAudio(incoming: ExoPlayer) {
+        if (!incoming.isPlaying) return
+        watchStartupAudio(incoming)
+    }
+
     private data class SourceRoute(
         val quality: com.music.laya.data.sources.StreamRequest,
         val atmos: Boolean,
@@ -1044,9 +1124,19 @@ class PlaybackService : MediaLibraryService() {
      * time: the one [player] names.
      */
     private val playbackListener = object : Player.Listener {
+        private var startupSeek: Pair<ExoPlayer, Player.PositionInfo>? = null
+
         override fun onEvents(player: Player, events: Player.Events) {
             val activePlayer = this@PlaybackService.player ?: return
             if (player !== activePlayer) return
+            startupSeek?.let { (owner, seek) ->
+                startupSeek = null
+                if (owner === activePlayer && activePlayer.isPlaying &&
+                    seek.mediaItem?.mediaId == activePlayer.currentMediaItem?.mediaId
+                ) {
+                    watchStartupAudio(activePlayer, seek.positionMs)
+                }
+            }
             bufferedBeforeSeek = activePlayer.bufferedPosition
             activePlayer.currentMediaItem?.mediaId?.let { id ->
                 metrics.buffering(id, activePlayer.playWhenReady && activePlayer.playbackState == Player.STATE_BUFFERING)
@@ -1058,6 +1148,15 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
+            if (isPlaying) watchStartupAudio(exoPlayer) else startupStallProbe.reset()
+            PlaybackStartupDiagnostics.log(
+                "isPlaying: isPlaying=$isPlaying state=${PlaybackStartupNames.state(exoPlayer.playbackState)} " +
+                    "playWhenReady=${exoPlayer.playWhenReady} suppression=${PlaybackStartupNames.suppression(exoPlayer.playbackSuppressionReason)} " +
+                    "posMs=${exoPlayer.currentPosition} ${PlaybackStartupDiagnostics.processState()} " +
+                    "${startupForegroundState()} output=${startupOutput()}",
+                about = exoPlayer.currentMediaItem?.mediaId,
+                persistence = StartupPersistence.WINDOW,
+            )
             if (isPlaying) {
                 // Sound is out of the speaker, so whatever happens to this track
                 // from here is a failure mid-song. Also the one thing that can
@@ -1126,6 +1225,14 @@ class PlaybackService : MediaLibraryService() {
          * on the audio, which is what the media notification shows too.
          */
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            player?.let {
+                PlaybackStartupDiagnostics.log(
+                    "playWhenReady: playWhenReady=$playWhenReady reason=${PlaybackStartupNames.playWhenReadyReason(reason)} " +
+                        "state=${PlaybackStartupNames.state(it.playbackState)} suppression=${PlaybackStartupNames.suppression(it.playbackSuppressionReason)}",
+                    about = it.currentMediaItem?.mediaId,
+                    persistence = StartupPersistence.WINDOW,
+                )
+            }
             if (playWhenReady) player?.currentMediaItem?.let {
                 if (!metrics.hasTrack(it.mediaId)) {
                     startPlaybackMetrics(it, null)
@@ -1144,6 +1251,16 @@ class PlaybackService : MediaLibraryService() {
             partySync?.onPlayWhenReadyChanged(playWhenReady, reason)
         }
 
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            val active = player ?: return
+            PlaybackStartupDiagnostics.log(
+                "suppression: reason=${PlaybackStartupNames.suppression(playbackSuppressionReason)} " +
+                    "playWhenReady=${active.playWhenReady} state=${PlaybackStartupNames.state(active.playbackState)}",
+                about = active.currentMediaItem?.mediaId,
+                persistence = StartupPersistence.WINDOW,
+            )
+        }
+
         /**
          * A seek is the one change to a playing track that no other callback
          * reports, and the only one Discord cannot work out for itself: its bar
@@ -1157,6 +1274,11 @@ class PlaybackService : MediaLibraryService() {
             reason: Int,
         ) {
             val exoPlayer = player ?: return
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                startupStallProbe.reset()
+                // onEvents runs after any media-item transition in the same seek.
+                startupSeek = if (exoPlayer.isPlaying) exoPlayer to newPosition else null
+            }
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                 lastSeekAt = SystemClock.elapsedRealtime()
                 if (!replacingRendition && !installingQueue) {
@@ -1178,10 +1300,12 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            startupStallProbe.reset()
             playingMediaId = mediaItem?.mediaId
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
+            if (mediaItem != null && exoPlayer.isPlaying) watchStartupAudio(exoPlayer)
             if (replacingRendition) return
             // A quality swap replaces the playing item, which Media3
             // reports here as a playlist change — indistinguishable, from
@@ -1261,6 +1385,12 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
+            PlaybackStartupDiagnostics.log(
+                "playback state: state=${PlaybackStartupNames.state(state)} playWhenReady=${exoPlayer.playWhenReady} " +
+                    "isPlaying=${exoPlayer.isPlaying} suppression=${PlaybackStartupNames.suppression(exoPlayer.playbackSuppressionReason)}",
+                about = exoPlayer.currentMediaItem?.mediaId,
+                persistence = StartupPersistence.WINDOW,
+            )
             if (state == Player.STATE_ENDED) {
                 SleepTimer.cancel()
                 // The queue ran dry, so no transition will ever close the last
@@ -1427,6 +1557,14 @@ class PlaybackService : MediaLibraryService() {
             eventTime: AnalyticsListener.EventTime,
             playoutStartSystemTimeMs: Long,
         ) {
+            val mediaId = eventTime.mediaId()
+            val active = player
+            val recovered = if (active != null && active.isPlaying && active.currentMediaItem?.mediaId == mediaId) {
+                startupStallProbe.advance(mediaId, eventTime.realtimeMs) == true
+            } else {
+                false
+            }
+            logStartupAudioAdvancing(mediaId, eventTime.eventPlaybackPositionMs, recovered, source = "callback")
             eventTime.mediaId()?.let { id ->
                 if (player?.currentMediaItem?.mediaId == id) metrics.audible(id, eventTime.realtimeMs)
             }
@@ -1481,6 +1619,7 @@ class PlaybackService : MediaLibraryService() {
             eventTime: AnalyticsListener.EventTime,
             audioTrackConfig: AudioSink.AudioTrackConfig,
         ) {
+            startupUnderruns = 0
             AudioOutputStatus.publishAudioTrack(
                 encoding = audioTrackConfig.encoding,
                 sampleRateHz = audioTrackConfig.sampleRate,
@@ -1490,6 +1629,51 @@ class PlaybackService : MediaLibraryService() {
                 "AUDIO_OUT",
                 "AudioTrack ${audioTrackConfig.sampleRate}Hz encoding=${audioTrackConfig.encoding}",
                 about = eventTime.mediaId(),
+            )
+            PlaybackStartupDiagnostics.log(
+                "audio track initialized: bufferSize=${audioTrackConfig.bufferSize} " +
+                    "channelCount=${Integer.bitCount(audioTrackConfig.channelConfig)}",
+                about = eventTime.mediaId(),
+                persistence = StartupPersistence.WINDOW,
+            )
+        }
+
+        override fun onAudioTrackReleased(eventTime: AnalyticsListener.EventTime, config: AudioSink.AudioTrackConfig) {
+            PlaybackStartupDiagnostics.log(
+                "audio track released: sampleRate=${config.sampleRate} encoding=${config.encoding}",
+                about = eventTime.mediaId(),
+                persistence = StartupPersistence.WINDOW,
+            )
+        }
+
+        override fun onAudioUnderrun(
+            eventTime: AnalyticsListener.EventTime,
+            bufferSize: Int,
+            bufferSizeMs: Long,
+            elapsedSinceLastFeedMs: Long,
+        ) {
+            startupUnderruns++
+            if (startupUnderruns <= 3) {
+                PlaybackStartupDiagnostics.log(
+                    "audio underrun: count=$startupUnderruns bufferSizeMs=$bufferSizeMs elapsedSinceLastFeedMs=$elapsedSinceLastFeedMs",
+                    about = eventTime.mediaId(),
+                    persistence = StartupPersistence.ALWAYS,
+                    warning = true,
+                )
+            }
+        }
+
+        override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, e: Exception) {
+            PlaybackStartupDiagnostics.log(
+                "audio sink error: ${e::class.simpleName}", about = eventTime.mediaId(),
+                persistence = StartupPersistence.ALWAYS, warning = true,
+            )
+        }
+
+        override fun onAudioCodecError(eventTime: AnalyticsListener.EventTime, e: Exception) {
+            PlaybackStartupDiagnostics.log(
+                "audio codec error: ${e::class.simpleName}", about = eventTime.mediaId(),
+                persistence = StartupPersistence.ALWAYS, warning = true,
             )
         }
 
@@ -1511,6 +1695,18 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
+        setListener(object : MediaSessionService.Listener {
+            override fun onForegroundServiceStartNotAllowedException() {
+                val id = player?.currentMediaItem?.mediaId
+                PlaybackStartupDiagnostics.log(
+                    "foreground service start refused: ForegroundServiceStartNotAllowedException mediaId=${PlaybackStartupNames.mediaId(id)} " +
+                        "${PlaybackStartupDiagnostics.processState()} ${startupForegroundState()}",
+                    about = id,
+                    persistence = StartupPersistence.TRIGGER,
+                    warning = true,
+                )
+            }
+        })
 
         if (com.music.laya.data.innertube.Innertube.cookie == null) {
             com.music.laya.data.innertube.Innertube.cookie = com.music.laya.auth.AuthStore(this).cookie
@@ -2113,6 +2309,13 @@ class PlaybackService : MediaLibraryService() {
         } else {
             restoreBoundedQueueOrLast(exoPlayer)
         }
+        val restoredMediaId = exoPlayer.currentMediaItem?.mediaId
+        PlaybackStartupDiagnostics.log(
+            "service create: pid=${Process.myPid()} ${PlaybackStartupDiagnostics.processState()} restored=$restored " +
+                "queueCount=${exoPlayer.mediaItemCount} mediaId=${PlaybackStartupNames.mediaId(restoredMediaId)} posMs=${exoPlayer.currentPosition}",
+            about = restoredMediaId,
+            persistence = StartupPersistence.TRIGGER,
+        )
         if (restored) {
             if (isAutoplayPausedByRepeat(exoPlayer.repeatMode)) {
                 stashAutoplayTracks()
@@ -2236,7 +2439,26 @@ class PlaybackService : MediaLibraryService() {
         deferPlayToParty = { partySync?.shouldDeferPlay() == true },
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
         cast = speakers,
+        logTransport = ::logStartupTransport,
     ) { lastPublishedSubtitle }
+
+    private fun MediaSession.ControllerInfo.isExternalStartupController(): Boolean =
+        packageName != this@PlaybackService.packageName || uid != Process.myUid()
+
+    private fun MediaSession.ControllerInfo.startupCaller(): String =
+        "packageName=${PlaybackStartupNames.packageName(packageName)} uid=$uid"
+
+    private fun logStartupTransport(command: String, outcome: StartupTransportOutcome, active: Player) {
+        val controller = mediaSession?.controllerForCurrentRequest
+        val id = active.currentMediaItem?.mediaId
+        PlaybackStartupDiagnostics.log(
+            "session $command: outcome=${outcome.label} ${controller?.startupCaller() ?: "controller=internal"} " +
+                "mediaId=${PlaybackStartupNames.mediaId(id)} state=${PlaybackStartupNames.state(active.playbackState)} " +
+                "playWhenReady=${active.playWhenReady} isPlaying=${active.isPlaying}",
+            about = id,
+            persistence = StartupPersistence.triggerIf(controller?.isExternalStartupController() == true),
+        )
+    }
 
     /**
      * The stream a Cast receiver can open for [item], or null when there is none
@@ -2874,6 +3096,7 @@ class PlaybackService : MediaLibraryService() {
         outgoing.removeListener(playbackListener)
         outgoing.removeAnalyticsListener(formatListener)
 
+        resetStartupAudioDiagnostics()
         player = incoming
         playingMediaId = incoming.currentMediaItem?.mediaId
         spare = outgoing
@@ -2884,6 +3107,7 @@ class PlaybackService : MediaLibraryService() {
 
         incoming.addListener(playbackListener)
         incoming.addAnalyticsListener(formatListener)
+        watchAdoptedStartupAudio(incoming)
 
         mediaSession?.player = newSessionPlayer(incoming, requireNotNull(crossfade))
 
@@ -4042,6 +4266,23 @@ class PlaybackService : MediaLibraryService() {
             built.trackSelectionParameters = built.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
             karaokeOf[built] = karaoke
+            val audioTrackLifecycle = AudioTrackLifecycleTracker()
+            startupAudioTracksOf[built] = audioTrackLifecycle
+            built.addAnalyticsListener(object : AnalyticsListener {
+                override fun onAudioTrackInitialized(
+                    eventTime: AnalyticsListener.EventTime,
+                    audioTrackConfig: AudioSink.AudioTrackConfig,
+                ) {
+                    audioTrackLifecycle.onInitialized(eventTime.realtimeMs)
+                }
+
+                override fun onAudioTrackReleased(
+                    eventTime: AnalyticsListener.EventTime,
+                    audioTrackConfig: AudioSink.AudioTrackConfig,
+                ) {
+                    audioTrackLifecycle.onReleased()
+                }
+            })
             built.addListener(object : Player.Listener {
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     bindKaraoke(karaoke, mediaItem)
@@ -4096,6 +4337,7 @@ class PlaybackService : MediaLibraryService() {
         outgoing.removeAnalyticsListener(formatListener)
         // The fields move before the listeners are attached, so anything the
         // first callback reads already describes the new arrangement.
+        resetStartupAudioDiagnostics()
         player = incoming
         playingMediaId = incoming.currentMediaItem?.mediaId
         spare = outgoing
@@ -4104,6 +4346,7 @@ class PlaybackService : MediaLibraryService() {
         spareFilter = heldFilter
         incoming.addListener(playbackListener)
         incoming.addAnalyticsListener(formatListener)
+        watchAdoptedStartupAudio(incoming)
 
         mediaSession?.player = newSessionPlayer(incoming, requireNotNull(crossfade))
 
@@ -7801,6 +8044,7 @@ class PlaybackService : MediaLibraryService() {
             karaokeB,
             ownsSession = false,
         )
+        resetStartupAudioDiagnostics()
         player = newActive
         spare = newSpare
         newSpare.audioSessionId = newActive.audioSessionId
@@ -7831,6 +8075,8 @@ class PlaybackService : MediaLibraryService() {
         if (items.isNotEmpty()) newActive.prepare()
         newActive.playWhenReady = playWhenReady
 
+        startupAudioTracksOf.remove(oldActive)
+        startupAudioTracksOf.remove(oldSpare)
         oldActive.release()
         oldSpare.release()
         TrackLog.i(
@@ -8339,6 +8585,7 @@ class PlaybackService : MediaLibraryService() {
                     // can't leave the old one's socket up publishing under a
                     // profile the user has just disconnected.
                     discordUpdateJob?.cancel()
+                    discordPush = null
                     discordRpc?.let { rpc ->
                         val wasUp = discordPresenceUp
                         discordPresenceUp = false
@@ -8455,8 +8702,18 @@ class PlaybackService : MediaLibraryService() {
      * track change.
      */
     private fun pushDiscordPresence(exoPlayer: ExoPlayer) {
-        val rpc = discordRpc ?: return
-        val song = listenSong(exoPlayer.currentMediaItem) ?: return
+        val rpc = discordRpc ?: run {
+            TrackLog.i(
+                "Laya",
+                "Discord push not_attempted enabled=${AppSettings.discordRpcEnabled.value} " +
+                    "accountConnected=${AppSettings.discordToken.value.isNotBlank()}",
+                about = exoPlayer.currentMediaItem?.mediaId,
+            )
+            return
+        }
+        val item = exoPlayer.currentMediaItem ?: return
+        val song = listenSong(item) ?: return
+        val trackId = item.mediaId
         // Read on the main thread, before the push is handed to IO: by the time
         // a coroutine gets to run, the queue may have moved on, and ExoPlayer's
         // state is only legal to read from the thread it was built on.
@@ -8477,7 +8734,12 @@ class PlaybackService : MediaLibraryService() {
         val audioQuality = discordAudioQualityLine(NerdStats.current.value)
             .takeIf { AppSettings.discordShowAudioQuality.value }
 
+        discordPush?.markSuperseded()
         discordUpdateJob?.cancel()
+        val diagnostic = rpc.beginPresencePush(++discordPushId) {
+            TrackLog.i("Laya", it, about = trackId)
+        }
+        discordPush = diagnostic
         discordPresenceUp = true
         discordUpdateJob = scope.launch(Dispatchers.IO) {
             rpc.updateSong(
@@ -8494,9 +8756,10 @@ class PlaybackService : MediaLibraryService() {
                 activityType = AppSettings.discordActivityType.value,
                 activityName = AppSettings.discordActivityName.value,
                 audioQuality = audioQuality,
-            ).onFailure {
-                TrackLog.d("Laya", "Discord presence failed: ${it.message}", about = song.videoId)
-            }
+                diagnostic = diagnostic,
+            ).onFailure { diagnostic.finish(it, cancelled = it is CancellationException && !isActive) }
+        }.also { job ->
+            job.invokeOnCompletion { diagnostic.finish(it, cancelled = it is CancellationException) }
         }
     }
 
@@ -8509,6 +8772,7 @@ class PlaybackService : MediaLibraryService() {
         if (!discordPresenceUp) return
         discordPresenceUp = false
         discordUpdateJob?.cancel()
+        discordPush = null
         discordUpdateJob = scope.launch(Dispatchers.IO) {
             runCatching { rpc.close() }
         }
@@ -8539,20 +8803,43 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
-        val session = mediaSession ?: return null
-        val trusted = hasFullAccess(session, controllerInfo)
-        if (!ExternalControllerPolicy.servesSession(
-                trusted = trusted,
-                isPreinstalled = !trusted && isPreinstalledUid(controllerInfo.uid),
-                hasNotificationAccess = !trusted && isNotificationListener(controllerInfo),
-                callerUid = controllerInfo.uid,
-            )
-        ) {
-            TrackLog.d("Laya", "untrusted media controller ${controllerInfo.packageName} (uid=${controllerInfo.uid}) denied session")
-            return null
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action
+        if (action != null) PlaybackStartupDiagnostics.openPersistenceWindow()
+        val result = super.onStartCommand(intent, flags, startId)
+        val key = if (intent != null && action == Intent.ACTION_MEDIA_BUTTON) {
+            runCatching { IntentCompat.getParcelableExtra(intent, Intent.EXTRA_KEY_EVENT, KeyEvent::class.java) }.getOrNull()
+        } else {
+            null
         }
-        return session
+        PlaybackStartupDiagnostics.log(
+            "onStartCommand: action=${PlaybackStartupNames.startAction(action)} flags=$flags startId=$startId" +
+                (key?.let { " keyCode=${it.keyCode} keyAction=${it.action}" } ?: ""),
+            persistence = if (action != null) StartupPersistence.ALWAYS else StartupPersistence.MEMORY,
+        )
+        return result
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
+        val session = mediaSession
+        val trusted = session != null && hasFullAccess(session, controllerInfo)
+        val preinstalled = session != null && !trusted && isPreinstalledUid(controllerInfo.uid)
+        val listener = session != null && !trusted && isNotificationListener(controllerInfo)
+        val legacyUid = controllerInfo.uid < 0
+        val served = session != null && ExternalControllerPolicy.servesSession(trusted, preinstalled, listener, controllerInfo.uid)
+        val role = when {
+            session == null -> "none"
+            legacyUid -> "legacyUid"
+            trusted -> "trusted"
+            preinstalled -> "preinstalled"
+            listener -> "listener"
+            else -> "none"
+        }
+        PlaybackStartupDiagnostics.log(
+            "onGetSession: ${controllerInfo.startupCaller()} decision=${if (served) "served" else "denied"} role=$role",
+            persistence = StartupPersistence.triggerIf(legacyUid || controllerInfo.isExternalStartupController()),
+        )
+        return session.takeIf { served }
     }
 
     /**
@@ -8587,6 +8874,9 @@ class PlaybackService : MediaLibraryService() {
 
 
     override fun onDestroy() {
+        startupStallProbe.reset()
+        clearListener()
+        PlaybackStartupDiagnostics.log("service destroy: pid=${Process.myPid()}", persistence = StartupPersistence.ALWAYS)
         invalidateSourceReopens()
         metrics.finish()
         CarConnectionState.connected.value = false
@@ -8683,6 +8973,7 @@ class PlaybackService : MediaLibraryService() {
         // is not a reason to leave either behind.
         spare?.release()
         spare = null
+        startupAudioTracksOf.clear()
         AudioOutputStatus.reset()
         NerdStats.forgetLastSession()
         localBitrateCache.clear()
@@ -8853,6 +9144,7 @@ class PlaybackService : MediaLibraryService() {
         private val lockedTransport: (Boolean) -> Boolean,
         /** Cast or the watch, whichever is the speaker — its clock is what this reports. */
         private val cast: RemoteSpeaker,
+        private val logTransport: (String, StartupTransportOutcome, Player) -> Unit,
         private val getSubtitle: () -> String?,
     ) : ForwardingPlayer(player), CastSink {
 
@@ -9128,27 +9420,40 @@ class PlaybackService : MediaLibraryService() {
             // Locked, this plays only here — the party carries on untouched and
             // this device rejoins it wherever it has got to. See
             // [PartySync.onLockedTransport], which owns that catch-up.
-            if (lockedTransport(true)) return
+            if (lockedTransport(true)) {
+                logTransport("play", StartupTransportOutcome.LOCKED_PARTY, this)
+                return
+            }
             onUserIntent()
             // Held back only when a party will schedule the start for everyone
             // at once — see [PartySync.shouldDeferPlay], which starts the player
             // itself on the party's instant, and starts it anyway if the party
             // never answers. Outside a party this is an ordinary play().
-            if (deferPlayToParty()) return
+            if (deferPlayToParty()) {
+                logTransport("play", StartupTransportOutcome.DEFERRED_PARTY, this)
+                return
+            }
             if (cast.active) {
+                logTransport("play", StartupTransportOutcome.CAST, this)
                 cast.play()
                 return
             }
+            logTransport("play", StartupTransportOutcome.LOCAL, this)
             super.play()
         }
 
         override fun pause() {
-            if (lockedTransport(false)) return
+            if (lockedTransport(false)) {
+                logTransport("pause", StartupTransportOutcome.LOCKED_PARTY, this)
+                return
+            }
             onUserIntent()
             if (cast.active) {
+                logTransport("pause", StartupTransportOutcome.CAST, this)
                 cast.pause()
                 return
             }
+            logTransport("pause", StartupTransportOutcome.LOCAL, this)
             super.pause()
         }
 
@@ -9156,19 +9461,33 @@ class PlaybackService : MediaLibraryService() {
         // is the listener's own business, and the lifecycle paths that call it
         // are not asking to move the party.
         override fun stop() {
-            if (locked()) { super.stop(); return }
+            if (locked()) {
+                logTransport("stop", StartupTransportOutcome.LOCAL, this)
+                super.stop()
+                return
+            }
             onUserIntent()
+            logTransport("stop", StartupTransportOutcome.LOCAL, this)
             super.stop()
         }
 
         override fun setPlayWhenReady(playWhenReady: Boolean) {
-            if (lockedTransport(playWhenReady)) return
+            val command = "setPlayWhenReady($playWhenReady)"
+            if (lockedTransport(playWhenReady)) {
+                logTransport(command, StartupTransportOutcome.LOCKED_PARTY, this)
+                return
+            }
             onUserIntent()
-            if (playWhenReady && deferPlayToParty()) return
+            if (playWhenReady && deferPlayToParty()) {
+                logTransport(command, StartupTransportOutcome.DEFERRED_PARTY, this)
+                return
+            }
             if (cast.active) {
+                logTransport(command, StartupTransportOutcome.CAST, this)
                 if (playWhenReady) cast.play() else cast.pause()
                 return
             }
+            logTransport(command, StartupTransportOutcome.LOCAL, this)
             super.setPlayWhenReady(playWhenReady)
         }
 
@@ -9471,11 +9790,18 @@ class PlaybackService : MediaLibraryService() {
             val preinstalled = !trusted && isPreinstalledUid(controller.uid)
             val listener = !trusted && !preinstalled && isNotificationListener(controller)
             if (!ExternalControllerPolicy.acceptsConnection(trusted, preinstalled, listener)) {
-                TrackLog.d("Laya", "untrusted media controller ${controller.packageName} (uid=${controller.uid}) refused")
+                PlaybackStartupDiagnostics.log(
+                    "onConnect: ${controller.startupCaller()} decision=denied role=none",
+                    persistence = StartupPersistence.triggerIf(controller.isExternalStartupController()),
+                )
                 return MediaSession.ConnectionResult.reject()
             }
+            val role = if (trusted) "trusted" else if (preinstalled) "preinstalled" else "listener"
+            PlaybackStartupDiagnostics.log(
+                "onConnect: ${controller.startupCaller()} decision=${if (trusted) "full" else "transportOnly"} role=$role",
+                persistence = StartupPersistence.triggerIf(controller.isExternalStartupController()),
+            )
             if (!trusted) {
-                TrackLog.d("Laya", "media controller ${controller.packageName} connected with transport controls only")
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
                     .setAvailablePlayerCommands(untrustedPlayerCommands)
                     .setAvailableSessionCommands(SessionCommands.EMPTY)
@@ -9908,6 +10234,18 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             isForPlayback: Boolean,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future(Dispatchers.IO) {
+            fun resolved(branch: String, result: MediaSession.MediaItemsWithStartPosition): MediaSession.MediaItemsWithStartPosition {
+                val id = result.mediaItems.getOrNull(result.startIndex)?.mediaId
+                PlaybackStartupDiagnostics.log(
+                    "onPlaybackResumption: ${controller.startupCaller()} isForPlayback=$isForPlayback branch=$branch " +
+                        "itemCount=${result.mediaItems.size} startIndex=${result.startIndex} startPositionMs=${result.startPositionMs} " +
+                        "mediaId=${PlaybackStartupNames.mediaId(id)}",
+                    about = id,
+                    persistence = StartupPersistence.TRIGGER,
+                )
+                return result
+            }
+
             // 1. If player currently holds items in its queue, resume from it
             val currentQueue = withContext(Dispatchers.Main) {
                 val activePlayer = player ?: return@withContext null
@@ -9921,28 +10259,28 @@ class PlaybackService : MediaLibraryService() {
                     startPositionMs,
                 )
             }
-            if (currentQueue != null) return@future currentQueue
+            if (currentQueue != null) return@future resolved("currentQueue", currentQueue)
 
             // 2. Fallback to local downloaded songs (offline-ready)
             val downloaded = Downloads.getDownloadedSongs(this@PlaybackService)
             if (downloaded.isNotEmpty()) {
                 val items = downloaded.map { it.toMediaItem() }
-                return@future MediaSession.MediaItemsWithStartPosition(
+                return@future resolved("downloaded", MediaSession.MediaItemsWithStartPosition(
                     ImmutableList.copyOf(items),
                     0,
                     0L,
-                )
+                ))
             }
 
             // 3. Fallback to device local music
             val localSongs = LocalMediaRepository.getLocalMusic(this@PlaybackService)
             if (localSongs.isNotEmpty()) {
                 val items = localSongs.map { it.toMediaItem() }
-                return@future MediaSession.MediaItemsWithStartPosition(
+                return@future resolved("local", MediaSession.MediaItemsWithStartPosition(
                     ImmutableList.copyOf(items),
                     0,
                     0L,
-                )
+                ))
             }
 
             // 5. Fallback to Quick Picks / Home shelves
@@ -9958,19 +10296,19 @@ class PlaybackService : MediaLibraryService() {
             }
 
             if (fallbackSongs.isNotEmpty()) {
-                return@future MediaSession.MediaItemsWithStartPosition(
+                return@future resolved("home", MediaSession.MediaItemsWithStartPosition(
                     ImmutableList.copyOf(fallbackSongs),
                     0,
                     0L,
-                )
+                ))
             }
 
             // Return empty instead of throwing an unhandled exception to prevent crash
-            MediaSession.MediaItemsWithStartPosition(
+            resolved("empty", MediaSession.MediaItemsWithStartPosition(
                 ImmutableList.of(),
                 0,
                 0L,
-            )
+            ))
         }
 
         override fun onSearch(

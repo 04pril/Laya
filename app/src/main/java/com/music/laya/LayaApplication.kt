@@ -37,6 +37,7 @@ import com.music.laya.playback.LastPlayed
 import com.music.laya.playback.MusicLink
 import com.music.laya.playback.BoundedContextPersistence
 import com.music.laya.playback.OriginalVersion
+import com.music.laya.playback.PlaybackStartupDiagnostics
 import com.music.laya.data.innertube.Innertube
 import com.music.laya.data.innertube.AndroidStreamHooks
 import com.music.laya.data.listentogether.ListenTogether
@@ -77,6 +78,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         // The player is drawn by the shared UI module; this is what it reads
         // underneath — settings, the Canvas decoder, outputs, the party.
         AndroidStreamHooks.installEarly()
+        PlaybackStartupDiagnostics.init(this)
         // Karaoke's vocal model ships in the assets; ONNX Runtime wants a file,
         // so it is copied out the first time karaoke runs. Where builds that
         // downloaded it kept their copy goes.

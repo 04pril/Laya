@@ -814,6 +814,7 @@ private fun SweptLyricLine(
     translationProgress: State<Float>? = null,
     /** What the words are set in — see [PanelVoice] for which lines differ. */
     color: Color = Color.White,
+    followSizeSetting: Boolean = true,
 ) {
     var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
 
@@ -921,8 +922,8 @@ private fun SweptLyricLine(
         contentAlignment = if (right) AbsoluteAlignment.TopRight else AbsoluteAlignment.TopLeft,
     ) {
         Text(
-            text = customizedLyricText(line.text, style.fontSize.value),
-            style = customizedLyricStyle(style),
+            text = customizedLyricText(line.text, style.fontSize.value, followSizeSetting),
+            style = customizedLyricStyle(style, followSizeSetting),
             color = color.copy(alpha = dimAlpha),
             maxLines = maxLines,
             overflow = overflow,
@@ -931,8 +932,8 @@ private fun SweptLyricLine(
         )
         if (glowAlpha > 0.01f) {
             Text(
-                text = customizedLyricText(line.text, style.fontSize.value),
-                style = customizedLyricStyle(style),
+                text = customizedLyricText(line.text, style.fontSize.value, followSizeSetting),
+                style = customizedLyricStyle(style, followSizeSetting),
                 color = color,
                 maxLines = maxLines,
                 overflow = overflow,
@@ -963,8 +964,8 @@ private fun SweptLyricLine(
             )
         }
         Text(
-            text = customizedLyricText(line.text, style.fontSize.value),
-            style = customizedLyricStyle(style),
+            text = customizedLyricText(line.text, style.fontSize.value, followSizeSetting),
+            style = customizedLyricStyle(style, followSizeSetting),
             color = color,
             maxLines = maxLines,
             overflow = overflow,
@@ -3166,6 +3167,7 @@ private fun CurrentLyricLine(
                     modifier = fit,
                     maxLines = 1,
                     rise = false,
+                    followSizeSetting = false,
                 )
             } else {
                 Text(

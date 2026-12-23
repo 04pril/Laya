@@ -208,6 +208,9 @@ import com.music.laya.playback.AudioCache
 import com.music.laya.playback.LinkRequest
 import com.music.laya.playback.MusicLink
 import com.music.laya.playback.OriginalVersion
+import com.music.laya.playback.PlaybackStartupDiagnostics
+import com.music.laya.playback.PlaybackStartupNames
+import com.music.laya.playback.StartupPersistence
 import com.music.laya.playback.PlayerDeepLink
 import com.music.laya.playback.QueueBuilder
 import com.music.laya.playback.QueueCoordinator
@@ -478,6 +481,7 @@ class MainActivity : AppCompatActivity() {
                         windowWidth = maxWidth,
                         windowHeight = maxHeight,
                         appBackdrop = appBackdrop,
+                        resumeCallingPackage = { this@MainActivity.callingPackage },
                     )
                     // Over the app rather than in its place, so nothing in it is torn down
                     // and it is all still there on the way back out of the window.
@@ -576,6 +580,7 @@ private fun LayaApp(
      */
     windowHeight: Dp,
     appBackdrop: LayerBackdrop,
+    resumeCallingPackage: () -> String?,
     viewModel: MainViewModel = viewModel(),
 ) {
     val context = LocalContext.current
@@ -2258,7 +2263,20 @@ private fun LayaApp(
             // "Play music", nothing named. The playback service restores its
             // bounded queue before the controller connects, so this resumes
             // both a live session and one recovered after process death.
-            LinkRequest.Resume -> if (session.mediaItemCount > 0) session.play()
+            LinkRequest.Resume -> {
+                val count = session.mediaItemCount
+                val caller = runCatching(resumeCallingPackage).getOrNull()
+                    ?.let(PlaybackStartupNames::packageName)
+                    ?.takeUnless { it == "unknown" }
+                val attribution = caller?.let { "callingPackage=$it" } ?: "source=MusicLink"
+                val outcome = if (count > 0) "play-dispatched" else "skipped-empty-queue"
+                PlaybackStartupDiagnostics.log(
+                    "LinkRequest.Resume: $attribution queueCount=$count outcome=$outcome",
+                    about = session.currentMediaItem?.mediaId,
+                    persistence = StartupPersistence.TRIGGER,
+                )
+                if (count > 0) session.play()
+            }
             // What a tap on the Search tab does, from the launcher.
             LinkRequest.OpenSearch -> {
                 dismissPlayer()
