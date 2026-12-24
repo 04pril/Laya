@@ -289,7 +289,7 @@ object StreamResolver {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e::class.simpleName}: ${e.message}")
+                TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e::class.simpleName}: ${e.message}${whyRefused(e)}")
                 return null
             } ?: return null
             val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") { probe(found.url) }
@@ -324,7 +324,7 @@ object StreamResolver {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            TrackLog.w(TAG, "asking for $videoId as an upload failed: ${e::class.simpleName}: ${e.message}")
+            TrackLog.w(TAG, "asking for $videoId as an upload failed: ${e::class.simpleName}: ${e.message}${whyRefused(e)}")
             return null
         }
         if (found == null) {
@@ -840,6 +840,19 @@ object StreamResolver {
         val answer = InnerTubeXResolver.playability(videoId) ?: return null
         TrackLog.w(TAG, "YouTube on $videoId: ${answer.status}${answer.reason?.let { " ($it)" } ?: ""}")
         return if (answer.refused) answer.reason ?: answer.status else null
+    }
+
+    /**
+     * What YouTube said to each client when nothing would play, which "no playable stream" leaves out: a proxy exit
+     * refused as a bot otherwise reads the same as a track that is really gone.
+     */
+    internal fun whyRefused(e: Exception): String {
+        val refused = e as? com.metrolist.innertubex.extraction.StreamResolveException ?: return ""
+        val attempts = refused.diagnostics?.attempts.orEmpty()
+            .joinToString("; ") { "${it.clientName}/${it.profileId}: ${it.outcome}" }
+        return " [reason=${refused.reason}" +
+            (if (refused.diagnostics?.usedAuthenticatedWatchPage == true) ", signed-in retry" else "") +
+            (if (attempts.isEmpty()) "" else ", attempts: $attempts") + "]"
     }
 
     private fun permanentReason(e: Throwable): String? = when (e) {

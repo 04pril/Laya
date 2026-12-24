@@ -799,6 +799,53 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private var rangeServe: Serve?
     private var rangeRefused = false
     private let seekWindow: Int64 = 1024 * 1024
+    private var flacHeadToken: Int?
+    private var flacHeadCompletion: ((FlacHeadResult) -> Void)?
+    private var flacHeadDeadline: DispatchTime?
+
+    enum FlacHeadResult { case ready, slow, failed(Int) }
+
+    var needsFlacHead: Bool {
+        streaming &&
+            mimeType.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() == "audio/flac"
+    }
+
+    func waitForFlacHead(bounded: Bool = true, completion: @escaping (FlacHeadResult) -> Void) {
+        queue.async { [self] in
+            guard !self.invalidated else { return }
+            self.flacHeadCompletion = completion
+            if self.entry == nil { self.entry = StreamCache.shared.acquire(self.source, headers: self.headers) }
+            if bounded {
+                let deadline = DispatchTime.now() + 4
+                self.flacHeadDeadline = deadline
+                self.queue.asyncAfter(deadline: deadline) { [weak self] in self?.checkFlacHead() }
+            }
+            self.checkFlacHead()
+        }
+    }
+
+    private func checkFlacHead() {
+        guard let entry, let completion = flacHeadCompletion else { return }
+        if let token = flacHeadToken { entry.cancelWait(token); flacHeadToken = nil }
+        let state = entry.state
+        let result: FlacHeadResult
+        if StreamCache.Entry.hasFlacHead(written: state.written, length: state.length, complete: state.complete) {
+            result = .ready
+        } else if state.status != 0 || state.complete {
+            if switchedMirror(written: state.written) { return checkFlacHead() }
+            result = .failed(state.status == 0 ? NSURLErrorZeroByteResource : state.status)
+        } else if let deadline = flacHeadDeadline, DispatchTime.now() >= deadline {
+            result = .slow
+        } else {
+            flacHeadToken = entry.waitForFlacHead(on: queue) { [weak self, weak entry] in
+                guard let self, self.entry === entry else { return }
+                self.checkFlacHead()
+            }
+            return
+        }
+        flacHeadCompletion = nil
+        completion(result)
+    }
 
     private func stream(_ lr: AVAssetResourceLoadingRequest, from start: Int64, end: Int64, attempt: Int) {
         if entry == nil { entry = StreamCache.shared.acquire(source, headers: headers) }
@@ -962,6 +1009,9 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     private func releaseStreaming() {
+        if let token = flacHeadToken { entry?.cancelWait(token) }
+        flacHeadToken = nil
+        flacHeadCompletion = nil
         serves.values.forEach { s in s.token.map { entry?.cancelWait($0) } }
         serves.removeAll()
         rangeServe = nil

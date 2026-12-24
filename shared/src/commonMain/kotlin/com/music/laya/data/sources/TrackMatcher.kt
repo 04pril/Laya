@@ -2,6 +2,7 @@ package com.music.laya.data.sources
 
 import com.music.laya.data.model.Song
 import kotlin.math.abs
+import com.music.laya.platform.normalizeNfd
 import com.music.laya.platform.normalizeNfkc
 
 /**
@@ -154,7 +155,7 @@ object TrackMatcher {
             ?: latin.takeIf { it.isNotBlank() && it != title && it.all { c -> c in LATIN_QUERY_CHARS } }
             ?: scriptMates(target.title).firstOrNull { it.isNotBlank() && it != title }
         otherScript?.let { out += it }
-        return out.distinct()
+        return (out + out.map(::foldLatinAccents)).distinct()
     }
 
     /** The title with the packaging taken off, version markers kept. */
@@ -239,11 +240,11 @@ object TrackMatcher {
         return candidates
             .mapNotNull { candidate ->
                 val got = parseTitle(candidate.title, candidate.artist)
-                val matchesCore = wanted.core == got.core
+                val matchesCore = sameCore(wanted.core, got.core)
                 val matchesAlt = !matchesCore && altWanted != null &&
-                    (altWanted.core == got.core || altWanted.matchesAlternate(got))
+                    (sameCore(altWanted.core, got.core) || altWanted.matchesAlternate(got, ::sameCore))
                 if (wanted.versions != got.versions ||
-                    (!matchesCore && !matchesAlt && !wanted.matchesAlternate(got))
+                    (!matchesCore && !matchesAlt && !wanted.matchesAlternate(got, ::sameCore))
                 ) return@mapNotNull null
                 val artist = artistScore(target, candidate.artist, requireShared = !matchesCore)
                     ?: return@mapNotNull null
@@ -251,7 +252,9 @@ object TrackMatcher {
                     secondsOf(candidate.durationText)?.let { actual -> -abs(expected - actual) }
                         ?: -120
                 } ?: 0
-                candidate to (artist * 1_000 + duration)
+                val titleSpellingAgrees = wanted.core == got.core || wanted.matchesAlternate(got) ||
+                    altWanted?.let { it.core == got.core || it.matchesAlternate(got) } == true
+                candidate to ((artist * 1_000 + duration) * 2 + if (titleSpellingAgrees) 1 else 0)
             }
             .sortedByDescending { it.second }
             .firstOrNull()
@@ -311,10 +314,12 @@ object TrackMatcher {
             core.length <= 3 || other.core.length <= 3 -> false
             else -> core.contains(other.core) || other.core.contains(core)
         }
-        val matchesCore = wanted.matchesCoreOf(got)
-        val matchesAltTitle = !matchesCore && altWanted != null &&
-            (altWanted.matchesCoreOf(got) || altWanted.matchesAlternate(got))
-        if (!matchesCore && !matchesAltTitle && !wanted.matchesAlternate(got)) return null
+        val originalCoreMatch = wanted.matchesCoreOf(got)
+        val matchesCore = originalCoreMatch || sameCore(wanted.core, got.core)
+        val matchedAlias = altWanted?.takeIf {
+            !matchesCore && (it.matchesCoreOf(got) || sameCore(it.core, got.core) || it.matchesAlternate(got, ::sameCore))
+        }
+        if (!matchesCore && matchedAlias == null && !wanted.matchesAlternate(got, ::sameCore)) return null
         // Direction matters both ways round: asking for the album cut must not
         // land on the live take, and asking for the live take must not land on
         // the album cut. Markers living on the release rather than the row come
@@ -350,7 +355,7 @@ object TrackMatcher {
             // rows (square release artwork is common), so the flag cannot be
             // the only way through the wider window. An alternate title alone
             // still gets the ordinary 30-second ceiling.
-            allowVideoDrift = creditedArtist != null && matchesCore,
+            allowVideoDrift = creditedArtist != null && originalCoreMatch,
         ) ?: return null
         val artist = creditedArtist
         // The credits don't merely differ in spelling, they name different
@@ -371,12 +376,15 @@ object TrackMatcher {
         // track for Yo Yo Honey Singh's 3:31 "Brown Rang" video.
         // A bracketed alternate needs corroboration from the credit, not time alone.
             ?: CREDITS_DISAGREE.takeIf {
-                matchesCore && !target.isVideo && withinSeconds(candidate, target, CREDIT_OVERRIDE_SEC)
+                originalCoreMatch && !target.isVideo && withinSeconds(candidate, target, CREDIT_OVERRIDE_SEC)
             }
             ?: return null
         val explicit = explicitScore(target.isExplicit, candidate.isExplicit) ?: return null
-        val context = if (matchesAltTitle && altWanted != null) contextScore(altWanted, got) else contextScore(wanted, got)
-        return BASE + artist + duration + albumScore(target.album, candidate.albumName) + explicit + context
+        val filedUnder = matchedAlias ?: wanted
+        val unfoldedMatch = if (matchedAlias != null) matchedAlias.matchesCoreOf(got) else originalCoreMatch
+        val spellingPenalty = if (unfoldedMatch || filedUnder.matchesAlternate(got)) 0 else 1
+        return BASE + artist + duration + albumScore(target.album, candidate.albumName) + explicit +
+            contextScore(filedUnder, got) - spellingPenalty
     }
 
     /**
@@ -472,13 +480,14 @@ object TrackMatcher {
     ) {
         val searchable: String get() = (words + versions).joinToString(" ")
 
-        fun matchesAlternate(other: TitleParts): Boolean =
-            alternates.any { it.core == other.core } || other.alternates.any { it.core == core } ||
-                matchesBracketOf(other) || other.matchesBracketOf(this)
+        fun matchesAlternate(other: TitleParts, equal: (String, String) -> Boolean = { a, b -> a == b }): Boolean =
+            alternates.any { equal(it.core, other.core) } || other.alternates.any { equal(it.core, core) } ||
+                matchesBracketOf(other, equal) || other.matchesBracketOf(this, equal)
 
-        private fun matchesBracketOf(other: TitleParts): Boolean =
-            alternates.isNotEmpty() && (core in other.sameScriptBracketCores ||
-                alternates.any { it.core in other.sameScriptBracketCores })
+        private fun matchesBracketOf(other: TitleParts, equal: (String, String) -> Boolean): Boolean =
+            alternates.isNotEmpty() && other.sameScriptBracketCores.any { bracket ->
+                equal(core, bracket) || alternates.any { equal(it.core, bracket) }
+            }
     }
 
     internal data class AlternateTitle(val words: List<String>, val core: String)
@@ -700,6 +709,21 @@ object TrackMatcher {
     private fun Char.isLatinLetter(): Boolean =
         isLetter() && (this in 'a'..'z' || this in 'A'..'Z' || this in '\u00C0'..'\u024F' || this in '\u1E00'..'\u1EFF')
 
+    private fun foldLatinAccents(text: String): String =
+        if (text.none { it.code > 127 && it.isLatinLetter() }) text
+        else buildString(text.length) {
+            for (char in text) {
+                if (char.code > 127 && char.isLatinLetter()) {
+                    append(normalizeNfd(char.toString()).filter(Char::isLetter))
+                } else {
+                    append(char)
+                }
+            }
+        }
+
+    private fun sameCore(a: String, b: String): Boolean =
+        a == b || foldLatinAccents(a) == foldLatinAccents(b)
+
     /**
      * Both spellings when a dash joins the same word in two scripts
      * ("コイコガレ - koikogare", either order). Empty unless the two sides
@@ -807,9 +831,10 @@ object TrackMatcher {
         val want = if (altWant.isEmpty()) baseWant else baseWant + altWant
         val have = artistNames(got)
         if (want.isEmpty() || have.isEmpty()) return if (requireShared) null else 0
-        val shared = want.any { w -> have.any { h -> sameArtist(w, h) } }
-        if (!shared) return null
-        return if (have == baseWant || (altWant.isNotEmpty() && have == altWant)) ARTIST_EXACT else ARTIST_SHARED
+        if (have == baseWant || (altWant.isNotEmpty() && have == altWant)) return ARTIST_EXACT
+        if (want.any { w -> have.any { h -> sameArtist(w, h, fold = false) } }) return ARTIST_SHARED
+        if (want.any { w -> have.any { h -> sameArtist(w, h) } }) return ARTIST_SHARED - 1
+        return null
     }
 
     private fun targetArtistNames(target: Target): Set<List<String>> {
@@ -866,13 +891,18 @@ object TrackMatcher {
         return credits
     }
 
-    private fun sameArtist(a: List<String>, b: List<String>) = runOf(a, b) || runOf(b, a)
+    private fun sameArtist(a: List<String>, b: List<String>, fold: Boolean = true) =
+        runOf(a, b, fold) || runOf(b, a, fold)
 
     /** Whether [outer] contains [inner] as a run of whole words. */
-    private fun runOf(outer: List<String>, inner: List<String>): Boolean {
+    private fun runOf(outer: List<String>, inner: List<String>, fold: Boolean): Boolean {
         if (inner.isEmpty() || inner.size > outer.size) return false
         return (0..outer.size - inner.size).any { at ->
-            outer.subList(at, at + inner.size) == inner
+            inner.indices.all { i ->
+                val a = outer[at + i]
+                val b = inner[i]
+                a == b || fold && a.length > 1 && b.length > 1 && sameCore(a, b)
+            }
         }
     }
 

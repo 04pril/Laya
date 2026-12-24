@@ -8,10 +8,13 @@ import com.music.laya.data.sources.StreamFormat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
+import okhttp3.Response
 import java.io.OutputStream
+import java.io.InputStream
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -48,6 +51,21 @@ object Downloader {
 
     private const val BUFFER_BYTES = 64 * 1024
 
+    private val client by lazy {
+        Http.client.newBuilder().addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            val hint = response.header("Retry-After")
+            // OkHttp internally replays a 503 on numeric zero and throws on values outside Int.
+            if (response.code == 503 && !hint.isNullOrEmpty() && hint.all { it in '0'..'9' }) {
+                when (hint.toIntOrNull()) {
+                    0 -> response.newBuilder().header("Retry-After", "Thu, 01 Jan 1970 00:00:00 GMT").build()
+                    null -> response.newBuilder().header("Retry-After", Int.MAX_VALUE.toString()).build()
+                    else -> response
+                }
+            } else response
+        }.build()
+    }
+
     /**
      * Fetch all of [stream] into [sink].
      *
@@ -80,12 +98,30 @@ object Downloader {
             coroutineContext.ensureActive()
             val length = minOf(CHUNK_BYTES, PlayerClient.rangeBytesFor(url), total - position)
 
-            val response = try {
-                open(url, position, length)
+            val refusal = try {
+                open(url, position, length, total) { response ->
+                    if (response.code in REFUSAL_CODES) return@open response.code
+                    val source = response.body.byteStream()
+                    var readForChunk = 0L
+                    while (readForChunk < length) {
+                        coroutineContext.ensureActive()
+                        val wanted = minOf(buffer.size.toLong(), length - readForChunk).toInt()
+                        val read = source.read(buffer, 0, wanted)
+                        coroutineContext.ensureActive()
+                        if (read == -1) break
+                        sink.write(buffer, 0, read)
+                        readForChunk += read
+                        position += read
+                        onProgress(position, total)
+                    }
+                    // A short response can resume; an empty one cannot make progress.
+                    if (readForChunk == 0L) error("Download stalled at ${position}B")
+                    null
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "range at $position failed for $videoId: ${e.message}")
+                Log.w(TAG, "range at $position failed for $videoId (${e::class.simpleName})")
                 throw e
             }
 
@@ -93,12 +129,11 @@ object Downloader {
             // worth a second attempt: it means the identity behind it has been
             // stood down mid-download, not that the track is gone. Telling the
             // resolver is what stops the next track failing the same way.
-            if (response.code in REFUSAL_CODES) {
-                response.close()
-                StreamResolver.onPlaybackRefused(url, response.code)
-                if (reresolved) error("Download refused after ${position}B (HTTP ${response.code})")
+            if (refusal != null) {
+                StreamResolver.onPlaybackRefused(url, refusal)
+                if (reresolved) error("Download refused after ${position}B (HTTP $refusal)")
                 reresolved = true
-                Log.w(TAG, "re-resolving $videoId after HTTP ${response.code} at $position")
+                Log.w(TAG, "re-resolving $videoId after HTTP $refusal at $position")
                 url = StreamResolver.resolveForDownload(videoId, maxKbps, requireM4a).url
                 // Resolving again re-runs the whole client walk, and a
                 // different client can answer with a different format. Resuming
@@ -106,28 +141,6 @@ object Downloader {
                 // the right length and unplayable, so a length that has moved
                 // is a failure rather than something to work around.
                 if (contentLength(url) != total) error("The stream changed mid-download — try again")
-                continue
-            }
-
-            response.use {
-                if (it.code !in 200..299) error("Download failed (HTTP ${it.code})")
-                val body = it.body
-                val source = body.byteStream()
-                var readForChunk = 0L
-                while (readForChunk < length) {
-                    coroutineContext.ensureActive()
-                    val wanted = minOf(buffer.size.toLong(), length - readForChunk).toInt()
-                    val read = source.read(buffer, 0, wanted)
-                    if (read == -1) break
-                    sink.write(buffer, 0, read)
-                    readForChunk += read
-                    position += read
-                    onProgress(position, total)
-                }
-                // A range that stops short is not fatal on its own — the next
-                // pass simply asks for what is left — but one that yields
-                // nothing at all would loop here forever.
-                if (readForChunk == 0L) error("Download stalled at ${position}B")
             }
         }
 
@@ -154,9 +167,8 @@ object Downloader {
      *
      * There is no re-resolve on a refusal either. [fetch] has one because a
      * googlevideo URL is minted against a session that can be stood down
-     * mid-download; a source's URL that stops working has a server behind it
-     * with its own reasons, and the caller falling back to YouTube is a better
-     * answer than asking again.
+     * mid-download; a source's URL that stops working fails the download rather
+     * than changing the selected rendition.
      *
      * @param onProgress called as bytes land, and only when the response stated
      *   a length to measure against — an unstated one leaves the progress
@@ -173,21 +185,10 @@ object Downloader {
             .apply { headers.forEach { (name, value) -> header(name, value) } }
             .build()
 
-        Http.client.newCall(request).execute().use { response ->
-            if (response.code !in 200..299) error("Download failed (HTTP ${response.code})")
-            val body = response.body
+        execute(request) { response ->
             val total = response.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0 }
-            val source = body.byteStream()
-            val buffer = ByteArray(BUFFER_BYTES)
-            var written = 0L
-
-            while (true) {
-                coroutineContext.ensureActive()
-                val read = source.read(buffer)
-                if (read == -1) break
-                sink.write(buffer, 0, read)
-                written += read
-                if (total != null) onProgress(written, total)
+            val written = copyBody(response.body.byteStream(), sink, coroutineContext::ensureActive) {
+                if (total != null) onProgress(it, total)
             }
             sink.flush()
 
@@ -217,17 +218,16 @@ object Downloader {
         headers: Map<String, String>,
         format: StreamFormat,
     ): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val request = Request.Builder().url(url)
                 .header("Range", "bytes=0-31")
                 .apply { headers.forEach { (name, value) -> header(name, value) } }
                 .build()
-            Http.client.newCall(request).execute().use { response ->
-                if (response.code !in 200..299) return@use false
+            execute(request) { response ->
                 val type = response.header("Content-Type").orEmpty().lowercase()
-                if ("mpegurl" in type || "vnd.apple.mpegurl" in type) return@use false
+                if ("mpegurl" in type || "vnd.apple.mpegurl" in type) return@execute false
                 val head = response.body.byteStream().readNBytes(32)
-                if (head.startsWith("#EXTM3U".toByteArray())) return@use false
+                if (head.startsWith("#EXTM3U".toByteArray())) return@execute false
                 when (format.codec?.lowercase()) {
                     "flac", "x-flac" -> head.startsWith("fLaC".toByteArray())
                     "m4a", "mp4", "alac" -> head.size >= 8 &&
@@ -235,24 +235,77 @@ object Downloader {
                     else -> head.isNotEmpty()
                 }
             }
-        }.onFailure { Log.w(TAG, "could not probe source file: ${it.message}") }.getOrDefault(false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "could not probe source file (${e::class.simpleName})")
+            false
+        }
     }
 
     private fun ByteArray.startsWith(prefix: ByteArray): Boolean =
         size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }
 
-    private fun open(url: String, position: Long, length: Long) = Http.client
-        .newCall(
+    private suspend fun <T> open(url: String, position: Long, length: Long, total: Long? = null, consume: (Response) -> T): T =
+        execute(
             Request.Builder()
                 .url(url)
-                .header("Range", "bytes=$position-${position + length - 1}")
                 .apply {
                     StreamResolver.mediaHeadersFor(url)
                         .forEach { (name, value) -> header(name, value) }
                 }
+                .header("Range", "bytes=$position-${position + length - 1}")
                 .build(),
+            allowRefusal = true,
+            expectedTotal = total,
+            consume = consume,
         )
-        .execute()
+
+    internal suspend fun <T> execute(
+        request: Request,
+        allowRefusal: Boolean = false,
+        failureLabel: String = "Download failed",
+        expectedTotal: Long? = null,
+        consume: (Response) -> T,
+    ): T =
+        retryDownloadRequest {
+            // Keep the cancellation hook installed until the response body is closed.
+            suspendCancellableCoroutine { continuation ->
+                val call = client.newCall(request)
+                continuation.invokeOnCancellation { call.cancel() }
+                continuation.resumeWith(runCatching {
+                    call.execute().use { response ->
+                        continuation.context.ensureActive()
+                        if (!response.isSuccessful && !(allowRefusal && response.code in REFUSAL_CODES)) {
+                            throw DownloadHttpFailure(response.code, response.header("Retry-After"), failureLabel)
+                        }
+                        check(!response.isSuccessful || matchesDownloadRange(
+                            request.header("Range"), response.code, response.header("Content-Range"), expectedTotal,
+                        )) { "Download response did not match the requested byte range" }
+                        consume(response)
+                    }
+                })
+            }
+        }
+
+    internal fun copyBody(
+        input: InputStream,
+        sink: OutputStream,
+        ensureActive: () -> Unit,
+        progress: (Long) -> Unit = {},
+    ): Long {
+        val buffer = ByteArray(BUFFER_BYTES)
+        var written = 0L
+        while (true) {
+            ensureActive()
+            val read = input.read(buffer)
+            ensureActive()
+            if (read == -1) return written
+            sink.write(buffer, 0, read)
+            written += read
+            progress(written)
+        }
+    }
 
     /**
      * How many bytes the whole track is.
@@ -262,19 +315,27 @@ object Downloader {
      * don't — the extraction failsafe can produce one — and reads the total out
      * of the `Content-Range` header of a one-byte response.
      */
-    private fun contentLength(url: String): Long? {
+    private suspend fun contentLength(url: String): Long? {
         url.toHttpUrlOrNull()?.queryParameter("clen")?.toLongOrNull()
             ?.takeIf { it > 0 }
             ?.let { return it }
 
-        return runCatching {
-            open(url, 0, 1).use { response ->
+        return try {
+            open(url, 0, 1) { response ->
+                if (!response.isSuccessful) return@open null
                 response.header("Content-Range")
                     ?.substringAfter('/', "")
                     ?.toLongOrNull()
                     ?.takeIf { it > 0 }
             }
-        }.onFailure { Log.w(TAG, "could not measure the track: ${it.message}") }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DownloadHttpFailure) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "could not measure the track (${e::class.simpleName})")
+            null
+        }
     }
 
     private val REFUSAL_CODES = setOf(403, 404, 410)

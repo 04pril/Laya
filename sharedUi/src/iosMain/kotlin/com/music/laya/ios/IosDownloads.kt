@@ -23,14 +23,20 @@ import com.music.laya.data.settings.DownloadQuality
 import com.music.laya.data.sources.SourceResolver
 import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.data.sources.lossless.DashAudio
+import com.music.laya.download.DownloadHttpFailure
+import com.music.laya.download.hasHlsByteRanges
+import com.music.laya.download.matchesDownloadRange
+import com.music.laya.download.retryDownloadRequest
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.platform.ktorClient
 import com.music.laya.playback.youtubeSeedFor
 import io.ktor.client.request.get
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.HttpResponse
 import io.ktor.http.Url
 import io.ktor.http.contentLength
 import io.ktor.utils.io.readAvailable
@@ -42,6 +48,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -598,25 +606,53 @@ internal object IosDownloads {
 
     // ---- Fetching -----------------------------------------------------------
 
+    private suspend fun <T> fetchResponse(
+        url: String,
+        configure: HttpRequestBuilder.() -> Unit = {},
+        total: Long? = null,
+        consume: suspend (HttpResponse) -> T,
+    ): T = try {
+        retryDownloadRequest {
+            var range: String? = null
+            client.prepareGet(url) {
+                configure()
+                range = headers["Range"]
+            }.execute { response ->
+                if (!response.status.isSuccess()) {
+                    throw DownloadHttpFailure(response.status.value, response.headers["Retry-After"])
+                }
+                currentCoroutineContext().ensureActive()
+                if (!matchesDownloadRange(range, response.status.value, response.headers["Content-Range"], total)) {
+                    error(getString(Res.string.download_failed_generic))
+                }
+                consume(response)
+            }
+        }
+    } catch (e: DownloadHttpFailure) {
+        error(getString(Res.string.download_http_failed, e.status))
+    }
+
     /** googlevideo paces one long GET to playback speed but serves bounded ranges at line rate, hence ranges (as Android's Downloader.fetch). */
     private suspend fun fetchRanged(
         url: String, sink: BufferedSink, progress: (Long, Long) -> Unit,
         headers: Map<String, String> = StreamResolver.mediaHeadersFor(url), knownLength: Long = -1L,
     ) {
-        val total = knownLength.takeIf { it > 0 } ?: Url(url).parameters["clen"]?.toLongOrNull()?.takeIf { it > 0 } ?: client.get(url) {
+        val total = knownLength.takeIf { it > 0 } ?: Url(url).parameters["clen"]?.toLongOrNull()?.takeIf { it > 0 } ?: fetchResponse(url, {
             headers.forEach { (k, v) -> header(k, v) }
+            this.headers.remove("Range")
             header("Range", "bytes=0-0")
-        }.headers["Content-Range"]?.substringAfter('/', "")?.toLongOrNull() ?: error(getString(Res.string.download_no_length))
+        }) { it.headers["Content-Range"]?.substringAfter('/', "")?.toLongOrNull() }
+            ?: error(getString(Res.string.download_no_length))
         var pos = 0L
         while (pos < total) {
             val len = minOf(CHUNK_BYTES, PlayerClient.rangeBytesFor(url), total - pos)
-            val r = client.get(url) {
+            val bytes = fetchResponse(url, {
                 headers.forEach { (k, v) -> header(k, v) }
+                this.headers.remove("Range")
                 header("Range", "bytes=$pos-${pos + len - 1}")
-            }
-            if (r.status.value !in 200..299) error(getString(Res.string.download_http_failed, r.status.value))
-            val bytes = r.bodyAsBytes()
+            }, total) { it.bodyAsBytes() }
             if (bytes.isEmpty() || bytes.size > len) error(getString(Res.string.download_stalled, pos))
+            currentCoroutineContext().ensureActive()
             sink.write(bytes)
             pos += bytes.size
             progress(pos, total)
@@ -639,6 +675,7 @@ internal object IosDownloads {
      */
     private suspend fun fetchSegments(playlist: String, sink: BufferedSink, progress: (Long, Long) -> Unit) {
         val text = fs.read(playlist.removePrefix("file://").toPath()) { readUtf8() }
+        if (hasHlsByteRanges(text)) error(getString(Res.string.download_failed_generic))
         // Without the init segment the media segments describe no track at all.
         val initial = INIT_SEGMENT.find(text)?.groupValues?.get(1) ?: error(getString(Res.string.download_failed_generic))
         val media = text.lineSequence().map { it.trim() }.filter { it.startsWith("http") }.toList()
@@ -654,57 +691,40 @@ internal object IosDownloads {
             fs.sink(spill).buffer().use { frames ->
                 media.chunked(SEGMENT_WINDOW).forEach { window ->
                     coroutineScope { window.map { async { fetchPart(it) } }.awaitAll() }.forEach { bytes ->
+                        currentCoroutineContext().ensureActive()
                         ticks += stream.frames(bytes, frames)
                         progress(++done, total)
                     }
                 }
             }
+            currentCoroutineContext().ensureActive()
             fs.source(spill).buffer().use { frames -> stream.finish(ticks, frames, sink) }
         } finally {
             fs.delete(spill, mustExist = false)
         }
     }
 
-    private suspend fun fetchPart(url: String): ByteArray {
-        val r = client.get(url)
-        if (r.status.value !in 200..299) error(getString(Res.string.download_http_failed, r.status.value))
-        return r.bodyAsBytes().also { if (it.isEmpty()) error(getString(Res.string.download_stopped, 0L)) }
+    private suspend fun fetchPart(url: String): ByteArray = fetchResponse(url) { response ->
+        response.bodyAsBytes().also { if (it.isEmpty()) error(getString(Res.string.download_stopped, 0L)) }
     }
 
-    /**
-     * One plain GET, for a source's file (nothing paces it). A connection dropped part way (a lossless
-     * file is tens of MB) resumes with Range up to [RESUMES] times, but only when the server answers 206.
-     */
+    /** One plain GET, for a source's file (nothing paces it). */
     private suspend fun fetchDirect(url: String, headers: Map<String, String>, sink: BufferedSink, progress: (Long, Long) -> Unit) {
-        var written = 0L
-        var total: Long? = null
-        var attempt = 0
-        while (true) {
-            try {
-                client.prepareGet(url) {
-                    headers.forEach { (k, v) -> header(k, v) }
-                    if (written > 0) header("Range", "bytes=$written-")
-                }.execute { r ->
-                    if (written > 0 && r.status.value != 206) error(getString(Res.string.download_stopped, written))
-                    if (r.status.value !in 200..299) error(getString(Res.string.download_http_failed, r.status.value))
-                    if (written == 0L) total = r.contentLength()?.takeIf { it > 0 }
-                    val channel = r.bodyAsChannel()
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = channel.readAvailable(buffer, 0, buffer.size)
-                        if (n < 0) break
-                        sink.write(buffer, 0, n)
-                        written += n
-                        total?.let { progress(written, it) }
-                    }
-                }
-                if (total != null && written < total!!) error(getString(Res.string.download_stopped_of, written, total.toString()))
-                return
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (written == 0L || ++attempt > RESUMES) throw e
-                TrackLog.w("Laya", "download dropped at ${written}B (${e.message}); resuming")
+        fetchResponse(url, { headers.forEach { (k, v) -> header(k, v) } }) { response ->
+            var written = 0L
+            val total = response.contentLength()?.takeIf { it > 0 }
+            val channel = response.bodyAsChannel()
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val n = channel.readAvailable(buffer, 0, buffer.size)
+                currentCoroutineContext().ensureActive()
+                if (n < 0) break
+                sink.write(buffer, 0, n)
+                written += n
+                total?.let { progress(written, it) }
+            }
+            if (total != null && written < total) {
+                error(getString(Res.string.download_stopped_of, written, total.toString()))
             }
         }
     }
@@ -713,32 +733,18 @@ internal object IosDownloads {
     private suspend fun fetchDash(plan: DashAudio.Plan, sink: BufferedSink, progress: (Long, Long) -> Unit) {
         val parts = listOf(plan.initialization) + plan.media
         parts.forEachIndexed { at, url ->
-            // Only retry the network read. The sink might already have written bytes if it throws.
-            sink.write(fetchDashSegment(url, at))
+            val bytes = try {
+                fetchPart(url)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                error("Tidal download failed at segment $at")
+            }
+            currentCoroutineContext().ensureActive()
+            sink.write(bytes)
             progress(at + 1L, parts.size.toLong())
         }
     }
-
-    private suspend fun fetchDashSegment(url: String, index: Int): ByteArray {
-        var attempt = 0
-        while (true) {
-            try {
-                val response = client.get(url)
-                check(response.status.isSuccess()) { "HTTP ${response.status.value}" }
-                val bytes = response.bodyAsBytes()
-                check(bytes.isNotEmpty()) { "Empty segment" }
-                return bytes
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (++attempt > RESUMES) error("Tidal download failed at segment $index")
-                // Request exceptions may include the broker's signed segment URL.
-                TrackLog.w("Laya", "Tidal download segment $index failed (${e::class.simpleName}); retry $attempt/$RESUMES")
-            }
-        }
-    }
-
-    private const val RESUMES = 3
 
     /** Segments in the air at once while a playlist is assembled (see fetchSegments). */
     private const val SEGMENT_WINDOW = 8

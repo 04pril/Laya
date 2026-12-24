@@ -16,11 +16,13 @@ import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -174,7 +176,7 @@ class ZarzSession internal constructor(
     private val throttle: BrokerThrottle = BrokerThrottle(retryClock),
     private val wallClock: () -> Instant = { Clock.System.now() },
 ) {
-    internal constructor(
+    constructor(
         appVersion: String,
         userAgent: () -> String,
         execute: suspend (HttpRequest) -> HttpResponse,
@@ -191,7 +193,8 @@ class ZarzSession internal constructor(
         @SerialName("expires_at") val expiresAt: String = "",
     ) {
         fun expiry(): Instant? = expiresAt.takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it) }.getOrNull() }
-        fun usable(now: Instant) = sessionId.isNotBlank() && sessionSecret.isNotBlank() && (expiry()?.let { now < it } ?: true)
+        fun held() = sessionId.isNotBlank() && sessionSecret.isNotBlank()
+        fun usable(now: Instant) = held() && (expiry()?.let { now < it } ?: true)
         fun cleared() = copy(sessionId = "", sessionSecret = "", expiresAt = "")
         fun sameCredentials(other: Record) = sessionId == other.sessionId && sessionSecret == other.sessionSecret
     }
@@ -209,12 +212,12 @@ class ZarzSession internal constructor(
     private var record: Record = LosslessStore.read(key)
         ?.let { runCatching { json.decodeFromString(Record.serializer(), it) }.getOrNull() }
         ?: Record()
-    private val _verified = MutableStateFlow(record.usable(Clock.System.now()))
+    private val _verified = MutableStateFlow(record.held())
 
-    /** Whether a usable session is held, for the sources screens. */
+    /** Whether a session is held, including one awaiting silent re-grant. */
     val verified: StateFlow<Boolean> get() = _verified
 
-    private val _expiresAt = MutableStateFlow(record.expiry()?.takeIf { _verified.value }?.toEpochMilliseconds())
+    private val _expiresAt = MutableStateFlow(record.expiry()?.takeIf { record.usable(wallClock()) }?.toEpochMilliseconds())
     /**
      * When the session held ends, as the broker stated it (epoch ms), or null when none is held or it states no end.
      * Moves later when the session is renewed, which happens by itself during its last hour of use.
@@ -244,11 +247,23 @@ class ZarzSession internal constructor(
     }
 
     /**
-     * Reports a session that has passed its end as lost without waiting for the next request: a capped quality never
-     * makes one, and the sources screen would go on saying "Verified" for a session that no longer works.
+     * Tries to re-grant a session past its end without waiting for the next request.
      */
-    fun check() = synchronized(stateLock) {
-        if (!record.usable(Clock.System.now())) loseLocked(record)
+    suspend fun check() {
+        check(currentGeneration())
+    }
+
+    private suspend fun check(expectedGeneration: Long): Boolean {
+        val current = recordAt(expectedGeneration) ?: return false
+        if (!current.held() || current.usable(wallClock())) return false
+        return try {
+            regrantPastEnd(expectedGeneration)
+            true
+        } catch (_: VerificationRequired) {
+            false
+        } catch (_: ZarzException) {
+            false
+        }
     }
 
     /**
@@ -256,8 +271,9 @@ class ZarzSession internal constructor(
      * is extended even when nothing streams through it; requests alone would leave an idle one to run out.
      */
     suspend fun renewOrCheck() {
-        refresh(onlyIfDue = true)
-        check()
+        val expectedGeneration = currentGeneration()
+        refresh(onlyIfDue = true, expectedGeneration = expectedGeneration)
+        check(expectedGeneration)
     }
 
     /**
@@ -265,9 +281,10 @@ class ZarzSession internal constructor(
      * was no session to renew or the broker refused, which leaves verifying again by hand.
      */
     suspend fun renewNow(): Long? {
-        val renewed = refresh(onlyIfDue = false)
-        check()
-        return if (renewed) _expiresAt.value else null
+        val expectedGeneration = currentGeneration()
+        val renewed = refresh(onlyIfDue = false, expectedGeneration = expectedGeneration)
+        val regranted = check(expectedGeneration)
+        return if (renewed || regranted) recordAt(expectedGeneration)?.expiry()?.toEpochMilliseconds() else null
     }
 
     /**
@@ -277,9 +294,10 @@ class ZarzSession internal constructor(
      * status of a refusal. Nothing happens without a usable session.
      */
     suspend fun renewEarly() {
-        val before = currentRecord()
-        if (!before.usable(Clock.System.now())) return
-        val renewed = refresh(onlyIfDue = false)
+        val expectedGeneration = currentGeneration()
+        val before = recordAt(expectedGeneration) ?: return
+        if (!before.usable(wallClock())) return
+        val renewed = refresh(onlyIfDue = false, expectedGeneration = expectedGeneration)
         val beforeExpiry = before.expiry()
         val after = currentRecord().expiry()
         val moved = renewed && after != beforeExpiry
@@ -288,7 +306,7 @@ class ZarzSession internal constructor(
             "$appVersion: early renewal ${if (renewed) "accepted" else "refused"}, end $beforeExpiry -> $after" +
                 if (renewed) (if (moved) " (moved)" else " (unchanged)") else "",
         )
-        check()
+        check(expectedGeneration)
     }
 
     private fun loseLocked(stale: Record, reason: VerificationLoss = VerificationLoss.Expired) {
@@ -301,24 +319,24 @@ class ZarzSession internal constructor(
     }
 
     /** Re-reads the store; platforms call this once [LosslessStore] is wired, in case it was read before. */
-    fun reload() = synchronized(stateLock) {
-        record = LosslessStore.read(key)
-            ?.let { runCatching { json.decodeFromString(Record.serializer(), it) }.getOrNull() }
-            ?: record
-        val usable = record.usable(Clock.System.now())
-        if (!usable && record.sessionId.isNotBlank()) {
-            loseLocked(record)
-        } else {
-            _verified.value = usable
-            _expiresAt.value = record.expiry()?.takeIf { usable }?.toEpochMilliseconds()
+    fun reload() {
+        val expectedGeneration = synchronized(stateLock) {
+            record = LosslessStore.read(key)
+                ?.let { runCatching { json.decodeFromString(Record.serializer(), it) }.getOrNull() }
+                ?: record
+            _verified.value = record.held()
+            _expiresAt.value = record.expiry()?.takeIf { record.usable(wallClock()) }?.toEpochMilliseconds()
+            if (!record.held() || record.usable(wallClock())) return
+            generation
         }
+        refreshScope.launch { check(expectedGeneration) }
     }
 
     private fun saveLocked(next: Record) {
         record = next
         LosslessStore.write(key, json.encodeToString(Record.serializer(), next))
-        _verified.value = next.usable(Clock.System.now())
-        _expiresAt.value = next.expiry()?.takeIf { _verified.value }?.toEpochMilliseconds()
+        _verified.value = next.held()
+        _expiresAt.value = next.expiry()?.takeIf { next.usable(wallClock()) }?.toEpochMilliseconds()
         if (_verified.value) {
             _verificationLoss.value = null
             _expired.value = false
@@ -329,6 +347,7 @@ class ZarzSession internal constructor(
     fun forget() = synchronized(stateLock) {
         generation++
         activeRefresh = null
+        activeRegrant = null
         _verificationLoss.value = null
         _expired.value = false
         saveLocked(record.cleared())
@@ -426,16 +445,40 @@ class ZarzSession internal constructor(
     /** A signed GET; [path] may carry a query, which (as in Mornye) is not part of the signature. */
     suspend fun get(path: String): JsonObject = call("GET", path, null, emptyMap())
 
-    private suspend fun call(method: String, path: String, text: String?, headers: Map<String, String>): JsonObject {
-        val expectedGeneration = currentGeneration()
-        val priority = requestGate.requestPriority(coroutineContext)
+    internal suspend fun postWithTicket(
+        path: String,
+        body: JsonObject,
+        ticket: JsonObject,
+        onTicket: () -> Unit,
+    ): JsonObject = call("POST", path, body.toString(), emptyMap(), ticket.toString(), onTicket)
+
+    private class SignedRequest(val method: String, val path: String, val text: String?) {
         var providerRetries = 0
         var rateLimitRetries = 0
         var sessionRetries = 0
+    }
+
+    private class PendingTicket(val value: String, val session: Record)
+
+    private suspend fun call(
+        method: String,
+        path: String,
+        text: String?,
+        headers: Map<String, String>,
+        ticketBody: String? = null,
+        onTicket: (() -> Unit)? = null,
+    ): JsonObject {
+        val expectedGeneration = currentGeneration()
+        val priority = requestGate.requestPriority(coroutineContext)
+        val request = SignedRequest(method, path, text)
+        var ticketRequest = ticketBody?.let { SignedRequest("POST", "/tickets", it) }
+        var pendingTicket: PendingTicket? = null
         var needsRefresh = true
+        var regrantedPastEnd = false
         while (true) {
             var providerRetryDelay: Long? = null
-            var rejectedSession: Record? = null
+            var rejected: Pair<SignedRequest, Record>? = null
+            var pastEnd = false
             throttle.failFastRemaining(priority.isForeground)?.let { left ->
                 val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
                 TrackLog.d(TAG, "$appVersion: broker cooldown ${leftMs}ms; skipping")
@@ -450,6 +493,7 @@ class ZarzSession internal constructor(
                         throw ZarzException("Broker HTTP 429 cooldown (${leftMs}ms left)", LosslessMissReason.RATE_LIMITED)
                     }
                     is BrokerThrottle.CooldownAction.Wait -> {
+                        pendingTicket = null
                         val ms = action.duration.inWholeMilliseconds
                         val sleepMs = if (ms.milliseconds < action.duration) ms + 1 else ms
                         TrackLog.d(TAG, "$appVersion: broker cooldown ${sleepMs}ms")
@@ -462,35 +506,60 @@ class ZarzSession internal constructor(
                     refresh(onlyIfDue = true, expectedGeneration = expectedGeneration, reportChallenge = true)
                     needsRefresh = false
                 }
-                if (cooldownRemaining().isPositive()) return@withPermit null
-                val current = recordAt(expectedGeneration) ?: throw VerificationRequired()
-                if (!current.usable(Clock.System.now())) {
-                    synchronized(stateLock) { if (generation == expectedGeneration) loseLocked(current) }
-                    throw VerificationRequired()
+                if (cooldownRemaining().isPositive()) {
+                    pendingTicket = null
+                    return@withPermit null
                 }
+                val current = recordAt(expectedGeneration) ?: throw VerificationRequired()
+                val now = wallClock()
+                if (!current.held()) throw VerificationRequired()
+                if (!current.usable(now)) {
+                    pendingTicket = null
+                    pastEnd = true
+                    return@withPermit null
+                }
+                val ticket = pendingTicket?.takeIf { it.session.sameCredentials(current) && it.session.usable(now) }?.value
+                pendingTicket = null
+                val signedRequest = (if (ticket == null) ticketRequest else null) ?: request
                 val signed = signedHeaders(
-                    current, method, "/v2" + path.substringBefore('?'), text.orEmpty(),
-                    Clock.System.now().toEpochMilliseconds(), randomHex(12),
+                    current, signedRequest.method, "/v2" + signedRequest.path.substringBefore('?'),
+                    signedRequest.text.orEmpty(), now.toEpochMilliseconds(), randomHex(12),
                 )
-                val json = if (text != null) mapOf("Content-Type" to "application/json") else emptyMap()
-                val response = send(method, BASE + path, text, signed + json + headers, rateLimitAttempt = rateLimitRetries + 1)
+                val json = if (signedRequest.text != null) mapOf("Content-Type" to "application/json") else emptyMap()
+                val extra = when {
+                    signedRequest !== request -> emptyMap()
+                    ticket != null -> headers + ("X-Zarz-Ticket" to ticket)
+                    else -> headers
+                }
+                val response = send(
+                    signedRequest.method, BASE + signedRequest.path, signedRequest.text, signed + json + extra,
+                    rateLimitAttempt = signedRequest.rateLimitRetries + 1,
+                )
                 val latest = recordAt(expectedGeneration) ?: throw VerificationRequired()
                 val error = parseOrNull(response)
                 val broker = BrokerError(error)
                 when {
-                    response.code in 200..299 -> return@withPermit error ?: invalidResponse(response)
-                    response.code == 429 -> {
-                        if (++rateLimitRetries <= MAX_RATE_LIMIT_RETRIES && !throttle.shouldFailFast(priority.isForeground)) {
-                            return@withPermit null
+                    response.code in 200..299 -> {
+                        val payload = error ?: invalidResponse(response)
+                        if (signedRequest === request) return@withPermit payload
+                        val minted = payload.str("ticket_id").ifBlank { payload.str("ticket") }.ifBlank {
+                            throw ZarzException("Ticket response held no ticket")
                         }
+                        onTicket?.invoke()
+                        pendingTicket = PendingTicket(minted, current)
+                        ticketRequest = SignedRequest("POST", "/tickets", signedRequest.text)
+                        // Release before the download so a queued foreground lookup can go first.
+                        return@withPermit null
                     }
-                    broker.canRetryProvider(response.code) && providerRetries < 2 -> {
+                    response.code == 429 &&
+                        ++signedRequest.rateLimitRetries <= MAX_RATE_LIMIT_RETRIES &&
+                        !throttle.shouldFailFast(priority.isForeground) -> return@withPermit null
+                    broker.canRetryProvider(response.code) && signedRequest.providerRetries < 2 -> {
                         val delayMs = providerRetryDelayMs(response, error)
-                        if (delayMs != null) {
-                            providerRetries++
-                            providerRetryDelay = delayMs
-                            return@withPermit null
-                        }
+                            ?: throw ZarzException(broker.details(response.code), brokerMissReason(response.code, broker.code))
+                        signedRequest.providerRetries++
+                        providerRetryDelay = delayMs
+                        return@withPermit null
                     }
                     broker.rejectsSession(response.code) -> {
                         TrackLog.w(TAG, "$appVersion: signed session rejected (${broker.details(response.code)})")
@@ -498,20 +567,28 @@ class ZarzSession internal constructor(
                             rejectCredentials(current, expectedGeneration)
                             throw VerificationRequired(challenge)
                         }
-                        if (sessionRetries < 1 && !latest.sameCredentials(current) && latest.usable(Clock.System.now())) {
-                            sessionRetries++
+                        if (signedRequest.sessionRetries < 1 && !latest.sameCredentials(current) && latest.usable(wallClock())) {
+                            signedRequest.sessionRetries++
                             return@withPermit null
                         }
-                        rejectedSession = current
+                        rejected = signedRequest to current
                         return@withPermit null
                     }
+                    else -> throw ZarzException(broker.details(response.code), brokerMissReason(response.code, broker.code))
                 }
-                throw ZarzException(broker.details(response.code), brokerMissReason(response.code, broker.code))
             }
             if (result != null) return result
-            rejectedSession?.let {
-                recoverRejectedSession(it, expectedGeneration, canRetry = sessionRetries < 1)
-                sessionRetries++
+            if (pastEnd) {
+                if (regrantedPastEnd) throw VerificationRequired()
+                regrantPastEnd(expectedGeneration)
+                regrantedPastEnd = true
+            }
+            rejected?.let { (signedRequest, current) ->
+                recoverRejectedSession(
+                    current, expectedGeneration,
+                    canRetry = !regrantedPastEnd && signedRequest.sessionRetries < 1,
+                )
+                signedRequest.sessionRetries++
             }
             providerRetryDelay?.let { sleep(it) }
         }
@@ -524,17 +601,47 @@ class ZarzSession internal constructor(
     }
 
     private suspend fun recoverRejectedSession(current: Record, expectedGeneration: Long, canRetry: Boolean) = mutex.withLock {
-        recoverRejectedSessionLocked(current, expectedGeneration, canRetry)
+        recoverSessionLocked(current, expectedGeneration, canRetry, VerificationLoss.Rejected)
     }
 
-    private suspend fun recoverRejectedSessionLocked(current: Record, expectedGeneration: Long, canRetry: Boolean) {
+    private var activeRegrant: Deferred<Unit>? = null
+
+    private suspend fun regrantPastEnd(expectedGeneration: Long) {
+        val deferred = synchronized(stateLock) {
+            if (generation != expectedGeneration || !record.held()) throw VerificationRequired()
+            if (record.usable(wallClock())) return
+            activeRegrant ?: refreshScope.async(start = CoroutineStart.LAZY) {
+                mutex.withLock {
+                    val current = recordAt(expectedGeneration) ?: throw VerificationRequired()
+                    if (!current.held()) throw VerificationRequired()
+                    if (!current.usable(wallClock())) {
+                        recoverSessionLocked(current, expectedGeneration, canRetry = true, VerificationLoss.Expired)
+                    }
+                }
+            }.also { job ->
+                activeRegrant = job
+                job.invokeOnCompletion {
+                    synchronized(stateLock) { if (activeRegrant === job) activeRegrant = null }
+                }
+            }
+        }
+        deferred.await()
+    }
+
+    private suspend fun recoverSessionLocked(
+        current: Record,
+        expectedGeneration: Long,
+        canRetry: Boolean,
+        loss: VerificationLoss,
+    ) {
         coroutineContext.ensureActive()
         val latest = synchronized(stateLock) {
             if (generation != expectedGeneration) throw VerificationRequired()
             val sameCredentials = record.sameCredentials(current)
+            if (loss == VerificationLoss.Expired && record.usable(wallClock())) return
             if (!canRetry || !sameCredentials) {
-                if (canRetry && record.usable(Clock.System.now())) return
-                if (sameCredentials) loseLocked(record, VerificationLoss.Rejected)
+                if (canRetry && record.usable(wallClock())) return
+                if (sameCredentials) loseLocked(record, loss)
                 throw VerificationRequired()
             }
             record
@@ -554,13 +661,19 @@ class ZarzSession internal constructor(
         val failure = try {
             val response = bootstrap(latest)
             val fields = parseOrNull(response)
-            miss = brokerMissReason(response.code, BrokerError(fields).code)
-            challenge = fields?.challengeUrl()
-            transient = challenge == null && (response.code == 429 || response.code in 500..599 ||
-                (response.code in 200..299 && fields == null))
+            val broker = BrokerError(fields)
+            miss = brokerMissReason(response.code, broker.code)
+            val retryStatus = response.code == 408 || response.code == 425 || response.code == 429
+            challenge = fields?.challengeUrl()?.takeUnless { retryStatus }
+            transient = challenge == null && (
+                retryStatus || response.code in 500..599 ||
+                    (response.code in 400..499 && (broker.asksToRetry() || retryAfterHint(response, fields) != null ||
+                        miss == LosslessMissReason.RATE_LIMITED || miss == LosslessMissReason.PROVIDER_DOWN)) ||
+                    (response.code in 200..299 && fields == null)
+                )
             when {
                 challenge != null -> "challenge required"
-                response.code !in 200..299 -> BrokerError(fields).details(response.code)
+                response.code !in 200..299 -> broker.details(response.code)
                 fields == null -> "invalid response"
                 else -> {
                     val next = latest.copy(
@@ -568,7 +681,7 @@ class ZarzSession internal constructor(
                         sessionSecret = fields.str("session_secret"),
                         expiresAt = fields.str("expires_at"),
                     )
-                    if (next.sameCredentials(current)) {
+                    if (loss == VerificationLoss.Rejected && next.sameCredentials(current)) {
                         "returned the rejected session"
                     } else {
                         candidate = next
@@ -586,7 +699,7 @@ class ZarzSession internal constructor(
         val saved = synchronized(stateLock) {
             coroutineContext.ensureActive()
             if (generation != expectedGeneration) throw VerificationRequired()
-            val now = Clock.System.now()
+            val now = wallClock()
             val next = candidate
             val sameCredentials = record.sameCredentials(current)
             when {
@@ -596,7 +709,7 @@ class ZarzSession internal constructor(
                     true
                 }
                 else -> {
-                    if (sameCredentials && !transient) loseLocked(record, VerificationLoss.Rejected)
+                    if (sameCredentials && !transient) loseLocked(record, loss)
                     false
                 }
             }
@@ -674,7 +787,7 @@ class ZarzSession internal constructor(
             if (existing != null) {
                 existing
             } else {
-                val now = Clock.System.now()
+                val now = wallClock()
                 val current = record
                 val expiry = current.expiry() ?: return false
                 if (!current.usable(now) || (onlyIfDue && expiry - now > 1.hours)) return false
@@ -701,7 +814,7 @@ class ZarzSession internal constructor(
     }
 
     private suspend fun performRefresh(onlyIfDue: Boolean, expectedGeneration: Long): Boolean = mutex.withLock {
-        val now = Clock.System.now()
+        val now = wallClock()
         val current = recordAt(expectedGeneration) ?: return@withLock false
         if (cooldownRemaining().isPositive()) return@withLock false
         val expiry = current.expiry() ?: return@withLock false
@@ -732,8 +845,8 @@ class ZarzSession internal constructor(
                     throw VerificationRequired(challenge)
                 }
                 try {
-                    recoverRejectedSessionLocked(current, expectedGeneration, canRetry = true)
-                    recordAt(expectedGeneration)?.usable(Clock.System.now()) == true
+                    recoverSessionLocked(current, expectedGeneration, canRetry = true, VerificationLoss.Rejected)
+                    recordAt(expectedGeneration)?.usable(wallClock()) == true
                 } catch (_: ZarzException) {
                     false
                 }
@@ -808,6 +921,11 @@ class ZarzSession internal constructor(
         fun canRetryProvider(status: Int): Boolean =
             status == 503 && origin == "provider" && code == "PROVIDER_UNAVAILABLE" &&
                 retryable && retryMode == "same_operation"
+
+        fun asksToRetry(): Boolean = retryable || when (action) {
+            "retry_later", "retry", "wait", "backoff", "cooldown" -> true
+            else -> false
+        }
 
         fun details(status: Int): String =
             "HTTP $status, code=${safe(code, KNOWN_ERROR_CODES)}, " +

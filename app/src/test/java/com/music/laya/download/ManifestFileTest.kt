@@ -1,5 +1,10 @@
 package com.music.laya.download
 
+import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
@@ -8,6 +13,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
 
 /**
  * An exported download of a manifest: the segments joined back into one file
@@ -61,9 +67,9 @@ class ManifestFileTest {
     )
 
     @Test
-    fun `flac manifest becomes a native flac with a sample count`() {
+    fun `flac manifest becomes a native flac with a sample count`() = runBlocking {
         val out = ByteArrayOutputStream()
-        ManifestFile.assemble(tmp.root, "flac", init("fLaC"), segments.asSequence(), out)
+        ManifestFile.assemble(tmp.root, "flac", init("fLaC"), segments.asFlow(), out)
         val bytes = out.toByteArray()
 
         assertEquals("fLaC", String(bytes, 0, 4, Charsets.ISO_8859_1))
@@ -78,15 +84,15 @@ class ManifestFileTest {
     }
 
     @Test(expected = IllegalStateException::class)
-    fun `a non-flac stream is refused rather than written as flac`() {
-        ManifestFile.assemble(tmp.root, "flac", init("mp4a"), segments.asSequence(), ByteArrayOutputStream())
+    fun `a non-flac stream is refused rather than written as flac`() = runBlocking {
+        ManifestFile.assemble(tmp.root, "flac", init("mp4a"), segments.asFlow(), ByteArrayOutputStream())
     }
 
     @Test
-    fun `m4a manifest is one fragmented mp4 that the tagger can index`() {
+    fun `m4a manifest is one fragmented mp4 that the tagger can index`() = runBlocking {
         val out = ByteArrayOutputStream()
         val init = init("ec-3")
-        ManifestFile.assemble(tmp.root, "m4a", init, segments.asSequence(), out)
+        ManifestFile.assemble(tmp.root, "m4a", init, segments.asFlow(), out)
         val bytes = out.toByteArray()
 
         val top = Mp4Boxes.boxes(bytes).map { it.type }
@@ -94,6 +100,35 @@ class ManifestFileTest {
         val indexed = Mp4Sidx.ensure(bytes)
         assertNotSame(bytes, indexed)
         assertEquals(listOf("ftyp", "moov", "sidx", "moof", "mdat", "moof", "mdat"), Mp4Boxes.boxes(indexed).map { it.type })
+    }
+
+    @Test
+    fun `a busy middle segment preserves frame order and length`() = runBlocking {
+        MockWebServer().use { server ->
+            val playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\none.m4s\ntwo.m4s\nthree.m4s\n"
+            server.enqueue(MockResponse().setBody(playlist))
+            server.enqueue(MockResponse().setBody(Buffer().write(init("fLaC"))))
+            for (index in 0..2) {
+                if (index == 1) server.enqueue(MockResponse().setResponseCode(503).setBody("busy"))
+                val bytes = segment(frames.subList(2 * index, 2 * index + 2), 4096, index * 8192L)
+                server.enqueue(MockResponse().setBody(Buffer().write(bytes)))
+            }
+            server.start()
+            val out = ByteArrayOutputStream()
+            val progress = mutableListOf<Pair<Long, Long>>()
+
+            ManifestFile.write(tmp.root, server.url("/track.m3u8").toString(), mapOf("Range" to "bytes=0-"), false, "flac", out) { done, total ->
+                progress += done to total
+            }
+
+            val requests = List(6) { requireNotNull(server.takeRequest(1, TimeUnit.SECONDS)) }
+            assertEquals(listOf("/track.m3u8", "/init.mp4", "/one.m4s", "/two.m4s", "/two.m4s", "/three.m4s"), requests.map { it.path })
+            assertEquals(listOf("bytes=0-", "bytes=0-"), requests.subList(3, 5).map { it.getHeader("Range") })
+            val output = out.toByteArray()
+            assertEquals(42 + frames.sumOf { it.size }, output.size)
+            assertArrayEquals(frames.reduce { a, b -> a + b }, output.copyOfRange(42, output.size))
+            assertEquals(listOf(1L to 4L, 2L to 4L, 3L to 4L, 4L to 4L), progress)
+        }
     }
 
     @Test

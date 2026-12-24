@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.core.os.bundleOf
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -59,6 +60,7 @@ data class PlayerState(
      */
     val durationMs: Long = 0L,
     val error: String? = null,
+    val parkedError: String? = null,
     /** True while ExoPlayer is buffering — including our own stream-URL resolution. */
     val isLoading: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
@@ -238,7 +240,7 @@ fun Song.toSongBundle(): Bundle = bundleOf(
     "playbackSource" to playbackSource,
     "playbackSourceType" to playbackSourceType?.name,
     "playbackSourceId" to playbackSourceId,
-    "isExplicit" to (isExplicit ?: false),
+    "isExplicit" to isExplicit,
     "queueTier" to queueTier.name,
     "queueEntryId" to queueEntryId,
     // `bundleOf` has no overload for a list of strings, so the two halves of
@@ -274,7 +276,7 @@ fun songFromBundle(b: Bundle): Song {
         playbackSource = b.getString("playbackSource"),
         playbackSourceType = b.getString("playbackSourceType")?.let { runCatching { com.music.laya.data.model.PlaybackSourceType.valueOf(it) }.getOrNull() },
         playbackSourceId = b.getString("playbackSourceId"),
-        isExplicit = if (b.containsKey("isExplicit")) b.getBoolean("isExplicit") else null,
+        isExplicit = b.getNullableBoolean("isExplicit"),
         queueTier = queueTier,
         queueEntryId = b.getString("queueEntryId"),
     )
@@ -308,6 +310,7 @@ fun MediaController.setQueueDragActive(active: Boolean) {
 fun rememberPlayerState(controller: MediaController?): PlayerState {
     val position = remember { PlaybackPosition() }
     var state by remember { mutableStateOf(PlayerState(position = position)) }
+    val parked by parkedPlayback.collectAsStateWithLifecycle()
 
     DisposableEffect(controller) {
         val player = controller ?: return@DisposableEffect onDispose {}
@@ -331,7 +334,6 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
         var queueChanged = false
 
         fun sync(
-            error: String? = null,
             rebuildQueue: Boolean = false,
             refreshCurrentQueueItem: Boolean = false,
         ) {
@@ -352,7 +354,7 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
                 song = item?.toSong(),
                 isPlaying = player.isPlaying,
                 durationMs = steadyDuration(player.duration, item?.mediaId, state),
-                error = error,
+                error = player.playerError?.errorCodeName?.let(::playbackErrorMessage),
                 isLoading = player.playbackState == Player.STATE_BUFFERING,
                 repeatMode = player.repeatMode,
                 queue = queueSnapshot,
@@ -401,13 +403,9 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
                 position.seeks++
             }
             override fun onEvents(p: Player, events: Player.Events) = sync(
-                error = state.error,
                 rebuildQueue = queueChanged.also { queueChanged = false },
                 refreshCurrentQueueItem = events.contains(Player.EVENT_MEDIA_METADATA_CHANGED),
             )
-            override fun onPlayerErrorChanged(error: androidx.media3.common.PlaybackException?) {
-                sync(error?.let { "Playback failed: ${it.errorCodeName}" })
-            }
         }
         player.addListener(listener)
         sync(rebuildQueue = true)
@@ -429,8 +427,10 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
             delay(500)
         }
     }
-    return state
+    return state.copy(parkedError = parked?.errorFor(state.song?.videoId)?.let(::playbackErrorMessage))
 }
+
+private fun playbackErrorMessage(code: String): String = "Playback failed: $code"
 
 /**
  * The player's duration, except while the same song re-opens: a quality upgrade or a version swap rebuilds the
@@ -460,8 +460,7 @@ fun MediaItem.toSong() = Song(
     artists = mediaMetadata.extras?.artistsFromBundle() ?: emptyList(),
     albumId = mediaMetadata.extras?.getString(EXTRA_ALBUM_ID),
     albumName = mediaMetadata.albumTitle?.toString(),
-    isExplicit = mediaMetadata.extras?.takeIf { it.containsKey(EXTRA_EXPLICIT) }
-        ?.getBoolean(EXTRA_EXPLICIT),
+    isExplicit = mediaMetadata.extras?.getNullableBoolean(EXTRA_EXPLICIT),
     isRegularYouTube = mediaMetadata.extras?.getBoolean("laya.regularYouTube") == true,
     isVideo = mediaMetadata.extras?.getBoolean(EXTRA_IS_VIDEO) == true,
     isVideoOrigin = mediaMetadata.extras?.getBoolean(EXTRA_VIDEO_ORIGIN) == true ||
@@ -689,6 +688,9 @@ internal const val EXTRA_IS_LOCAL = "laya.isLocal"
  */
 private const val EXTRA_DURATION = "laya.durationText"
 private const val EXTRA_EXPLICIT = "laya.explicit"
+
+@Suppress("DEPRECATION")
+private fun Bundle.getNullableBoolean(key: String): Boolean? = get(key) as? Boolean
 
 /**
  * @see Song.sourceQuality — carried so an addon row rebuilt from the queue

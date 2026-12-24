@@ -34,6 +34,8 @@ object TtmlLyrics {
      */
     private val SKIPPED_ROLES = setOf("x-translation", "x-roman")
 
+    private val TIMING = listOf("begin", "end", "dur")
+
     /**
      * The answering vocal. It is this line, sung by a second voice over the
      * lead and often past the *next* line's stamp, so it is collected apart
@@ -42,11 +44,41 @@ object TtmlLyrics {
      */
     private const val BACKGROUND_ROLE = "x-bg"
 
+    private const val NAME = """[\p{L}_][\p{L}\p{M}\p{N}_.:-]*"""
+    private val ROOT = Regex("""<(?:$NAME:)?tt(?=[\s/>]|$)""", RegexOption.IGNORE_CASE)
+    private val PROLOG = Regex("""(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->)\s*""")
+    private val ATTRIBUTE = Regex("""\s+($NAME)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')""")
+    private val TAG = Regex("""<(/?)($NAME)""")
+    private val TAG_END = Regex("""\s*(/?)>""")
+    private val ENTITY = Regex("""&(?!(?:amp|lt|gt|apos|quot|#[0-9]+|#x[0-9a-fA-F]+);)""")
+
+    fun looksLike(text: String): Boolean {
+        val xml = text.trimStart { it.isWhitespace() || it == '\uFEFF' }
+        var start = 0
+        while (true) {
+            val prolog = PROLOG.matchAt(xml, start) ?: break
+            start = prolog.range.last + 1
+        }
+        if (ROOT.matchesAt(xml, start)) return true
+        return (xml.startsWith("<?xml", start) || xml.startsWith("<!DOCTYPE", start)) &&
+            ROOT.find(xml, start) != null
+    }
+
+    internal fun ifPlainTtml(lines: List<LyricLine>): List<LyricLine>? {
+        if (lines.any { it.timeMs != 0L || it.isWordSynced || it.hasKnownEnd }) return lines
+        val text = lines.joinToString("\n") { it.text }
+        return if (looksLike(text)) parse(text).ifEmpty { null } else lines
+    }
+
     fun parse(ttml: String): List<LyricLine> = runCatching {
+        val xml = ttml.trimStart { it.isWhitespace() || it == '\uFEFF' }
+        if (!isDocument(xml)) return emptyList()
         // Prefixes stay intact (ttm:agent is addressed by its qualified name),
         // and nothing the document references is ever fetched.
-        val document = Ksoup.parseXml(ttml)
-        val paragraphs = document.getElementsByTag("p")
+        val document = Ksoup.parseXml(xml)
+        val body = document.getAllElements().firstOrNull { it.localName() == "body" }
+            ?: return emptyList()
+        val paragraphs = body.getAllElements().filter { it.localName() == "p" }
 
         // The line and the voice that sang it, kept together: which side of the
         // panel a line belongs on can only be worked out once they all are.
@@ -55,12 +87,87 @@ object TtmlLyrics {
             val line = lineFrom(paragraph) ?: continue
             sung += line to paragraph.attr("ttm:agent").takeIf { it.isNotEmpty() }
         }
+        if (sung.isEmpty()) {
+            // Readable timing on the body or a section says how long it runs, not that its lines are timed.
+            val timedLines = paragraphs.any { p -> p.getAllElements().any { e -> TIMING.any(e::hasAttr) } }
+            val unreadable = document.getAllElements().any { e -> TIMING.any { e.hasAttr(it) && time(e.attr(it)) == null } }
+            if (timedLines || unreadable) return emptyList()
+            return paragraphs.mapNotNull(::plainLine)
+        }
         sung.sortBy { it.first.timeMs }
 
         val sides = lineAlignments(sung.map { it.second }, agentTypes(document))
         sung.mapIndexed { index, (line, _) -> line.copy(alignment = sides[index]) }
             .withInstrumentalGaps()
     }.getOrDefault(emptyList())
+
+    // Ksoup repairs missing or mismatched tags; a damaged document must not win source selection.
+    private fun isDocument(xml: String): Boolean {
+        val open = mutableListOf<String>()
+        var rootSeen = false
+        var pos = 0
+        while (pos < xml.length) {
+            val markup = xml.indexOf('<', pos).let { if (it < 0) xml.length else it }
+            val text = xml.substring(pos, markup)
+            if (open.isEmpty() && text.isNotBlank() || ENTITY.containsMatchIn(text) || "]]>" in text) return false
+            if (markup == xml.length) break
+            val prolog = PROLOG.matchAt(xml, markup)
+            if (prolog != null) {
+                pos = prolog.range.last + 1
+                continue
+            }
+            if (open.isNotEmpty() && xml.startsWith("<![CDATA[", markup)) {
+                val end = xml.indexOf("]]>", markup + 9)
+                if (end < 0) return false
+                pos = end + 3
+                continue
+            }
+            val tag = TAG.matchAt(xml, markup) ?: return false
+            val (close, name) = tag.destructured
+            pos = tag.range.last + 1
+            if (close.isEmpty()) {
+                val names = mutableSetOf<String>()
+                while (true) {
+                    val attr = ATTRIBUTE.matchAt(xml, pos) ?: break
+                    val (key, doubleQuoted, singleQuoted) = attr.destructured
+                    if (!names.add(key) || ENTITY.containsMatchIn(doubleQuoted + singleQuoted)) return false
+                    pos = attr.range.last + 1
+                }
+            }
+            val end = TAG_END.matchAt(xml, pos) ?: return false
+            val selfClosing = end.groupValues[1].isNotEmpty()
+            pos = end.range.last + 1
+            if (close.isNotEmpty()) {
+                if (selfClosing || open.removeLastOrNull() != name) return false
+            } else {
+                if (open.isEmpty()) {
+                    if (rootSeen || name.substringAfter(':') != "tt") return false
+                    rootSeen = true
+                }
+                if (!selfClosing) open += name
+            }
+        }
+        return rootSeen && open.isEmpty()
+    }
+
+    private fun Element.localName() = tagName().substringAfter(':')
+
+    private fun plainLine(paragraph: Element): LyricLine? {
+        val text = buildString {
+            fun walk(node: Node) {
+                for (child in node.childNodes()) when (child) {
+                    is TextNode -> append(child.getWholeText())
+                    is Element -> when {
+                        child.attr("ttm:role") in SKIPPED_ROLES -> Unit
+                        child.localName() == "br" -> append('\n')
+                        else -> walk(child)
+                    }
+                }
+            }
+            walk(paragraph)
+        }.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n")
+        return text.takeIf { it.isNotEmpty() }?.let { LyricLine(0L, it) }
+    }
 
     /**
      * The `<ttm:agent>` declarations in the head, as id to type — `person`,

@@ -40,6 +40,7 @@ class DirectAnswerTest {
         val cooldownRemaining: (Boolean) -> Duration? = { null },
         val onStream: suspend (String) -> SourceStream? = { url?.let { SourceStream(it, format = format) } },
         val songs: List<Song>? = null,
+        val acceptsQuery: (String) -> Boolean = { true },
     ) : MusicSource, BrokerCooldownSource {
         override val displayName = configId
         override fun brokerCooldownRemaining(foreground: Boolean): Duration? = cooldownRemaining(foreground)
@@ -52,6 +53,7 @@ class DirectAnswerTest {
                 currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
                 return emptyList()
             }
+            if (!acceptsQuery(query)) return emptyList()
             if (songs != null) return songs
             return if (hasMatch) listOf(Song("$configId-1", songTitle, "Artist", null, durationText = durationText)) else emptyList()
         }
@@ -64,6 +66,128 @@ class DirectAnswerTest {
             SourceResolver.bestAcross(sources.toList(), target, StreamRequest.Best, strictLength = true, accept = accept)
         }
         found?.second to failures.any
+    }
+
+    @Test
+    fun failedSourcesAreNotAskedByAutomaticSearches() = runBlocking {
+        val track = target.copy(title = "Failed selection")
+        val searched = java.util.concurrent.atomic.AtomicBoolean()
+        val failed = Fake(
+            "failed-selection", "https://failed.example/track.flac",
+            kind = SourceKind.TIDAL, format = StreamFormat(codec = "flac"), songTitle = track.title,
+            beforeSearch = { searched.set(true) },
+        )
+        val healthy = Fake(
+            "healthy-selection", "https://healthy.example/track.flac",
+            kind = SourceKind.QOBUZ, format = StreamFormat(codec = "flac"), songTitle = track.title,
+        )
+        val sources = listOf(failed, healthy)
+        val request = StreamRequest.Lossless
+        PlaybackFailures.record(failed.configId, track)
+
+        val direct = SourceResolver.directStream(track, sources, request)
+        assertEquals(healthy.configId, direct.stream?.sourceConfigId)
+        assertFalse(direct.errored)
+        val directMiss = SourceResolver.directStream(track, listOf(failed), request)
+        assertNull(directMiss.stream)
+        assertFalse(directMiss.errored)
+
+        assertEquals(healthy.configId, SourceResolver.prefetchSubstituteAnswer(track, sources, request, patient = true).stream?.sourceConfigId)
+        val patientMiss = SourceResolver.prefetchSubstituteAnswer(track, listOf(failed), request, patient = true)
+        assertNull(patientMiss.stream)
+        assertFalse(patientMiss.exhausted)
+        val late = CompletableDeferred<SourceStream?>()
+        val miss = SourceResolver.substituteForYouTubeAnswer(track, listOf(failed), request, late)
+        assertNull(miss.stream)
+        assertFalse(miss.exhausted)
+        assertTrue(late.isCompleted)
+        assertNull(late.await())
+        assertEquals(healthy.configId, SourceResolver.substituteForYouTubeAnswer(track, sources, request).stream?.sourceConfigId)
+        assertEquals(healthy.configId, SourceResolver.upgradeFor(track, sources, request)?.sourceConfigId)
+        assertNull(SourceResolver.upgradeFor(track, listOf(failed), request))
+        assertEquals(healthy.configId, SourceResolver.forDownload(track, request, sources)?.sourceConfigId)
+        assertEquals(healthy.configId, SourceResolver.bestAcross(sources, track, request)?.first?.configId)
+        assertFalse(searched.get())
+    }
+
+    @Test
+    fun quickPrefetchDoesNotRetryAFailedQuickSource() = runBlocking {
+        val track = target.copy(title = "Quick selection")
+        val quick = Fake("quick-selection", "https://quick.example/track.aac", kind = SourceKind.JIOSAAVN, songTitle = track.title)
+        assertEquals(quick.configId, SourceResolver.prefetchSubstituteAnswer(track, listOf(quick), StreamRequest.Best).stream?.sourceConfigId)
+        PlaybackFailures.record(quick.configId, track)
+        assertNull(SourceResolver.prefetchSubstituteAnswer(track, listOf(quick), StreamRequest.Best).stream)
+    }
+
+    @Test
+    fun unaccentedQueriesRunOnlyAfterTheOriginalQueriesMiss() = runBlocking {
+        val track = TrackMatcher.Target("Sabor a Mí", "Beyoncé", 200)
+        val queries = mutableListOf<String>()
+        val original = "sabor a mí beyoncé"
+        val folded = "sabor a mi beyonce"
+        for (accepted in listOf(original, folded)) {
+            queries.clear()
+            val source = Fake(
+                "accent-query", "https://catalogue.example/track",
+                songs = listOf(Song("track", "Sabor a Mi", "Beyonce", null, durationText = "3:20")),
+                acceptsQuery = { query -> queries += query; query == accepted },
+            )
+            assertEquals("track", SourceResolver.directStream(track, listOf(source), StreamRequest.Best).stream?.matchedId)
+            assertEquals(if (accepted == original) listOf(original) else listOf(original, "sabor a mí", folded), queries)
+        }
+    }
+
+    @Test
+    fun failedPinsAreSkippedUnlessTheListenerPickedTheAddonRow() = runBlocking {
+        val track = target.copy(title = "Pinned selection")
+        var pinnedOpens = 0
+        val pin = Fake(
+            "failed-pin", "https://pin.example/track.flac",
+            onStream = { pinnedOpens++; SourceStream("https://pin.example/track.flac", format = StreamFormat(codec = "flac")) },
+        )
+        val fallback = Fake("pin-fallback", "https://fallback.example/track", songTitle = track.title)
+        val request = StreamRequest.Best
+        PlaybackFailures.record(pin.configId, track)
+        assertEquals(
+            fallback.configId,
+            SourceResolver.resolve(pin.configId, "row", track, listOf(pin, fallback), request)?.sourceConfigId,
+        )
+        assertNull(SourceResolver.resolve(pin.configId, "row", track, listOf(pin), request))
+        assertEquals(0, pinnedOpens)
+        assertEquals(
+            pin.configId,
+            SourceResolver.resolve(pin.configId, "row", track, listOf(pin), request, pickedMix = SourceResolver.MIX_STEREO)?.sourceConfigId,
+        )
+        assertEquals(1, pinnedOpens)
+    }
+
+    @Test
+    fun failedSourcesAreSkippedForRecoveryAndPinnedLateUpgrade() = runBlocking {
+        val track = target.copy(title = "Recovery selection")
+        val pin = Fake("lossy-pin", "https://pin.example/track.aac", kind = SourceKind.JIOSAAVN)
+        val searched = java.util.concurrent.atomic.AtomicBoolean()
+        val failed = Fake(
+            "failed-upgrade", "https://failed.example/track.flac",
+            kind = SourceKind.TIDAL, format = StreamFormat(codec = "flac"), songTitle = track.title,
+            beforeSearch = { searched.set(true) },
+        )
+        val youtube = Fake(
+            "failed-youtube", "https://youtube.example/track", kind = SourceKind.YOUTUBE,
+            onStream = { error("failed YouTube id must not be opened") },
+            beforeSearch = { error("failed YouTube source must not be searched") },
+        )
+        val request = StreamRequest.Lossless
+        PlaybackFailures.record(failed.configId, track)
+        PlaybackFailures.record(youtube.configId, track)
+        assertNull(SourceResolver.otherSourceFor(track, emptySet(), listOf(failed, youtube), request))
+        assertNull(SourceResolver.youtubeFallback(track, "known-id", youtube))
+        val late = CompletableDeferred<SourceStream?>()
+        assertEquals(
+            pin.configId,
+            SourceResolver.resolve(pin.configId, "row", track, listOf(failed, pin, youtube), request, late = late)?.sourceConfigId,
+        )
+        assertNull(withTimeout(5_000) { late.await() })
+        assertFalse(searched.get())
     }
 
     @Test

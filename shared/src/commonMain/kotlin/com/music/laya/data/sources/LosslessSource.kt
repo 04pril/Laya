@@ -5,6 +5,7 @@ import com.music.laya.data.model.Song
 import com.music.laya.data.sources.lossless.LosslessProvider
 import com.music.laya.data.sources.lossless.LosslessStore
 import com.music.laya.data.sources.lossless.VerificationRequired
+import com.music.laya.data.sources.lossless.ZarzSession
 import kotlinx.coroutines.CoroutineScope
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.AudioQuality
@@ -107,7 +108,10 @@ class LosslessSource(
 
         /** [provider]'s session losses, starting with one already standing when collection begins. */
         fun lossesOf(provider: LosslessProvider): Flow<Unit> =
-            provider.session.lost.onSubscription { if (provider.session.expired.value) emit(Unit) }
+            lossesOf(provider.session)
+
+        private fun lossesOf(session: ZarzSession): Flow<Unit> =
+            session.lost.onSubscription { if (session.expired.value) emit(Unit) }
 
         fun kindOf(provider: LosslessProvider): SourceKind =
             if (provider == LosslessProvider.Qobuz) SourceKind.QOBUZ else SourceKind.TIDAL
@@ -178,25 +182,28 @@ class LosslessSource(
             scope: CoroutineScope,
             inUse: Flow<Boolean> = losslessInUse,
             switchOff: (LosslessProvider) -> Boolean = ::switchOffInRegistry,
+            sessionFor: (LosslessProvider) -> ZarzSession = { it.session },
             notify: suspend (LosslessProvider) -> Unit,
         ) {
             LosslessProvider.all.forEach { provider ->
+                val session = sessionFor(provider)
                 val owed = MutableStateFlow(false)
-                scope.launch { lossesOf(provider).collect { if (switchOff(provider)) owed.value = true } }
+                scope.launch { lossesOf(session).collect { if (switchOff(provider)) owed.value = true } }
                 // Belt and braces for the report above, which fires once: a session already gone
                 // before this run (cleared in an earlier one, the switch left on) is never reported
                 // again, and the row sat "on" with nothing behind it. No session, no switch — at
-                // startup and whenever it drops. Silent: the notice stays with a real loss. Turning
+                // startup and whenever it drops. An expired session stays held during re-grant.
+                // Silent: the notice stays with a real loss. Turning
                 // the switch on by hand doesn't change [verified], so it doesn't fight the verify flow.
                 // Not for a loss happening now ([ZarzSession.expired]): that one is the collector above's to switch
                 // off, as it owes the notice only for a switch it turned off itself, and this one used to get there
                 // first — every session lost while the app ran went off without a word.
                 scope.launch {
-                    provider.session.verified.collect { if (!it && !provider.session.expired.value) switchOff(provider) }
+                    session.verified.collect { if (!it && !session.expired.value) switchOff(provider) }
                 }
                 scope.launch {
                     while (true) {
-                        provider.session.renewOrCheck()
+                        session.renewOrCheck()
                         delay(CHECK_EVERY_MS)
                     }
                 }
@@ -204,7 +211,7 @@ class LosslessSource(
                     combine(owed, inUse) { due, wanted -> due && wanted }.distinctUntilChanged().collect { due ->
                         if (!due) return@collect
                         owed.value = false
-                        if (provider.session.expired.value) notify(provider)
+                        if (session.expired.value) notify(provider)
                     }
                 }
             }

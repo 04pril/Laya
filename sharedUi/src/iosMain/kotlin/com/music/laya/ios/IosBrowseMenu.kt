@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.music.laya.ui.utils.guardSheetFromContentTouches
 import com.music.laya.data.YtMusicRepository
+import com.music.laya.data.listentogether.ListenTogether
 import com.music.laya.data.model.BrowseType
 import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.ROW_ART_PX
@@ -145,6 +146,12 @@ internal fun withSongs(
             { IosPlayerHost.showMessage(it.message ?: getString(Res.string.couldnt_load_tracks)) },
         )
     }
+}
+
+internal fun IosPlayer.playCollection(songs: List<Song>, index: Int, shuffle: Boolean, continuation: String? = null) {
+    if (ListenTogether.state.value.controlsLocked) return
+    AppSettings.setShuffleEnabled(shuffle)
+    play(songs, index, continuation)
 }
 
 /** A Spotify card's tracks as their YouTube matches, the unmatched left out (Android's MainViewModel.spotifySongs). */
@@ -226,10 +233,11 @@ internal fun rememberBrowseActions(
     fun act(action: (List<Song>) -> Unit): () -> Unit = { onDismiss(); withSongs(page, fetchSongs, action) }
     return buildList {
         if (fromCard) {
-            add(IosBrowseAction(Icons.Rounded.PlayArrow, stringResource(Res.string.play), onClick = act { player.play(it, 0) }))
+            add(IosBrowseAction(Icons.Rounded.PlayArrow, stringResource(Res.string.play), onClick = act {
+                player.playCollection(it, 0, shuffle = false)
+            }))
             add(IosBrowseAction(LayaIcons.Shuffle, stringResource(Res.string.shuffle), onClick = act {
-                AppSettings.setShuffleEnabled(true)
-                player.play(it, it.indices.random())
+                player.playCollection(it, it.indices.random(), shuffle = true)
             }))
         }
         // A page held in hand with nothing on it would queue nothing; a card fetches its tracks first.

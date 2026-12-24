@@ -404,6 +404,24 @@ internal fun shouldSkipAfterDislike(
     currentVideoId: String?,
 ): Boolean = previousStatus != LikeStatus.DISLIKE && targetVideoId == currentVideoId
 
+internal data class DetailPlaybackQueue(val songs: List<Song>, val startIndex: Int, val usesLatest: Boolean)
+
+internal fun detailPlaybackQueue(
+    displayed: List<Song>,
+    index: Int,
+    latest: List<Song>?,
+    sort: SongSort,
+): DetailPlaybackQueue? {
+    val selected = displayed.getOrNull(index) ?: return null
+    val ordered = latest?.sortedForDetail(sort)
+    if (ordered != null) {
+        val selectedKey = selected.contextEntryKey()
+        val latestIndex = ordered.indexOfFirst { it.contextEntryKey() == selectedKey }
+        if (latestIndex >= 0) return DetailPlaybackQueue(ordered, latestIndex, usesLatest = true)
+    }
+    return DetailPlaybackQueue(displayed, index, usesLatest = false)
+}
+
 
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1707,18 +1725,21 @@ private fun LayaApp(
         source: QueueSource,
         boundedContext: Boolean = false,
         continuationToken: String? = null,
+        shuffle: Boolean? = null,
     ) {
         val tap = PlaybackTap.now()
         // A Spotify page lists songs it has not found on YouTube Music yet (or
         // never will); those can't be queued, so play the rest in their order.
-        if (allSongs.getOrNull(allIndex)?.isUnresolvedSpotify == true) return
+        if (shuffle != false && allSongs.getOrNull(allIndex)?.isUnresolvedSpotify == true) return
         val songs = allSongs.filterNot { it.isUnresolvedSpotify }
+        if (shuffle == false && songs.isEmpty()) return
         val index = songs.indexOf(allSongs.getOrNull(allIndex)).coerceAtLeast(0)
         playRequestGeneration++
         activeRadioSeed = null
         scope.launch {
-            if (refusedByHost()) return@launch
+            val locked = refusedByHost()
             val c = controller ?: return@launch
+            if (!QueueShuffle.prepareNextQueue(shuffle, locked)) return@launch
             val currentTimeline = player.queue.takeIf { it.size == c.mediaItemCount }
                 ?: (0 until c.mediaItemCount).map { c.getMediaItemAt(it).toSong() }
             val currentIndex = c.currentMediaItemIndex
@@ -1766,14 +1787,14 @@ private fun LayaApp(
     // collection action fetched before this callback). The explicit wrappers
     // below are preferred because a track's album is not necessarily where it
     // was played from.
-    val play: (List<Song>, Int) -> Unit = { songs, index ->
+    fun play(songs: List<Song>, index: Int, shuffle: Boolean? = null) {
         val first = songs.getOrNull(index)
         val source = QueueSource(
             title = first?.playbackSource ?: first?.albumName ?: queueLabel,
             type = first?.playbackSourceType ?: PlaybackSourceType.QUEUE,
             id = first?.playbackSourceId,
         )
-        playFrom(songs, index, source)
+        playFrom(songs, index, source, shuffle = shuffle)
     }
     LaunchedEffect(player.song?.videoId) {
         if (optimisticVersionSong?.videoId == player.song?.videoId ||
@@ -2754,6 +2775,7 @@ private fun LayaApp(
             )
         }
     }
+    val parkedErrorNotice = player.parkedError?.let { QueueActionNotice(0, it) }
     val nowPlaying: @Composable (Song) -> Unit = { song ->
         val effectiveSong = optimisticVersionSong?.takeIf {
             it.videoId == convertedAudioId || it.videoId == convertedVideoId || it.videoId == keepVideoId ||
@@ -3428,7 +3450,7 @@ private fun LayaApp(
                             // handoff, cancel that fill and use the newest complete
                             // page snapshot; Cast deliberately keeps the old full
                             // queue path.
-                            fun playDetailSongs(songs: List<Song>, index: Int) {
+                            fun playDetailSongs(songs: List<Song>, index: Int, shuffle: Boolean? = null) {
                                 // Do not cancel a page's fill-in merely because a
                                 // listener tapped while the host owns playback.
                                 if (ListenTogether.state.value.controlsLocked) {
@@ -3452,21 +3474,15 @@ private fun LayaApp(
                                 } else {
                                     null
                                 }
-                                val latestSongs = latestPage
-                                    ?.let { (it.songs as? UiState.Success)?.data.orEmpty() }
-                                    ?.map(withAlbum)
-                                    ?.takeIf { it.isNotEmpty() }
-                                val queue = latestSongs ?: songs.map(withAlbum)
-                                if (queue.isEmpty()) return
-                                val queueIndex = selected?.let { tapped ->
-                                    queue.indexOfFirst { it.contextEntryKey() == tapped.contextEntryKey() }
-                                }?.takeIf { it >= 0 } ?: index
+                                val latestSongs = (latestPage?.songs as? UiState.Success)?.data
+                                val queue = detailPlaybackQueue(songs, index, latestSongs, songSort) ?: return
                                 playFrom(
-                                    queue,
-                                    queueIndex.coerceIn(queue.indices),
+                                    queue.songs.map(withAlbum),
+                                    queue.startIndex,
                                     source,
                                     boundedContext = useBounded,
-                                    continuationToken = latestPage?.continuation ?: page.continuation,
+                                    continuationToken = if (queue.usesLatest) latestPage?.continuation else page.continuation,
+                                    shuffle = shuffle,
                                 )
                             }
                             // This page's songs being rearranged, drawn in place of its list.
@@ -3490,7 +3506,8 @@ private fun LayaApp(
                                 onShowAllArtistSongs = viewModel::openArtistTracks,
                                 // Album/playlist playback hands the page snapshot to
                                 // the service, which then owns continuation loading.
-                                onSongClick = ::playDetailSongs,
+                                onSongClick = { songs, index -> playDetailSongs(songs, index) },
+                                onPlay = { songs -> playDetailSongs(songs, 0, shuffle = false) },
                                 onDownloadSongs = if (folder == null) ({ songs ->
                                     val target = DownloadTarget(
                                         id = page.browseId, title = page.title, subtitle = page.subtitle,
@@ -3509,11 +3526,7 @@ private fun LayaApp(
                                 onSongSwipe = { onSongSwipe(withAlbum(it)) },
                                 onShuffle = { songs ->
                                     if (songs.isNotEmpty()) {
-                                        // Shuffle goes on first so the queue is built shuffled
-                                        // as it is set — the random pick here only decides
-                                        // which track leads it.
-                                        QueueShuffle.enableForNextQueue()
-                                        playDetailSongs(songs, songs.indices.random())
+                                        playDetailSongs(songs, songs.indices.random(), shuffle = true)
                                     }
                                 },
                                 onSectionItemClick = { item ->
@@ -4404,6 +4417,7 @@ private fun LayaApp(
                         .onSizeChanged { floatingBarsHeight.intValue = it.height },
                 ) {
                     QueueActionNoticeHost(queueNotice)
+                    QueueActionNoticeHost(parkedErrorNotice)
                     // Liquid glass replaces the two stacked bars with the single
                     // component they are stacked to imitate: the now playing
                     // controls dock into the tab bar rather than riding above it,
@@ -4453,6 +4467,7 @@ private fun LayaApp(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     QueueActionNoticeHost(queueNotice)
+                    QueueActionNoticeHost(parkedErrorNotice)
                     player.song?.let { song ->
                         CompositionLocalProvider(LocalMiniAutoMixArtwork provides miniAutoMixArtwork) {
                         MiniPlayer(
@@ -4641,6 +4656,10 @@ private fun LayaApp(
                     CompositionLocalProvider(LocalPlayerDock provides activeDock) {
                         nowPlaying(playerSong)
                     }
+                    QueueActionNoticeHost(
+                        parkedErrorNotice,
+                        Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp),
+                    )
                 }
             }
         }
@@ -5239,13 +5258,9 @@ private fun LayaApp(
                 onPlayNext = act(playSongsNext),
                 onAddToQueue = act(addSongsToQueue),
                 onAddToEndOfQueue = if (showAddToEndOfQueue) act(addSongsToEndOfQueue) else null,
-                onPlay = act { songs -> play(songs, 0) }.takeIf { target.fromCard },
+                onPlay = act { songs -> play(songs, 0, shuffle = false) }.takeIf { target.fromCard },
                 onShuffle = act { songs ->
-                    // As on a release page: shuffle goes on before the queue
-                    // is built, so it is built shuffled rather than played
-                    // out of order.
-                    QueueShuffle.enableForNextQueue()
-                    play(songs, songs.indices.random())
+                    if (songs.isNotEmpty()) play(songs, songs.indices.random(), shuffle = true)
                 }.takeIf { target.fromCard },
                 onOpen = target.browseId
                     ?.takeIf { target.fromCard }

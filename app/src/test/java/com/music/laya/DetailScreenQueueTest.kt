@@ -4,6 +4,7 @@ import com.music.laya.data.listentogether.PartyTrack
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.settings.SongSort
 import com.music.laya.playback.QueueCoordinator
 import com.music.laya.playback.QueueCoordinator.asQueueEntry
 import com.music.laya.playback.QueueSource
@@ -12,6 +13,24 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class DetailScreenQueueTest {
+
+    @Test
+    fun sortedDetailUsesNewlyLoadedRowsInDisplayOrderAndStartsAtTheChosenSong() {
+        val a = testSong("a", title = "A")
+        val b = testSong("b", title = "B")
+        val c = testSong("c", title = "C")
+        val latest = listOf(c, b, a.copy(albumName = "Newest"))
+        val displayed = listOf(a, c)
+
+        val play = checkNotNull(detailPlaybackQueue(displayed, 0, latest, SongSort.TITLE_ASC))
+        assertEquals(listOf("a", "b", "c"), play.songs.map { it.videoId })
+        assertEquals(0, play.startIndex)
+        assertEquals("Newest", play.songs[play.startIndex].albumName)
+
+        val tap = checkNotNull(detailPlaybackQueue(displayed, 1, latest, SongSort.TITLE_ASC))
+        assertEquals("c", tap.songs[tap.startIndex].videoId)
+        assertEquals(2, tap.startIndex)
+    }
 
     private fun testSong(
         id: String,

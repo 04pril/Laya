@@ -14,6 +14,12 @@ enum PlaybackDuration {
         native.isFinite && file.isFinite && file > 0 && abs(native - file * 2) < max(0.25, file * 0.02)
     }
 
+    static func confirmedDuration(exact: Double?, native: Double, isPlaylistOrLocal: Bool) -> Double? {
+        if let exact, exact.isFinite, exact > 0 { return exact }
+        if isPlaylistOrLocal, native.isFinite, native > 0 { return native }
+        return nil
+    }
+
     /// Whether a playback failure at `position` is close enough to a confirmed track length to treat as track end.
     /// Delivering the last byte alone does not confirm playback has reached the end.
     static func isFailureNearEnd(

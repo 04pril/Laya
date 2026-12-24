@@ -2,6 +2,13 @@ package com.music.laya.ios
 
 class IosPlaybackRequest(val id: String, val uptime: Double)
 
+internal object IosPlaybackStartPolicy {
+    fun allowSlowStart(hasSounded: Boolean, patient: Boolean) = hasSounded || patient
+    fun servingConfig(sourceConfigId: String?, configId: String?) = sourceConfigId ?: configId
+    fun retryRecordedPick(explicit: Boolean, pickedMix: String?, recorded: Boolean) =
+        explicit && pickedMix == null && recorded
+}
+
 /**
  * The audio output, implemented in Swift on AVFoundation (iosApp/iosApp/AudioEngine.swift)
  * and handed to Kotlin through `MainViewController(engine)`. Kotlin decides what plays,
@@ -9,7 +16,7 @@ class IosPlaybackRequest(val id: String, val uptime: Double)
  */
 interface AudioEngine {
     /** Start [url] from the beginning, dropping anything queued. Each HTTP request carries [headers] and asks for at most [chunkBytes]. */
-    fun play(url: String, headers: Map<String, String>, mimeType: String, contentLength: Long, chunkBytes: Long, fileDurationMs: Long, request: IosPlaybackRequest, path: String)
+    fun play(url: String, headers: Map<String, String>, mimeType: String, contentLength: Long, chunkBytes: Long, fileDurationMs: Long, request: IosPlaybackRequest, path: String, allowSlowStart: Boolean = false)
 
     /** Queue the track after the current one so it starts gaplessly, even with the screen locked. */
     fun setNext(url: String, headers: Map<String, String>, mimeType: String, contentLength: Long, chunkBytes: Long, fileDurationMs: Long, preparation: Long)
@@ -46,6 +53,7 @@ interface AudioEngine {
     fun resume()
     fun seekTo(positionMs: Long, request: IosPlaybackRequest? = null)
     fun stop()
+    fun cancelPendingStart()
     fun dismissNowPlaying()
 
     /** Playback rate with pitch preserved. */
@@ -109,6 +117,9 @@ interface AudioEngineListener {
 
     /** [httpStatus] is the googlevideo status that caused it, or 0 when it was not an HTTP refusal. */
     fun onError(message: String, httpStatus: Int)
+    fun onSlowPlaybackStart(request: IosPlaybackRequest)
+    /** Playback must reload without blaming the source. A negative position means the native clock was lost. */
+    fun onPlaybackNeedsReload(positionMs: Long, resume: Boolean)
     /** Hardware keys, Control Center or our own slider moved the system volume. */
     fun onVolumeChanged(level: Float)
     /** Lock screen, Control Center, headphones, or the system handing the audio back after a call. */

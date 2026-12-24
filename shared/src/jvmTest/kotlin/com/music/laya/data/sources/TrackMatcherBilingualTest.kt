@@ -4,6 +4,7 @@ import com.music.laya.data.model.Song
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -238,6 +239,75 @@ class TrackMatcherBilingualTest {
         assertNull(TrackMatcher.score(song("Slow Dancing", artist = "V. Another"), target))
         assertTrue(TrackMatcher.hasArtist(target))
         assertTrue(TrackMatcher.sharesArtist(target, "V"))
+        assertFalse(TrackMatcher.sharesArtist("V", "Ṽ. Another"))
+    }
+
+    @Test
+    fun standaloneSingleLetterArtistCreditsDoNotFoldAccents() {
+        for ((wanted, got) in listOf("A" to "Á", "Á" to "A")) {
+            assertTrue(TrackMatcher.sharesArtist(wanted, wanted))
+            assertFalse(TrackMatcher.sharesArtist(wanted, got))
+            assertFalse(TrackMatcher.sharesArtist(TrackMatcher.Target("Song", wanted), got))
+        }
+    }
+
+    @Test
+    fun latinAccentsMatchInTitleAndArtistButExactSpellingRanksFirst() {
+        val accented = song("Sabor a Mí", "Beyoncé")
+        val plain = song("Sabor a Mi", "Beyonce")
+        for ((exact, folded) in listOf(accented to plain, plain to accented)) {
+            val target = TrackMatcher.targetOf(exact)
+            val titleOnly = folded.copy(artist = exact.artist)
+            val artistOnly = folded.copy(title = exact.title)
+            for (candidate in listOf(folded, titleOnly, artistOnly)) {
+                assertEquals(candidate, TrackMatcher.best(listOf(candidate), target))
+                assertEquals(exact, TrackMatcher.best(listOf(candidate, exact), target))
+            }
+            assertTrue(TrackMatcher.sharesArtist(exact.artist, folded.artist))
+        }
+        assertEquals(
+            listOf("sabor a mí beyoncé", "sabor a mí", "sabor a mi beyonce", "sabor a mi"),
+            TrackMatcher.queries(TrackMatcher.targetOf(accented)),
+        )
+    }
+
+    @Test
+    fun latinAccentsWorkWithLocalizedAndBracketedAlternateTitles() {
+        val alternate = song("Sabor a Mi", "Beyonce")
+        val target = TrackMatcher.Target("사랑의 맛", "비욘세", 200, altTitle = "Sabor a Mí", altArtist = "Beyoncé")
+        assertEquals(alternate, TrackMatcher.best(listOf(alternate), target))
+        assertEquals(alternate, TrackMatcher.bestOfficialAudioForVideo(listOf(alternate), target))
+        assertEquals(
+            alternate,
+            TrackMatcher.best(listOf(alternate), target.copy(title = "사랑의 맛 (Sabor a Mí)", altTitle = null)),
+        )
+        assertNull(TrackMatcher.score(alternate.copy(artist = "Wrong Artist"), target))
+        assertNull(TrackMatcher.score(alternate.copy(durationText = "3:51"), target))
+        assertNull(TrackMatcher.score(alternate, target.copy(title = "사랑의 맛 (Live)")))
+    }
+
+    @Test
+    fun latinAccentsDoNotAdmitAnotherSongTakeOrExplicitEdition() {
+        val target = TrackMatcher.Target("Sabor a Mí", "Beyoncé", 200, isExplicit = false)
+        val plain = song("Sabor a Mi", "Beyonce")
+        assertNull(TrackMatcher.score(plain.copy(title = "Sabor a Miel"), target))
+        assertNull(TrackMatcher.score(plain.copy(durationText = "5:00"), target))
+        assertNull(TrackMatcher.score(plain.copy(isExplicit = true), target))
+        for (marker in listOf("Live", "Remix", "Cover", "Instrumental")) {
+            assertNull(TrackMatcher.score(plain.copy(title = "${plain.title} ($marker)"), target), marker)
+            assertNull(TrackMatcher.score(plain, target.copy(title = "${target.title} ($marker)")), marker)
+        }
+    }
+
+    @Test
+    fun accentComparisonPreservesDakutenAndHangulEvenInMixedScript() {
+        assertDifferentRecordings("Café ガ", "Cafe カ")
+        assertFalse(TrackMatcher.sharesArtist("Beyoncé ガ", "Beyonce カ"))
+        val track = TrackMatcher.Target("Café 밤", "Beyoncé 비")
+        val plain = song("Cafe 밤", "Beyonce 비")
+        assertEquals(plain, TrackMatcher.best(listOf(plain), track))
+        assertNull(TrackMatcher.score(plain.copy(title = "Cafe 밥"), track))
+        assertContains(TrackMatcher.queries(track), "cafe 밤 beyonce 비")
     }
 
     @Test

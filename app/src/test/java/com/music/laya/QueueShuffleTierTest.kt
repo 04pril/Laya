@@ -5,6 +5,8 @@ import androidx.media3.common.Player
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.AppSettingsHost
 import com.music.laya.playback.FullQueuePlan
 import com.music.laya.playback.FullQueueShuffle
 import com.music.laya.playback.QueueShuffle
@@ -12,6 +14,7 @@ import com.music.laya.playback.canonicalIndex
 import com.music.laya.playback.queueEntryId
 import com.music.laya.playback.queueTier
 import com.music.laya.playback.toMediaItem
+import com.russhwolf.settings.MapSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +31,8 @@ import org.junit.Before
 import org.junit.Test
 
 class QueueShuffleTierTest {
+
+    private val settings = MapSettings()
 
     private fun testSong(
         id: String,
@@ -127,14 +132,66 @@ class QueueShuffleTierTest {
 
     @Before
     fun setUp() {
-        com.music.laya.data.settings.AppSettings.init(
-            com.russhwolf.settings.MapSettings(),
-            com.music.laya.data.settings.AppSettingsHost(),
-        )
+        AppSettings.init(settings, AppSettingsHost())
 
         QueueShuffle.setEnabled(false)
         QueueShuffle.clearCanonicalContext()
         QueueShuffle.isCrossfadeTransitioning = null
+    }
+
+    @Test
+    fun `header Play clears shuffle restored from preferences before starting in list order`() {
+        AppSettings.setShuffleEnabled(true)
+        AppSettings.init(settings, AppSettingsHost())
+        QueueShuffle.setEnabled(AppSettings.shuffleEnabled.value)
+        val songs = listOf(testSong("a"), testSong("b"), testSong("c"))
+
+        assertTrue(QueueShuffle.prepareNextQueue(shuffle = false, controlsLocked = false))
+        val plan = FullQueuePlan(songs, index = 0, shuffled = QueueShuffle.enabled.value)
+
+        assertEquals(0, plan.start)
+        assertEquals(listOf("a", "b", "c"), plan.orderedSongs().map { it.videoId })
+        assertFalse(QueueShuffle.enabled.value)
+        AppSettings.init(settings, AppSettingsHost())
+        assertFalse(AppSettings.shuffleEnabled.value)
+    }
+
+    @Test
+    fun `header Play starts from the first track after header Shuffle`() {
+        val songs = listOf(testSong("a"), testSong("b"), testSong("c"))
+        assertTrue(QueueShuffle.prepareNextQueue(shuffle = true, controlsLocked = false))
+        val shuffled = FullQueuePlan(songs, index = 2, shuffled = QueueShuffle.enabled.value)
+        assertEquals(0, shuffled.start)
+        assertEquals(listOf("c", "b", "a"), shuffled.orderedSongs().map { it.videoId })
+
+        assertTrue(QueueShuffle.prepareNextQueue(shuffle = false, controlsLocked = false))
+        val ordered = FullQueuePlan(songs, index = 0, shuffled = QueueShuffle.enabled.value)
+        assertEquals(0, ordered.start)
+        assertEquals(listOf("a", "b", "c"), ordered.orderedSongs().map { it.videoId })
+    }
+
+    @Test
+    fun `a song tap leaves shuffle on and the selected track leads the shuffled queue`() {
+        val songs = listOf(testSong("a"), testSong("b"), testSong("c"))
+        assertTrue(QueueShuffle.prepareNextQueue(shuffle = true, controlsLocked = false))
+
+        assertTrue(QueueShuffle.prepareNextQueue(shuffle = null, controlsLocked = false))
+        val plan = FullQueuePlan(songs, index = 2, shuffled = QueueShuffle.enabled.value)
+
+        assertEquals(0, plan.start)
+        assertEquals(listOf("c", "b", "a"), plan.orderedSongs().map { it.videoId })
+        assertTrue(AppSettings.shuffleEnabled.value)
+    }
+
+    @Test
+    fun `header Play is refused in a locked party without changing shuffle`() {
+        assertTrue(QueueShuffle.prepareNextQueue(shuffle = true, controlsLocked = false))
+
+        assertFalse(QueueShuffle.prepareNextQueue(shuffle = false, controlsLocked = true))
+
+        assertTrue(QueueShuffle.enabled.value)
+        AppSettings.init(settings, AppSettingsHost())
+        assertTrue(AppSettings.shuffleEnabled.value)
     }
 
     @Test
@@ -571,7 +628,7 @@ class QueueShuffleTierTest {
     fun `header shuffle button flow establishes canonical context and restores strictly forward on shuffle OFF`() {
         val songs = (1..6).map { testSong("track-$it", QueueTier.CONTEXT, "entry-$it") }
         // Simulate tapping header Shuffle button:
-        QueueShuffle.enableForNextQueue()
+        assertTrue(QueueShuffle.prepareNextQueue(shuffle = true, controlsLocked = false))
         assertTrue(QueueShuffle.enabled.value)
 
         // Random pick selects index 2 (track-3)

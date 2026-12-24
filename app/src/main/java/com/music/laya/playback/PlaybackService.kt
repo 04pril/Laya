@@ -190,6 +190,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -359,6 +361,33 @@ private fun Song.canStartStation(): Boolean =
     videoId.isNotBlank() &&
         !videoId.startsWith("content://") &&
         !videoId.startsWith("file://")
+
+private const val MAX_RECOVERIES = 2
+
+internal enum class PlaybackErrorAction { RETRY, STAY, SKIP }
+
+internal data class ParkedPlayback(
+    val mediaId: String,
+    val errorCodeName: String,
+    val retryRequested: Boolean = false,
+) {
+    fun requestRetry(currentMediaId: String?): ParkedPlayback? =
+        if (currentMediaId == mediaId && !retryRequested) copy(retryRequested = true) else null
+
+    fun errorFor(currentMediaId: String?): String? =
+        errorCodeName.takeIf { currentMediaId == mediaId }
+}
+
+private val parkedPlaybackState = MutableStateFlow<ParkedPlayback?>(null)
+internal val parkedPlayback = parkedPlaybackState.asStateFlow()
+
+internal fun playbackErrorAction(neverStarted: Boolean, permanent: Boolean, attempts: Int): PlaybackErrorAction =
+    when {
+        neverStarted && permanent -> PlaybackErrorAction.SKIP
+        attempts <= MAX_RECOVERIES -> PlaybackErrorAction.RETRY
+        neverStarted -> PlaybackErrorAction.SKIP
+        else -> PlaybackErrorAction.STAY
+    }
 
 /**
  * Background playback via Media3. A [MediaLibraryService] gives us the media
@@ -1158,6 +1187,7 @@ class PlaybackService : MediaLibraryService() {
                 persistence = StartupPersistence.WINDOW,
             )
             if (isPlaying) {
+                parkedPlaybackState.value = null
                 // Sound is out of the speaker, so whatever happens to this track
                 // from here is a failure mid-song. Also the one thing that can
                 // say the queue is not simply unplayable end to end.
@@ -2438,6 +2468,7 @@ class PlaybackService : MediaLibraryService() {
         onQueueReplacement = { if (!installingQueue) invalidateQueueStart() },
         deferPlayToParty = { partySync?.shouldDeferPlay() == true },
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
+        requestParkedPlaybackRetry = { requestParkedPlaybackRetry(player) },
         cast = speakers,
         logTransport = ::logStartupTransport,
     ) { lastPublishedSubtitle }
@@ -4557,6 +4588,9 @@ class PlaybackService : MediaLibraryService() {
         // Karaoke is for one song: the next starts with it off.
         Karaoke.trackChanged(mediaItem?.mediaId)
         val exoPlayer = player ?: return
+        if (mediaItem == null || mediaItem.mediaId != retryingMediaId) {
+            parkedPlaybackState.value = null
+        }
         // Gapless playback and crossfade handoffs need not fire onIsPlayingChanged.
         if (mediaItem != null &&
             (alreadyAudible || (exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY))
@@ -4819,6 +4853,14 @@ class PlaybackService : MediaLibraryService() {
      */
     private var retryingMediaId: String? = null
 
+    private fun requestParkedPlaybackRetry(player: Player): Boolean {
+        if (player !== this.player) return false
+        val retry = parkedPlaybackState.value?.requestRetry(player.currentMediaItem?.mediaId) ?: return false
+        parkedPlaybackState.value = retry
+        recoveries.remove(retry.mediaId)
+        return true
+    }
+
     /**
      * Media3's retry budget, with one thing added: a load error that cannot
      * succeed on a second attempt does not get one.
@@ -4992,23 +5034,15 @@ class PlaybackService : MediaLibraryService() {
         // So everything from here to the discard runs either way, and only the
         // seek-and-prepare at the end is skipped.
         //
-        // A verdict counts as exhausting the attempts immediately. The resolver
-        // only throws [StreamResolver.PermanentlyUnplayableException] once it has
-        // established that no client, no session and no extraction can serve the
-        // track, so the two further attempts this would otherwise spend are two
-        // more full walks for an answer already in hand — and in the report they
-        // were exactly that, at roughly seventeen youtubei requests each.
         val verdict = permanentReason(error)
-        val givingUp = verdict != null || attempts > MAX_RECOVERIES
-        // A track that has never made a sound has *failed to start*, whatever
-        // the error was, and the queue should move past it once the attempts are
-        // spent — see [skipReason]. Read here rather than after the delay below,
-        // because the seek-and-prepare of an unrelated recovery could move the
-        // player on in between.
-        val neverStarted = audibleMediaId != mediaId
+        val action = playbackErrorAction(
+            neverStarted = audibleMediaId != mediaId,
+            permanent = verdict != null,
+            attempts = attempts,
+        )
         if (verdict != null) {
             TrackLog.w("Laya", "$mediaId cannot be played: $verdict", about = mediaId)
-        } else if (givingUp) {
+        } else if (action != PlaybackErrorAction.RETRY) {
             TrackLog.w("Laya", "$mediaId has failed $attempts times; leaving it alone", about = mediaId)
         }
         // The upgraded rendition goes with the cache entry it lived in, so the
@@ -5083,29 +5117,26 @@ class PlaybackService : MediaLibraryService() {
             // resolves freely, lands on a different source, and streams it into
             // the middle of the last one. Releasing the choice without dropping
             // the bytes would trade one stuck track for a corrupt one.
-            if (givingUp) {
-                // A track nobody can play must not leave the player parked in
-                // IDLE on it. Nothing else in this service calls prepare() again,
-                // so before this the queue simply stopped: the notification kept
-                // showing the song, the play button kept doing nothing, and from
-                // the outside that is indistinguishable from a hung app — which
-                // is what the report describes and what "it was stuck on my
-                // phone too" means. Moving on is the only honest answer.
-                skipReason(verdict, error, neverStarted, attempts)?.let { reason ->
-                    withContext(Dispatchers.Main) { skipPastUnplayable(mediaId, reason) }
-                }
-                return@launch
-            }
             withContext(Dispatchers.Main) {
                 val player = this@PlaybackService.player ?: return@withContext
                 if (player.currentMediaItem?.mediaId != mediaId) return@withContext
-                TrackLog.d("Laya", "retrying $mediaId from ${position}ms")
-                // Claimed before the seek, so the transition it may fire is
-                // recognised as this retry rather than read as a fresh start and
-                // handed a fresh attempt budget.
-                retryingMediaId = mediaId
-                player.seekTo(player.currentMediaItemIndex, position)
-                player.prepare()
+                when (action) {
+                    PlaybackErrorAction.STAY -> {
+                        if (player.playerError === error) {
+                            parkedPlaybackState.value = ParkedPlayback(mediaId, error.errorCodeName)
+                        }
+                    }
+                    PlaybackErrorAction.SKIP -> skipReason(verdict, error, attempts)?.let { reason ->
+                        skipPastUnplayable(mediaId, reason)
+                    }
+                    PlaybackErrorAction.RETRY -> {
+                        TrackLog.d("Laya", "retrying $mediaId from ${position}ms")
+                        // The seek's transition must not reset the retry budget.
+                        retryingMediaId = mediaId
+                        player.seekTo(player.currentMediaItemIndex, position)
+                        player.prepare()
+                    }
+                }
             }
         }
     }
@@ -5312,48 +5343,13 @@ class PlaybackService : MediaLibraryService() {
         return true
     }
 
-    /**
-     * Why a track that has run out of attempts should be left behind, or null
-     * to park on it as the queue used to.
-     *
-     * Two things get past here.
-     *
-     * A [verdict] always does, unconditionally and exactly as it did before this
-     * function existed: the resolver has established the track cannot be served
-     * by anyone, and a playlist with a run of age-gated or region-locked tracks
-     * in it should walk straight through them.
-     *
-     * Everything else gets past only when the track never made a sound. The
-     * error itself is not consulted — a 403, a dead socket, a codec that will
-     * not initialise and a cache entry that will not open are all, from the
-     * listener's side, the same event: they pressed play and nothing happened.
-     * Waiting for a *classification* of that is what left the queue parked on
-     * tracks whose only sin was an error nobody had taught the service to name.
-     * What is consulted is [neverStarted], because the one failure that must not
-     * move the queue is the one in the middle of a song someone is listening to:
-     * the attempts are spent, the recovery has already put them back where they
-     * were twice, and jumping to the next track at that point would take the
-     * song away rather than rescue it.
-     *
-     * [MAX_CONSECUTIVE_SKIPS] is the floor under the rest. Nothing here can tell
-     * a broken track from a broken network, and offline every track in the queue
-     * fails identically — so without a limit a dropped connection would quietly
-     * walk to the end of the queue, spending a full attempt budget per track,
-     * and hand back a queue the listener no longer recognises. Stopping instead
-     * leaves the error on the player, which is what puts a message on screen,
-     * and leaves the queue where it was. The count only resets when something
-     * actually plays, so a working track anywhere in a bad patch restores the
-     * full allowance. Verdicts are exempt: they are a statement about one track
-     * rather than a guess, and their skipping is behaviour that already works.
-     */
+    /** Limit ordinary failed starts so a dropped connection cannot walk the queue. */
     private fun skipReason(
         verdict: String?,
         error: PlaybackException,
-        neverStarted: Boolean,
         attempts: Int,
     ): String? {
         if (verdict != null) return verdict
-        if (!neverStarted) return null
         if (consecutiveErrorSkips >= MAX_CONSECUTIVE_SKIPS) {
             TrackLog.w(
                 "Laya",
@@ -5376,7 +5372,7 @@ class PlaybackService : MediaLibraryService() {
      * Removing it would quietly rewrite a queue on the strength of a ten-minute
      * verdict.
      *
-     * Whether a failure has earned this at all is [skipReason]'s decision, not
+     * Whether a failure has earned this at all is [playbackErrorAction]'s decision, not
      * this method's; by here the answer is yes.
      *
      * With nothing after it there is nowhere to go, and stopping is then the
@@ -8874,6 +8870,7 @@ class PlaybackService : MediaLibraryService() {
 
 
     override fun onDestroy() {
+        parkedPlaybackState.value = null
         startupStallProbe.reset()
         clearListener()
         PlaybackStartupDiagnostics.log("service destroy: pid=${Process.myPid()}", persistence = StartupPersistence.ALWAYS)
@@ -9142,6 +9139,7 @@ class PlaybackService : MediaLibraryService() {
         private val deferPlayToParty: () -> Boolean,
         /** @see PartySync.onLockedTransport */
         private val lockedTransport: (Boolean) -> Boolean,
+        private val requestParkedPlaybackRetry: () -> Boolean,
         /** Cast or the watch, whichever is the speaker — its clock is what this reports. */
         private val cast: RemoteSpeaker,
         private val logTransport: (String, StartupTransportOutcome, Player) -> Unit,
@@ -9439,7 +9437,13 @@ class PlaybackService : MediaLibraryService() {
                 return
             }
             logTransport("play", StartupTransportOutcome.LOCAL, this)
+            if (requestParkedPlaybackRetry() && wrappedPlayer.playbackState == Player.STATE_IDLE) super.prepare()
             super.play()
+        }
+
+        override fun prepare() {
+            requestParkedPlaybackRetry()
+            super.prepare()
         }
 
         override fun pause() {
@@ -9488,6 +9492,9 @@ class PlaybackService : MediaLibraryService() {
                 return
             }
             logTransport(command, StartupTransportOutcome.LOCAL, this)
+            if (playWhenReady && requestParkedPlaybackRetry() && wrappedPlayer.playbackState == Player.STATE_IDLE) {
+                super.prepare()
+            }
             super.setPlayWhenReady(playWhenReady)
         }
 
@@ -11100,9 +11107,6 @@ class PlaybackService : MediaLibraryService() {
          * spends is patience rather than silence.
          */
         const val DURATION_SETTLE_MS = 8_000L
-
-        /** How many times one track is picked up off the floor — see [recoverFrom]. */
-        const val MAX_RECOVERIES = 2
 
         /**
          * How many tracks in a row may be skipped for a plain playback error

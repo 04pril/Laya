@@ -1,9 +1,9 @@
 package com.music.laya.download
 
-import com.music.laya.data.Http
 import com.music.laya.download.Mp4Boxes.boxes
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -56,14 +56,11 @@ internal object ManifestFile {
         sink: OutputStream,
         onProgress: (Long, Long) -> Unit,
     ): Unit = withContext(Dispatchers.IO) {
-        fun fetch(target: String): ByteArray {
+        suspend fun fetch(target: String): ByteArray {
             val request = Request.Builder().url(target).apply {
                 headers.forEach { (name, value) -> header(name, value) }
             }.build()
-            return Http.client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) error("Segment failed (HTTP ${response.code})")
-                response.body.bytes()
-            }
+            return Downloader.execute(request, failureLabel = "Segment failed") { it.body.bytes() }
         }
 
         // Tidal's manifest arrives as text and is kept in a cache file; its segment URLs are absolute.
@@ -80,11 +77,12 @@ internal object ManifestFile {
 
         val init = fetch(resolve(initRef))
         onProgress(1, total)
-        // Lazy, so a hi-res track is never more than one segment in memory.
-        val scope = coroutineContext
-        val media = mediaRefs.asSequence().mapIndexed { i, ref ->
-            scope.ensureActive()
-            fetch(resolve(ref)).also { onProgress(i + 2L, total) }
+        val media = flow {
+            mediaRefs.forEachIndexed { i, ref ->
+                val bytes = fetch(resolve(ref))
+                onProgress(i + 2L, total)
+                emit(bytes)
+            }
         }
 
         assemble(cacheDir, extension, init, media, sink)
@@ -92,12 +90,12 @@ internal object ManifestFile {
     }
 
     /** Everything after the fetching: [init] and [media] in, one [extension] file out. */
-    internal fun assemble(cacheDir: File, extension: String, init: ByteArray, media: Sequence<ByteArray>, sink: OutputStream) {
+    internal suspend fun assemble(cacheDir: File, extension: String, init: ByteArray, media: Flow<ByteArray>, sink: OutputStream) {
         when (extension) {
             "flac" -> writeFlac(cacheDir, init, media, sink)
             "m4a" -> {
                 sink.write(init)
-                media.forEach { segment ->
+                media.collect { segment ->
                     boxes(segment).filter { it.type != "styp" && it.type != "sidx" }.forEach {
                         sink.write(segment, it.offset, it.size)
                     }
@@ -113,6 +111,7 @@ internal object ManifestFile {
         if (playlist.contains("#EXT-X-KEY:") && !playlist.contains("METHOD=NONE")) {
             error("Encrypted HLS cannot be saved")
         }
+        requireWholeHlsSegments(playlist)
         val init = Regex("""#EXT-X-MAP:.*URI="([^"]+)"""").find(playlist)?.groupValues?.get(1)
             ?: error("HLS playlist has no initialisation segment")
         val media = playlist.lineSequence().map(String::trim)
@@ -122,18 +121,22 @@ internal object ManifestFile {
         return init to media
     }
 
+    internal fun requireWholeHlsSegments(playlist: String) {
+        check(!hasHlsByteRanges(playlist)) { "HLS byte-range playlists cannot be saved" }
+    }
+
     /**
      * FLAC-in-MP4 to native FLAC, by the shared [FlacFromMp4] that iOS writes its downloads with
      * too. The frames go to a temporary file first because STREAMINFO, which comes before them,
      * carries a total that is only known once the last fragment is in — and a hi-res track is too
      * large to hold in memory while waiting for it.
      */
-    private fun writeFlac(cacheDir: File, init: ByteArray, media: Sequence<ByteArray>, sink: OutputStream) {
+    private suspend fun writeFlac(cacheDir: File, init: ByteArray, media: Flow<ByteArray>, sink: OutputStream) {
         val stream = FlacFromMp4.open(init)
         val frames = File.createTempFile("manifest-", ".flac", cacheDir)
         try {
             var ticks = 0L
-            frames.sink().buffer().use { out -> media.forEach { ticks += stream.frames(it, out) } }
+            frames.sink().buffer().use { out -> media.collect { ticks += stream.frames(it, out) } }
             frames.source().buffer().use { spilled ->
                 sink.sink().buffer().use { out -> stream.finish(ticks, spilled, out) }
             }

@@ -2,9 +2,9 @@ package com.music.laya.download
 
 import android.content.Context
 import android.net.Uri
-import com.music.laya.data.Http
 import com.music.laya.data.lyrics.WORD_LYRICS_FIELD
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -28,14 +28,24 @@ internal object OfflineHls {
         artwork: MediaTagger.Artwork?,
     ): Uri = withContext(Dispatchers.IO) {
         val root = File(File(context.filesDir, "offline-hls"), id.hashCode().toUInt().toString(16))
+        Uri.fromFile(savePackage(root, url, headers, onProgress, lyrics, artwork))
+    }
+
+    internal suspend fun savePackage(
+        root: File,
+        url: String,
+        headers: Map<String, String>,
+        onProgress: (Long, Long) -> Unit,
+        lyrics: LyricsTag.Embeddable?,
+        artwork: MediaTagger.Artwork?,
+    ): File {
         root.deleteRecursively()
         if (!root.mkdirs()) error("Could not create offline HLS package")
         try {
             fun request(target: String) = Request.Builder().url(target).apply {
                 headers.forEach { (name, value) -> header(name, value) }
             }.build()
-            val playlist = Http.client.newCall(request(url)).execute().use { response ->
-                if (!response.isSuccessful) error("HLS playlist failed (HTTP ${response.code})")
+            val playlist = Downloader.execute(request(url), failureLabel = "HLS playlist failed") { response ->
                 response.body.string()
             }
             if (!playlist.startsWith("#EXTM3U")) error("Invalid HLS playlist")
@@ -52,12 +62,14 @@ internal object OfflineHls {
             if (references.isEmpty()) error("HLS playlist has no fragments")
             val localNames = linkedMapOf<String, String>()
             references.distinct().forEachIndexed { index, remote ->
-                coroutineContext.ensureActive()
+                val context = currentCoroutineContext()
+                context.ensureActive()
                 val target = base.resolve(remote)?.toString() ?: error("Invalid HLS fragment")
                 val local = "segment-${index.toString().padStart(5, '0')}.m4s"
-                Http.client.newCall(request(target)).execute().use { response ->
-                    if (!response.isSuccessful) error("HLS fragment failed (HTTP ${response.code})")
-                    response.body.byteStream().use { input -> File(root, local).outputStream().use(input::copyTo) }
+                Downloader.execute(request(target), failureLabel = "HLS fragment failed") { response ->
+                    File(root, local).outputStream().use { output ->
+                        Downloader.copyBody(response.body.byteStream(), output, context::ensureActive)
+                    }
                 }
                 localNames[remote] = local
                 onProgress((index + 1).toLong(), references.distinct().size.toLong())
@@ -67,10 +79,11 @@ internal object OfflineHls {
                     match.groupValues[1] + (localNames[match.groupValues[2]] ?: match.groupValues[2]) + match.groupValues[3]
                 }
                 .lineSequence().joinToString("\n") { line -> localNames[line.trim()] ?: line }
-            File(root, "playlist.m3u8").writeText(localPlaylist)
+            currentCoroutineContext().ensureActive()
+            val savedPlaylist = File(root, "playlist.m3u8").apply { writeText(localPlaylist) }
             lyrics?.let { File(root, "lyrics.lrc").writeText(it.enhanced ?: it.plain.orEmpty()) }
             artwork?.let { File(root, "cover.${if (it.mime.contains("png")) "png" else "jpg"}").writeBytes(it.bytes) }
-            Uri.fromFile(File(root, "playlist.m3u8"))
+            return savedPlaylist
         } catch (e: Throwable) {
             root.deleteRecursively()
             throw e

@@ -24,9 +24,21 @@ import Foundation
         precondition(!PlaybackDuration.isFailureNearEnd(position: 35, exactDuration: nil, nativeDuration: 0, deliveredEnd: true))
         precondition(!PlaybackDuration.isFailureNearEnd(position: 0, exactDuration: 2, nativeDuration: 2, deliveredEnd: true))
         precondition(!PlaybackDuration.isFailureNearEnd(position: 198, exactDuration: nil, nativeDuration: 200, deliveredEnd: false))
+        precondition(!PlaybackDuration.isFailureNearEnd(position: 198, exactDuration: 215, nativeDuration: 200, deliveredEnd: true),
+                     "A fully delivered stream's shorter native estimate must not override its exact duration")
         precondition(PlaybackDuration.isFailureNearEnd(position: 214, exactDuration: 215.7, nativeDuration: 431.5, deliveredEnd: false))
         precondition(PlaybackDuration.isFailureNearEnd(position: 208, exactDuration: 210, nativeDuration: 210, deliveredEnd: true))
         precondition(PlaybackDuration.isFailureNearEnd(position: 198, exactDuration: nil, nativeDuration: 200, deliveredEnd: true))
+
+        let nativeEnd = PlaybackDuration.confirmedDuration(exact: nil, native: 200, isPlaylistOrLocal: true)
+        precondition(nativeEnd == 200, "HLS and local files can join without a saved duration")
+        precondition(PlaybackDuration.isFailureNearEnd(position: 199, exactDuration: nativeEnd,
+                                                       nativeDuration: 200, deliveredEnd: false),
+                     "The same native endpoint can confirm a real end reported as a failure")
+        precondition(PlaybackDuration.confirmedDuration(exact: 215, native: 200, isPlaylistOrLocal: true) == 215)
+        precondition(PlaybackDuration.confirmedDuration(exact: nil, native: .nan, isPlaylistOrLocal: true) == nil)
+        precondition(PlaybackDuration.confirmedDuration(exact: nil, native: 200, isPlaylistOrLocal: false) == nil,
+                     "A stream estimate cannot schedule an early join or confirm an undelivered end")
 
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("laya-\(UUID()).m4a")
         defer { try? FileManager.default.removeItem(at: url) }

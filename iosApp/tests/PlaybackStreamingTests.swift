@@ -5,10 +5,11 @@ enum PlaybackStreamingTests {
     static func main() throws {
         cacheCoalescesAndKeepsNewestBytes()
         cacheEnforcesBudgetWhenAppending()
+        flacHeadRequiresRealBytes()
         try chunkedBodyEndsOnlyOnCleanEOF()
         try fixedLengthAndHeadBodiesStayUnframed()
         try loopbackReviveRebindsPortAndServesRetainedPlaylist()
-        print("PASS: byte-range cache merging and eviction; HLS segment framing, truncation, and loopback revive")
+        print("PASS: FLAC prefix readiness, byte-range cache, and HLS segment framing, truncation, and loopback revive")
     }
 
     private static func cacheCoalescesAndKeepsNewestBytes() {
@@ -53,6 +54,17 @@ enum PlaybackStreamingTests {
         precondition(cache.read(from: 6, maxEnd: 8) == Data([6, 7, 8]), "An oversized append must keep the newly arrived bytes")
         precondition(cache.read(from: 20, maxEnd: 21) == Data([20, 21]), "The discarded prefix must not still count against the budget")
         precondition(cache.read(from: 30, maxEnd: 32) == Data([30, 31, 32]), "Freed space must be reusable")
+    }
+
+    private static func flacHeadRequiresRealBytes() {
+        let ready = StreamCache.Entry.hasFlacHead
+        precondition(!ready(524_287, 6_000_000, false), "A long FLAC must wait for the whole 512 KiB prefix")
+        precondition(ready(524_288, nil, false), "The full prefix is sufficient before EOF even without Content-Length")
+        precondition(!ready(0, 230_000, false) && !ready(229_999, 230_000, false),
+                     "Headers, a terminal wake, or a partial short file cannot stand in for the bytes")
+        precondition(ready(230_000, 230_000, false), "A short FLAC can start as soon as all its bytes are written")
+        precondition(ready(230_000, nil, true), "Clean EOF confirms a short response without a stated length")
+        precondition(!ready(0, nil, true), "An empty completed response cannot start a decoder")
     }
 
     private static func chunkedBodyEndsOnlyOnCleanEOF() throws {

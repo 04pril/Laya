@@ -368,14 +368,15 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val focusManager = LocalFocusManager.current
     val playerDock = remember { PlayerDock() }
     val sheetMotion = remember { PlayerSheetMotion(scope, playerDock, { nowPlayingOpen }, { nowPlayingOpen = it }) }
-    fun playSelection(songs: List<Song>, at: Int, mixContinuation: String? = null) {
+    fun playSelection(songs: List<Song>, at: Int, mixContinuation: String? = null, shuffle: Boolean? = null) {
         if (com.music.laya.data.listentogether.ListenTogether.state.value.controlsLocked) return
         val page = (stack.lastOrNull() as? IosPage.Detail)?.page
         val entries = if (page?.type == BrowseType.PLAYLIST) songs.map {
             it.copy(playbackSource = page.title, playbackSourceId = page.browseId,
                 playbackSourceType = com.music.laya.data.model.PlaybackSourceType.BROWSE)
         } else songs
-        player.play(entries, at, mixContinuation)
+        if (shuffle == null) player.play(entries, at, mixContinuation)
+        else player.playCollection(entries, at, shuffle, mixContinuation)
         if (com.music.laya.data.settings.IosCustomization.openPlayer.value) sheetMotion.open()
     }
     /**
@@ -2188,6 +2189,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                     playSelection(playable, playable.indexOf(picked).coerceAtLeast(0), mixContinuation)
                                                 }
                                             },
+                                            onPlay = { songs ->
+                                                val playable = songs.filterNot { it.isUnresolvedSpotify }
+                                                if (playable.isNotEmpty()) playSelection(playable, 0, mixContinuation, shuffle = false)
+                                            },
                                             // A row held on one of the account's playlists carries that playlist, so its menu can offer
                                             // "Remove from playlist" for this exact entry without waiting for a lookup.
                                             onSongLongPress = { track ->
@@ -2202,8 +2207,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                             onSongSwipe = ::swipe,
                                             onShuffle = { songs ->
                                                 if (songs.isNotEmpty()) {
-                                                    AppSettings.setShuffleEnabled(true)
-                                                    playSelection(songs, songs.indices.random(), mixContinuation)
+                                                    playSelection(songs, songs.indices.random(), mixContinuation, shuffle = true)
                                                 }
                                             },
                                             onSectionItemClick = { item ->

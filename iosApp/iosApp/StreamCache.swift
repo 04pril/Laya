@@ -130,6 +130,12 @@ final class StreamCache {
     }
 
     final class Entry: NSObject, URLSessionDataDelegate {
+        static let flacHeadBytes: Int64 = 512 * 1024
+
+        static func hasFlacHead(written: Int64, length: Int64?, complete: Bool) -> Bool {
+            written > 0 && (complete || written >= min(flacHeadBytes, length ?? flacHeadBytes))
+        }
+
         fileprivate let path: URL
         private unowned let cache: StreamCache
         private let url: URL
@@ -146,7 +152,8 @@ final class StreamCache {
         private var _complete = false
         private var fileFailed = false
         private var refs = 0
-        private var waiters: [Int: (need: Int64?, headers: Bool, queue: DispatchQueue, block: () -> Void)] = [:]
+        private enum Readiness { case bytes(Int64), length, headers, flacHead }
+        private var waiters: [Int: (need: Readiness, queue: DispatchQueue, block: () -> Void)] = [:]
         private var nextToken = 0
         /// Opened on demand and closed once nobody holds the entry, so idle entries don't pin descriptors. Guarded by `lock`.
         private var rfd: Int32 = -1
@@ -240,14 +247,22 @@ final class StreamCache {
 
         /// Waits for the byte count, or for the content length when `need` is nil. A terminal result wakes either.
         func wait(for need: Int64?, headers: Bool = false, on queue: DispatchQueue, _ block: @escaping () -> Void) -> Int {
+            wait(for: headers ? .headers : (need.map(Readiness.bytes) ?? .length), on: queue, block)
+        }
+
+        func waitForFlacHead(on queue: DispatchQueue, _ block: @escaping () -> Void) -> Int {
+            wait(for: .flacHead, on: queue, block)
+        }
+
+        private func wait(for need: Readiness, on queue: DispatchQueue, _ block: @escaping () -> Void) -> Int {
             lock.lock()
             nextToken += 1
             let token = nextToken
-            if canWake(need, headers: headers) {
+            if canWake(need) {
                 lock.unlock()
                 queue.async(execute: block)
             } else {
-                waiters[token] = (need, headers, queue, block)
+                waiters[token] = (need, queue, block)
                 lock.unlock()
             }
             return token
@@ -256,8 +271,14 @@ final class StreamCache {
         func cancelWait(_ token: Int) { lock.lock(); waiters[token] = nil; lock.unlock() }
 
         /// Called with the entry lock held.
-        private func canWake(_ need: Int64?, headers: Bool) -> Bool {
-            _complete || _status != 0 || (headers ? _receivedHeaders : (need.map { _written >= $0 } ?? (_length != nil)))
+        private func canWake(_ need: Readiness) -> Bool {
+            if _complete || _status != 0 { return true }
+            switch need {
+            case let .bytes(count): return _written >= count
+            case .length: return _length != nil
+            case .headers: return _receivedHeaders
+            case .flacHead: return Self.hasFlacHead(written: _written, length: _length, complete: _complete)
+            }
         }
 
         fileprivate func retain() {
@@ -293,7 +314,7 @@ final class StreamCache {
 
         private func wake() {
             lock.lock()
-            let due = waiters.filter { canWake($0.value.need, headers: $0.value.headers) }
+            let due = waiters.filter { canWake($0.value.need) }
             due.keys.forEach { waiters[$0] = nil }
             lock.unlock()
             due.values.forEach { $0.queue.async(execute: $0.block) }

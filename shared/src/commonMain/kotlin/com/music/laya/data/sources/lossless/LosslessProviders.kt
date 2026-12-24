@@ -76,18 +76,10 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
     abstract suspend fun stream(trackId: String): LosslessStream?
 
     /** One-use ticket the broker wants before a stream call, bound to the track being asked for. */
-    protected suspend fun ticket(provider: String, resource: String): String {
-        val payload = session.post(
-            "/tickets",
-            buildJsonObject {
-                put("capability", "download_ticket")
-                put("provider", provider)
-                put("resource_hash", ZarzSession.sha256Hex("$provider:track:${resource.lowercase()}"))
-            },
-        )
-        return (payload.str("ticket_id").ifBlank { payload.str("ticket") }).ifBlank {
-            throw ZarzException("Ticket response held no ticket")
-        }
+    protected fun ticket(provider: String, resource: String): JsonObject = buildJsonObject {
+        put("capability", "download_ticket")
+        put("provider", provider)
+        put("resource_hash", ZarzSession.sha256Hex("$provider:track:${resource.lowercase()}"))
     }
 
     data object Tidal : LosslessProvider("tidal", "Tidal", "tidal-web@1.2.5") {
@@ -139,19 +131,20 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
 
         // LOSSLESS (16/44.1). The broker answers with a plain FLAC URL or, more often now, a DASH
         // manifest of FLAC segments, which is saved where the player can open it.
-        override suspend fun stream(trackId: String): LosslessStream? {
+        override suspend fun stream(trackId: String): LosslessStream? = stream(trackId, session)
+
+        internal suspend fun stream(trackId: String, broker: ZarzSession): LosslessStream? {
             val startedAt = Clock.System.now()
-            val ticket = ticket("tid", trackId)
-            val ticketAt = Clock.System.now()
-            val payload = session.post(
+            var ticketAt: Instant? = null
+            val payload = broker.postWithTicket(
                 "/dl/tid",
                 buildJsonObject {
                     put("id", trackId)
                     put("quality", "LOSSLESS")
                 },
-                mapOf("X-Zarz-Ticket" to ticket),
-            )
-            slowBroker("Tidal", trackId, startedAt, ticketAt)
+                ticket("tid", trackId),
+            ) { if (ticketAt == null) ticketAt = Clock.System.now() }
+            slowBroker("Tidal", trackId, startedAt, checkNotNull(ticketAt))
             val data = payload["data"] as? JsonObject ?: return null
             if (data.str("assetPresentation").equals("PREVIEW", ignoreCase = true)) return null
             val manifest = Base64.decode(data.str("manifest").ifBlank { return null }).decodeToString()
@@ -252,13 +245,14 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
             return tracks
         }
 
-        override suspend fun stream(trackId: String): LosslessStream? {
+        override suspend fun stream(trackId: String): LosslessStream? = stream(trackId, session)
+
+        internal suspend fun stream(trackId: String, broker: ZarzSession): LosslessStream? {
             val trackUrl = "https://open.qobuz.com/track/$trackId"
             val startedAt = Clock.System.now()
+            var ticketAt: Instant? = null
             // The broker hashes the ticket on `url`, not the id — see qobuz-web's fetchProviderDownloadInfo.
-            val ticket = ticket("qbz", trackUrl)
-            val ticketAt = Clock.System.now()
-            val payload = session.post(
+            val payload = broker.postWithTicket(
                 "/dl/qbz",
                 buildJsonObject {
                     put("quality", "hi-res-max")
@@ -267,9 +261,9 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
                     put("type", "track")
                     put("url", trackUrl)
                 },
-                mapOf("X-Zarz-Ticket" to ticket),
-            )
-            slowBroker("Qobuz", trackId, startedAt, ticketAt)
+                ticket("qbz", trackUrl),
+            ) { if (ticketAt == null) ticketAt = Clock.System.now() }
+            slowBroker("Qobuz", trackId, startedAt, checkNotNull(ticketAt))
             val nested = payload["data"] as? JsonObject
             val url = listOf(payload, nested).firstNotNullOfOrNull { obj ->
                 obj?.let { o -> listOf("download_url", "url", "link").map { o.str(it) }.firstOrNull(String::isNotBlank) }

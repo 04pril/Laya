@@ -185,18 +185,30 @@ object SourceResolver {
         late: CompletableDeferred<SourceStream?>? = null,
         allowYouTubeFallback: Boolean = true,
         respectSourceOrder: Boolean = false,
+    ): SourceStream? = resolve(
+        configId, trackId, target,
+        SourceRegistry.activeForPlayback().filter { allowYouTubeFallback || it.kind != SourceKind.YOUTUBE },
+        requestForNow(), pickedMix, late, respectSourceOrder,
+    )
+
+    internal suspend fun resolve(
+        configId: String,
+        trackId: String,
+        target: TrackMatcher.Target,
+        active: List<MusicSource>,
+        request: StreamRequest,
+        pickedMix: String? = null,
+        late: CompletableDeferred<SourceStream?>? = null,
+        respectSourceOrder: Boolean = false,
     ): SourceStream? {
-        val request = requestForNow()
-        val active = SourceRegistry.activeForPlayback().filter { allowYouTubeFallback || it.kind != SourceKind.YOUTUBE }
         // A pin identifies where the row originally came from; it does not
         // override the source switch. Looking the instance up directly used to
         // reopen disabled JioSaavn/addon tracks already sitting in the queue.
         // Resolve the pin only from the enabled list so Off means off for both
         // newly matched tracks and source-backed rows queued earlier.
-        // Not the pinned source when it failed this very track in the player lately (PlaybackFailures): the same
-        // file that would not download would be handed over again. The fallback below finds it elsewhere instead.
-        val skipped = PlaybackFailures.ruledOut(target)
-        val pinned = active.firstOrNull { it.configId == configId && it.configId !in skipped }
+        val original = active.firstOrNull { it.configId == configId }
+        val picked = pickedMix != null && original?.kind == SourceKind.ADDON
+        val pinned = original?.takeUnless { !picked && configId in PlaybackFailures.ruledOut(target) }
 
         // The upgrade path: with lossless asked for and the pinned source
         // unable to serve it, anything ranked above it that can is worth
@@ -212,7 +224,6 @@ object SourceResolver {
         // transcode has not beaten the pinned source at anything, so only a
         // lossless (or Atmos) answer counts.
         // A row picked by hand is not up for substitution — see [MIX_PARAM].
-        val picked = pickedMix != null && pinned is AddonSource
         val upgrades = if (!picked && request is StreamRequest.Lossless && pinned?.kind?.canServeLossless != true) {
             rankedAbove(configId, active).filter { it.kind.canServeLossless }
         } else {
@@ -224,7 +235,7 @@ object SourceResolver {
             val evidence = OutcomeFailure { failed = it }
             val own = withContext(evidence) {
                 attempt(pinned, evidence::report) {
-                    if (picked) {
+                    if (picked && pinned is AddonSource) {
                         pinned.stream(trackId, request, stereoOnly = pickedMix == MIX_STEREO)
                     } else {
                         pinned.stream(trackId, request)
@@ -258,7 +269,7 @@ object SourceResolver {
         // Opus is a lesser copy of a different upload, and the listener chose
         // this addon's precisely to not be hearing it — see [MIX_PARAM].
         val fallbacks = active.filterNot {
-            it.configId == configId || it.configId in skipped || (pickedMix != null && it.kind == SourceKind.YOUTUBE)
+            it.configId == configId || (pickedMix != null && it.kind == SourceKind.YOUTUBE)
         }
         // The other catalogues first, YouTube only if none has it: raced together, YouTube's quicker Opus could win
         // over another source's FLAC of the same track.
@@ -348,8 +359,7 @@ object SourceResolver {
             return PrefetchAnswer(null, exhausted = false)
         }
         val ranked = rankedAbove(youtube.configId, active)
-        val skipped = PlaybackFailures.ruledOut(target)
-        return substituteForYouTubeAnswer(target, ranked.filterNot { it.configId in skipped }, requestForNow(), late, respectSourceOrder)
+        return substituteForYouTubeAnswer(target, ranked, requestForNow(), late, respectSourceOrder)
     }
 
     private val foregroundSubstitutes = MutableStateFlow(0)
@@ -390,8 +400,9 @@ object SourceResolver {
             late?.complete(null)
             return PrefetchAnswer(null, exhausted = true)
         }
+        val eligible = ranked.withoutPlaybackFailures(target)
         val failures = currentCoroutineContext()[SourceFailures] ?: SourceFailures()
-        val found = if (ranked.isEmpty()) {
+        val found = if (eligible.isEmpty()) {
             late?.complete(null)
             null
         } else {
@@ -399,7 +410,7 @@ object SourceResolver {
             var handedOffToLate = false
             try {
                 val result = withContext(failures) {
-                    bestAcross(ranked, target, request, late = late, respectSourceOrder = respectSourceOrder)
+                    bestAcross(eligible, target, request, late = late, respectSourceOrder = respectSourceOrder)
                 }
                 if (result != null && result.second.belowRequest && late != null && !late.isCompleted) {
                     handedOffToLate = true
@@ -419,8 +430,8 @@ object SourceResolver {
         val (source, stream) = found ?: return PrefetchAnswer(
             stream = null,
             exhausted = target.durationSec != null && request is StreamRequest.Lossless &&
-                ranked.any { it.kind.canServeLossless } &&
-                ranked.none { it.kind == SourceKind.MODULE || it.kind == SourceKind.CUSTOM_MODULE } &&
+                eligible.any { it.kind.canServeLossless } &&
+                eligible.none { it.kind == SourceKind.MODULE || it.kind == SourceKind.CUSTOM_MODULE } &&
                 !failures.any && late?.isCompleted != false,
         )
         // Says what was found, not what the caller will do with it. This
@@ -447,15 +458,25 @@ object SourceResolver {
         failed: Set<String>,
         losslessSourcesOnly: Boolean = false,
         respectSourceOrder: Boolean = false,
+    ): Pair<MusicSource, SourceStream>? = otherSourceFor(
+        target, failed, SourceRegistry.activeForPlayback(), requestForNow(), losslessSourcesOnly, respectSourceOrder,
+    )
+
+    internal suspend fun otherSourceFor(
+        target: TrackMatcher.Target,
+        failed: Set<String>,
+        active: List<MusicSource>,
+        request: StreamRequest,
+        losslessSourcesOnly: Boolean = false,
+        respectSourceOrder: Boolean = false,
     ): Pair<MusicSource, SourceStream>? {
         if (target.title.isBlank() || target.isVideo) return null
-        val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE }
         val candidates = (if (youtube != null) rankedAbove(youtube.configId, active) else active)
-            .filter { it.configId !in failed && it.configId !in PlaybackFailures.ruledOut(target) && it.kind != SourceKind.YOUTUBE }
+            .filter { it.configId !in failed && it.kind != SourceKind.YOUTUBE }
             .filter { !losslessSourcesOnly || it.kind.canServeLossless }
         if (candidates.isEmpty()) return null
-        return bestAcross(candidates, target, requestForNow(), respectSourceOrder = respectSourceOrder)
+        return bestAcross(candidates, target, request, respectSourceOrder = respectSourceOrder)
     }
 
     /**
@@ -504,14 +525,15 @@ object SourceResolver {
         request: StreamRequest,
         rejects: suspend (SourceStream) -> Boolean = { false },
     ): DirectAnswer {
-        if (target.title.isBlank() || target.isVideo || sources.isEmpty() || skipsLongTrackSubstitution(target)) {
+        val eligible = sources.withoutPlaybackFailures(target)
+        if (target.title.isBlank() || target.isVideo || eligible.isEmpty() || skipsLongTrackSubstitution(target)) {
             if (skipsLongTrackSubstitution(target)) LosslessOutcomes.currentLookup()?.overall(LosslessMissReason.TOO_LONG)
             return DirectAnswer(null, errored = false)
         }
         val failures = SourceFailures()
         val foreground = currentCoroutineContext()[ExtractionPriority]?.isForeground != false
         val resolvedTarget = withContext(failures) {
-            if (sources.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
+            if (eligible.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
                 EnglishTrackAliases.enrich(target)
             } else {
                 target
@@ -524,7 +546,7 @@ object SourceResolver {
         // waited on in turn for up to [DIRECT_BUDGET_MS]; past that the best-ranked answer already
         // in hand plays rather than YouTube.
         val found = coroutineScope {
-            val running = sources.map { source ->
+            val running = eligible.map { source ->
                 async(failures) {
                     matchAndStream(
                         source,
@@ -575,6 +597,11 @@ object SourceResolver {
         val youtube = SourceRegistry.activeForPlayback()
             .firstOrNull { it.kind == SourceKind.YOUTUBE }
             ?: return null
+        return youtubeFallback(target, knownId, youtube)
+    }
+
+    internal suspend fun youtubeFallback(target: TrackMatcher.Target, knownId: String?, youtube: MusicSource): SourceStream? {
+        if (youtube.configId in PlaybackFailures.ruledOut(target)) return null
         // The upload this row was matched to before: asked for by id, so every
         // revert lands on the same one without searching again.
         if (knownId != null) {
@@ -698,7 +725,8 @@ object SourceResolver {
         if (target.title.isBlank() || target.isVideo) return@withContext PrefetchAnswer(null, exhausted = false)
         if (skipsLongTrackSubstitution(target)) return@withContext PrefetchAnswer(null, exhausted = true)
         if (awaitForeground) awaitForegroundSubstitutes(target)
-        val losslessRanked = request is StreamRequest.Lossless && ranked.any { it.kind.canServeLossless }
+        val eligible = ranked.withoutPlaybackFailures(target)
+        val losslessRanked = request is StreamRequest.Lossless && eligible.any { it.kind.canServeLossless }
         val failures = SourceFailures()
         val askedAll = patient && losslessRanked
         // [patient] is the next track in the queue: there is a whole track's
@@ -712,7 +740,7 @@ object SourceResolver {
                 // was pinned to JioSaavn's 320 and only reached lossless through a
                 // mid-track upgrade — the break this lookup exists to avoid.
                 bestAcross(
-                    ranked,
+                    eligible,
                     target,
                     request,
                     waitForAll = true,
@@ -720,7 +748,7 @@ object SourceResolver {
                     satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
                 )
             } else {
-                val quick = ranked.filter { it.kind.worthPrefetching }
+                val quick = eligible.filter { it.kind.worthPrefetching }
                 if (quick.isEmpty()) null
                 else bestAcross(quick, target, request, respectSourceOrder = respectSourceOrder)
             }
@@ -991,6 +1019,12 @@ object SourceResolver {
         target: TrackMatcher.Target,
         request: StreamRequest = requestForDownload(),
         acceptSource: (SourceKind) -> Boolean = { true },
+    ): SourceStream? = forDownload(target, request, SourceRegistry.activeForDownload().filter { acceptSource(it.kind) })
+
+    internal suspend fun forDownload(
+        target: TrackMatcher.Target,
+        request: StreamRequest,
+        active: List<MusicSource>,
     ): SourceStream? = withContext(ExtractionPriority(false)) {
         if (target.title.isBlank()) return@withContext null
         val wantsLossless = when (request) {
@@ -1010,13 +1044,12 @@ object SourceResolver {
         // has no business deciding that a file saved over Wi-Fi later is a
         // YouTube one. Minus any addon whose manifest says `allowDownloads: 0`:
         // that one plays, but the file comes from whoever is next in line.
-        val active = SourceRegistry.activeForDownload().filter { acceptSource(it.kind) }
         // YouTube can be switched off, and a download still goes to it when
         // nothing here answers — the download path never consults this list. So
         // an absent YouTube means everything enabled outranks it, which is
         // already what [rankedAbove] says about a config that isn't in the list.
         val youtubeId = active.firstOrNull { it.kind == SourceKind.YOUTUBE }?.configId
-        val ranked = rankedAbove(youtubeId.orEmpty(), active)
+        val ranked = rankedAbove(youtubeId.orEmpty(), active).withoutPlaybackFailures(target)
         val foreground = currentCoroutineContext()[ExtractionPriority]?.isForeground != false
         val resolvedTarget = if (ranked.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
             EnglishTrackAliases.enrich(target)
@@ -1214,6 +1247,11 @@ object SourceResolver {
             .let { if (it < 0) active.size else it }
             .let { active.take(it) }
 
+    private fun List<MusicSource>.withoutPlaybackFailures(target: TrackMatcher.Target): List<MusicSource> {
+        val failed = PlaybackFailures.ruledOut(target)
+        return if (failed.isEmpty()) this else filterNot { it.configId in failed }
+    }
+
     /**
      * The best stream the configured [sources] can serve for [target] — **all
      * of them asked at once** — or null if none of them has the recording.
@@ -1284,10 +1322,15 @@ object SourceResolver {
         enrichAliases: Boolean = true,
         accept: suspend (MusicSource, SourceStream) -> Boolean = { _, _ -> true },
     ): Pair<MusicSource, SourceStream>? {
+        val eligible = sources.withoutPlaybackFailures(target)
+        if (eligible.isEmpty()) {
+            late?.complete(null)
+            return null
+        }
         val callerContext = currentCoroutineContext()
         val foreground = callerContext[ExtractionPriority]?.isForeground != false
         val resolvedTarget = try {
-            if (enrichAliases && sources.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
+            if (enrichAliases && eligible.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
                 EnglishTrackAliases.enrich(target)
             } else {
                 target
@@ -1311,7 +1354,7 @@ object SourceResolver {
         }
         val context = callerContext.minusKey(Job) + searches + (latePriority ?: EmptyCoroutineContext)
         val scope = CoroutineScope(if (late != null) context + ioDispatcher else context)
-        val ranks = sources.mapIndexed { rank, source -> source.configId to rank }.toMap()
+        val ranks = eligible.mapIndexed { rank, source -> source.configId to rank }.toMap()
         var best: Pair<MusicSource, SourceStream>? = null
         var handedOff = false
         fun rank(source: MusicSource) = ranks.getValue(source.configId)
@@ -1361,7 +1404,7 @@ object SourceResolver {
         // Tidal and Qobuz share the same api.zarz.moe gateway; start only the highest-ranked
         // broker source up front and launch the next one only if the previous did not satisfy
         // the request. Each keeps its own fixed rank and delivers its stream immediately.
-        val remainingBrokers = ArrayDeque(sources.filter { it.sharesZarzBroker() })
+        val remainingBrokers = ArrayDeque(eligible.filter { it.sharesZarzBroker() })
         fun startTask(source: MusicSource) = SearchTask(
             source = source,
             rank = rank(source),
@@ -1380,7 +1423,7 @@ object SourceResolver {
             if (remainingBrokers.isNotEmpty()) {
                 add(startTask(remainingBrokers.removeFirst()))
             }
-            for (source in sources) {
+            for (source in eligible) {
                 if (source.sharesZarzBroker()) continue
                 add(startTask(source))
             }

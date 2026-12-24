@@ -11,11 +11,16 @@ import com.music.laya.data.sources.lossless.LosslessStore
 import com.music.laya.data.sources.lossless.VerificationLoss
 import com.music.laya.data.sources.lossless.VerificationRequired
 import com.music.laya.data.sources.lossless.ZarzSession
+import com.music.laya.platform.HttpResponse
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -26,8 +31,7 @@ import org.junit.Test
 
 /**
  * A Tidal/Qobuz session that runs out or is refused switches its source off and is reported once, so an "on" switch
- * always means a source that works. Switching off by hand is not a loss. No network: an expired session is refused
- * before any request is made.
+ * always has a session behind it. The fake broker requires a challenge to re-grant an expired session.
  */
 class LosslessExpiryTest {
 
@@ -35,6 +39,10 @@ class LosslessExpiryTest {
     private val configsBefore = SourceRegistry.configs.value
     private val wifiBefore = AppSettings.audioQualityWifi.value
     private val meteredBefore = AppSettings.meteredConnection.value
+    private lateinit var qobuzSession: ZarzSession
+    private lateinit var tidalSession: ZarzSession
+    private lateinit var bootstrapStarted: CompletableDeferred<Unit>
+    private lateinit var bootstrapReply: CompletableDeferred<Unit>
 
     @Before
     fun setUp() {
@@ -43,6 +51,10 @@ class LosslessExpiryTest {
         LosslessStore.write = { key, value -> store[key] = value }
         LosslessProvider.Qobuz.session.forget() // the singleton's state outlives a test
         store.clear()
+        qobuzSession = session("qobuz-web@1")
+        tidalSession = session("tidal-web@1")
+        bootstrapStarted = CompletableDeferred()
+        bootstrapReply = CompletableDeferred(Unit)
         AppSettings.meteredConnection.value = false
         quality(AudioQuality.LOSSLESS)
     }
@@ -52,8 +64,31 @@ class LosslessExpiryTest {
     /** Lets the watcher's chain (loss, then the owed notice, then the quality gate) run through. */
     private suspend fun settle() = repeat(10) { yield() }
 
+    private fun session(version: String) = ZarzSession(version, { "test" }) { request ->
+        check(request.url.substringBefore('?').endsWith("/bootstrap"))
+        bootstrapStarted.complete(Unit)
+        bootstrapReply.await()
+        HttpResponse(200, emptyMap(), """{"challenge_id":"fixture"}""".encodeToByteArray(), request.url)
+    }
+
+    private fun CoroutineScope.watchExpiry(notify: suspend (LosslessProvider) -> Unit) =
+        LosslessSource.watchExpiry(
+            scope = this,
+            sessionFor = { if (it == LosslessProvider.Qobuz) qobuzSession else tidalSession },
+            notify = notify,
+        )
+
+    private suspend fun qobuzRunsOut() {
+        store["zarz_session_qobuz-web"] = record(past)
+        qobuzSession.reload()
+        qobuzSession.check()
+    }
+
     @After
     fun tearDown() {
+        qobuzSession.forget()
+        tidalSession.forget()
+        bootstrapReply.complete(Unit)
         LosslessProvider.Qobuz.session.forget()
         SourceRegistry.configs.value = configsBefore
         AppSettings.audioQualityWifi.value = wifiBefore
@@ -82,7 +117,7 @@ class LosslessExpiryTest {
      */
     private fun qobuzVerified() {
         store["zarz_session_qobuz-web"] = record(future)
-        LosslessProvider.Qobuz.session.reload()
+        qobuzSession.reload()
     }
 
     // --- The session ---
@@ -90,11 +125,12 @@ class LosslessExpiryTest {
     @Test
     fun `a session found expired at launch is lost once and cleared`() = runBlocking {
         store["zarz_session_launch-test"] = record(past)
-        val session = ZarzSession("launch-test@1") { "test" }
+        val session = session("launch-test@1")
         val losses = mutableListOf<Unit>()
         val watcher = launch(start = CoroutineStart.UNDISPATCHED) { session.lost.collect { losses += it } }
 
         session.reload()
+        session.check()
         session.reload() // nothing left to lose the second time
         yield()
 
@@ -107,9 +143,9 @@ class LosslessExpiryTest {
     }
 
     @Test
-    fun `a session that ran out is lost on its next call, before any request`() = runBlocking {
+    fun `a session that ran out is lost on its next call if bootstrap challenges`() = runBlocking {
         store["zarz_session_call-test"] = record(past)
-        val session = ZarzSession("call-test@1") { "test" } // read, not yet reloaded: still held
+        val session = session("call-test@1")
         val losses = mutableListOf<Unit>()
         val watcher = launch(start = CoroutineStart.UNDISPATCHED) { session.lost.collect { losses += it } }
 
@@ -151,11 +187,12 @@ class LosslessExpiryTest {
     }
 
     @Test
-    fun `an expired session states no end time`() {
+    fun `an expired session states no end time`() = runBlocking {
         store["zarz_session_gone-test"] = record(past)
-        val session = ZarzSession("gone-test@1") { "test" }
+        val session = session("gone-test@1")
         session.reload()
         assertEquals(null, session.expiresAtMs.value)
+        session.check()
     }
 
     @Test
@@ -174,11 +211,10 @@ class LosslessExpiryTest {
         qobuzVerified()
         val qobuz = qobuzOn(enabled = true)
         val notified = mutableListOf<LosslessProvider>()
-        LosslessSource.watchExpiry(this) { notified += it }
+        watchExpiry { notified += it }
         settle()
 
-        store["zarz_session_qobuz-web"] = record(past)
-        LosslessProvider.Qobuz.session.reload()
+        qobuzRunsOut()
         settle()
 
         assertFalse(enabled(qobuz))
@@ -190,14 +226,19 @@ class LosslessExpiryTest {
     fun `an expiry already standing when the app starts is handled`() = runBlocking {
         val qobuz = qobuzOn(enabled = true)
         store["zarz_session_qobuz-web"] = record(past)
-        LosslessProvider.Qobuz.session.reload() // at launch, before anything listens
+        bootstrapReply = CompletableDeferred()
+        qobuzSession.reload()
+        withTimeout(5_000) { bootstrapStarted.await() }
 
-        val notified = mutableListOf<LosslessProvider>()
-        LosslessSource.watchExpiry(this) { notified += it }
+        val notified = CompletableDeferred<LosslessProvider>()
+        watchExpiry { notified.complete(it) }
         settle()
+        assertTrue(enabled(qobuz))
+        assertFalse(notified.isCompleted)
 
+        bootstrapReply.complete(Unit)
+        assertEquals(LosslessProvider.Qobuz, withTimeout(5_000) { notified.await() })
         assertFalse(enabled(qobuz))
-        assertEquals(listOf<LosslessProvider>(LosslessProvider.Qobuz), notified)
         coroutineContext.cancelChildren()
     }
 
@@ -205,11 +246,10 @@ class LosslessExpiryTest {
     fun `a source already off is not announced when its session is lost`() = runBlocking {
         val qobuz = qobuzOn(enabled = false)
         val notified = mutableListOf<LosslessProvider>()
-        LosslessSource.watchExpiry(this) { notified += it }
+        watchExpiry { notified += it }
         settle()
 
-        store["zarz_session_qobuz-web"] = record(past)
-        LosslessProvider.Qobuz.session.reload()
+        qobuzRunsOut()
         settle()
 
         assertFalse(enabled(qobuz))
@@ -223,11 +263,10 @@ class LosslessExpiryTest {
         qobuzVerified()
         val qobuz = qobuzOn(enabled = true)
         val notified = mutableListOf<LosslessProvider>()
-        LosslessSource.watchExpiry(this) { notified += it }
+        watchExpiry { notified += it }
         settle()
 
-        store["zarz_session_qobuz-web"] = record(past)
-        LosslessProvider.Qobuz.session.reload()
+        qobuzRunsOut()
         settle()
         assertFalse("switched off straight away", enabled(qobuz))
         assertTrue("no notice while not listening in lossless", notified.isEmpty())
@@ -249,13 +288,12 @@ class LosslessExpiryTest {
         quality(AudioQuality.HIGH)
         qobuzOn(enabled = true)
         val notified = mutableListOf<LosslessProvider>()
-        LosslessSource.watchExpiry(this) { notified += it }
+        watchExpiry { notified += it }
         settle()
-        store["zarz_session_qobuz-web"] = record(past)
-        LosslessProvider.Qobuz.session.reload()
+        qobuzRunsOut()
         settle()
 
-        LosslessSource.toggled(on = true, LosslessProvider.Qobuz) // turned on again to verify
+        qobuzSession.forget() // turning on again starts verification with no session
         quality(AudioQuality.LOSSLESS)
         settle()
 
@@ -267,7 +305,7 @@ class LosslessExpiryTest {
     fun `a session that runs out with no request at all is found by the clock`() = runBlocking {
         quality(AudioQuality.HIGH) // capped: nothing asks the broker
         store["zarz_session_clock-test"] = record(past)
-        val session = ZarzSession("clock-test@1") { "test" } // held, never reloaded or used
+        val session = session("clock-test@1") // held, never reloaded or used
         val losses = mutableListOf<Unit>()
         val watcher = launch(start = CoroutineStart.UNDISPATCHED) { session.lost.collect { losses += it } }
 
@@ -304,7 +342,7 @@ class LosslessExpiryTest {
     @Test
     fun `verified drop during a loss already reports expired so watchExpiry never drops the notice`() = runBlocking {
         store["zarz_session_order-test"] = record(future)
-        val session = ZarzSession("order-test@1") { "test" }
+        val session = session("order-test@1")
         assertTrue(session.verified.value)
         var expiredWhenUnverified: Boolean? = null
         var lossWhenUnverified: VerificationLoss? = null
@@ -320,6 +358,7 @@ class LosslessExpiryTest {
 
         store["zarz_session_order-test"] = record(past)
         session.reload()
+        session.check()
 
         assertEquals(true, expiredWhenUnverified)
         assertEquals(VerificationLoss.Expired, lossWhenUnverified)

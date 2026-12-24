@@ -174,16 +174,15 @@ object QueueShuffle {
         if (_enabled.value) restore(player) else shuffle(player)
     }
 
-    /**
-     * Turns shuffle on without touching the current queue — for the Shuffle
-     * button on an album or playlist page, where the queue it applies to is the
-     * one about to replace this one. [playSongs] builds that one shuffled.
-     */
-    fun enableForNextQueue() {
+    /** Applies an explicit Play or Shuffle choice to the replacement queue, not the live queue. */
+    internal fun prepareNextQueue(shuffle: Boolean?, controlsLocked: Boolean): Boolean {
+        if (controlsLocked) return false
+        if (shuffle == null) return true
         original = emptyList()
         clearCanonicalContext()
-        _enabled.value = true
-        AppSettings.setShuffleEnabled(true)
+        _enabled.value = shuffle
+        AppSettings.setShuffleEnabled(shuffle)
+        return true
     }
 
     /**
