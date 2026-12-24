@@ -895,6 +895,7 @@
     <string name="pipeline_loudness_gain">Guadagno</string>
     <string name="pipeline_loudness_measured">Misurata</string>
     <string name="pipeline_bit_exact">Esatto al bit</string>
+    <string name="pipeline_software_volume_not_exact">No — il volume è stato regolato via software</string>
     <string name="loudness_measuring">Misurazione…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1318,6 +1319,8 @@
     <string name="song_info">Informazioni sul brano</string>
     <string name="song_info_album">Album</string>
     <string name="song_info_release_date">Data di uscita</string>
+    <string name="song_info_genre">Genere</string>
+    <string name="song_info_file">File</string>
     <string name="song_info_views">Riproduzioni / visualizzazioni</string>
     <string name="song_info_likes">Mi piace</string>
     <string name="song_info_comments">Commenti</string>

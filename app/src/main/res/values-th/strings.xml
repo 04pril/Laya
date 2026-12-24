@@ -1097,6 +1097,7 @@
     <string name="pipeline_loudness_gain">เกน</string>
     <string name="pipeline_loudness_measured">วัดได้</string>
     <string name="pipeline_bit_exact">บิตตรงต้นฉบับ</string>
+    <string name="pipeline_software_volume_not_exact">ไม่ — ปรับระดับเสียงด้วยซอฟต์แวร์</string>
     <string name="loudness_measuring">กำลังวัด…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1362,6 +1363,8 @@
     <string name="song_info">ข้อมูลเพลง</string>
     <string name="song_info_album">อัลบั้ม</string>
     <string name="song_info_release_date">วันที่เผยแพร่</string>
+    <string name="song_info_genre">แนวเพลง</string>
+    <string name="song_info_file">ไฟล์</string>
     <string name="song_info_views">จำนวนการเล่น / การดู</string>
     <string name="song_info_likes">การกดชอบ</string>
     <string name="song_info_comments">ความคิดเห็น</string>

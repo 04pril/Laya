@@ -76,6 +76,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import com.music.laya.playback.audio.bitperfect.BitPerfectOutput
 import com.music.laya.sharedui.resources.Res as SharedRes
+import com.music.laya.sharedui.resources.independent_volume
 import com.music.laya.sharedui.resources.reverb
 
 private val PIPELINE_ICON_TINT = Color.White.copy(alpha = 0.6f)
@@ -103,10 +104,12 @@ private val PIPELINE_ICON_TINT = Color.White.copy(alpha = 0.6f)
  * Exactness here stops at the app and at integer sample values: Android's
  * mixer may still resample what leaves it. The exclusive output ([bitPerfect],
  * set under Settings → Bit-perfect output) is the one path where the samples
- * reach the DAC unchanged, and every DSP stage is bypassed there.
+ * can reach the DAC unchanged. Ordinary DSP is bypassed there.
  */
+@Composable
 private fun bitExactVerdict(
     bitPerfect: BitPerfectOutput.Status,
+    softwareAttenuated: Boolean,
     dsd: Boolean,
     /** The source codec's name when it is a lossy one (Opus, AAC, MP3…); null for lossless or unknown. */
     lossyCodec: String? = null,
@@ -129,8 +132,7 @@ private fun bitExactVerdict(
     bitPerfect.active && bitPerfect.dacLimited ->
         "No — ${bitPerfect.sourceBits}-bit / ${rateText(bitPerfect.sourceRateHz)} converted to " +
             "${bitPerfect.deviceName}'s max"
-    // Every DSP stage is bypassed on the exclusive output, so the only
-    // question left is whether the samples are integer-exact.
+    bitPerfect.active && softwareAttenuated -> stringResource(R.string.pipeline_software_volume_not_exact)
     bitPerfect.active && bitPerfect.exact && bitPerfect.verified ->
         "Yes — integer-exact to ${bitPerfect.deviceName}"
     // The Android mixer request cannot be read back through public APIs.
@@ -172,6 +174,9 @@ fun AudioPipelineDialog(
     val eqPreset by AppSettings.equalizerPreset.collectAsStateWithLifecycle()
     val spatialAudio by AppSettings.spatialAudio.collectAsStateWithLifecycle()
     val bitPerfect by BitPerfectOutput.status.collectAsStateWithLifecycle()
+    val dacVolume by BitPerfectOutput.hardwareVolume.collectAsStateWithLifecycle()
+    val softwareVolumeDb = dacVolume?.currentDb?.takeIf { bitPerfect.active && bitPerfect.softwareVolume }
+    val softwareAttenuated = softwareVolumeDb != null && softwareVolumeDb < 0.0
     val reverbEnabled by AppSettings.reverbEnabled.collectAsStateWithLifecycle()
     val reverb by AppSettings.reverb.collectAsStateWithLifecycle()
     val karaokeEnabled by com.music.laya.playback.Karaoke.enabled.collectAsStateWithLifecycle()
@@ -471,6 +476,7 @@ fun AudioPipelineDialog(
                         eqActive = eqEnabled,
                         spatialActive = spatialAudio,
                         bitPerfect = bitPerfect,
+                        softwareAttenuated = softwareAttenuated,
                         reverbActive = reverbEnabled,
                         karaokeActive = karaokeEnabled,
                     ),
@@ -538,10 +544,17 @@ fun AudioPipelineDialog(
                     if (bitPerfect.active) "Output" else "AudioTrack",
                     if (bitPerfect.active) "PCM${bitPerfect.outputBits} / ${rateText(bitPerfect.sampleRateHz)}" else audioTrackText,
                 )
+                softwareVolumeDb?.let { db ->
+                    PipelineRow(
+                        org.jetbrains.compose.resources.stringResource(SharedRes.string.independent_volume),
+                        "${"%.1f".format(Locale.ROOT, db)} dB",
+                    )
+                }
 
                 val mixerText = when {
-                    bitPerfect.active ->
-                        if (bitPerfect.dacLimited) "Bypassed (DAC max)" else "Bypassed (bit-perfect)"
+                    bitPerfect.active && bitPerfect.dacLimited -> "Bypassed (DAC max)"
+                    bitPerfect.active && softwareAttenuated -> "Bypassed"
+                    bitPerfect.active -> "Bypassed (bit-perfect)"
                     outputStatus.directPlaybackActual ->
                         "Direct path active; endpoint format not independently verified"
                     outputStatus.systemMixerRateHz != null -> {

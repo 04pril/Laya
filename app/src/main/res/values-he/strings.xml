@@ -898,6 +898,7 @@
     <string name="pipeline_loudness_gain">הגבר</string>
     <string name="pipeline_loudness_measured">נמדד</string>
     <string name="pipeline_bit_exact">זהה ברמת הביט</string>
+    <string name="pipeline_software_volume_not_exact">לא — עוצמת הקול הותאמה בתוכנה</string>
     <string name="loudness_measuring">מודד…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1381,6 +1382,8 @@
     <string name="song_info">מידע על השיר</string>
     <string name="song_info_album">אלבום</string>
     <string name="song_info_release_date">תאריך יציאה</string>
+    <string name="song_info_genre">ז\'אנר</string>
+    <string name="song_info_file">קובץ</string>
     <string name="song_info_views">השמעות / צפיות</string>
     <string name="song_info_likes">לייקים</string>
     <string name="song_info_comments">תגובות</string>

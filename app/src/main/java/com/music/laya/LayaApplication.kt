@@ -69,6 +69,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         val route = com.music.laya.proxy.AppWireGuard.startAtProcessLaunch(this,
             if (proxyScope == com.music.laya.data.AppProxyScope.OFF) com.music.laya.data.AppProxyRoute.DIRECT else selectedRoute)
         com.music.laya.data.Http.configureAtStartup(route.route, route.proxyAuthorization, proxyScope)
+        com.music.laya.data.LocalSongInfo.install(this)
         com.music.laya.ui.theme.SFProDisplay = androidx.compose.ui.text.font.FontFamily(
             androidx.compose.ui.text.font.Font(R.font.sf_pro_display_regular, androidx.compose.ui.text.font.FontWeight.W400),
             androidx.compose.ui.text.font.Font(R.font.sf_pro_display_medium, androidx.compose.ui.text.font.FontWeight.W500),

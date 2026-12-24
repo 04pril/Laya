@@ -970,4 +970,29 @@
     <string name="paxsenix_api_key_missing">Clave de API de PaxSenix: opcional, sin configurar</string>
     <string name="paxsenix_api_key_configured">Clave de API de PaxSenix: configurada</string>
     <string name="enabled">Activado</string>
+    <string name="open_supported_links">Abrir enlaces compatibles</string>
+    <string name="open_supported_links_subtitle">Abre enlaces de YouTube Music y Spotify en Laya</string>
+    <string name="local_music_subtitle">Canciones en Archivos › En mi iPhone › Laya</string>
+    <string name="local_music_empty">Añade canciones o pon archivos de audio en Archivos › En mi iPhone › Laya</string>
+    <string name="import_music">Importar música</string>
+    <string name="import_music_subtitle">Archivos de audio de la app Archivos</string>
+    <string name="couldnt_import_music">No se pudieron añadir esos archivos</string>
+    <plurals name="imported_songs">
+        <item quantity="one">%1$d canción añadida a Música local</item>
+        <item quantity="other">%1$d canciones añadidas a Música local</item>
+    </plurals>
+    <string name="local_playlist_subtitle">%1$d canciones · En este dispositivo</string>
+    <string name="this_device">Este dispositivo</string>
+    <string name="already_in_playlist">Ya está en %1$s</string>
+    <string name="saved_on_this_device">Guardada en este dispositivo</string>
+    <string name="delete_local_playlist_question">¿Eliminar «%1$s» de este dispositivo?</string>
+    <string name="laya_folder_only">Solo Archivos › En mi iPhone › Laya</string>
+    <string name="folder_unavailable">Ya no se puede abrir esta carpeta. Elígela de nuevo.</string>
+    <string name="stop_using_folder">Dejar de leer esta carpeta</string>
+    <string name="stop_using_folder_subtitle">Música local vuelve a usar solo la carpeta de Laya</string>
+    <string name="song_info_genre">Género</string>
+    <string name="song_info_file">Archivo</string>
+    <string name="usb_software_volume">Volumen de la app para DAC sin control de volumen</string>
+    <string name="usb_software_volume_subtitle">Mantiene el USB directo y escala las muestras. Bit a bit exacto solo al volumen máximo</string>
+    <string name="bit_perfect_dac_software_volume_subtitle">La app ajusta el volumen antes de la salida USB. La señal solo es idéntica bit a bit a 0 dB</string>
 </resources>

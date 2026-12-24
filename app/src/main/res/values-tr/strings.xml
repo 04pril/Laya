@@ -877,6 +877,7 @@
     <string name="pipeline_loudness_gain">Kazanç</string>
     <string name="pipeline_loudness_measured">Ölçülen</string>
     <string name="pipeline_bit_exact">Bit düzeyinde birebir</string>
+    <string name="pipeline_software_volume_not_exact">Hayır — ses seviyesi yazılımla ayarlandı</string>
     <string name="loudness_measuring">Ölçülüyor…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1268,6 +1269,8 @@
     <string name="song_info">Şarkı Bilgisi</string>
     <string name="song_info_album">Albüm</string>
     <string name="song_info_release_date">Yayın tarihi</string>
+    <string name="song_info_genre">Tür</string>
+    <string name="song_info_file">Dosya</string>
     <string name="song_info_views">Dinlenme / görüntülenme</string>
     <string name="song_info_likes">Beğeniler</string>
     <string name="song_info_comments">Yorumlar</string>

@@ -1071,6 +1071,7 @@
     <string name="pipeline_loudness_measured">Measured</string>
 
     <string name="pipeline_bit_exact">Bit-exact</string>
+    <string name="pipeline_software_volume_not_exact">No — volume applied in software</string>
 
     <string name="loudness_measuring">Measuring…</string>
 
@@ -1226,6 +1227,8 @@
     <string name="song_info">Song Info</string>
     <string name="song_info_album">Album</string>
     <string name="song_info_release_date">Release date</string>
+    <string name="song_info_genre">Genre</string>
+    <string name="song_info_file">File</string>
     <string name="song_info_views">Plays / views</string>
     <string name="song_info_likes">Likes</string>
     <string name="song_info_comments">Comments</string>

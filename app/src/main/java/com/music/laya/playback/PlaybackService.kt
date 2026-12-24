@@ -120,6 +120,8 @@ import com.music.laya.data.listentogether.partyQueueIndexOf
 import com.music.laya.data.listentogether.partyUpcomingAfter
 import com.music.laya.R
 import com.music.laya.data.LocalMediaRepository
+import com.music.laya.data.SongInfoRepository
+import com.music.laya.data.spotify.SpotifyAccount
 import com.music.laya.data.innertube.InnertubeParser
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.lyrics.DownloadedLyricsStore
@@ -197,6 +199,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
@@ -1205,6 +1208,7 @@ class PlaybackService : MediaLibraryService() {
             // Nothing to read ahead for while paused, and a pause is often
             // the last thing that happens before the process goes idle.
             if (isPlaying) prefetchAround(exoPlayer) else cancelPrefetch()
+            warmSongInfo(exoPlayer)
             if (isPlaying) lookForBetterCopy(exoPlayer)
             savePlaybackState(exoPlayer)
             // Not strictly needed for the glyph — onPlayWhenReadyChanged has
@@ -2598,9 +2602,7 @@ class PlaybackService : MediaLibraryService() {
             versionSwapActive = { versionSwapJob?.isActive == true },
         )
 
-    private fun spotifySyncReady(): Boolean =
-        AppSettings.spotifyLikeSync.value &&
-            (com.music.laya.data.spotify.SpotifyAccount.connected.value || AppSettings.spotifySpdcToken.value.isNotBlank())
+    private fun spotifySyncReady(): Boolean = SpotifyAccount.likeSyncOn
 
     /**
      * Whether Like is offered for [item] — the player's own rule, so no surface
@@ -4228,8 +4230,8 @@ class PlaybackService : MediaLibraryService() {
         refreshCustomLayouts()
         favoriteActionJob = scope.launch {
             if (spotifyOnly) {
-                val sync = com.music.laya.data.spotify.SpotifyAccount.syncLike(videoId, target == LikeStatus.LIKE, song)
-                if (sync != com.music.laya.data.spotify.SpotifyAccount.LikeSync.SYNCED) {
+                val sync = SpotifyAccount.syncLike(videoId, target == LikeStatus.LIKE, song)
+                if (sync != SpotifyAccount.LikeSync.SYNCED) {
                     if (LikeState.overrides.value[videoId] == target) {
                         LikeState.set(videoId, previous)
                         refreshCustomLayouts()
@@ -4240,12 +4242,12 @@ class PlaybackService : MediaLibraryService() {
             }
             val ytDeferred = async { YtMusicRepository.rate(videoId, target) }
             val spDeferred = async {
-                com.music.laya.data.spotify.SpotifyAccount.syncLike(videoId, target == LikeStatus.LIKE, song)
+                SpotifyAccount.syncLike(videoId, target == LikeStatus.LIKE, song)
             }
             val ytResult = ytDeferred.await()
             val spSync = spDeferred.await()
-            if (spSync == com.music.laya.data.spotify.SpotifyAccount.LikeSync.FAILED ||
-                spSync == com.music.laya.data.spotify.SpotifyAccount.LikeSync.NO_MATCH
+            if (spSync == SpotifyAccount.LikeSync.FAILED ||
+                spSync == SpotifyAccount.LikeSync.NO_MATCH
             ) {
                 TrackLog.w("Laya", "notification Spotify like sync: $spSync", about = videoId)
             }
@@ -4256,7 +4258,7 @@ class PlaybackService : MediaLibraryService() {
                     }
                 }
                 .onFailure {
-                    val keptOnSpotify = target == LikeStatus.LIKE && spSync == com.music.laya.data.spotify.SpotifyAccount.LikeSync.SYNCED
+                    val keptOnSpotify = target == LikeStatus.LIKE && spSync == SpotifyAccount.LikeSync.SYNCED
                     if (!keptOnSpotify && LikeState.overrides.value[videoId] == target) {
                         LikeState.set(videoId, previous)
                         refreshCustomLayouts()
@@ -4798,6 +4800,7 @@ class PlaybackService : MediaLibraryService() {
         if (exoPlayer.isPlaying) registerCurrentPlay()
         savePlaybackState(exoPlayer)
         prefetchAround(exoPlayer)
+        warmSongInfo(exoPlayer)
         // The second look belongs to the track it was started for; the
         // queue moving on ends it — unless it is already proving what it
         // found, see [cancelStaleUpgradeJob] — and starts the new
@@ -7345,6 +7348,11 @@ class PlaybackService : MediaLibraryService() {
         AudioCache.prefetchQueue(listOf(AudioCache.Upcoming(song.videoId, TrackMatcher.targetOf(song))))
     }
 
+    private fun warmSongInfo(player: ExoPlayer) {
+        val song = player.currentMediaItem?.takeIf { player.isPlaying }?.toSong()
+        SongInfoRepository.playing(song?.takeUnless { it.localUri != null || Downloads.isPersonalUpload(it) })
+    }
+
     /**
      * Hands the cache the queue ahead of the one playing: [AudioCache.QUEUE_DEPTH]
      * tracks is more than it does anything with, but it decides that, not this.
@@ -8218,7 +8226,7 @@ class PlaybackService : MediaLibraryService() {
             AppSettings.bitPerfectMode.drop(1).collect { requestOutputReconfiguration(rebuild = true) }
         }
         scope.launch {
-            AppSettings.usbAllowFixedVolume.drop(1).collect {
+            merge(AppSettings.usbAllowFixedVolume.drop(1), AppSettings.usbSoftwareVolume.drop(1)).collect {
                 if (AppSettings.bitPerfectMode.value == BitPerfectMode.USB_DIRECT) {
                     requestOutputReconfiguration(rebuild = true)
                 }
@@ -8885,6 +8893,7 @@ class PlaybackService : MediaLibraryService() {
 
 
     override fun onDestroy() {
+        SongInfoRepository.playing(null)
         parkedPlaybackState.value = null
         startupStallProbe.reset()
         clearListener()

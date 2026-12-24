@@ -20,15 +20,27 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.music.laya.R
 import com.music.laya.data.SongInfo
+import com.music.laya.data.SongInfoField
 import com.music.laya.data.SongInfoRepository
-import com.music.laya.data.compactCount
 import com.music.laya.data.model.Song
+import com.music.laya.data.rows
 import com.music.laya.ui.theme.ArtworkPalette
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Refresh
 
 private val INFO_BODY_MAX_HEIGHT = 360.dp
+
+internal val SongInfoField.label: Int
+    get() = when (this) {
+        SongInfoField.ALBUM -> R.string.song_info_album
+        SongInfoField.RELEASE_DATE -> R.string.song_info_release_date
+        SongInfoField.GENRE -> R.string.song_info_genre
+        SongInfoField.FILE -> R.string.song_info_file
+        SongInfoField.VIEWS -> R.string.song_info_views
+        SongInfoField.LIKES -> R.string.song_info_likes
+        SongInfoField.COMMENTS -> R.string.song_info_comments
+    }
 
 /**
  * Drawn as the same UIAlertController-style card as [AlertScaffold] — centred
@@ -96,17 +108,10 @@ internal fun SongInfoDialog(song: Song, onDismiss: () -> Unit) {
                     .verticalScroll(rememberScrollState()),
             ) {
                 val unavailable = stringResource(R.string.song_info_unavailable)
-                val rows = listOf(
-                    R.string.song_info_album to (info?.album ?: song.albumName),
-                    R.string.song_info_release_date to (info?.releaseDate ?: info?.releaseYear),
-                    R.string.song_info_views to info?.views?.let(::compactCount),
-                    R.string.song_info_likes to info?.likes,
-                    R.string.song_info_comments to info?.comments,
-                )
-                rows.forEachIndexed { index, (label, value) ->
+                info.rows(song).forEachIndexed { index, (field, value) ->
                     if (index > 0) AlertRule(Modifier.padding(start = 16.dp))
                     SongInfoRow(
-                        label = stringResource(label),
+                        label = stringResource(field.label),
                         value = value ?: unavailable.takeIf { info != null },
                     )
                 }
@@ -211,14 +216,8 @@ internal fun SongInfoPage(song: Song, palette: ArtworkPalette, onBack: () -> Uni
         HorizontalDivider(thickness = 0.5.dp, color = palette.divider)
 
         val unavailable = stringResource(R.string.song_info_unavailable)
-        listOf(
-            R.string.song_info_album to (info?.album ?: song.albumName),
-            R.string.song_info_release_date to (info?.releaseDate ?: info?.releaseYear),
-            R.string.song_info_views to info?.views?.let(::compactCount),
-            R.string.song_info_likes to info?.likes,
-            R.string.song_info_comments to info?.comments,
-        ).forEach { (label, value) ->
-            SongInfoPageRow(stringResource(label), value ?: unavailable.takeIf { info != null }, palette)
+        info.rows(song).forEach { (field, value) ->
+            SongInfoPageRow(stringResource(field.label), value ?: unavailable.takeIf { info != null }, palette)
         }
 
         if (info?.failed == true) {

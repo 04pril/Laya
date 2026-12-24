@@ -46,6 +46,10 @@
 	<string>$(LAYA_DEFAULT_REGULAR_YOUTUBE_ONLY)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<!-- Self-hosted addons are often plain http on the home network. -->

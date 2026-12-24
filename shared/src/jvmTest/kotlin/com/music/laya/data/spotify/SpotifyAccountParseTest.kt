@@ -16,6 +16,17 @@ class SpotifyAccountParseTest {
         assertEquals(null, parseProfile(parse("""{"data":{"me":{"profile":{"uri":"spotify:user:x","name":"","avatar":null}}}}"""))!!.imageUrl)
     }
 
+    @Test fun cachedProfileRoundTripsAllFields() {
+        val profile = SpotifyProfile("abc", "Rex", "https://example.com/avatar.jpg", "KR")
+        val serializer = SpotifyProfile.serializer()
+        val cached = Json.encodeToString(serializer, profile)
+        assertEquals(profile, Json.decodeFromString(serializer, cached))
+        assertEquals(
+            SpotifyProfile("abc", "Rex", null),
+            Json.decodeFromString(serializer, """{"id":"abc","displayName":"Rex","imageUrl":null}"""),
+        )
+    }
+
     @Test fun countryAndSaved() {
         assertEquals("IN", parseCountry(parse("""{"data":{"me":{"account":{"country":"in"}}}}""")))
         assertEquals(true, parseSaved(parse("""{"data":{"lookup":[{"__typename":"Track","data":{"saved":true}}]}}""")))
@@ -25,13 +36,31 @@ class SpotifyAccountParseTest {
     @Test fun searchReadsTracks() {
         val songs = parseSearchTracks(parse("""{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{
             "uri":"spotify:track:t1","name":"Song","artists":{"items":[{"profile":{"name":"A"}},{"profile":{"name":"B"}}]},
-            "albumOfTrack":{"name":"Al"},"duration":{"totalMilliseconds":185000}}}}]}}}}"""))
+            "albumOfTrack":{"name":"Al","coverArt":{"sources":[{"url":"https://example.com/cover.jpg"}]}},
+            "duration":{"totalMilliseconds":185000}}}}]}}}}"""))
         assertEquals("t1", songs!!.single().videoId); assertEquals("A, B", songs.single().artist); assertEquals("3:05", songs.single().durationText)
+        assertEquals("https://example.com/cover.jpg", songs.single().thumbnailUrl)
     }
 
     @Test fun searchTellsNoResultsFromNoAnswer() {
         assertEquals(emptyList<com.music.laya.data.model.Song>(), parseSearchTracks(parse("""{"data":{"searchV2":{"tracksV2":{"items":[]}}}}""")))
         assertNull(parseSearchTracks(parse("""{"data":null,"errors":[{"message":"x"}]}""")))
+        assertNull(parseSearchTracks(parse("""{"data":{"searchV2":{"tracksV2":{"items":null}}}}""")))
+    }
+
+    @Test fun webApiSearchReadsTrackCover() {
+        val songs = parseWebApiSearchTracks(parse("""{"tracks":{"items":[{"id":"t1","name":"Song","duration_ms":185000,
+            "artists":[{"name":"A"},{"name":"B"}],"album":{"name":"Al","images":[{"url":"https://example.com/cover.jpg"}]}}]}}"""))
+        val song = songs!!.single()
+        assertEquals("t1", song.videoId)
+        assertEquals("A, B", song.artist)
+        assertEquals("3:05", song.durationText)
+        assertEquals("https://example.com/cover.jpg", song.thumbnailUrl)
+    }
+
+    @Test fun webApiSearchTellsNoResultsFromNoAnswer() {
+        assertEquals(emptyList<com.music.laya.data.model.Song>(), parseWebApiSearchTracks(parse("""{"tracks":{"items":[]}}""")))
+        assertNull(parseWebApiSearchTracks(parse("""{"error":{"status":429,"message":"Too many requests"}}""")))
     }
 
     @Test fun publicPlaylistKeysAreNotTrackUris() {

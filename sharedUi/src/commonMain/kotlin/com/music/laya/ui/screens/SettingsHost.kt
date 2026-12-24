@@ -26,15 +26,22 @@ class BitPerfectUi(
     val exact: Boolean = true,
     val dacLimited: Boolean = false,
     val fallbackReason: String? = null,
-    /** The DAC's own volume while direct USB output holds it; null otherwise. */
+    /** Volume control while direct USB output is active; null when unavailable. */
     val dacVolume: DacVolumeUi? = null,
 )
 
-class DacVolumeUi(val minDb: Double, val maxDb: Double, val currentDb: Double)
+class DacVolumeUi(val minDb: Double, val maxDb: Double, val currentDb: Double, val software: Boolean = false)
 
 class RefreshRates(val supported: List<Int>, val selected: Int, val openBatterySettings: () -> Unit)
 
-class LocalMusicFolder(val label: String?, val pick: () -> Unit)
+class LocalMusicFolder(
+    val label: String?,
+    val pick: () -> Unit,
+    val unsetLabel: String? = null,
+    val clearTitle: String? = null,
+    val clearSubtitle: String? = null,
+    val clear: (() -> Unit)? = null,
+)
 
 class BackupActions(val export: () -> Unit, val import: () -> Unit)
 
@@ -96,6 +103,7 @@ interface SettingsHost {
     val appIconRow: (@Composable () -> Unit)? get() = null
     /** Android only: the lock-screen player's switch and the permissions it needs. */
     val lockScreenRow: (@Composable () -> Unit)? get() = null
+    val supportedLinksRow: (@Composable () -> Unit)? get() = null
 
     @Composable fun versionName(): String = ""
     @Composable fun appLanguageName(): String = ""

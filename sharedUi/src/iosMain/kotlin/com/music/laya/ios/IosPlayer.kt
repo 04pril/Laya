@@ -1,5 +1,8 @@
 package com.music.laya.ios
 
+import com.music.laya.data.SongInfoRepository
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
 import com.music.laya.data.settings.MusicVideoChoice
 import com.music.laya.data.aifilter.AiSongs
 import androidx.compose.runtime.getValue
@@ -128,6 +131,9 @@ import com.music.laya.sharedui.resources.switch_to_youtube_failed
 
 /** A real YouTube video ID: the only kind an upload has (an addon's track key is not one). */
 private val UPLOAD_ID = Regex("[A-Za-z0-9_-]{11}")
+
+private fun Song.withDownloadedUploadMarker(): Song =
+    if (!isPersonalUpload() && IosPlayerStore.isDownloadedUpload(videoId)) copy(videoType = personalUploadVideoType(true)) else this
 
 /** Android's rule: googlevideo in bounded ranges (it throttles one long read), any other host in one open request. */
 private fun chunkBytesFor(url: String) = PlayerClient.rangeBytesFor(url)
@@ -373,7 +379,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 if (song == null) return@collectLatest
                 val (allowed, _, spotifyToken) = policy
                 // Imported files have no catalogue identity or a verified clip to show on the lock screen.
-                if (!allowed || IosDeviceAudio.isImported(song.videoId)) {
+                if (!allowed || song.isLocalFile || song.isPersonalUpload() || IosDeviceAudio.isImported(song.videoId)) {
                     engine.setNowPlayingCanvas(song.videoId, null)
                     return@collectLatest
                 }
@@ -405,6 +411,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         IosCast.player = this
         IosMusicVideo.player = this
         IosScrobbler.attach(scope)
+        SongInfoRepository.localFiles = { IosLocalMusic.songInfo(it) }
+        scope.launch { snapshotFlow { song?.takeIf { isPlaying } }.collect { SongInfoRepository.playing(it) } }
         IosVolume.level.value = localVolume()
         IosVolume.setter = ::setLocalVolume
         // "In-app volume" on or off, or its level moved: the engine plays at it, and the bar shows it.
@@ -603,7 +611,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val request = playbackRequest()
         resetMix(continuation.takeUnless { ListenTogether.state.value.inParty })
         autoplayJob?.cancel()
-        val entries = songs.map { it.asQueueEntry(QueueTier.CONTEXT) }
+        val entries = songs.map { it.withDownloadedUploadMarker().asQueueEntry(QueueTier.CONTEXT) }
         if (AppSettings.shuffleEnabled.value) {
             queue = QueueTimeline.shuffledStartingOrder(entries, startIndex)
             start(0, request = request)
@@ -707,7 +715,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         if (songs.isEmpty()) return@intent
         if (queue.isEmpty()) return@intent play(songs, 0)
         val at = QueueTimeline.findUserQueueInsertionIndex(queue, index, next)
-        queue = queue.toMutableList().apply { addAll(at, songs.map { it.asQueueEntry(QueueTier.USER_QUEUE) }) }
+        queue = queue.toMutableList().apply { addAll(at, songs.map { it.withDownloadedUploadMarker().asQueueEntry(QueueTier.USER_QUEUE) }) }
         queueChanged()
     }
 
@@ -883,7 +891,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         song.isRegularYouTube || IosCustomization.playbackMode.value.usesRegularYouTube
 
     internal fun allowsAddons(song: Song): Boolean =
-        !usesRegularYouTube(song) || IosCustomization.playbackMode.value == IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS
+        !song.isLocalFile && (!usesRegularYouTube(song) ||
+            IosCustomization.playbackMode.value == IosPlaybackMode.REGULAR_YOUTUBE_WITH_ADDONS)
 
     private fun addonSources() = SourceRegistry.activeForPlayback()
         .takeWhile { it.kind != SourceKind.YOUTUBE }
@@ -891,7 +900,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     internal fun canSubstitute(song: Song): Boolean =
         allowsAddons(song) && !song.isVideo && !IosDeviceAudio.isImported(song.videoId) &&
-            !UploadedTracks.contains(song.videoId) &&
+            !song.isPersonalUpload() &&
             if (usesRegularYouTube(song)) addonSources().isNotEmpty() else SourceResolver.canSubstituteForYouTube()
 
     private var lastSourcePolicy: Pair<List<SourceConfig>, AudioQuality> =
@@ -1079,7 +1088,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     private fun canTopUpAutoplay(seed: Song, allowQueued: Boolean = false): Boolean {
-        if (seed.queueEntryId != song?.queueEntryId || IosDeviceAudio.isImported(seed.videoId) ||
+        if (seed.queueEntryId != song?.queueEntryId || seed.isLocalFile || IosDeviceAudio.isImported(seed.videoId) ||
             AppSettings.repeatMode.value == RepeatModes.ALL
         ) return false
         val upcoming = queue.drop(index + 1)
@@ -1208,7 +1217,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         TrackLog.d("Laya", "Regular YouTube: resolving$mode", about = song.videoId)
         // The account's own YouTube Music uploads are private: the guest www.youtube.com player answers "video
         // unavailable" whatever the region (#69). Only the signed-in, upload-hinted resolver can open them.
-        if (UploadedTracks.contains(song.videoId)) {
+        if (song.isPersonalUpload()) {
             TrackLog.d("Laya", "Regular YouTube: own upload; asking the signed-in resolver", about = song.videoId)
             return youtube(song.videoId, foreground)
         }
@@ -1352,6 +1361,15 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     private suspend fun openStream(song: Song, patient: Boolean): Opened {
         val outcome = LosslessOutcomes.currentLookup() ?: LosslessOutcomes.track(null)
+        if (song.isLocalFile) {
+            val url = IosLocalMusic.fileUrl(song.videoId) ?: error("Local Music file is unavailable")
+            val mime = when (url.substringAfterLast('.').lowercase()) {
+                "flac" -> "audio/flac"; "wav" -> "audio/wav"; "aif", "aiff" -> "audio/aiff"
+                "mp3" -> "audio/mpeg"; "aac" -> "audio/aac"; "caf" -> "audio/x-caf"
+                else -> "audio/mp4"
+            }
+            return Opened(url, emptyMap(), mime, -1L, "On device", fileDurationMs = song.durationMillis(), localFile = true)
+        }
         if (IosDeviceAudio.isImported(song.videoId)) {
             val url = IosNative.host?.deviceAudioFileUrl(song.videoId.removePrefix(DEVICE_AUDIO_TRACK_PREFIX))
                 ?: error("Imported audio file is unavailable")
@@ -1368,7 +1386,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             }
             return Opened(url, emptyMap(), mime, -1L, "Downloaded", fileDurationMs = IosDownloads.streamDurationMs(song.videoId), localFile = true)
         }
-        if (UploadedTracks.contains(song.videoId)) {
+        if (song.isPersonalUpload()) {
             TrackLog.d("Laya", "YouTube Music: resolving the account's upload", about = song.videoId)
             return youtube(song.videoId, foreground = !patient)
         }
@@ -1620,7 +1638,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     private fun nextPolicy(song: Song) = NextPolicy(
         IosCustomization.playbackMode.value, AppSettings.effectiveAudioQuality, StreamResolver.premiumAudio(),
-        SourceRegistry.configs.value, directActive(), UploadedTracks.contains(song.videoId),
+        SourceRegistry.configs.value, directActive(), song.isPersonalUpload(),
         IosOriginalVersion.isPinned(song.videoId), IosDownloads.fileUrl(song.videoId),
         PlaybackFailures.ruledOut(playbackMatchTarget(song)),
         IosAuth.sessionVersion.value, StreamResolver.sessionEpoch,
@@ -1953,8 +1971,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private fun note(song: Song, o: Opened, next: Boolean, why: String) {
         if (!next) recordAcceptedLossless(song, o)
         playbackLog.source(song.videoId, o.sourceName, o.url, o.mime, why)
-        val fromAddon = o.sourceName != "YouTube" && !IosDeviceAudio.isImported(song.videoId)
-        if (!next) playingFromSource = fromAddon && o.sourceName != "Downloaded"
+        val fromAddon = o.sourceName != "YouTube" && !IosDeviceAudio.isImported(song.videoId) && !song.isLocalFile
+        if (!next) playingFromSource = fromAddon && !o.localFile
         // Host only: addon URLs carry the owner's token in the path or query.
         TrackLog.d(
             "Laya",
@@ -2125,7 +2143,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private fun wantsSecondLook(song: Song, playing: Opened): Boolean {
         if (!canSubstitute(song)) return false
         if (SourceResolver.skipsLongTrackSubstitution(playbackMatchTarget(song))) return false
-        if (playing.direct || playing.sourceName == "Downloaded" || IosOriginalVersion.isPinned(song.videoId)) return false
+        if (playing.direct || playing.localFile || IosOriginalVersion.isPinned(song.videoId)) return false
         if (SourceRegistry.parseTrackKey(song.videoId) != null) return false
         if (SourceResolver.requestForNow() !is StreamRequest.Lossless) return false
         val f = playing.format
@@ -2592,7 +2610,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             try {
                 runCatching {
                     // Direct Source Stream: nothing is fetched for the next track until it is within the window of playing.
-                    if (directActive() && !usesRegularYouTube(upcoming) && !IosDeviceAudio.isImported(upcoming.videoId) &&
+                    if (directActive() && !upcoming.isLocalFile && !upcoming.isPersonalUpload() &&
+                        !usesRegularYouTube(upcoming) && !IosDeviceAudio.isImported(upcoming.videoId) &&
                         SourceRegistry.parseTrackKey(upcoming.videoId) == null
                     ) {
                         // Android's automix_opus reads: Automix measures YouTube's copy now, while the play waits for the
@@ -2668,7 +2687,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     /** What the receiver can open by itself, or null (with a notice) for a local file or a source that needs headers. */
     private suspend fun castItem(s: Song, patient: Boolean): CastItem? {
         val o = withContext(ioDispatcher) { runCatching { open(s, patient).also { it.pending?.job?.cancel() } }.getOrNull() }
-        if (o == null || o.url.startsWith("file:") || (o.sourceName != "YouTube" && o.headers.isNotEmpty())) return null
+        if (o == null || o.localFile || o.url.startsWith("file:") || (o.sourceName != "YouTube" && o.headers.isNotEmpty())) return null
         return CastItem(o.url, o.mime, s.videoId, s.title, s.artist, s.albumName, s.thumbnailUrl?.takeIf { it.startsWith("http") })
     }
 
@@ -2978,7 +2997,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val now = song
         now?.let { playbackLog.start(it.videoId, 0, "queue advanced") }
         if (now != null && queued != null) {
-            val fromAddon = queued.sourceName != "YouTube" && !IosDeviceAudio.isImported(now.videoId)
+            val fromAddon = queued.sourceName != "YouTube" && !IosDeviceAudio.isImported(now.videoId) && !now.isLocalFile
             if (fromAddon) offSite += now.videoId else offSite -= now.videoId
             recordStream(now, queued)
             recordNerdStats(now, queued)
@@ -3063,7 +3082,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             IosPlayerHost.showMessage(Res.string.couldnt_play_song, failed.title)
             return
         }
-        if (IosDeviceAudio.isImported(failed.videoId)) {
+        if (failed.isLocalFile || IosDeviceAudio.isImported(failed.videoId)) {
             isLoading = false
             isPlaying = false
             IosPlayerHost.showMessage(Res.string.couldnt_play_song, failed.title)

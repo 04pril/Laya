@@ -924,6 +924,7 @@
     <string name="pipeline_loudness_gain">Усиление</string>
     <string name="pipeline_loudness_measured">Измерено</string>
     <string name="pipeline_bit_exact">Бит в бит</string>
+    <string name="pipeline_software_volume_not_exact">Нет — громкость изменена программно</string>
     <string name="loudness_measuring">Измерение…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1411,6 +1412,8 @@
     <string name="song_info">Информация о песне</string>
     <string name="song_info_album">Альбом</string>
     <string name="song_info_release_date">Дата выпуска</string>
+    <string name="song_info_genre">Жанр</string>
+    <string name="song_info_file">Файл</string>
     <string name="song_info_views">Прослушивания / просмотры</string>
     <string name="song_info_likes">Отметки «Нравится»</string>
     <string name="song_info_comments">Комментарии</string>

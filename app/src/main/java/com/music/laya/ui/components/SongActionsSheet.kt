@@ -89,6 +89,7 @@ import com.music.laya.data.model.LikeStatus
 import com.music.laya.data.model.ROW_ART_PX
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
+import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.webdav.WebDavUploads
 import com.music.laya.download.DownloadState
 import com.music.laya.download.Downloads
@@ -111,9 +112,8 @@ import java.util.Locale
  * Everything that writes to the account is hidden outright when [signedIn] is
  * false rather than shown and refused. The same goes for a track that is
  * playing from a local file or a finished download (`song.localUri != null`):
- * rating, playlists, downloading it again and sharing all assume a YouTube
- * identity the file doesn't carry, so those rows drop out regardless of
- * [signedIn].
+ * rating, downloading it again and sharing assume a YouTube identity, so
+ * those rows drop out regardless of [signedIn]. Device playlists still work.
  *
  * [spotifyConnected] brings back just the playlist rows for a guest: the
  * Spotify account's playlists are a place to add to without YouTube's.
@@ -243,8 +243,6 @@ fun SongActionsSheet(
     }
     val liked = likeStatus == LikeStatus.LIKE
     val disliked = likeStatus == LikeStatus.DISLIKE
-    // A local file or a finished download has no YouTube identity behind it to
-    // rate, save, queue into a playlist, fetch again, or share a link for.
     val isOffline = song.localUri != null
 
     val rows: @Composable ColumnScope.() -> Unit = {
@@ -293,7 +291,8 @@ fun SongActionsSheet(
             GroupSeparator(palette)
         }
 
-        if ((signedIn || spotifyConnected) && !isOffline) {
+        val accountActions = (signedIn || spotifyConnected) && !isOffline
+        if (accountActions) {
             if ((signedIn || spotifyLikes) && !song.isRegularYouTube) {
                 ActionRow(
                     icon = if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
@@ -312,24 +311,28 @@ fun SongActionsSheet(
                     onClick = onToggleDislike,
                 )
             }
-            ActionRow(
-                icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                label = stringResource(R.string.add_to_playlist),
-                accent = palette.accent,
-                onClick = onAddToPlaylist,
-            )
+        }
+        ActionRow(
+            icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+            label = stringResource(R.string.add_to_playlist),
+            accent = palette.accent,
+            onClick = onAddToPlaylist,
+        )
+        if (accountActions) {
             playingRemoval?.invoke()
             onRemoveFromLibrary?.let {
                 ActionRow(icon = Icons.Rounded.DeleteSweep, label = stringResource(R.string.remove_from_library), accent = palette.accent, onClick = it)
             }
-            onRemoveFromPlaylist?.let {
-                ActionRow(
-                    icon = Icons.Rounded.PlaylistRemove,
-                    label = stringResource(R.string.remove_from_playlist),
-                    accent = palette.accent,
-                    onClick = it,
-                )
-            }
+        }
+        onRemoveFromPlaylist?.let {
+            ActionRow(
+                icon = Icons.Rounded.PlaylistRemove,
+                label = stringResource(R.string.remove_from_playlist),
+                accent = palette.accent,
+                onClick = it,
+            )
+        }
+        if (accountActions) {
             onRemoveFromHistory?.takeIf { signedIn }?.let {
                 ActionRow(
                     icon = Icons.Rounded.History,
@@ -338,8 +341,8 @@ fun SongActionsSheet(
                     onClick = it,
                 )
             }
-            GroupSeparator(palette)
         }
+        GroupSeparator(palette)
 
         DownloadRow(song, palette, isOffline, onDownload)
         onRemoveFromCache?.let {
@@ -1004,8 +1007,10 @@ internal fun SheetTrackHeader(
         )
         Spacer(Modifier.width(14.dp))
         // The title's "AI" badge, once this song has been looked up.
-        androidx.compose.runtime.LaunchedEffect(song.videoId) {
-            com.music.laya.data.aifilter.AiSongs.request(listOf(song.videoId))
+        if (song.localUri == null && !song.isPersonalUpload()) {
+            androidx.compose.runtime.LaunchedEffect(song.videoId) {
+                com.music.laya.data.aifilter.AiSongs.request(listOf(song.videoId))
+            }
         }
         Column(Modifier.weight(1f)) {
             ExplicitSongTitle(

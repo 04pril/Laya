@@ -1,6 +1,7 @@
 package com.music.laya.data.aifilter
 
 import com.music.laya.data.TrackLog
+import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.lyrics.LyricsTranslation
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.NetHttp
@@ -79,7 +80,9 @@ object AiSongs {
     /** Looks up every one of [videoIds] not yet checked. */
     suspend fun check(videoIds: Collection<String>) = withContext(ioDispatcher) {
         load()
-        val unknown = videoIds.filter { it.isNotBlank() && it !in uploaders }.distinct()
+        val unknown = videoIds.filter {
+            YOUTUBE_VIDEO_ID.matches(it) && !UploadedTracks.contains(it) && it !in uploaders
+        }.distinct()
         if (unknown.isEmpty()) return@withContext
         coroutineScope {
             unknown.map { id -> async { lookups.withPermit { uploaderOf(id) }?.let { id to it } } }.awaitAll()
@@ -271,4 +274,5 @@ object AiSongs {
     private const val LIST_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
     private const val LOOKUP_CONCURRENCY = 8
     private const val KEEP_WAIT_MS = 4_000L
+    private val YOUTUBE_VIDEO_ID = Regex("[A-Za-z0-9_-]{11}")
 }

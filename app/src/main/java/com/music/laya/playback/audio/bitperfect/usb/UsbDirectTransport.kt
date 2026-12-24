@@ -54,12 +54,12 @@ internal object UsbDirectNative {
  * a native worker drives its isochronous endpoint with libusb, detaching
  * Android's own USB audio driver for as long as the stream is open.
  *
- * Volume is the DAC's Feature Unit, never the samples. Before the first
+ * Hardware volume uses the DAC's Feature Unit. Before the first
  * transfer every controlled channel is brought down to at most -40 dB, and a
  * level the listener chose earlier on the same DAC is put back only as far as
  * the DAC's own knob now allows. On release the DAC is returned to the level
  * it had before the stream opened. A DAC with no usable volume control plays
- * only if the listener has explicitly allowed fixed-volume output.
+ * only if the listener has opted into software volume for PCM or allowed fixed volume.
  *
  * A failure never redirects to the phone speaker from here: the transport
  * stops, and the sink's owner decides what plays next.
@@ -72,6 +72,7 @@ internal class UsbDirectTransport private constructor(
     override val deviceName: String,
     private val format: UsbDescriptors.OutputFormat,
     private val volumeControl: UsbVolume.Volume?,
+    private val softVolume: SoftwareVolume?,
 ) : BitPerfectTransport {
 
     override val driver = BitPerfectDriver.USB_DIRECT
@@ -82,6 +83,7 @@ internal class UsbDirectTransport private constructor(
     override val outputBits = format.subslot * 8
     override val validBits = format.bits
     override val bufferSizeFrames: Long = UsbDirectNative.capacity(handle).toLong()
+    override val softwareVolume: Boolean get() = softVolume != null
 
     @Volatile private var failure: String? = null
     private var lastFrames = 0L
@@ -91,10 +93,14 @@ internal class UsbDirectTransport private constructor(
         if (input) reply.copyInto(data)
     }
 
-    val volume: UsbVolume.Snapshot? get() = volumeControl?.snapshot
+    val volume: UsbVolume.Snapshot? get() = volumeControl?.snapshot ?: softVolume?.snapshot
 
     /** Called off the playback thread; the native worker serializes it with streaming. */
     fun setVolume(db: Double): UsbVolume.Snapshot {
+        softVolume?.let {
+            it.db = db
+            return it.snapshot
+        }
         val volume = volumeControl ?: throw IllegalStateException("USB hardware volume unavailable")
         return synchronized(volume) { volume.set(control, db) }
     }
@@ -105,8 +111,11 @@ internal class UsbDirectTransport private constructor(
 
     override fun write(buffer: ByteBuffer): Int {
         val frameBytes = channelCount * (outputBits / 8)
+        val limit = MAX_WRITE / frameBytes * frameBytes
         val count = call {
-            UsbDirectNative.write(handle, buffer, buffer.position(), minOf(buffer.remaining(), MAX_WRITE / frameBytes * frameBytes))
+            fun writeBlock(data: ByteBuffer) =
+                UsbDirectNative.write(handle, data, data.position(), minOf(data.remaining(), limit))
+            softVolume?.write(buffer, limit, ::writeBlock) ?: writeBlock(buffer)
         }
         buffer.position(buffer.position() + count)
         return count
@@ -165,7 +174,8 @@ internal class UsbDirectTransport private constructor(
             sourceBits: Int,
             convert: Boolean,
             allowFixedVolume: Boolean,
-            rememberedDb: Double?,
+            softwareVolume: Boolean,
+            rememberedVolume: UsbDirectDevices.RememberedVolume?,
         ): UsbDirectTransport {
             val connection = manager.openDevice(device) ?: throw BitPerfectTransportException("cannot_open_usb")
             var handle = 0L
@@ -191,7 +201,18 @@ internal class UsbDirectTransport private constructor(
                 // Startup attenuation happens inside Volume.open, before any audio.
                 val volume = UsbVolume.feature(raw, plan.alternate.control, plan.alternate.terminal, channels)
                     ?.let { feature -> runCatching { UsbVolume.Volume.open(control, feature) }.getOrNull() }
-                if (volume == null && !allowFixedVolume) throw BitPerfectTransportException("volume_unavailable")
+                val rememberedDb = rememberedVolume?.db
+                val soft = if (volume == null && softwareVolume && plan.format.encoding == UsbDescriptors.Encoding.PCM) {
+                    SoftwareVolume(
+                        plan.format.subslot, plan.format.bits, plan.format.channels,
+                        SoftwareVolume.startDb(rememberedDb, rememberedVolume?.setThisSession == true),
+                    )
+                } else {
+                    null
+                }
+                if (volume == null && soft == null && !allowFixedVolume) {
+                    throw BitPerfectTransportException("volume_unavailable")
+                }
                 if (volume != null && rememberedDb != null) {
                     // A remembered level is now persisted across sessions, so it
                     // can predate a firmware or range change. Lift it into the
@@ -217,6 +238,7 @@ internal class UsbDirectTransport private constructor(
                     deviceName = device.productName?.takeIf { it.isNotBlank() } ?: "USB audio",
                     format = plan.format,
                     volumeControl = volume,
+                    softVolume = soft,
                 )
             } catch (error: Exception) {
                 if (handle != 0L) UsbDirectNative.close(handle)

@@ -56,7 +56,7 @@ internal interface BitPerfectOutputs {
  *
  * A route that refused to open is remembered until the attached device, the
  * selected mode, [AppSettings.convertForLimitedDac] or
- * [AppSettings.usbAllowFixedVolume] changes, so a track that
+ * a USB volume setting changes, so a track that
  * keeps failing is not retried on every buffer.
  */
 internal object BitPerfectOutput {
@@ -84,6 +84,7 @@ internal object BitPerfectOutput {
         val dacLimited: Boolean = false,
         /** Why the last attempt fell back to normal output, if it did. */
         val fallbackReason: String? = null,
+        val softwareVolume: Boolean = false,
     )
 
     /** [Status.fallbackReason] codes the UI words itself; others are shown as they are. */
@@ -194,7 +195,7 @@ internal object BitPerfectOutput {
         }
     }
 
-    /** The DAC's Feature Unit volume while direct USB output is open; null otherwise. */
+    /** The hardware or software volume while direct USB output is open; null for fixed volume. */
     private val _hardwareVolume = MutableStateFlow<UsbVolume.Snapshot?>(null)
     val hardwareVolume: StateFlow<UsbVolume.Snapshot?> = _hardwareVolume.asStateFlow()
     private class VolumeRequest(val transport: UsbDirectTransport, val db: Double)
@@ -334,7 +335,8 @@ internal object BitPerfectOutput {
                         sourceBits = sourceBits,
                         convert = convert,
                         allowFixedVolume = AppSettings.usbAllowFixedVolume.value,
-                        rememberedDb = UsbDirectDevices.rememberedVolume(device),
+                        softwareVolume = AppSettings.usbSoftwareVolume.value,
+                        rememberedVolume = UsbDirectDevices.rememberedVolume(device),
                     ).also {
                         // Taken after libusb detaches this DAC, so only other attached USB DACs remain in the baseline.
                         directActiveBaselineIds = MixerTransport.usbOutputIds(manager)
@@ -473,8 +475,19 @@ internal object BitPerfectOutput {
     }
 
     private fun failureScope(mode: BitPerfectMode, deviceId: Int): String =
-        "$mode/$deviceId/${AppSettings.convertForLimitedDac.value}/${AppSettings.usbAllowFixedVolume.value}"
+        failedOpenScope(
+            mode, deviceId, AppSettings.convertForLimitedDac.value,
+            AppSettings.usbAllowFixedVolume.value, AppSettings.usbSoftwareVolume.value,
+        )
 
     private fun key(mode: BitPerfectMode, deviceId: Int, rate: Int, channels: Int, bits: Int) =
         "$mode/$deviceId/$rate/$channels/$bits"
 }
+
+internal fun failedOpenScope(
+    mode: BitPerfectMode,
+    deviceId: Int,
+    convert: Boolean,
+    allowFixedVolume: Boolean,
+    softwareVolume: Boolean,
+): String = "$mode/$deviceId/$convert/$allowFixedVolume/$softwareVolume"

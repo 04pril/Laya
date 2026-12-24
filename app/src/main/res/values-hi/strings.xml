@@ -896,6 +896,7 @@
     <string name="pipeline_loudness_gain">गेन</string>
     <string name="pipeline_loudness_measured">मापा गया</string>
     <string name="pipeline_bit_exact">बिट-एग्ज़ैक्ट</string>
+    <string name="pipeline_software_volume_not_exact">नहीं — वॉल्यूम सॉफ़्टवेयर से समायोजित किया गया</string>
     <string name="loudness_measuring">माप रहे हैं…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1379,6 +1380,8 @@
     <string name="song_info">गाने की जानकारी</string>
     <string name="song_info_album">एल्बम</string>
     <string name="song_info_release_date">रिलीज़ की तारीख</string>
+    <string name="song_info_genre">शैली</string>
+    <string name="song_info_file">फ़ाइल</string>
     <string name="song_info_views">प्ले / व्यू</string>
     <string name="song_info_likes">पसंद</string>
     <string name="song_info_comments">टिप्पणियाँ</string>

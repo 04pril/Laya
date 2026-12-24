@@ -979,6 +979,7 @@
     <string name="pipeline_loudness_measured">Đã đo</string>
 
     <string name="pipeline_bit_exact">Chính xác từng bit</string>
+    <string name="pipeline_software_volume_not_exact">Không — âm lượng được điều chỉnh bằng phần mềm</string>
 
     <string name="pipeline_eq_preset">Cài đặt sẵn EQ</string>
 
@@ -1296,6 +1297,8 @@
     <string name="song_info">Thông tin bài hát</string>
     <string name="song_info_album">Album</string>
     <string name="song_info_release_date">Ngày phát hành</string>
+    <string name="song_info_genre">Thể loại</string>
+    <string name="song_info_file">Tệp</string>
     <string name="song_info_views">Lượt phát / lượt xem</string>
     <string name="song_info_likes">Lượt thích</string>
     <string name="song_info_comments">Bình luận</string>

@@ -962,4 +962,28 @@
     <string name="paxsenix_api_key_missing">คีย์ API ของ PaxSenix — ไม่บังคับ ยังไม่ได้ตั้งค่า</string>
     <string name="paxsenix_api_key_configured">คีย์ API ของ PaxSenix — ตั้งค่าแล้ว</string>
     <string name="enabled">เปิดใช้งาน</string>
+    <string name="open_supported_links">เปิดลิงก์ที่รองรับ</string>
+    <string name="open_supported_links_subtitle">เปิดลิงก์ YouTube Music และ Spotify ใน Laya</string>
+    <string name="local_music_subtitle">เพลงในไฟล์ › บน iPhone ของฉัน › Laya</string>
+    <string name="local_music_empty">เพิ่มเพลง หรือใส่ไฟล์เสียงไว้ในไฟล์ › บน iPhone ของฉัน › Laya</string>
+    <string name="import_music">นำเข้าเพลง</string>
+    <string name="import_music_subtitle">ไฟล์เสียงจากแอปไฟล์</string>
+    <string name="couldnt_import_music">ไม่สามารถเพิ่มไฟล์เหล่านั้นได้</string>
+    <plurals name="imported_songs">
+        <item quantity="other">เพิ่ม %1$d เพลงลงในเพลงในเครื่องแล้ว</item>
+    </plurals>
+    <string name="local_playlist_subtitle">%1$d เพลง · บนอุปกรณ์นี้</string>
+    <string name="this_device">อุปกรณ์นี้</string>
+    <string name="already_in_playlist">อยู่ใน %1$s แล้ว</string>
+    <string name="saved_on_this_device">บันทึกไว้บนอุปกรณ์นี้</string>
+    <string name="delete_local_playlist_question">ลบ “%1$s” ออกจากอุปกรณ์นี้ไหม</string>
+    <string name="laya_folder_only">เฉพาะไฟล์ › บน iPhone ของฉัน › Laya</string>
+    <string name="folder_unavailable">เปิดโฟลเดอร์นี้ไม่ได้แล้ว โปรดเลือกใหม่</string>
+    <string name="stop_using_folder">หยุดอ่านโฟลเดอร์นี้</string>
+    <string name="stop_using_folder_subtitle">เพลงในเครื่องกลับไปใช้เฉพาะโฟลเดอร์ของ Laya</string>
+    <string name="song_info_genre">แนวเพลง</string>
+    <string name="song_info_file">ไฟล์</string>
+    <string name="usb_software_volume">ระดับเสียงของแอปสำหรับ DAC ที่ไม่มีการควบคุมระดับเสียง</string>
+    <string name="usb_software_volume_subtitle">คง USB โดยตรงไว้และปรับสเกลตัวอย่างเสียง ตรงทุกบิตเฉพาะที่ระดับเสียงเต็ม</string>
+    <string name="bit_perfect_dac_software_volume_subtitle">แอปปรับระดับเสียงก่อนส่งออกทาง USB สัญญาณตรงกับต้นฉบับทุกบิตที่ 0 dB เท่านั้น</string>
 </resources>

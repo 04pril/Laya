@@ -8,7 +8,10 @@ import com.music.laya.data.model.SearchFilter
 import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
+import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.sources.SourceRegistry
+import com.music.laya.data.spotify.SpotifyAccount
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.channels.Channel
@@ -58,6 +61,10 @@ private data class WidgetState(
 
 private data class WidgetPlayback(val song: Song?, val playing: Boolean, val hasPrevious: Boolean, val hasNext: Boolean)
 
+internal fun Song?.canUseRemoteHeart(canRate: Boolean, downloaded: Set<String>): Boolean =
+    canRate && this != null && localUri == null && !isLocalFile && !IosDeviceAudio.isImported(videoId) &&
+        videoId !in downloaded && !isPersonalUpload() && SourceRegistry.parseTrackKey(videoId) == null
+
 /**
  * The widgets' way into the app. Their buttons (an App Intent run in this process) and links (laya://widget/…) arrive
  * here as commands — toggle, next, previous, like, shuffle, open, play:<videoId> — and wait until the player screen,
@@ -81,14 +88,17 @@ object IosWidgets {
             val playback = widgetSnapshots {
                 WidgetPlayback(player.song, player.isPlaying || player.isLoading, player.hasPrevious, player.hasNext)
             }
-            combine(playback, LikeState.overrides, IosAuth.signedIn, AppSettings.shuffleEnabled) { state, likes, signedIn, shuffle ->
+            val canRate = combine(IosAuth.signedIn, SpotifyAccount.connected, AppSettings.spotifyLikeSync) { signedIn, connected, sync ->
+                signedIn || (connected && sync)
+            }
+            combine(playback, LikeState.overrides, canRate, AppSettings.shuffleEnabled, IosDownloads.savedIds) { state, likes, allowed, shuffle, downloaded ->
                 val song = state.song
                 WidgetState(
                     song?.videoId, song?.title.orEmpty(), song?.artist.orEmpty(),
                     song?.artworkAt(HEADER_ART_PX) ?: song?.thumbnailUrl,
                     state.playing, state.hasPrevious, state.hasNext,
                     song != null && likes[song.videoId] == LikeStatus.LIKE,
-                    signedIn && song != null && song.localUri == null,
+                    song.canUseRemoteHeart(allowed, downloaded),
                     shuffle,
                 )
             }.distinctUntilChanged().collect(::publish)

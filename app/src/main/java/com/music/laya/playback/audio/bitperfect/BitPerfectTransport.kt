@@ -36,6 +36,8 @@ internal interface BitPerfectTransport {
     /** How many of [outputBits] the DAC actually resolves: 24 of a 32-bit USB slot, say. */
     val validBits: Int get() = outputBits
 
+    val softwareVolume: Boolean get() = false
+
     /** How much audio the transport itself buffers, in frames. */
     val bufferSizeFrames: Long
 

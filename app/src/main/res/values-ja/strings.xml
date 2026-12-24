@@ -812,6 +812,7 @@
     <string name="pipeline_loudness_gain">ゲイン</string>
     <string name="pipeline_loudness_measured">測定値</string>
     <string name="pipeline_bit_exact">ビットパーフェクト</string>
+    <string name="pipeline_software_volume_not_exact">いいえ — ソフトウェアで音量を調整しました</string>
     <string name="loudness_measuring">測定中…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1357,6 +1358,8 @@
     <string name="song_info">曲の情報</string>
     <string name="song_info_album">アルバム</string>
     <string name="song_info_release_date">リリース日</string>
+    <string name="song_info_genre">ジャンル</string>
+    <string name="song_info_file">ファイル</string>
     <string name="song_info_views">再生回数 / 視聴回数</string>
     <string name="song_info_likes">高評価</string>
     <string name="song_info_comments">コメント</string>

@@ -40,7 +40,9 @@ internal object UsbDirectDevices {
     private var permissionAction = ""
     private var requested: Int? = null
     private val descriptors = HashMap<Int, ByteArray>()
-    private val volumes = HashMap<Int, Double>()
+    data class RememberedVolume(val db: Double, val setThisSession: Boolean)
+
+    private val volumes = HashMap<Int, RememberedVolume>()
 
     /** A DAC was attached, detached or granted: whatever is playing should decide again. */
     @Volatile var onChanged: (() -> Unit)? = null
@@ -136,18 +138,19 @@ internal object UsbDirectDevices {
     }
 
     @Synchronized
-    fun rememberedVolume(device: UsbDevice): Double? {
+    fun rememberedVolume(device: UsbDevice): RememberedVolume? {
         volumes[device.deviceId]?.let { return it }
         val key = stableKey(device) ?: return null
         val stored = volumePrefs?.getFloat("db:$key", Float.NaN)?.takeIf { it.isFinite() } ?: return null
-        volumes[device.deviceId] = stored.toDouble()
-        return stored.toDouble()
+        return RememberedVolume(stored.toDouble(), setThisSession = false).also {
+            volumes[device.deviceId] = it
+        }
     }
 
     @Synchronized
     fun rememberVolume(deviceId: Int, key: String?, db: Double) {
         if (!db.isFinite()) return
-        volumes[deviceId] = db
+        volumes[deviceId] = RememberedVolume(db, setThisSession = true)
         if (key == null) return
         volumePrefs?.edit()?.putFloat("db:$key", db.toFloat())?.apply()
     }

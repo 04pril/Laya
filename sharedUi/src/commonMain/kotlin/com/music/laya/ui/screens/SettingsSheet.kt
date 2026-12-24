@@ -296,6 +296,7 @@ fun SettingsScreen(
     val preferUsbDac by AppSettings.preferUsbDac.collectAsStateWithLifecycle()
     val bitPerfectMode by AppSettings.bitPerfectMode.collectAsStateWithLifecycle()
     val usbAllowFixedVolume by AppSettings.usbAllowFixedVolume.collectAsStateWithLifecycle()
+    val usbSoftwareVolume by AppSettings.usbSoftwareVolume.collectAsStateWithLifecycle()
     val convertForLimitedDac by AppSettings.convertForLimitedDac.collectAsStateWithLifecycle()
     // Android only; null hides the section. Ready means lossless tracks will go
     // to the exclusive output, so the rows it bypasses fade.
@@ -920,15 +921,16 @@ fun SettingsScreen(
                             onClick = { pickingBitPerfect = true },
                         )
                     }
-                    // The DAC's own attenuator: the only volume direct USB has, since
-                    // nothing upstream may scale a sample.
                     bitPerfect.dacVolume?.let { volume ->
                         val dacVolumeTitle = stringResource(Res.string.dac_volume)
                         row(dacVolumeTitle, "volume", "usb", "dac", divided = false) {
                             SliderRow(
                                 icon = Icons.AutoMirrored.Rounded.VolumeUp,
                                 title = dacVolumeTitle,
-                                subtitle = stringResource(Res.string.dac_volume_subtitle),
+                                subtitle = stringResource(
+                                    if (volume.software) Res.string.bit_perfect_dac_software_volume_subtitle
+                                    else Res.string.dac_volume_subtitle,
+                                ),
                                 value = "${oneDecimal(volume.currentDb)} dB",
                                 sliderValue = volume.currentDb.toFloat(),
                                 onSliderValue = { host.setDacVolumeDb(it.toDouble()) },
@@ -938,6 +940,17 @@ fun SettingsScreen(
                         }
                     }
                     if (bitPerfectMode == BitPerfectMode.USB_DIRECT) {
+                        val softwareVolumeTitle = stringResource(Res.string.usb_software_volume)
+                        row(softwareVolumeTitle, "volume", "usb", "dac", "software", divided = false) {
+                            SettingsSubRow(
+                                title = softwareVolumeTitle,
+                                subtitle = stringResource(Res.string.usb_software_volume_subtitle),
+                                checked = usbSoftwareVolume,
+                                onCheckedChange = AppSettings::setUsbSoftwareVolume,
+                            )
+                        }
+                    }
+                    if (bitPerfectMode == BitPerfectMode.USB_DIRECT && !usbSoftwareVolume) {
                         val fixedVolumeTitle = stringResource(Res.string.usb_allow_fixed_volume)
                         row(fixedVolumeTitle, "volume", "usb", "dac", divided = false) {
                             SettingsSubRow(
@@ -1840,18 +1853,18 @@ fun SettingsScreen(
                 SettingsRow(
                     icon = Icons.Rounded.Folder,
                     title = localMusicFolderTitle,
-                    subtitle = localMusicFolder.label ?: stringResource(Res.string.all_audio_folders),
+                    subtitle = localMusicFolder.label ?: localMusicFolder.unsetLabel ?: stringResource(Res.string.all_audio_folders),
                     onClick = localMusicFolder.pick,
                 )
             }
             if (localMusicFolderUri.isNotBlank()) {
-                val useAllAudioFoldersTitle = stringResource(Res.string.use_all_audio_folders)
+                val useAllAudioFoldersTitle = localMusicFolder.clearTitle ?: stringResource(Res.string.use_all_audio_folders)
                 row(useAllAudioFoldersTitle, "folder") {
                     SettingsRow(
                         icon = Icons.Rounded.LibraryMusic,
                         title = useAllAudioFoldersTitle,
-                        subtitle = stringResource(Res.string.use_all_audio_folders_subtitle),
-                        onClick = { AppSettings.setLocalMusicFolderUri("") },
+                        subtitle = localMusicFolder.clearSubtitle ?: stringResource(Res.string.use_all_audio_folders_subtitle),
+                        onClick = localMusicFolder.clear ?: { AppSettings.setLocalMusicFolderUri("") },
                     )
                 }
             }
@@ -2372,6 +2385,10 @@ fun SettingsScreen(
             host.appIconRow?.let { appIconRow ->
                 val appIconTitle = stringResource(Res.string.app_icon)
                 row(appIconTitle, "icon", "launcher", "logo") { appIconRow() }
+            }
+            host.supportedLinksRow?.let { linksRow ->
+                val linksTitle = stringResource(Res.string.open_supported_links)
+                row(linksTitle, "links", "open by default", "youtube", "spotify", "share") { linksRow() }
             }
         }
 

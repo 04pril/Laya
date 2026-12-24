@@ -3,6 +3,7 @@ package com.music.laya.data
 import com.music.laya.data.innertube.Innertube
 import com.music.laya.data.innertube.InnertubeParser
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -12,8 +13,19 @@ import com.fleeksoft.ksoup.Ksoup
 import com.music.laya.platform.decimalSeparator
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.platform.ktorClient
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
@@ -25,7 +37,52 @@ data class SongInfo(
     val likes: String? = null,
     val comments: String? = null,
     val failed: Boolean = false,
+    val genre: String? = null,
+    val file: String? = null,
+    val online: Boolean = true,
 )
+
+enum class SongInfoField { ALBUM, RELEASE_DATE, GENRE, FILE, VIEWS, LIKES, COMMENTS }
+
+fun SongInfo?.rows(song: Song): List<Pair<SongInfoField, String?>> = buildList {
+    val info = this@rows
+    add(SongInfoField.ALBUM to (info?.album ?: song.albumName))
+    add(SongInfoField.RELEASE_DATE to (info?.releaseDate ?: info?.releaseYear))
+    info?.genre?.let { add(SongInfoField.GENRE to it) }
+    info?.file?.let { add(SongInfoField.FILE to it) }
+    if (info?.online != false && !song.isPersonalUpload()) {
+        add(SongInfoField.VIEWS to info?.views?.let(::compactCount))
+        add(SongInfoField.LIKES to info?.likes)
+        add(SongInfoField.COMMENTS to info?.comments)
+    }
+}
+
+class LocalFileInfo(
+    val album: String? = null,
+    val date: String? = null,
+    val genre: String? = null,
+    val codec: String? = null,
+    val bitsPerSample: Int? = null,
+    val sampleRateHz: Int? = null,
+    val bitrateKbps: Int? = null,
+    val sizeBytes: Long? = null,
+    val texts: List<String> = emptyList(),
+)
+
+fun youtubeIdIn(texts: List<String>): String? = texts.firstNotNullOfOrNull { text ->
+    YOUTUBE_LINK.find(text)?.groupValues?.get(1)
+}
+
+private val YOUTUBE_LINK =
+    Regex("""(?:youtube\.com/(?:watch\?(?:[^\s"]*&)?v=|shorts/|embed/)|youtu\.be/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])""")
+
+internal fun LocalFileInfo.fileLine(): String? = listOfNotNull(
+    codec,
+    bitsPerSample?.takeIf { it > 0 }?.let { "$it-bit" },
+    sampleRateHz?.takeIf { it > 0 }?.let { hz -> if (hz % 1000 == 0) "${hz / 1000} kHz" else "${hz / 100 / 10.0} kHz".replace(".", decimalSeparator().toString()) },
+    bitrateKbps?.takeIf { it > 0 }?.let { "$it kbps" },
+    sizeBytes?.takeIf { it > 0 }?.let { b -> "${b * 10 / 1_048_576 / 10.0} MB".replace(".", decimalSeparator().toString()) },
+).takeIf { it.isNotEmpty() }?.joinToString(" · ")
 
 /**
  * YouTube-style short form of a raw count: 950 → "950", 1234 → "1.2K",
@@ -48,18 +105,65 @@ fun compactCount(raw: String): String {
     return if (tenth == 0L) "$whole$suffix" else "$whole$separator$tenth$suffix"
 }
 
-/** Loaded only when requested. Counts belong to this exact upload, never a search match. */
+/** Counts belong to this exact upload, never a search match. */
 object SongInfoRepository {
     private val client = ktorClient {
         install(HttpTimeout) { requestTimeoutMillis = 15_000 }
     }
 
-    suspend fun load(song: Song): SongInfo = withContext(ioDispatcher) {
-        if (song.localUri != null || !Regex("[A-Za-z0-9_-]{11}").matches(song.videoId)) {
-            return@withContext SongInfo(album = song.albumName)
+    private const val WARM_AFTER_MS = 30_000L
+    private val videoId = Regex("[A-Za-z0-9_-]{11}")
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val lookups = SongInfoLookups(scope, WARM_AFTER_MS, ::fetch)
+
+    var localFiles: (suspend (Song) -> LocalFileInfo?)? = null
+
+    internal fun fetchable(song: Song): Boolean =
+        !song.isPersonalUpload() && videoId.matches(song.videoId)
+
+    fun playing(song: Song?) = lookups.playing(song?.takeIf(::fetchable))
+
+    suspend fun load(song: Song): SongInfo {
+        val file = local(song)
+        if (!fetchable(song)) return file
+        val upload = lookups.load(song)
+        if (!upload.online || song.isPersonalUpload()) return file
+        return upload.copy(
+            album = file.album ?: upload.album,
+            releaseDate = upload.releaseDate ?: file.releaseDate,
+            releaseYear = upload.releaseYear ?: file.releaseYear,
+            genre = file.genre,
+            file = file.file,
+        )
+    }
+
+    private suspend fun local(song: Song): SongInfo {
+        val file = localFiles?.let { read ->
+            try {
+                withContext(ioDispatcher) { read(song) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
         }
+        // A device file's tags cannot authorize sending a video ID to YouTube.
+        val date = file?.date?.trim()
+        return SongInfo(
+            album = file?.album ?: song.albumName,
+            releaseDate = date?.takeIf { Regex("\\d{4}-\\d{2}-\\d{2}").matches(it) },
+            releaseYear = date?.let { Regex("(?:19|20)\\d{2}").find(it)?.value },
+            genre = file?.genre,
+            file = file?.fileLine(),
+            online = false,
+        )
+    }
+
+    private suspend fun fetch(song: Song): SongInfo = withContext(ioDispatcher) {
+        if (!fetchable(song)) return@withContext SongInfo(online = false)
         val statistics = async {
             attempt {
+                check(!song.isPersonalUpload())
                 val response = client.get("https://www.youtube.com/watch") {
                     header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
                     // Without a consent answer an EU request is redirected to
@@ -77,6 +181,7 @@ object SongInfoRepository {
         var album = song.albumName
         var year: String? = null
         val release = attempt {
+            check(!song.isPersonalUpload())
             val linked = if (song.albumId == null) {
                 YtMusicRepository.trackLinks(song.videoId).getOrThrow()
             } else song
@@ -99,6 +204,89 @@ object SongInfoRepository {
         throw e
     } catch (e: Exception) {
         Result.failure(e)
+    }
+}
+
+internal class SongInfoLookups(
+    private val scope: CoroutineScope,
+    private val warmAfterMs: Long,
+    private val fetch: suspend (Song) -> SongInfo,
+) {
+    private companion object {
+        const val KEPT = 100
+    }
+
+    private class InFlight(val result: Deferred<SongInfo>, var demanded: Boolean)
+
+    private val guard = SynchronizedObject()
+    private val cache = LinkedHashMap<String, SongInfo>()
+    private val inFlight = HashMap<String, InFlight>()
+    private var warming: String? = null
+    private var warmJob: Job? = null
+
+    fun playing(song: Song?) {
+        val id = song?.videoId
+        synchronized(guard) {
+            if (id == warming) return
+            warmJob?.cancel()
+            val previous = warming
+            if (previous != null && inFlight[previous]?.demanded == false) {
+                inFlight.remove(previous)?.result?.cancel()
+            }
+            warming = id
+            warmJob = if (song == null || id == null || id in cache) null else scope.launch {
+                delay(warmAfterMs)
+                val context = currentCoroutineContext()
+                val pending = synchronized(guard) {
+                    context.ensureActive()
+                    if (id in cache) null else lookupLocked(song, demanded = false)
+                }
+                pending?.start()
+            }
+        }
+    }
+
+    suspend fun load(song: Song): SongInfo {
+        val id = song.videoId
+        val pending = synchronized(guard) {
+            cache.remove(id)?.let { info ->
+                cache[id] = info
+                return info
+            }
+            lookupLocked(song, demanded = true)
+        }
+        return pending.await()
+    }
+
+    private fun lookupLocked(song: Song, demanded: Boolean): Deferred<SongInfo> {
+        val id = song.videoId
+        inFlight[id]?.let {
+            if (demanded) it.demanded = true
+            return it.result
+        }
+        lateinit var entry: InFlight
+        val result = scope.async(start = CoroutineStart.LAZY) {
+            var info: SongInfo? = null
+            try {
+                fetch(song).also { info = it }
+            } finally {
+                synchronized<Unit>(guard) {
+                    if (inFlight[id] === entry) {
+                        inFlight.remove(id)
+                        info?.let {
+                            if (it.online && !it.failed) {
+                                cache[id] = it
+                                if (cache.size > KEPT) cache.remove(cache.keys.first())
+                            }
+                            Unit
+                        }
+                    }
+                }
+            }
+        }
+        entry = InFlight(result, demanded)
+        inFlight[id] = entry
+        return result
     }
 }
 

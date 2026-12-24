@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinearScale
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.TouchApp
@@ -79,6 +80,9 @@ import com.music.laya.data.sources.DeviceCodecs
 import com.music.laya.data.stats.Backup
 import com.music.laya.playback.AudioCache
 import com.music.laya.playback.AudioOutputStatus
+import com.music.laya.sharedui.resources.Res as SharedRes
+import com.music.laya.sharedui.resources.open_supported_links
+import com.music.laya.sharedui.resources.open_supported_links_subtitle
 import com.music.laya.ui.components.languageDisplayNameRes
 import com.music.laya.ui.performance.resolvePerformanceRefreshRate
 import com.music.laya.ui.performance.supportedPerformanceRefreshRates
@@ -144,7 +148,7 @@ object AndroidSettingsHost : SettingsHost {
             exact = status.exact,
             dacLimited = status.dacLimited,
             fallbackReason = status.fallbackReason,
-            dacVolume = volume?.let { DacVolumeUi(it.minDb, it.maxDb, it.currentDb) },
+            dacVolume = volume?.let { DacVolumeUi(it.minDb, it.maxDb, it.currentDb, software = status.softwareVolume) },
         )
     }.stateIn(scope, SharingStarted.Eagerly, BitPerfectUi(supported = emptySet()))
 
@@ -213,6 +217,7 @@ object AndroidSettingsHost : SettingsHost {
 
     override val appIconRow: (@Composable () -> Unit) = { AppIconPicker() }
     override val lockScreenRow: (@Composable () -> Unit) = { LockScreenPlayerRow() }
+    override val supportedLinksRow: (@Composable () -> Unit) = { SupportedLinksRow() }
 
     @Composable
     override fun versionName(): String {
@@ -269,7 +274,7 @@ object AndroidSettingsHost : SettingsHost {
             }
             AppSettings.setLocalMusicFolderUri(folder.toString())
         }
-        return LocalMusicFolder(LocalMediaRepository.selectedFolderLabel(uri)) { picker.launch(null) }
+        return LocalMusicFolder(LocalMediaRepository.selectedFolderLabel(uri), pick = { picker.launch(null) })
     }
 
     /**
@@ -578,6 +583,24 @@ private fun openManufacturerPermissions(context: Context) {
         else -> emptyList()
     }
     if (candidates.none { runCatching { context.startActivity(it) }.isSuccess }) openAppDetails(context)
+}
+
+@Composable
+private fun SupportedLinksRow() {
+    val context = LocalContext.current
+    SettingsRow(
+        icon = Icons.Rounded.Link,
+        title = org.jetbrains.compose.resources.stringResource(SharedRes.string.open_supported_links),
+        subtitle = org.jetbrains.compose.resources.stringResource(SharedRes.string.open_supported_links_subtitle),
+        onClick = {
+            val opened = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS, Uri.fromParts("package", context.packageName, null)),
+                )
+            }.isSuccess
+            if (!opened) openAppDetails(context)
+        },
+    )
 }
 
 private fun openAppDetails(context: Context) {

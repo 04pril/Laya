@@ -20,9 +20,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,6 +33,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -48,6 +52,12 @@ import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.Song
 import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
 import com.music.laya.data.spotify.SpotifyAccount
+import com.music.laya.data.spotify.SpotifyTrack
+import com.music.laya.data.spotify.asPendingSong
+import com.music.laya.data.spotify.matchedRow
+import com.music.laya.data.spotify.spotifyTrackIdOfRow
+import com.music.laya.data.spotify.spotifyTrackUri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -65,22 +75,23 @@ private object PendingPlaylistAdds {
     private val _pending = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
     val pending: StateFlow<Map<String, Set<String>>> = _pending.asStateFlow()
 
-    fun submit(browseId: String, song: Song, onAdded: (Song, String?) -> Unit) {
-        var started = false
-        _pending.update { map ->
-            val current = map[browseId].orEmpty()
-            if (song.videoId in current) return@update map
-            started = true
-            map + (browseId to (current + song.videoId))
-        }
-        if (!started) return
+    fun submit(
+        browseId: String,
+        key: String,
+        add: suspend () -> Pair<Song, String>?,
+        onAdded: (Song, String?) -> Unit,
+    ) {
+        val map = _pending.value
+        val current = map[browseId].orEmpty()
+        if (key in current) return
+        _pending.value = map + (browseId to (current + key))
         writes.launch {
             try {
-                val rowId = runCatching { addToPage(browseId, song) }.getOrNull()
-                if (rowId != null) onAdded(song, rowId.ifEmpty { null })
+                val (row, rowId) = runCatching { add() }.getOrNull() ?: return@launch
+                onAdded(row, rowId.ifEmpty { null })
             } finally {
                 _pending.update { map ->
-                    val rest = map[browseId].orEmpty() - song.videoId
+                    val rest = map[browseId].orEmpty() - key
                     if (rest.isEmpty()) map - browseId else map + (browseId to rest)
                 }
             }
@@ -88,11 +99,19 @@ private object PendingPlaylistAdds {
     }
 }
 
+class DeviceSongs(
+    val tabLabel: String,
+    val searchTabLabel: String,
+    val emptyLabel: String,
+    val load: suspend () -> List<Song>,
+    val add: suspend (Song) -> String?,
+)
+
 /**
- * Searching YouTube Music for songs to put on the playlist page [browseId] (a YouTube `VL…` one or a Spotify one),
- * a + on each result. Adds as it goes; [onAdded] gets each song with its new row id (YouTube's setVideoId, or the
- * Spotify track uri), so the page behind can show it at once. [alreadyIn] are the page's video ids, shown ticked.
+ * [onAdded] gets each added song and its row id so the playlist can update immediately.
+ * [alreadyIn] contains the playlist's video ids and row ids.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddSongsDialog(
     browseId: String,
@@ -103,27 +122,68 @@ fun AddSongsDialog(
     onAdded: (song: Song, rowId: String?) -> Unit,
     onDismiss: () -> Unit,
     artwork: @Composable (url: String?, modifier: Modifier) -> Unit,
+    device: DeviceSongs? = null,
 ) {
+    val spotify = device == null && browseId.startsWith(SPOTIFY_PAGE_PREFIX)
+    val deviceAvailable = device != null
+    var deviceTab by remember(browseId, deviceAvailable) { mutableStateOf(deviceAvailable) }
+    val deviceSongs by produceState<List<Song>?>(null, browseId, deviceAvailable) {
+        value = device?.load?.invoke().orEmpty()
+    }
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Song>>(emptyList()) }
+    var spotifyTracks by remember { mutableStateOf(emptyMap<String, SpotifyTrack>()) }
     var searching by remember { mutableStateOf(false) }
     val pendingByPlaylist by PendingPlaylistAdds.pending.collectAsState()
     val adding = pendingByPlaylist[browseId].orEmpty()
-    val added = alreadyIn
+    val existing = remember(alreadyIn) {
+        alreadyIn.mapTo(HashSet()) { id -> spotifyTrackIdOfRow(id)?.let(::spotifyTrackUri) ?: id }
+    }
+    var added by remember(browseId) { mutableStateOf(emptySet<String>()) }
     val currentOnAdded by rememberUpdatedState(onAdded)
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    LaunchedEffect(query) {
-        if (query.isBlank()) { results = emptyList(); searching = false; return@LaunchedEffect }
+    LaunchedEffect(query, deviceTab, spotify, browseId) {
+        searching = false
+        if (deviceTab || query.isBlank()) {
+            results = emptyList()
+            spotifyTracks = emptyMap()
+            return@LaunchedEffect
+        }
         delay(350) // typing settles before a search goes out
         searching = true
-        results = searchSongs(query)
+        if (spotify) {
+            val tracks = try {
+                SpotifyAccount.search(query.trim())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            spotifyTracks = tracks.associateBy { spotifyTrackUri(it.id) }
+            results = spotifyTracks.values.map(SpotifyTrack::asPendingSong)
+        } else {
+            results = searchSongs(query)
+        }
         searching = false
     }
 
+    fun contains(song: Song): Boolean =
+        song.addKey() in existing || song.videoId in existing || song.addKey() in added
+
     fun add(song: Song) {
-        if (song.videoId in adding || song.videoId in added) return
-        PendingPlaylistAdds.submit(browseId, song) { addedSong, rowId -> currentOnAdded(addedSong, rowId) }
+        val key = song.addKey()
+        if (key in adding || contains(song)) return
+        val track = if (spotify) spotifyTracks[key] else null
+        PendingPlaylistAdds.submit(browseId, key, add = {
+            val rowId = (if (device != null) device.add(song) else addToPage(browseId, song))
+                ?: return@submit null
+            val row = track?.matchedRow() ?: song
+            row to rowId
+        }) { addedSong, rowId ->
+            added = added + key
+            currentOnAdded(addedSong, rowId)
+        }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -137,6 +197,12 @@ fun AddSongsDialog(
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.padding(horizontal = 20.dp),
             )
+            if (device != null) {
+                PrimaryTabRow(selectedTabIndex = if (deviceTab) 0 else 1) {
+                    Tab(deviceTab, onClick = { deviceTab = true }, text = { Text(device.tabLabel) })
+                    Tab(!deviceTab, onClick = { deviceTab = false }, text = { Text(device.searchTabLabel) })
+                }
+            }
             Spacer(Modifier.height(12.dp))
             Box(
                 Modifier.padding(horizontal = 20.dp).fillMaxWidth()
@@ -153,11 +219,21 @@ fun AddSongsDialog(
                 )
             }
             Box(Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 420.dp)) {
-                if (searching && results.isEmpty()) {
+                val shown = if (deviceTab) {
+                    val filter = query.trim()
+                    deviceSongs?.filter { it.title.contains(filter, ignoreCase = true) || it.artist.contains(filter, ignoreCase = true) }
+                } else results
+                if (shown == null || !deviceTab && searching && shown.isEmpty()) {
                     CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp), strokeWidth = 2.dp)
+                } else if (deviceTab && device != null && deviceSongs.isNullOrEmpty()) {
+                    Text(
+                        device.emptyLabel,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+                    )
                 }
                 LazyColumn(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                    items(results, key = Song::videoId) { song ->
+                    items(shown.orEmpty(), key = Song::addKey) { song ->
                         Row(
                             Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -175,8 +251,8 @@ fun AddSongsDialog(
                                 )
                             }
                             when {
-                                song.videoId in adding -> CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
-                                song.videoId in added -> Icon(Icons.Rounded.Check, null, Modifier.padding(12.dp), tint = MaterialTheme.colorScheme.primary)
+                                song.addKey() in adding -> CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
+                                contains(song) -> Icon(Icons.Rounded.Check, null, Modifier.padding(12.dp), tint = MaterialTheme.colorScheme.primary)
                                 else -> IconButton(onClick = { add(song) }) {
                                     Icon(Icons.Rounded.Add, title, tint = MaterialTheme.colorScheme.onSurface)
                                 }
@@ -189,6 +265,8 @@ fun AddSongsDialog(
         }
     }
 }
+
+private fun Song.addKey(): String = spotifyTrackIdOfRow(setVideoId)?.let(::spotifyTrackUri) ?: videoId
 
 private suspend fun searchSongs(query: String): List<Song> =
     YtMusicRepository.search(query.trim(), SearchFilter.SONGS).getOrNull().orEmpty().mapNotNull {

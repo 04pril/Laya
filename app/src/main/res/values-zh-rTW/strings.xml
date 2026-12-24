@@ -875,6 +875,7 @@
     <string name="pipeline_loudness_gain">增益</string>
     <string name="pipeline_loudness_measured">測量值</string>
     <string name="pipeline_bit_exact">位元精確</string>
+    <string name="pipeline_software_volume_not_exact">否 — 音量已由軟體調整</string>
     <string name="loudness_measuring">正在測量…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1347,6 +1348,8 @@
     <string name="song_info">歌曲資訊</string>
     <string name="song_info_album">專輯</string>
     <string name="song_info_release_date">發行日期</string>
+    <string name="song_info_genre">曲風</string>
+    <string name="song_info_file">檔案</string>
     <string name="song_info_views">播放 / 觀看次數</string>
     <string name="song_info_likes">喜歡次數</string>
     <string name="song_info_comments">留言數</string>

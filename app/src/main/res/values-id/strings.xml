@@ -875,6 +875,7 @@
     <string name="pipeline_loudness_gain">Penguatan</string>
     <string name="pipeline_loudness_measured">Terukur</string>
     <string name="pipeline_bit_exact">Akurat per bit</string>
+    <string name="pipeline_software_volume_not_exact">Tidak — volume disesuaikan lewat perangkat lunak</string>
     <string name="loudness_measuring">Mengukur…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1356,6 +1357,8 @@
     <string name="song_info">Info lagu</string>
     <string name="song_info_album">Album</string>
     <string name="song_info_release_date">Tanggal rilis</string>
+    <string name="song_info_genre">Genre</string>
+    <string name="song_info_file">File</string>
     <string name="song_info_views">Pemutaran / penayangan</string>
     <string name="song_info_likes">Suka</string>
     <string name="song_info_comments">Komentar</string>

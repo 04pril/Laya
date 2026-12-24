@@ -136,6 +136,10 @@ internal fun withSongs(
     cardScope.launch {
         val art = page.thumbnailUrl
         val result = when {
+            isLocalPage(page.browseId) -> {
+                if (page.browseId == LOCAL_MUSIC_BROWSE_ID) IosLocalMusic.refresh()
+                Result.success((localPage(page.browseId)?.songs as? UiState.Success)?.data.orEmpty())
+            }
             fetchSongs != null -> fetchSongs(page)
             page.browseId == DOWNLOADS_BROWSE_ID -> Result.success((IosDownloads.page().songs as? UiState.Success)?.data.orEmpty())
             page.browseId.startsWith(SPOTIFY_PAGE_PREFIX) -> runCatching { spotifySongs(page.browseId) }
@@ -356,7 +360,8 @@ internal fun IosBrowseMenu(
  * not Liked Music, an auto playlist YouTube won't rename or delete. Spotify: the account's own, but not Liked Songs.
  */
 internal fun DetailPage.editable(signedIn: Boolean, owned: Boolean?) =
-    if (browseId.startsWith(SPOTIFY_PAGE_PREFIX)) {
+    if (browseId.startsWith(LOCAL_PLAYLIST_PREFIX)) IosLocalPlaylists.get(browseId) != null
+    else if (browseId.startsWith(SPOTIFY_PAGE_PREFIX)) {
         SpotifyAccount.ownsPage(browseId) && browseId != SPOTIFY_PAGE_PREFIX + SpotifyLibrary.LIKED_ID
     } else signedIn && owned == true && browseId != YtMusicRepository.LIKED_MUSIC
 

@@ -7,10 +7,11 @@ import com.music.laya.data.model.artworkAt
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.innertube.PlayerClient
 import com.music.laya.data.innertube.StreamResolver
-import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.durationMillis
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
 import com.music.laya.data.lyrics.Alsong
 import com.music.laya.data.lyrics.DownloadedLyricsStore
 import com.music.laya.data.lyrics.LyricsPicks
@@ -144,6 +145,7 @@ internal object IosDownloads {
         val album: String? = null, val albumId: String? = null, val artistId: String? = null,
         val explicit: Boolean? = null, val video: Boolean = false, val badge: String? = null, val added: Double = 0.0,
         val streamDurationMs: Long? = null,
+        val personalUpload: Boolean = false,
     )
 
     private class Route(
@@ -256,7 +258,7 @@ internal object IosDownloads {
             DownloadedLyricsStore.delete(videoId)
             return@withIndexLock null
         }
-        "file://${fileOf(e)}"
+        NSURL.fileURLWithPath(fileOf(e).toString()).absoluteString
     }
 
     fun streamDurationMs(videoId: String): Long = saved.value[videoId]?.streamDurationMs ?: 0L
@@ -265,8 +267,8 @@ internal object IosDownloads {
         videoId = e.id, title = e.title, artist = e.artist,
         thumbnailUrl = e.artwork?.takeIf { fs.exists(dir / it) }?.let { "file://${dir / it}" } ?: e.thumb,
         durationText = e.duration, artistId = e.artistId, albumId = e.albumId, albumName = e.album,
-        isExplicit = e.explicit, isVideo = e.video,
-        localUri = "file://${fileOf(e)}", localPath = fileOf(e).toString(), downloadFormat = e.badge,
+        isExplicit = e.explicit, isVideo = e.video, videoType = personalUploadVideoType(e.personalUpload),
+        localUri = NSURL.fileURLWithPath(fileOf(e).toString()).absoluteString, localPath = fileOf(e).toString(), downloadFormat = e.badge,
     )
 
     /** The Downloads page, newest first. Missing lengths are filled in the background and announced by [indexVersion]. */
@@ -318,7 +320,7 @@ internal object IosDownloads {
      * AudioToolbox first, as the player does for a downloaded file: AVFoundation reads YouTube's fragmented MP4
      * as about twice the track. AVFoundation only for what AudioToolbox can't open, a Dolby Atmos .m4a say.
      */
-    private fun fileDuration(path: Path): String? =
+    internal fun fileDuration(path: Path): String? =
         format(audioToolboxSeconds(path)) ?: format(avFoundationSeconds(path))
 
     private fun avFoundationSeconds(path: Path): Double =
@@ -355,6 +357,7 @@ internal object IosDownloads {
     // ---- Asking -------------------------------------------------------------
 
     fun enqueue(song: Song) {
+        if (song.isLocalFile) return
         val id = song.videoId
         if (id in jobs || fileUrl(id) != null) return
         IosDownloadSession.ask(song)
@@ -383,7 +386,7 @@ internal object IosDownloads {
             IosPlayerHost.showMessage(if (ko) "Wi-Fi 연결 후 다운로드할 수 있습니다 (설정 > 다운로드)" else "Waiting for Wi-Fi (see Settings, Downloads)")
             return
         }
-        val todo = songs.distinctBy { it.videoId }.filter { it.videoId !in jobs && fileUrl(it.videoId) == null }
+        val todo = songs.distinctBy { it.videoId }.filter { !it.isLocalFile && it.videoId !in jobs && fileUrl(it.videoId) == null }
         todo.forEach(::enqueue)
         IosPlayerHost.showMessage(
             when {
@@ -423,7 +426,7 @@ internal object IosDownloads {
         // Under "Prefer music-only version" a music video is saved as its catalogue song, as it would
         // have played, under that song's own id — so playing it later offers the video again. With no
         // song to find, or the preference off, the video's own audio.
-        val track = if (song.isVideo && song.localUri == null && AppSettings.preferMusicOnly.value && !UploadedTracks.contains(id)) {
+        val track = if (song.isVideo && song.localUri == null && AppSettings.preferMusicOnly.value && !song.isPersonalUpload()) {
             runCatching { YtMusicRepository.resolveAudio(song) }.getOrNull()?.takeIf { it.videoId != id } ?: song
         } else {
             song
@@ -470,6 +473,7 @@ internal object IosDownloads {
                     savedId, track.title, track.artist, target.name, artwork?.name, track.thumbnailUrl, duration,
                     track.albumName ?: song.albumName, track.albumId ?: song.albumId, track.artistId ?: song.artistId,
                     track.isExplicit, track.isVideo, route.badge, NSDate().timeIntervalSince1970, route.streamDurationMs,
+                    track.isPersonalUpload(),
                 )),
             )
         }
@@ -485,7 +489,7 @@ internal object IosDownloads {
 
     /** The lyrics the player would show for [track], in its order of preference, or null on a miss, failure, or timeout. */
     private suspend fun fetchLyricsSnapshot(track: Song): SavedTrackLyrics? {
-        if (!AppSettings.syncedLyrics.value) return null
+        if (!AppSettings.syncedLyrics.value || track.isPersonalUpload()) return null
         val sources = AppSettings.lyricsSources.value.let { if (track.isRegularYouTube) it - LyricsSource.YOUTUBE_MUSIC else it }
         if (sources.isEmpty()) return null
         return try {
@@ -540,7 +544,7 @@ internal object IosDownloads {
 
     /** The stream to keep: a source's file when one is storable, else YouTube's AAC under the quality's ceiling. */
     private suspend fun routeFor(song: Song, quality: DownloadQuality): Route {
-        val uploaded = UploadedTracks.contains(song.videoId)
+        val uploaded = song.isPersonalUpload()
         if (!uploaded) fromSources(song, quality)?.let { return it }
         // A regular YouTube row (search, YouTube likes and playlists) is kept the way it plays: the guest
         // www.youtube.com player's AAC, which needs no YouTube Music access. The account's own uploads are not

@@ -1008,6 +1008,7 @@
     <string name="pipeline_loudness_gain">গেইন</string>
     <string name="pipeline_loudness_measured">মাপা হয়েছে</string>
     <string name="pipeline_bit_exact">বিট-এক্স্যাক্ট</string>
+    <string name="pipeline_software_volume_not_exact">না — সফটওয়্যার দিয়ে ভলিউম সমন্বয় করা হয়েছে</string>
     <string name="loudness_measuring">মাপা হচ্ছে…</string>
     <string name="loudness_gain_db">%1$s dB</string>
     <string name="loudness_lufs">%1$s LUFS</string>
@@ -1147,6 +1148,8 @@
     <string name="song_info">গানের তথ্য</string>
     <string name="song_info_album">অ্যালবাম</string>
     <string name="song_info_release_date">প্রকাশের তারিখ</string>
+    <string name="song_info_genre">শৈলী</string>
+    <string name="song_info_file">ফাইল</string>
     <string name="song_info_views">প্লে / ভিউ</string>
     <string name="song_info_likes">পছন্দ</string>
     <string name="song_info_comments">মন্তব্য</string>

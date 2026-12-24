@@ -30,12 +30,15 @@ import com.music.laya.data.SongInfo
 import com.music.laya.data.SongInfoRepository
 import com.music.laya.data.TrackLog
 import com.music.laya.data.YtMusicRepository
-import com.music.laya.data.compactCount
+import com.music.laya.data.rows
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.PlaylistPrivacy
 import com.music.laya.data.model.UserPlaylist
 import com.music.laya.data.spotify.SpotifyAccount
 import com.music.laya.sharedui.resources.ic_youtube_music
+import com.music.laya.sharedui.resources.ic_logo
+import com.music.laya.sharedui.resources.already_in_playlist
+import com.music.laya.sharedui.resources.something_went_wrong
 import com.music.laya.sharedui.resources.spotify_logo
 import com.music.laya.sharedui.resources.spotify_no_match
 import com.music.laya.ui.components.SourceBadge
@@ -69,11 +72,6 @@ import com.music.laya.sharedui.resources.save
 import com.music.laya.ui.components.PillTextField
 import com.music.laya.sharedui.resources.sleep_timer
 import com.music.laya.sharedui.resources.song_info
-import com.music.laya.sharedui.resources.song_info_album
-import com.music.laya.sharedui.resources.song_info_comments
-import com.music.laya.sharedui.resources.song_info_likes
-import com.music.laya.sharedui.resources.song_info_release_date
-import com.music.laya.sharedui.resources.song_info_views
 import com.music.laya.sharedui.resources.turn_off_timer
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.pluralStringResource
@@ -142,7 +140,6 @@ internal fun IosSleepTimerDialog(player: IosPlayer, onDismiss: () -> Unit) {
     )
 }
 
-/** Same lookup as Android's SongInfoDialog (SongInfoRepository), same five rows. */
 @Composable
 internal fun IosSongInfoDialog(song: Song, onDismiss: () -> Unit) {
     val info by produceState<SongInfo?>(null, song) { value = SongInfoRepository.load(song) }
@@ -154,16 +151,10 @@ internal fun IosSongInfoDialog(song: Song, onDismiss: () -> Unit) {
                 Text(song.title)
                 Text(song.artist)
                 if (info == null) Text(iosText("불러오는 중…", "Loading…"))
-                else listOf(
-                    stringResource(Res.string.song_info_album) to (info?.album ?: song.albumName),
-                    stringResource(Res.string.song_info_release_date) to (info?.releaseDate ?: info?.releaseYear),
-                    stringResource(Res.string.song_info_views) to info?.views?.let(::compactCount),
-                    stringResource(Res.string.song_info_likes) to info?.likes,
-                    stringResource(Res.string.song_info_comments) to info?.comments,
-                ).forEach { (k, v) ->
+                else info.rows(song).forEach { (field, value) ->
                     ListItem(
-                        headlineContent = { Text(iosLabel(k)) },
-                        trailingContent = { Text(v ?: "—") },
+                        headlineContent = { Text(iosLabel(stringResource(field.label))) },
+                        trailingContent = { Text(value ?: "—") },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     )
                 }
@@ -190,17 +181,19 @@ internal fun IosPlaylistPicker(
     onNewPlaylist: (() -> Unit)? = null,
 ) {
     var query by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf("") }
+    val deviceOnly = songs.any { it.isLocalFile || IosDeviceAudio.isImported(it.videoId) }
     // Regular YouTube rows go through www.youtube.com, where the account's playlists are the same ones: the YouTube
     // Music API may be closed to it (no proxy in a blocked region).
     val regular = songs.isNotEmpty() && songs.all { it.isRegularYouTube }
-    val playlists by produceState<List<UserPlaylist>?>(null) {
-        value = if (regular) {
+    val playlists by produceState<List<UserPlaylist>?>(null, deviceOnly, regular) {
+        value = if (deviceOnly) emptyList() else if (regular && IosAuth.signedIn.value) {
             runCatching { IosRegularYouTube.playlistsForAdding() }.getOrDefault(emptyList())
                 .map { (title, id) -> UserPlaylist(playlistId = id, title = title, subtitle = "", thumbnailUrl = null) }
         } else if (IosAuth.signedIn.value) YtMusicRepository.userPlaylists().getOrDefault(emptyList()) else emptyList()
     }
     // The Spotify account's own playlists (Liked Songs first), beneath YouTube's.
-    val spotify = SpotifyAccount.playlists.collectAsState().value.filter(SpotifyAccount::owns)
+    val spotify = SpotifyAccount.playlists.collectAsState().value.filter { !deviceOnly && SpotifyAccount.owns(it) }
+    val device by IosLocalPlaylists.playlists.collectAsState()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(iosText("플레이리스트에 추가", "Add to playlist")) },
@@ -217,8 +210,9 @@ internal fun IosPlaylistPicker(
                 androidx.compose.material3.OutlinedTextField(query, { query = it }, label = { Text(iosText("플레이리스트 검색", "Search playlists")) }, singleLine = true)
                 val list = playlists?.filter { query.isBlank() || it.title.contains(query.trim(), ignoreCase = true) }
                 val spotifyList = spotify.filter { query.isBlank() || it.name.contains(query.trim(), ignoreCase = true) }
+                val deviceList = device.filter { query.isBlank() || it.title.contains(query.trim(), ignoreCase = true) }
                 if (list == null) Text(iosText("불러오는 중…", "Loading…"))
-                else if (list.isEmpty() && spotifyList.isEmpty()) Text(iosText("검색 결과 없음", "No playlists"))
+                else if (list.isEmpty() && spotifyList.isEmpty() && deviceList.isEmpty()) Text(iosText("검색 결과 없음", "No playlists"))
                 list?.forEach { p ->
                     PickRow(p.title, Res.drawable.ic_youtube_music) {
                         onDismiss()
@@ -231,6 +225,19 @@ internal fun IosPlaylistPicker(
                         }
                     }
                 }
+                deviceList.forEach { p ->
+                    PickRow(p.title, Res.drawable.ic_logo) {
+                        onDismiss()
+                        scope.launch {
+                            val added = runCatching { IosLocalPlaylists.add(p.browseId, songs) }.getOrNull()
+                            notify(getString(when (added) {
+                                null -> Res.string.add_to_playlist_failed
+                                0 -> Res.string.already_in_playlist
+                                else -> Res.string.added_to_named_playlist
+                            }, p.title))
+                        }
+                    }
+                }
                 if (list != null) spotifyList.forEach { p ->
                     PickRow(p.name, Res.drawable.spotify_logo) {
                         onDismiss()
@@ -240,7 +247,8 @@ internal fun IosPlaylistPicker(
                                 .onSuccess { r ->
                                     // One message: the snackbar shows only the latest.
                                     val added = getString(Res.string.added_to_named_playlist, p.name)
-                                    notify(if (r.unmatched.isEmpty()) added else "$added · " + getString(Res.string.spotify_no_match, r.unmatched.size))
+                                    val noMatch = getString(Res.string.spotify_no_match, r.unmatched.size)
+                                    notify(if (r.added == 0) noMatch else if (r.unmatched.isEmpty()) added else "$added · $noMatch")
                                 }
                                 .onFailure { notify(getString(Res.string.add_to_playlist_failed, p.name)) }
                         }
@@ -250,6 +258,30 @@ internal fun IosPlaylistPicker(
         },
         confirmButton = {},
         dismissButton = { TextButton(onDismiss) { Text(iosText("취소", "Cancel")) } },
+    )
+}
+
+@Composable
+internal fun IosDevicePlaylistRemoval(song: Song, onDismissMenu: () -> Unit, row: @Composable (String, () -> Unit) -> Unit) {
+    val id = song.playbackSourceId ?: return
+    val playlists by IosLocalPlaylists.playlists.collectAsState()
+    if (playlists.none { it.browseId == id && it.songs.any { entry -> entry.videoId == song.videoId } }) return
+    var confirming by remember(id, song.videoId) { mutableStateOf(false) }
+    val label = iosText("플레이리스트에서 삭제", "Remove from playlist")
+    row(label) { confirming = true }
+    if (confirming) AlertDialog(
+        onDismissRequest = { confirming = false },
+        title = { Text(label) },
+        text = { Text(song.title) },
+        confirmButton = {
+            TextButton({
+                confirming = false
+                runCatching { IosLocalPlaylists.remove(id, song.videoId) }
+                    .onSuccess { onDismissMenu() }
+                    .onFailure { IosPlayerHost.showMessage(Res.string.something_went_wrong) }
+            }) { Text(iosText("삭제", "Remove")) }
+        },
+        dismissButton = { TextButton({ confirming = false }) { Text(stringResource(Res.string.cancel)) } },
     )
 }
 

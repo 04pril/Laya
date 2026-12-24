@@ -339,6 +339,7 @@ object AppSettings {
      * the listener accepts a second warning.
      */
     val usbAllowFixedVolume = MutableStateFlow(false)
+    val usbSoftwareVolume = MutableStateFlow(false)
 
     /**
      * Lets the exclusive output convert a track its DAC can't take as it is, to
@@ -1119,6 +1120,7 @@ object AppSettings {
             BitPerfectMode.valueOf(prefs.getString(KEY_BIT_PERFECT_MODE, null) ?: BitPerfectMode.OFF.name)
         }.getOrDefault(BitPerfectMode.OFF)
         usbAllowFixedVolume.value = prefs.getBoolean(KEY_USB_ALLOW_FIXED_VOLUME, false)
+        usbSoftwareVolume.value = prefs.getBoolean(KEY_USB_SOFTWARE_VOLUME, false)
         convertForLimitedDac.value = prefs.getBoolean(KEY_CONVERT_FOR_LIMITED_DAC, false)
         loudnessNormalization.value = prefs.getBoolean(KEY_LOUDNESS_NORMALIZATION, true)
         loudnessOffOnSpeaker.value = prefs.getBoolean(KEY_LOUDNESS_OFF_ON_SPEAKER, true)
@@ -2144,6 +2146,12 @@ object AppSettings {
         prefs.edit().putString(KEY_LASTFM_ENDPOINT, value).apply()
     }
 
+    var spotifyProfileCache: String
+        get() = if (this::prefs.isInitialized) prefs.getString(KEY_SPOTIFY_PROFILE_CACHE, "").orEmpty() else ""
+        set(value) {
+            if (this::prefs.isInitialized) prefs.edit().putString(KEY_SPOTIFY_PROFILE_CACHE, value).apply()
+        }
+
     fun setSpotifySpdcToken(value: String) {
         writeAccountSecret(KEY_SPOTIFY_SPDC_TOKEN, value, spotifySpdcToken)
         host.spotifyTokenChanged()
@@ -2182,6 +2190,11 @@ object AppSettings {
     fun setUsbAllowFixedVolume(value: Boolean) {
         usbAllowFixedVolume.value = value
         prefs.edit().putBoolean(KEY_USB_ALLOW_FIXED_VOLUME, value).apply()
+    }
+
+    fun setUsbSoftwareVolume(value: Boolean) {
+        usbSoftwareVolume.value = value
+        prefs.edit().putBoolean(KEY_USB_SOFTWARE_VOLUME, value).apply()
     }
 
     fun setConvertForLimitedDac(value: Boolean) {
@@ -2744,6 +2757,7 @@ object AppSettings {
         KEY_LOCAL_MUSIC_FOLDER_URI,
         KEY_LAST_VERSION_CODE,
         KEY_ONBOARDING_COMPLETE,
+        KEY_SPOTIFY_PROFILE_CACHE,
         KEY_DISCORD_SIGN_IN_REFUSED,
         KEY_DISCORD_PROFILE_OWNER,
         KEY_DISCORD_USERNAME,
@@ -2798,6 +2812,7 @@ object AppSettings {
     private const val KEY_PREFER_USB_DAC = "prefer_usb_dac"
     private const val KEY_BIT_PERFECT_MODE = "bit_perfect_mode"
     private const val KEY_USB_ALLOW_FIXED_VOLUME = "usb_allow_fixed_volume"
+    private const val KEY_USB_SOFTWARE_VOLUME = "usb_software_volume"
     private const val KEY_CONVERT_FOR_LIMITED_DAC = "convert_for_limited_dac"
     private const val KEY_LOUDNESS_NORMALIZATION = "loudness_normalization"
     private const val KEY_LOUDNESS_OFF_ON_SPEAKER = "loudness_off_on_speaker"
@@ -2936,6 +2951,7 @@ object AppSettings {
     private const val KEY_LISTENBRAINZ_TOKEN = "listenbrainz_token"
     private const val KEY_LISTENBRAINZ_PRIMARY_ARTIST_ONLY = "listenbrainz_primary_artist_only"
     private const val KEY_SPOTIFY_SPDC_TOKEN = "spotify_spdc_token"
+    private const val KEY_SPOTIFY_PROFILE_CACHE = "spotify_profile_cache"
     private const val KEY_SPOTIFY_LIKE_SYNC = "spotify_like_sync"
 
     private const val KEY_DISCORD_USERNAME = "discord_username"

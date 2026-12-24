@@ -16,14 +16,19 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
 import com.music.laya.sharedui.resources.Res
+import com.music.laya.sharedui.resources.ic_logo
 import com.music.laya.sharedui.resources.ic_youtube_music
+import com.music.laya.sharedui.resources.saved_on_this_device
 import com.music.laya.sharedui.resources.spotify_logo
+import com.music.laya.sharedui.resources.this_device
 import org.jetbrains.compose.resources.painterResource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,11 +40,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -112,6 +119,8 @@ fun PlaylistPickerSheet(
     loading: Boolean,
     onAdd: (List<UserPlaylist>) -> Unit,
     onCreate: (String, PlaylistPrivacy) -> Unit,
+    onCreateLocal: (String) -> Unit,
+    youtube: Boolean,
     modifier: Modifier = Modifier,
     song: Song? = null,
     startCreating: Boolean = false,
@@ -132,6 +141,8 @@ fun PlaylistPickerSheet(
             onBack = if (startCreating) null else ({ creating = false }),
             onCreate = onCreate,
             onCreateSpotify = onCreateSpotify,
+            onCreateLocal = onCreateLocal,
+            youtube = youtube,
             modifier = modifier,
         )
         return
@@ -277,17 +288,25 @@ private fun PlaylistRow(playlist: UserPlaylist, selected: Boolean, onClick: () -
  * Name and visibility, and nothing else. YouTube also takes a description,
  * which nobody fills in from a phone at the moment of saving a song.
  */
+private enum class PlaylistDestination { YOUTUBE, SPOTIFY, DEVICE }
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NewPlaylistForm(
     onBack: (() -> Unit)?,
     onCreate: (String, PlaylistPrivacy) -> Unit,
     onCreateSpotify: ((String, Boolean, ImageBitmap?) -> Unit)?,
+    onCreateLocal: (String) -> Unit,
+    youtube: Boolean,
     modifier: Modifier = Modifier,
 ) {
     var name by remember { mutableStateOf("") }
     var privacy by remember { mutableStateOf(PlaylistPrivacy.PRIVATE) }
-    // Only offered while a Spotify account is signed in; Spotify has no Unlisted, and takes a cover photo.
-    var toSpotify by remember { mutableStateOf(false) }
+    var destination by remember(youtube, onCreateSpotify != null) {
+        mutableStateOf(if (youtube) PlaylistDestination.YOUTUBE else PlaylistDestination.DEVICE)
+    }
+    val toDevice = destination == PlaylistDestination.DEVICE
+    val toSpotify = destination == PlaylistDestination.SPOTIFY
     var cover by remember { mutableStateOf<ImageBitmap?>(null) }
     // A picked photo waiting in the cropper.
     var cropping by remember { mutableStateOf<ImageBitmap?>(null) }
@@ -306,10 +325,10 @@ private fun NewPlaylistForm(
     val submit: () -> Unit = {
         if (name.isNotBlank()) {
             focusManager.clearFocus()
-            if (toSpotify && onCreateSpotify != null) {
-                onCreateSpotify(name, privacy == PlaylistPrivacy.PUBLIC, cover)
-            } else {
-                onCreate(name, privacy)
+            when (destination) {
+                PlaylistDestination.DEVICE -> onCreateLocal(name)
+                PlaylistDestination.SPOTIFY -> onCreateSpotify?.invoke(name, privacy == PlaylistPrivacy.PUBLIC, cover)
+                PlaylistDestination.YOUTUBE -> onCreate(name, privacy)
             }
         }
     }
@@ -319,7 +338,8 @@ private fun NewPlaylistForm(
     Column(
         modifier
             .fillMaxWidth()
-            .imePadding(),
+            .imePadding()
+            .verticalScroll(rememberScrollState()),
     ) {
         Row(
             modifier = Modifier
@@ -343,9 +363,11 @@ private fun NewPlaylistForm(
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(
-                    text = stringResource(
-                        if (toSpotify) R.string.saved_to_spotify_account else R.string.saved_to_youtube_music_account,
-                    ),
+                    text = if (toDevice) {
+                        org.jetbrains.compose.resources.stringResource(Res.string.saved_on_this_device)
+                    } else {
+                        stringResource(if (toSpotify) R.string.saved_to_spotify_account else R.string.saved_to_youtube_music_account)
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -402,34 +424,43 @@ private fun NewPlaylistForm(
             }
         }
 
-        if (onCreateSpotify != null) {
-            SheetHeading(stringResource(R.string.save_to).uppercase(Locale.getDefault()))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 22.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+        SheetHeading(stringResource(R.string.save_to).uppercase(Locale.getDefault()))
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 22.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (youtube) {
                 PrivacyPill(
                     icon = painterResource(Res.drawable.ic_youtube_music),
                     label = stringResource(R.string.youtube_music),
-                    selected = !toSpotify,
-                    onClick = { toSpotify = false },
+                    selected = destination == PlaylistDestination.YOUTUBE,
+                    onClick = { destination = PlaylistDestination.YOUTUBE },
                 )
+            }
+            if (onCreateSpotify != null) {
                 PrivacyPill(
                     icon = painterResource(Res.drawable.spotify_logo),
                     label = stringResource(R.string.spotify),
                     selected = toSpotify,
                     onClick = {
-                        toSpotify = true
+                        destination = PlaylistDestination.SPOTIFY
                         if (privacy == PlaylistPrivacy.UNLISTED) privacy = PlaylistPrivacy.PRIVATE
                     },
                 )
             }
+            PrivacyPill(
+                icon = painterResource(Res.drawable.ic_logo),
+                label = org.jetbrains.compose.resources.stringResource(Res.string.this_device),
+                selected = toDevice,
+                onClick = { destination = PlaylistDestination.DEVICE },
+            )
         }
 
-        SheetHeading(stringResource(R.string.who_can_see_it).uppercase(Locale.getDefault()))
-        Row(
+        if (!toDevice) SheetHeading(stringResource(R.string.who_can_see_it).uppercase(Locale.getDefault()))
+        if (!toDevice) Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 22.dp, vertical = 4.dp),
@@ -447,7 +478,7 @@ private fun NewPlaylistForm(
                 }
         }
 
-        cropping?.let { picked ->
+        cropping?.takeIf { toSpotify }?.let { picked ->
             CoverCropDialog(
                 image = picked,
                 title = stringResource(R.string.crop_photo),

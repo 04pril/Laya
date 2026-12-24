@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.ThumbDownOffAlt
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PlaylistRemove
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -143,6 +144,7 @@ import com.music.laya.sharedui.resources.tap_to_sign_in
 import com.music.laya.sharedui.resources.username
 import com.music.laya.data.model.BrowseType
 import com.music.laya.data.model.DetailPage
+import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.model.HomeShelf
 import com.music.laya.data.model.MoodGenre
 import com.music.laya.data.model.Song
@@ -363,32 +365,38 @@ internal fun IosSongMenu(
     var showingSongInfo by remember(song.videoId) { mutableStateOf(false) }
     var pickingSleepTimer by remember { mutableStateOf(false) }
     val menu = held != null
+    val deviceFile = song.isLocalFile || IosDeviceAudio.isImported(song.videoId)
+    val offline = deviceFile || song.localUri != null
     // The popup has no pages to swap, so there Song info opens as a dialog over it (Android's SongInfoDialog).
     if (menu && showingSongInfo) IosSongInfoDialog(song) { showingSongInfo = false }
     val rows: @Composable () -> Unit = {
-        LaunchedEffect(song.videoId) { AiSongs.request(listOf(song.videoId)) }
+        LaunchedEffect(song) { if (!offline && !song.isPersonalUpload()) AiSongs.request(listOf(song.videoId)) }
         onRevertToOriginal?.let { Action(Icons.AutoMirrored.Rounded.Undo, iosText("원본 음원으로 되돌리기", "Revert to original"), it) }
         onUpgradeQuality?.let {
             ActionRow(Icons.Rounded.HighQuality, iosText("음질 업그레이드", "Upgrade quality"), enabled = !upgradeInProgress) { onDismiss(); it() }
         }
-        liked?.let { Action(if (it) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, if (it) iosText("좋아요 취소", "Remove from liked") else iosText("좋아요", "Like"), onToggleLike) }
-        disliked?.let { Action(if (it) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt, if (it) iosText("싫어요 취소", "Undo dislike") else iosText("싫어요", "Dislike"), onToggleDislike) }
+        liked?.takeUnless { offline }?.let { Action(if (it) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, if (it) iosText("좋아요 취소", "Remove from liked") else iosText("좋아요", "Like"), onToggleLike) }
+        disliked?.takeUnless { offline }?.let { Action(if (it) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt, if (it) iosText("싫어요 취소", "Undo dislike") else iosText("싫어요", "Dislike"), onToggleDislike) }
         onAddToPlaylist?.let { Action(Icons.AutoMirrored.Rounded.PlaylistAdd, iosText("플레이리스트에 추가", "Add to playlist"), it) }
         onRemoveFromHistory?.let { Action(Icons.Rounded.History, iosText("기록에서 삭제", "Remove from history"), it) }
-        IosRemovalActions(song, playlistOwned, onCollectionChanged, onDismiss) { icon, label, enabled, onClick ->
-            ActionRow(icon, label, enabled, onClick)
+        if (song.playbackSourceId?.startsWith(LOCAL_PLAYLIST_PREFIX) == true) {
+            IosDevicePlaylistRemoval(song, onDismiss) { label, onClick -> ActionRow(Icons.Rounded.PlaylistRemove, label, onClick = onClick) }
+        } else if (!deviceFile && !song.isPersonalUpload()) {
+            IosRemovalActions(song, playlistOwned, onCollectionChanged, onDismiss) { icon, label, enabled, onClick ->
+                ActionRow(icon, label, enabled, onClick)
+            }
         }
-        DownloadRow(song)
+        if (!deviceFile) DownloadRow(song)
         Action(Icons.AutoMirrored.Rounded.PlaylistPlay, iosText("다음에 재생", "Play next"), onPlayNext)
         Action(Icons.AutoMirrored.Rounded.QueueMusic, iosText("재생 대기 목록에 추가", "Add to queue"), onAddToQueue)
-        onStartRadio?.let { Action(Icons.Rounded.Radio, iosText("라디오 시작", "Start radio"), it) }
+        if (!deviceFile && !song.isPersonalUpload()) onStartRadio?.let { Action(Icons.Rounded.Radio, iosText("라디오 시작", "Start radio"), it) }
         song.albumId?.let { id -> Action(Icons.Rounded.Album, iosText("앨범 보기", "Open album")) { onOpenAlbum(id) } }
         song.artistId?.let { id -> Action(Icons.Rounded.Person, iosText("아티스트 보기", "Open artist")) { onOpenArtist(id) } }
         IosMenuRow(Icons.Rounded.Info, iosText("곡 정보", "Song info")) { showingSongInfo = true }
         sleepPlayer?.let { p ->
             IosMenuRow(Icons.Rounded.Bedtime, iosText("취침 타이머", "Sleep timer"), value = sleepStatus(p)) { pickingSleepTimer = true }
         }
-        Action(Icons.Rounded.Share, iosText("공유", "Share")) {
+        if (!deviceFile && !song.isPersonalUpload()) Action(Icons.Rounded.Share, iosText("공유", "Share")) {
             val host = if (song.isRegularYouTube) "www.youtube.com" else "music.youtube.com"
             shareText("https://$host/watch?v=${song.videoId}")
         }

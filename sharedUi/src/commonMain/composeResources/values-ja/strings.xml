@@ -968,4 +968,28 @@
     <string name="paxsenix_api_key_missing">PaxSenix API キー — 任意、未設定</string>
     <string name="paxsenix_api_key_configured">PaxSenix API キー — 設定済み</string>
     <string name="enabled">有効</string>
+    <string name="open_supported_links">対応リンクを開く</string>
+    <string name="open_supported_links_subtitle">YouTube Music と Spotify のリンクを Laya で開きます</string>
+    <string name="local_music_subtitle">ファイル › このiPhone内 › Laya の曲</string>
+    <string name="local_music_empty">曲を追加するか、オーディオファイルを ファイル › このiPhone内 › Laya に入れてください</string>
+    <string name="import_music">音楽を読み込む</string>
+    <string name="import_music_subtitle">ファイルAppのオーディオファイル</string>
+    <string name="couldnt_import_music">これらのファイルを追加できませんでした</string>
+    <plurals name="imported_songs">
+        <item quantity="other">ローカルの音楽に%1$d曲を追加しました</item>
+    </plurals>
+    <string name="local_playlist_subtitle">%1$d曲 · このデバイス</string>
+    <string name="this_device">このデバイス</string>
+    <string name="already_in_playlist">すでに%1$sにあります</string>
+    <string name="saved_on_this_device">このデバイスに保存</string>
+    <string name="delete_local_playlist_question">このデバイスから「%1$s」を削除しますか？</string>
+    <string name="laya_folder_only">ファイル › このiPhone内 › Laya のみ</string>
+    <string name="folder_unavailable">このフォルダを開けなくなりました。もう一度選択してください。</string>
+    <string name="stop_using_folder">このフォルダの読み込みをやめる</string>
+    <string name="stop_using_folder_subtitle">ローカルの音楽はLaya自身のフォルダだけに戻ります</string>
+    <string name="song_info_genre">ジャンル</string>
+    <string name="song_info_file">ファイル</string>
+    <string name="usb_software_volume">音量調節のない DAC にアプリの音量を使用</string>
+    <string name="usb_software_volume_subtitle">ダイレクト USB を維持してサンプルをスケーリングします。ビットパーフェクトなのは最大音量時のみです</string>
+    <string name="bit_perfect_dac_software_volume_subtitle">USB 出力前にアプリで音量を調整します。ビットパーフェクト出力は 0 dB のときだけです</string>
 </resources>

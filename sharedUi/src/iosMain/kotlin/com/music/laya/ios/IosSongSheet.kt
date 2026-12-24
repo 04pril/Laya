@@ -1,5 +1,6 @@
 package com.music.laya.ios
 
+import com.music.laya.data.model.isPersonalUpload
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -56,12 +57,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.music.laya.data.SongInfo
+import com.music.laya.data.SongInfoField
 import com.music.laya.data.SongInfoRepository
 import com.music.laya.data.aifilter.AiSongs
-import com.music.laya.data.compactCount
 import com.music.laya.data.model.ROW_ART_PX
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
+import com.music.laya.data.rows
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.after_this_song
@@ -77,6 +79,8 @@ import com.music.laya.sharedui.resources.song_info
 import com.music.laya.sharedui.resources.song_info_album
 import com.music.laya.sharedui.resources.song_info_comments
 import com.music.laya.sharedui.resources.song_info_error
+import com.music.laya.sharedui.resources.song_info_file
+import com.music.laya.sharedui.resources.song_info_genre
 import com.music.laya.sharedui.resources.song_info_likes
 import com.music.laya.sharedui.resources.song_info_release_date
 import com.music.laya.sharedui.resources.song_info_retry
@@ -88,6 +92,7 @@ import com.music.laya.ui.components.thumbnailBorder
 import com.music.laya.ui.components.trackArtSize
 import com.music.laya.ui.theme.ArtworkPalette
 import kotlinx.coroutines.delay
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import platform.Foundation.NSDate
@@ -168,7 +173,11 @@ internal fun IosSheetTrackHeader(song: Song, subtitleColor: Color) {
                 .thumbnailBorder(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
         )
         Spacer(Modifier.width(14.dp))
-        LaunchedEffect(song.videoId) { AiSongs.request(listOf(song.videoId)) }
+        LaunchedEffect(song.videoId) {
+            if (song.localUri == null && !song.isPersonalUpload()) {
+                AiSongs.request(listOf(song.videoId))
+            }
+        }
         Column(Modifier.weight(1f)) {
             ExplicitSongTitle(song, MaterialTheme.typography.titleMedium, MaterialTheme.colorScheme.onBackground)
             Text(song.artist, style = MaterialTheme.typography.bodyMedium, color = subtitleColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -262,13 +271,9 @@ internal fun IosSongInfoPage(song: Song, palette: ArtworkPalette, onBack: () -> 
     Column(Modifier.fillMaxWidth()) {
         PageHeader(stringResource(Res.string.song_info), listOf(song.title, song.artist).filter { it.isNotBlank() }.joinToString(" · "), palette, onBack)
         val unavailable = stringResource(Res.string.song_info_unavailable)
-        listOf(
-            Res.string.song_info_album to (info?.album ?: song.albumName),
-            Res.string.song_info_release_date to (info?.releaseDate ?: info?.releaseYear),
-            Res.string.song_info_views to info?.views?.let(::compactCount),
-            Res.string.song_info_likes to info?.likes,
-            Res.string.song_info_comments to info?.comments,
-        ).forEach { (label, value) -> InfoRow(stringResource(label), value ?: unavailable.takeIf { info != null }, palette) }
+        info.rows(song).forEach { (field, value) ->
+            InfoRow(stringResource(field.label), value ?: unavailable.takeIf { info != null }, palette)
+        }
         if (info?.failed == true) {
             IosMenuRow(Icons.Rounded.Refresh, stringResource(Res.string.song_info_retry)) { retry++ }
             Text(stringResource(Res.string.song_info_error), Modifier.padding(horizontal = 22.dp),
@@ -277,6 +282,17 @@ internal fun IosSongInfoPage(song: Song, palette: ArtworkPalette, onBack: () -> 
         Spacer(Modifier.height(24.dp))
     }
 }
+
+internal val SongInfoField.label: StringResource
+    get() = when (this) {
+        SongInfoField.ALBUM -> Res.string.song_info_album
+        SongInfoField.RELEASE_DATE -> Res.string.song_info_release_date
+        SongInfoField.GENRE -> Res.string.song_info_genre
+        SongInfoField.FILE -> Res.string.song_info_file
+        SongInfoField.VIEWS -> Res.string.song_info_views
+        SongInfoField.LIKES -> Res.string.song_info_likes
+        SongInfoField.COMMENTS -> Res.string.song_info_comments
+    }
 
 @Composable
 private fun InfoRow(label: String, value: String?, palette: ArtworkPalette) {

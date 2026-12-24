@@ -7,6 +7,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.material.icons.rounded.Lock
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.all_cache_cleared
+import com.music.laya.sharedui.resources.folder_unavailable
+import com.music.laya.sharedui.resources.laya_folder_only
+import com.music.laya.sharedui.resources.stop_using_folder
+import com.music.laya.sharedui.resources.stop_using_folder_subtitle
 import com.music.laya.sharedui.resources.image_cache_cleared
 import com.music.laya.sharedui.resources.song_cache_cleared
 import org.jetbrains.compose.resources.stringResource
@@ -18,6 +22,7 @@ import com.music.laya.data.canvas.CanvasRepository
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsTranslation
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.LyricsDisplayMode
 import com.music.laya.data.settings.LastPlayerScreen
@@ -32,6 +37,7 @@ import com.music.laya.ui.player.PlayerHost
 import com.music.laya.ui.player.PlayerSettingsSource
 import com.music.laya.ui.player.SystemVolume
 import com.music.laya.ui.screens.SettingsHost
+import com.music.laya.ui.screens.LocalMusicFolder
 import dev.chrisbanes.haze.HazeState
 import platform.Foundation.NSBundle
 import platform.UIKit.UIDevice
@@ -67,6 +73,19 @@ internal object IosSettingsHost : SettingsHost {
     override val hasQualityOptions = true // the Wi-Fi / mobile-data ceilings decide whether addons are asked
     override val appIconRow: (@Composable () -> Unit)?
         get() = if (IosAppIcon.supported) ({ IosAppIconPicker() }) else null
+
+    @Composable
+    override fun rememberLocalFolder(uri: String): LocalMusicFolder {
+        val lost = stringResource(Res.string.folder_unavailable)
+        return LocalMusicFolder(
+            label = androidx.compose.runtime.remember(uri, lost) { IosLocalMusic.folderLabel(lost) },
+            pick = IosLocalMusic::pickFolder,
+            unsetLabel = stringResource(Res.string.laya_folder_only),
+            clearTitle = stringResource(Res.string.stop_using_folder),
+            clearSubtitle = stringResource(Res.string.stop_using_folder_subtitle),
+            clear = IosLocalMusic::clearFolder,
+        )
+    }
     @Composable
     override fun versionName() =
         NSBundle.mainBundle.objectForInfoDictionaryKey("CFBundleShortVersionString") as? String ?: "1.0"
@@ -138,8 +157,10 @@ internal object IosPlayerHost : PlayerHost {
     override fun QueueSelectionActions(queue: List<com.music.laya.data.model.Song>, currentIndex: Int, locked: Boolean) = IosQueueSelection(queue, currentIndex, locked)
 
 
-    override fun cachedCanvas(song: Song): CanvasArtwork? = CanvasRepository.cached(song)
-    override suspend fun canvasFor(song: Song): CanvasArtwork? = CanvasRepository.canvasFor(song)
+    override fun cachedCanvas(song: Song): CanvasArtwork? =
+        song.takeUnless { it.isLocalFile || IosDeviceAudio.isImported(it.videoId) || it.isPersonalUpload() }?.let(CanvasRepository::cached)
+    override suspend fun canvasFor(song: Song): CanvasArtwork? =
+        if (song.isLocalFile || IosDeviceAudio.isImported(song.videoId) || song.isPersonalUpload()) null else CanvasRepository.canvasFor(song)
 
     @Composable
     override fun CanvasVideo(spec: CanvasVideoSpec, modifier: Modifier) = IosCanvasVideo(spec, modifier)

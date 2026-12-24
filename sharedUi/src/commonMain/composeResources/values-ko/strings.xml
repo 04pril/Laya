@@ -1262,4 +1262,28 @@
     <string name="fast_cover_transition_subtitle">곡이 바뀔 때 앨범 커버 전환을 0.3초로 줄이고 앱으로 돌아오면 바로 표시합니다</string>
     <string name="show_add_to_end_of_queue">현재 재생목록 끝에 추가 메뉴 표시</string>
     <string name="show_add_to_end_of_queue_subtitle">곡과 앨범 메뉴에 현재 재생 중인 목록 맨 뒤에 추가하는 항목을 표시합니다</string>
+    <string name="open_supported_links">지원 링크 열기</string>
+    <string name="open_supported_links_subtitle">YouTube Music과 Spotify 링크를 Laya에서 엽니다</string>
+    <string name="local_music_subtitle">파일 › 나의 iPhone › Laya에 있는 음악</string>
+    <string name="local_music_empty">곡을 추가하거나 파일 › 나의 iPhone › Laya에 오디오 파일을 넣어 주세요</string>
+    <string name="import_music">음악 가져오기</string>
+    <string name="import_music_subtitle">파일 앱에서 오디오 파일 가져오기</string>
+    <string name="couldnt_import_music">파일을 추가하지 못했습니다</string>
+    <plurals name="imported_songs">
+        <item quantity="other">로컬 음악에 %1$d곡을 추가했습니다</item>
+    </plurals>
+    <string name="local_playlist_subtitle">%1$d곡 · 이 기기</string>
+    <string name="this_device">이 기기</string>
+    <string name="already_in_playlist">‘%1$s’에 이미 있음</string>
+    <string name="saved_on_this_device">이 기기에 저장됨</string>
+    <string name="delete_local_playlist_question">이 기기에서 ‘%1$s’을(를) 삭제할까요?</string>
+    <string name="laya_folder_only">파일 › 나의 iPhone › Laya만 사용</string>
+    <string name="folder_unavailable">이 폴더를 열 수 없습니다. 다시 선택해 주세요.</string>
+    <string name="stop_using_folder">이 폴더 사용 안 함</string>
+    <string name="stop_using_folder_subtitle">로컬 음악에 Laya 기본 폴더만 표시합니다</string>
+    <string name="song_info_genre">장르</string>
+    <string name="song_info_file">파일</string>
+    <string name="usb_software_volume">볼륨 조절이 없는 DAC에 앱 볼륨 사용</string>
+    <string name="usb_software_volume_subtitle">USB 직접 출력을 유지하며 볼륨을 조절합니다. 최대 볼륨에서만 원본 비트가 유지됩니다.</string>
+    <string name="bit_perfect_dac_software_volume_subtitle">USB 출력 전에 앱에서 음량을 조절합니다. 0 dB에서만 원본 그대로 출력됩니다</string>
 </resources>

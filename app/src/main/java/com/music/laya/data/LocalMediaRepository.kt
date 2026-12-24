@@ -12,6 +12,7 @@ import android.provider.MediaStore
 import com.music.laya.data.DebugLog as Log
 import androidx.core.content.ContextCompat
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.personalUploadVideoType
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.download.DownloadStore
 import com.music.laya.download.Downloads
@@ -23,7 +24,6 @@ import java.util.Locale
 object LocalMediaRepository {
 
     private const val TAG = "Laya"
-    private const val MIN_LOCAL_MUSIC_DURATION_MS = 30_000L
 
     // `mp4` only ever reaches this list as an audio row — MediaStore files a
     // video .mp4 under Video, not Audio — so it is the audio-only MP4s Dolby
@@ -31,19 +31,6 @@ object LocalMediaRepository {
     // DSD, which DsdExtractor plays.
     private val localMusicExtensions = setOf(
         "mp3", "m4a", "mp4", "flac", "ogg", "opus", "aac", "webm", "dsf", "dff",
-    )
-
-    private val nonMusicPathSegments = listOf(
-        "/alarms/",
-        "/notifications/",
-        "/ringtones/",
-        "/podcasts/",
-        "/audiobooks/",
-        "/recordings/",
-        "/voice recorder/",
-        "/sound_recorder/",
-        "/call_rec/",
-        "/whatsapp voice notes/",
     )
 
     /** Check if storage/audio permission is granted to query device local music. */
@@ -254,7 +241,7 @@ object LocalMediaRepository {
             "${MediaStore.Audio.Media.IS_MUSIC} != 0"
         }
         val selectionArgs = if (filterNonMusic) {
-            arrayOf(MIN_LOCAL_MUSIC_DURATION_MS.toString())
+            arrayOf(NonMusicAudio.MIN_MUSIC_MS.toString())
         } else {
             null
         }
@@ -309,20 +296,24 @@ object LocalMediaRepository {
                         null
                     }
 
+                    val downloadedId = videoIdByUri[contentUri]
+                    val song = Song(
+                        videoId = downloadedId ?: contentUri,
+                        title = title,
+                        artist = artist,
+                        thumbnailUrl = artworkUrl,
+                        durationText = durationText,
+                        albumName = albumName,
+                        localUri = contentUri,
+                        localPath = path,
+                        localDateAddedSeconds = cursor.getLong(dateAddedCol),
+                        localDateModifiedSeconds = cursor.getLong(dateModifiedCol),
+                        trackNumber = trackNumber,
+                    )
                     songs.add(
-                        Song(
-                            videoId = videoIdByUri[contentUri] ?: contentUri,
-                            title = title,
-                            artist = artist,
-                            thumbnailUrl = artworkUrl,
-                            durationText = durationText,
-                            albumName = albumName,
-                            localUri = contentUri,
-                            localPath = path,
-                            localDateAddedSeconds = cursor.getLong(dateAddedCol),
-                            localDateModifiedSeconds = cursor.getLong(dateModifiedCol),
-                            trackNumber = trackNumber,
-                        )
+                        if (downloadedId != null && Downloads.isPersonalUpload(song)) {
+                            song.copy(videoType = personalUploadVideoType(true))
+                        } else song,
                     )
                 }
             }
@@ -371,18 +362,11 @@ object LocalMediaRepository {
      * of scanner metadata so the same bad rows stay out across Android vendors.
      */
     internal fun isEligibleLocalMusic(durationMs: Long, displayName: String, path: String?): Boolean {
-        if (durationMs in 1 until MIN_LOCAL_MUSIC_DURATION_MS) return false
-
         val fileName = path?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
             ?: displayName
         val extension = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        if (extension !in localMusicExtensions) return false
-
-        val normalizedPath = path
-            ?.replace('\\', '/')
-            ?.lowercase(Locale.ROOT)
-            ?: return true
-        return nonMusicPathSegments.none(normalizedPath::contains)
+        return extension in localMusicExtensions &&
+            !NonMusicAudio.isNonMusic(path?.takeIf { it.isNotBlank() } ?: fileName, durationMs)
     }
 
     private fun String.removeAudioExtension(): String {

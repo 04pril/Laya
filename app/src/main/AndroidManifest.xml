@@ -284,6 +284,19 @@
                 <data android:host="youtu.be" />
             </intent-filter>
 
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="open.spotify.com" />
+                <data android:host="play.spotify.com" />
+                <data android:pathPrefix="/track/" />
+                <data android:pathPrefix="/playlist/" />
+                <data android:pathPattern="/intl-.*/track/.*" />
+                <data android:pathPattern="/intl-.*/playlist/.*" />
+            </intent-filter>
+
             <!-- Public Listen Together invites. autoVerify makes a tap open
                  Laya directly once the domain publishes its assetlinks
                  association for the production signing certificate. -->

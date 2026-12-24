@@ -3,6 +3,10 @@ package com.music.laya.ios
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.UiState
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import platform.Foundation.NSUserDefaults
@@ -23,12 +27,27 @@ internal object IosPlayerStore {
         val tier: String = "CONTEXT", val entryId: String? = null, val radio: String? = null,
         val setVideoId: String? = null, val source: String? = null, val sourceType: String? = null, val sourceId: String? = null,
         val regularYouTube: Boolean = false,
+        val personalUpload: Boolean = false,
     )
 
     private val json = Json { ignoreUnknownKeys = true }
     private val d get() = NSUserDefaults.standardUserDefaults
     private const val BACK = 25
     private const val AHEAD = 50
+    private val downloadedUploads = MutableStateFlow<Pair<Int, Set<String>>?>(null)
+
+    fun isDownloadedUpload(id: String): Boolean {
+        if (id !in IosDownloads.savedIds.value) return false
+        val version = IosDownloads.indexVersion.value
+        val uploads = downloadedUploads.value?.takeIf { it.first == version }?.second ?: run {
+            val rows = (IosDownloads.page().songs as? UiState.Success)?.data.orEmpty()
+            rows.filter(Song::isPersonalUpload).mapTo(HashSet()) { it.videoId }
+                .also { downloadedUploads.value = version to it }
+        }
+        return id in uploads
+    }
+
+    fun isPersonalUpload(song: Song): Boolean = song.isPersonalUpload() || isDownloadedUpload(song.videoId)
 
     fun saveQueue(songs: List<Song>, index: Int) {
         if (songs.isEmpty()) return clear()
@@ -39,6 +58,7 @@ internal object IosPlayerStore {
                 it.videoId, it.title, it.artist, it.thumbnailUrl, it.durationText, it.albumName, it.albumId,
                 it.artistId, it.isExplicit, it.isVideo, it.queueTier.name, it.queueEntryId, it.radioName,
                 it.setVideoId, it.playbackSource, it.playbackSourceType?.name, it.playbackSourceId, it.isRegularYouTube,
+                isPersonalUpload(it),
             )
         }
         d.setObject(json.encodeToString(tracks), "ios_last_queue")
@@ -66,6 +86,7 @@ internal object IosPlayerStore {
                 queueEntryId = it.entryId, radioName = it.radio, playbackSource = it.source,
                 playbackSourceType = it.sourceType?.let { s -> runCatching { PlaybackSourceType.valueOf(s) }.getOrNull() },
                 playbackSourceId = it.sourceId, isRegularYouTube = it.regularYouTube,
+                videoType = personalUploadVideoType(it.personalUpload || isDownloadedUpload(it.id)),
             )
         }
         return Snapshot(
