@@ -296,6 +296,8 @@
     <string name="discord_token">Discord 令牌</string>
     <string name="discord_token_description">粘贴你的 Discord 账号令牌。它会在此设备上加密保存，且只会发送给 Discord。</string>
     <string name="discord_token_rejected">Discord 拒绝了该令牌。</string>
+    <string name="discord_sign_in_refused">Discord 拒绝了你的登录。</string>
+    <string name="discord_sign_in_check_failed">无法验证你的 Discord 登录。请重试。</string>
     <string name="discord_token_warning">Discord 没有提供可供应用设置状态的 API，因此此功能会以你的账号登录并使用 Discord 的协议。你的令牌会在此设备上加密保存，且只会发送给 Discord。它会授予对你整个账号的访问权限，而账号自动化违反了 Discord 的服务条款。请仅在你接受此风险时使用此功能。</string>
     <string name="dislike">不喜欢</string>
     <string name="done">完成</string>
@@ -1435,4 +1437,7 @@
     <string name="direct_source_stream">直接从音源播放</string>
     <string name="direct_source_stream_subtitle">从第一个音符起就用排在 YouTube 之上的音源播放，不在歌曲中途切换</string>
     <string name="direct_source_stream_in_party">加入“一起听”派对时关闭</string>
+    <string name="tile_playback">播放或暂停</string>
+    <string name="tile_playing">正在播放</string>
+    <string name="tile_paused">已暂停</string>
 </resources>

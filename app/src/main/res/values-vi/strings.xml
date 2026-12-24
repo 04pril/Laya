@@ -335,6 +335,8 @@
     <string name="discord_token">Token Discord</string>
     <string name="discord_token_description">Dán mã token tài khoản Discord của bạn. Token được mã hóa an toàn trên thiết bị này và chỉ được gửi đến Discord.</string>
     <string name="discord_token_rejected">Discord đã từ chối token đó.</string>
+    <string name="discord_sign_in_refused">Discord đã từ chối đăng nhập.</string>
+    <string name="discord_sign_in_check_failed">Không thể xác minh đăng nhập Discord. Vui lòng thử lại.</string>
     <string name="discord_token_warning">Discord không cung cấp API cho phép ứng dụng đặt trạng thái của bạn, vì vậy tính năng này đăng nhập bằng tài khoản của bạn và sử dụng giao thức của Discord. Token của bạn được mã hóa trên thiết bị này và chỉ gửi đến Discord. Token cấp toàn quyền truy cập tài khoản của bạn, và việc tự động hóa tài khoản vi phạm điều khoản của Discord. Bạn chỉ nên sử dụng nếu chấp nhận rủi ro này.</string>
     <string name="dislike">Không thích</string>
     <string name="done">Xong</string>
@@ -1375,4 +1377,7 @@
     <string name="direct_source_stream">Phát trực tiếp từ nguồn</string>
     <string name="direct_source_stream_subtitle">Phát từ các nguồn xếp trên YouTube ngay từ nốt đầu, không đổi giữa bài</string>
     <string name="direct_source_stream_in_party">Tắt khi bạn đang trong phòng Nghe cùng nhau</string>
+    <string name="tile_playback">Phát hoặc tạm dừng</string>
+    <string name="tile_playing">Đang phát</string>
+    <string name="tile_paused">Đã tạm dừng</string>
 </resources>

@@ -302,6 +302,8 @@
     <string name="discord_token">אסימון דיסקורד</string>
     <string name="discord_token_description">הדבק את אסימון החשבון שלך בדיסקורד. הוא נשאר מוצפן על המכשיר הזה ונשלח רק לדיסקורד.</string>
     <string name="discord_token_rejected">דיסקורד דחתה את האסימון הזה.</string>
+    <string name="discord_sign_in_refused">Discord דחתה את הכניסה שלך.</string>
+    <string name="discord_sign_in_check_failed">לא הצלחנו לאמת את הכניסה ל־Discord. כדאי לנסות שוב.</string>
     <string name="discord_token_warning">דיסקורד אינה מציעה API המאפשר לאפליקציות להגדיר את הנוכחות שלך, ולכן תכונה זו מתחברת לחשבונך ומשתמשת בפרוטוקול של דיסקורד. האסימון שלך נשאר מוצפן במכשיר זה ונשלח רק לדיסקורד. הוא מעניק גישה מלאה לחשבון שלך, ואוטומציה של חשבון מפרה את תנאי דיסקורד. השתמש בו רק אם אתה מקבל את הסיכון.</string>
     <string name="dislike">לא אוהב</string>
     <string name="done">בוצע</string>
@@ -1460,4 +1462,7 @@
     <string name="direct_source_stream">הזרמה ישירה מהמקור</string>
     <string name="direct_source_stream_subtitle">ניגון ממקורות שמעל YouTube מהצליל הראשון, בלי החלפה באמצע השיר</string>
     <string name="direct_source_stream_in_party">כבוי בזמן שאתה במסיבת להאזין ביחד</string>
+    <string name="tile_playback">הפעלה או השהיה</string>
+    <string name="tile_playing">מתנגן</string>
+    <string name="tile_paused">מושהה</string>
 </resources>

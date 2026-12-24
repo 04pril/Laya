@@ -433,6 +433,8 @@
     <string name="discord_token">Discord টোকেন</string>
     <string name="discord_token_description">আপনার Discord অ্যাকাউন্টের টোকেন পেস্ট করুন। এটি এই ডিভাইসে এনক্রিপ্ট করা থাকে এবং শুধু Discord-কেই পাঠানো হয়।</string>
     <string name="discord_token_rejected">Discord এই টোকেনটি গ্রহণ করেনি।</string>
+    <string name="discord_sign_in_refused">Discord আপনার সাইন-ইন প্রত্যাখ্যান করেছে।</string>
+    <string name="discord_sign_in_check_failed">আপনার Discord সাইন-ইন যাচাই করা যায়নি। আবার চেষ্টা করুন।</string>
     <string name="discord_token_warning">Discord এমন কোনো API দেয় না যা দিয়ে অ্যাপ আপনার প্রেজেন্স সেট করতে পারে, তাই এই ফিচারটি আপনার অ্যাকাউন্ট হিসেবে সাইন ইন করে Discord-এর প্রোটোকল ব্যবহার করে। আপনার টোকেন এই ডিভাইসে এনক্রিপ্ট করা থাকে এবং শুধু Discord-কেই পাঠানো হয়। এটি আপনার পুরো অ্যাকাউন্টের অ্যাক্সেস দেয়, এবং অ্যাকাউন্ট অটোমেশন Discord-এর শর্ত লঙ্ঘন করে। এই ঝুঁকি মেনে নিলে তবেই এটি ব্যবহার করুন।</string>
     <string name="dislike">অপছন্দ</string>
     <string name="done">হয়ে গেছে</string>
@@ -1226,4 +1228,7 @@
     <string name="direct_source_stream">সরাসরি সোর্স স্ট্রিম</string>
     <string name="direct_source_stream_subtitle">প্রথম সুর থেকেই YouTube-এর উপরের সোর্স থেকে চালান, গানের মাঝে বদল ছাড়াই</string>
     <string name="direct_source_stream_in_party">একসাথে শুনুন পার্টিতে থাকার সময় বন্ধ</string>
+    <string name="tile_playback">চালান বা থামান</string>
+    <string name="tile_playing">চলছে</string>
+    <string name="tile_paused">থামানো</string>
 </resources>

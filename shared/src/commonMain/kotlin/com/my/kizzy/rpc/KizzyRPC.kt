@@ -13,6 +13,7 @@
 package com.my.kizzy.rpc
 
 import com.my.kizzy.gateway.DiscordPresencePush
+import com.my.kizzy.gateway.DiscordPushOutcome
 import com.my.kizzy.gateway.DiscordPushStage
 import com.my.kizzy.gateway.DiscordWebSocket
 import com.my.kizzy.gateway.entities.presence.Activity
@@ -24,6 +25,9 @@ import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.isSuccess
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -32,6 +36,8 @@ import kotlinx.serialization.json.jsonPrimitive
 /**
  * Modified by Zion Huang
  */
+class DiscordAuthenticationRefused : Exception("Discord refused the sign-in")
+
 open class KizzyRPC(
     private val token: String,
     os: String = "Android",
@@ -40,8 +46,11 @@ open class KizzyRPC(
     private val userAgent: String = "Discord-Android/314013;RNA",
     private val superPropertiesBase64: String? = null,
     gatewayDiagnostics: ((String) -> Unit)? = null,
+    onAuthenticationRefused: (() -> Unit)? = null,
 ) {
-    private val discordWebSocket = DiscordWebSocket(token, os, browser, device, gatewayDiagnostics)
+    private val discordWebSocket = DiscordWebSocket(
+        token, os, browser, device, gatewayDiagnostics, onAuthenticationRefused,
+    )
     private val discordApiClient = HttpClient()
 
     fun beginPresencePush(id: Long, log: (String) -> Unit): DiscordPresencePush =
@@ -101,6 +110,10 @@ open class KizzyRPC(
         since: Long? = null,
         diagnostic: DiscordPresencePush? = null,
     ) {
+        if (discordWebSocket.authenticationRefused) {
+            diagnostic?.outcome = DiscordPushOutcome.AUTHENTICATION_REFUSED
+            return
+        }
         // Kicked off before the artwork is mirrored below, so a handshake the
         // push is going to need anyway overlaps the round trip to Discord's CDN
         // instead of queueing behind it. A no-op when a session is already up.
@@ -173,19 +186,35 @@ open class KizzyRPC(
             token: String,
             userAgent: String = "Discord-Android/314013;RNA",
             superPropertiesBase64: String? = null,
-        ): Result<UserInfo> = runCatching {
+        ): Result<UserInfo> {
             val client = HttpClient()
-            val response = client.get("https://discord.com/api/v9/users/@me") {
+            return try {
+                getUserInfo(client, "https://discord.com/api/v9/users/@me", token, userAgent, superPropertiesBase64)
+            } finally {
+                client.close()
+            }
+        }
+
+        internal suspend fun getUserInfo(
+            client: HttpClient,
+            url: String,
+            token: String,
+            userAgent: String,
+            superPropertiesBase64: String?,
+        ): Result<UserInfo> = runCatching {
+            val response = client.get(url) {
                 header("Authorization", token)
                 header("User-Agent", userAgent)
                 if (superPropertiesBase64 != null) {
                     header("X-Super-Properties", superPropertiesBase64)
                 }
-            }.bodyAsText()
+            }
+            if (response.status == HttpStatusCode.Unauthorized) throw DiscordAuthenticationRefused()
+            check(response.status.isSuccess()) { "Discord profile request failed (HTTP ${response.status.value})" }
             // kotlinx rather than org.json: this module is shared with the
             // desktop, which has no Android JSON on its classpath.
             val json = Json
-                .parseToJsonElement(response).jsonObject
+                .parseToJsonElement(response.bodyAsText()).jsonObject
             fun field(name: String): String? =
                 json[name]?.jsonPrimitive?.contentOrNull?.takeIf { it != "null" }
             val id = field("id") ?: error("Discord returned no user id")
@@ -197,9 +226,7 @@ open class KizzyRPC(
             } else {
                 null
             }
-            client.close()
-
             UserInfo(id, username, name, avatar)
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 }

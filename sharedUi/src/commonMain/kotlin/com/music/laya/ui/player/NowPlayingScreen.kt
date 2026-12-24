@@ -134,10 +134,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -145,6 +149,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import com.music.laya.ui.components.backdrop.backdrops.layerBackdrop
 import com.music.laya.ui.components.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.ui.unit.lerp
@@ -400,6 +405,52 @@ private const val DOCK_FADE_LEAD = 0.15f
 
 /** The least the faded player is drawn at while docking — see the player's fade. */
 private const val DOCK_FADE_FLOOR = 1f / 255f
+
+/**
+ * Which way across the screen a drag on the artwork has to run to skip forward: towards the start
+ * edge, as a pager turns — left (-1) in LTR, right (+1) in RTL (Hebrew, Arabic).
+ */
+internal fun artworkNextDirection(layoutDirection: LayoutDirection): Float =
+    if (layoutDirection == LayoutDirection.Rtl) 1f else -1f
+
+internal enum class ArtworkSwipe { Next, Previous }
+
+/** What releasing a drag of [dragPx] (signed, on screen) on the artwork skips to, if it went far enough. */
+internal fun artworkSwipe(dragPx: Float, thresholdPx: Float, layoutDirection: LayoutDirection): ArtworkSwipe? {
+    val towardsNext = dragPx * artworkNextDirection(layoutDirection)
+    return when {
+        towardsNext >= thresholdPx -> ArtworkSwipe.Next
+        towardsNext <= -thresholdPx -> ArtworkSwipe.Previous
+        else -> null
+    }
+}
+
+/**
+ * Where a skip throws the sleeve, [distance] off the side the drag went; the new cover comes in
+ * from the other side.
+ */
+internal fun artworkSkipExit(next: Boolean, distance: Float, layoutDirection: LayoutDirection): Float {
+    val towardsNext = artworkNextDirection(layoutDirection)
+    return (if (next) towardsNext else -towardsNext) * distance
+}
+
+/**
+ * A rect worked out from a box's left edge, moved to the start edge the reading direction gives:
+ * mirrored across [boxWidth] in RTL, where the collapsed header's credits and the sleeve's slot sit
+ * from the right.
+ */
+internal fun Rect.fromStart(boxWidth: Float, layoutDirection: LayoutDirection): Rect =
+    if (layoutDirection == LayoutDirection.Rtl) Rect(boxWidth - right, top, boxWidth - left, bottom) else this
+
+/**
+ * The sleeve's layout: places its content itself, in the parent's own pixels, and reports no height
+ * of its own. As wide as the parent, not zero: a Box puts a zero-wide child at its right edge in RTL,
+ * and place() does not mirror, so the artwork landed off screen.
+ */
+internal fun MeasureScope.sleeveLayout(
+    constraints: Constraints,
+    placementBlock: Placeable.PlacementScope.() -> Unit,
+): MeasureResult = layout(constraints.maxWidth, 0) { placementBlock() }
 
 /**
  * What one frame of docking into the mini player worked out — see
@@ -1218,6 +1269,8 @@ fun NowPlayingScreen(
     // Horizontal fling anywhere on the player skips tracks; the artwork
     // follows the finger so the gesture has something to hold on to.
     val swipeThreshold = with(density) { 72.dp.toPx() }
+    val layoutDirection = LocalLayoutDirection.current
+    val nextDirection = artworkNextDirection(layoutDirection)
     // Where the finger has dragged the sleeve to, and the sleeve springing
     // after it. What animateFloatAsState does inside — a conflated channel of
     // targets, each chased from the current velocity — but fed straight from
@@ -1246,7 +1299,7 @@ fun NowPlayingScreen(
         swipeScope.launch {
             swipeFlying.value = true
             try {
-                val exit = (if (next) -1f else 1f) * windowWidthPx.coerceAtLeast(swipeThreshold * 4f)
+                val exit = artworkSkipExit(next, windowWidthPx.coerceAtLeast(swipeThreshold * 4f), layoutDirection)
                 // Not cancellable: a new drag landing mid-flight must not swallow the skip it started.
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                     runCatching { swipeSettle.animateTo(exit, tween(170, easing = FastOutSlowInEasing)) }
@@ -1264,8 +1317,7 @@ fun NowPlayingScreen(
     val swipeHintShown by remember(swipeThreshold) {
         derivedStateOf { abs(swipeSettle.value) / swipeThreshold > 0.01f }
     }
-    // A leftward drag (negative offset) is the one that skips forward.
-    val swipeHintNext by remember { derivedStateOf { swipeSettle.value < 0f } }
+    val swipeHintNext by remember(nextDirection) { derivedStateOf { swipeSettle.value * nextDirection > 0f } }
 
     // Signature Apple Music touch: the sleeve shrinks back while paused.
     val artScale by animateFloatAsState(
@@ -1601,7 +1653,7 @@ fun NowPlayingScreen(
     // screen, the landscape one on the sleeve alone — the right column there is
     // full of horizontal sliders and a lyric list that should not be one stray
     // sideways drag away from changing the song.
-    val skipSwipeGesture = Modifier.pointerInput(showAudioPipeline, showCast, panelScrolling, controlsLocked) {
+    val skipSwipeGesture = Modifier.pointerInput(showAudioPipeline, showCast, panelScrolling, controlsLocked, layoutDirection) {
         if (showAudioPipeline || showCast || panelScrolling) return@pointerInput
         var total = 0f
         detectHorizontalDragGestures(
@@ -1611,17 +1663,17 @@ fun NowPlayingScreen(
                 // The same two buzzes the transport glyphs give, so swiping the
                 // sleeve and tapping skip feel like one gesture with two
                 // spellings.
-                val crossed = total <= -swipeThreshold || total >= swipeThreshold
+                val swipe = artworkSwipe(total, swipeThreshold, layoutDirection)
                 when {
                     // Still tracks the finger and still springs back, so the
                     // sleeve does not feel dead — it just says why it did not
                     // move on.
-                    controlsLocked -> if (crossed) onBlockedControl()
-                    total <= -swipeThreshold -> {
+                    controlsLocked -> if (swipe != null) onBlockedControl()
+                    swipe == ArtworkSwipe.Next -> {
                         haptics.play(Haptic.SkipNext)
                         if (hasNext) { flySkip(true); return@detectHorizontalDragGestures } else onNext()
                     }
-                    total >= swipeThreshold -> {
+                    swipe == ArtworkSwipe.Previous -> {
                         haptics.play(Haptic.SkipPrevious)
                         flySkip(false)
                         return@detectHorizontalDragGestures
@@ -2954,7 +3006,7 @@ fun NowPlayingScreen(
                         fun artTop(): Dp = lerp(groupTop, 0.dp, p())
                         // Expanded and height-bound, the sleeve is narrower than the
                         // player and has to be centred in it; collapsed, it belongs
-                        // hard against the left edge with the credits beside it.
+                        // hard against the start edge with the credits beside it.
                         fun artStart(): Dp = lerp((maxWidth - fullArt) / 2, 0.dp, p())
                         fun regularTitleTop(): Dp = lerp(groupTop + fullArt + ART_TITLE_GAP, 0.dp, p())
                         // Once Spotify's control deck has left, keep the only remaining
@@ -3042,7 +3094,7 @@ fun NowPlayingScreen(
                             val square = Rect(
                                 offset = Offset(artStart().roundToPx().toFloat(), artTop().roundToPx().toFloat()),
                                 size = Size(side, side),
-                            )
+                            ).fromStart(boxWidthPx.toFloat(), layoutDirection)
                             if (!videoMode) return@with square
                             // A music video's card is its picture box: the
                             // player's full width at the video's shape, centred
@@ -3067,7 +3119,7 @@ fun NowPlayingScreen(
                                 )
                             }
                             val thumbSide = with(density) { THUMB_SIZE.roundToPx().toFloat() }
-                            val thumb = Rect(Offset.Zero, Size(thumbSide, thumbSide))
+                            val thumb = Rect(Offset.Zero, Size(thumbSide, thumbSide)).fromStart(boxWidthPx.toFloat(), layoutDirection)
                             return lerp(card, lerp(banner, thumb, p()), share)
                         }
                         // The box's left edge in the player — the gutter, which the two
@@ -3135,10 +3187,10 @@ fun NowPlayingScreen(
                             modifier = Modifier
                                 // Measured and placed at layout time rather than in
                                 // composition, so the collapse costs a layout pass and
-                                // not a recomposition per frame. Reports no size of its
+                                // not a recomposition per frame. Reports no height of its
                                 // own: the banner is wider than this box, and a child
                                 // measured past its constraints gets re-centred on them.
-                                .layout { measurable, _ ->
+                                .layout { measurable, constraints ->
                                     // Stashed for the tile inside, which is measured
                                     // within this, and for the player's own draw.
                                     val mini = miniInBox()
@@ -3150,7 +3202,7 @@ fun NowPlayingScreen(
                                     val placeable = measurable.measure(
                                         Constraints.fixed(rect.width.roundToInt(), rect.height.roundToInt()),
                                     )
-                                    layout(0, 0) {
+                                    sleeveLayout(constraints) {
                                         val x = rect.left.roundToInt()
                                         val y = rect.top.roundToInt()
                                         dockFrame.portalLeft = (boxLeftPx + x).toFloat()
@@ -3284,13 +3336,13 @@ fun NowPlayingScreen(
                             // cover, which hides it the moment there is one.
                             Box(
                                 modifier = Modifier
-                                    .layout { measurable, _ ->
+                                    .layout { measurable, constraints ->
                                         val card = towardsDock(cardRect(), dockFrame.miniInBox)
                                         val sleeve = dockFrame.sleeve
                                         val placeable = measurable.measure(
                                             Constraints.fixed(card.width.roundToInt(), card.height.roundToInt()),
                                         )
-                                        layout(0, 0) {
+                                        sleeveLayout(constraints) {
                                             placeable.place(
                                                 (card.left - sleeve.left).roundToInt(),
                                                 (card.top - sleeve.top).roundToInt(),

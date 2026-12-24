@@ -6,6 +6,7 @@ import android.content.Intent
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import com.music.laya.recognition.recognizeShortcutIntents
+import com.music.laya.widget.PlaybackShortcutActivity
 import androidx.core.graphics.drawable.IconCompat
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
@@ -367,29 +368,34 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
     }
 
     /**
-     * The launcher's long-press entries — Search, as Spotify has, and Recognize
-     * music, as Shazam has. Dynamic rather than a static shortcuts.xml because
+     * The launcher's long-press entries — Play/Pause, Search and Recognize.
+     * Dynamic rather than a static shortcuts.xml because
      * the dev and prod flavours are different packages, and a static shortcut
      * has to name its package outright. Re-published on every start, which also
      * re-labels them after a language change; a launcher that rate-limits or
      * refuses shortcuts just goes without.
      */
     private fun registerShortcuts() {
+        val playback = ShortcutInfoCompat.Builder(this, SHORTCUT_PLAYBACK)
+            .setShortLabel(getString(R.string.tile_playback))
+            .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_playback))
+            .setIntent(Intent(PlaybackShortcutActivity.ACTION, null, this, PlaybackShortcutActivity::class.java))
+            .setRank(0)
+            .build()
         val search = ShortcutInfoCompat.Builder(this, SHORTCUT_SEARCH)
             .setShortLabel(getString(R.string.search))
             .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_search))
             .setIntent(Intent(MusicLink.ACTION_OPEN_SEARCH, null, this, MainActivity::class.java))
-            .setRank(0)
+            .setRank(1)
             .build()
         val recognize = ShortcutInfoCompat.Builder(this, SHORTCUT_RECOGNIZE)
             .setShortLabel(getString(R.string.recognize_title))
             .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_recognize))
             .setIntents(recognizeShortcutIntents(this))
-            .setRank(1)
+            .setRank(2)
             .build()
         runCatching {
-            ShortcutManagerCompat.pushDynamicShortcut(this, search)
-            ShortcutManagerCompat.pushDynamicShortcut(this, recognize)
+            ShortcutManagerCompat.addDynamicShortcuts(this, listOf(playback, search, recognize))
         }
     }
 
@@ -399,6 +405,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
 
         private const val SHORTCUT_SEARCH = "search"
         private const val SHORTCUT_RECOGNIZE = "recognize"
+        private const val SHORTCUT_PLAYBACK = "playback"
 
         /**
          * One-time move from region-less script tags to regional ones.

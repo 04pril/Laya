@@ -73,18 +73,10 @@ class MediaWidgetActions : BroadcastReceiver() {
     }
 
     private fun MediaController.execute(action: String) {
+        if (action == ACTION_TOGGLE) return toggleWidgetPlayback()
         // No live or restored queue means the buttons have nothing to control.
         if (mediaItemCount == 0) return
         when (action) {
-            ACTION_TOGGLE -> if (playWhenReady) {
-                pause()
-            } else {
-                // Sitting at the end of the queue, play() alone would set
-                // playWhenReady on a player with nowhere left to go.
-                if (playbackState == Player.STATE_ENDED) seekTo(0L)
-                prepareIfIdle()
-                play()
-            }
             // Skipping does not start anything that wasn't already started —
             // skipping while paused leaves you paused, here as everywhere else.
             // The prepare is so the new track actually loads, and so the session
@@ -112,11 +104,6 @@ class MediaWidgetActions : BroadcastReceiver() {
         }
     }
 
-    /** An idle player ignores transport commands until it is prepared. */
-    private fun MediaController.prepareIfIdle() {
-        if (playbackState == Player.STATE_IDLE) prepare()
-    }
-
     companion object {
 
         const val ACTION_TOGGLE = "com.music.laya.widget.TOGGLE"
@@ -124,6 +111,10 @@ class MediaWidgetActions : BroadcastReceiver() {
         const val ACTION_PREVIOUS = "com.music.laya.widget.PREVIOUS"
         const val ACTION_LIKE = "com.music.laya.widget.LIKE"
         const val ACTION_SHUFFLE = "com.music.laya.widget.SHUFFLE"
+
+        fun togglePlayback(context: Context) {
+            context.sendBroadcast(Intent(context, MediaWidgetActions::class.java).setAction(ACTION_TOGGLE))
+        }
 
         fun pendingIntent(context: Context, action: String): PendingIntent =
             PendingIntent.getBroadcast(
@@ -147,4 +138,24 @@ class MediaWidgetActions : BroadcastReceiver() {
         /** Backstop for a session that never connects. Inside the broadcast window. */
         private const val GIVE_UP_MS = 7_000L
     }
+}
+
+internal fun Player.widgetPlaybackRequested(playing: Boolean? = null): Boolean =
+    playbackState != Player.STATE_ENDED && (playing ?: playWhenReady)
+
+internal fun Player.toggleWidgetPlayback() {
+    if (mediaItemCount == 0) return
+    if (widgetPlaybackRequested()) {
+        pause()
+    } else {
+        // At the end of the queue, play() alone has nowhere to go.
+        if (playbackState == Player.STATE_ENDED) seekTo(0L)
+        prepareIfIdle()
+        play()
+    }
+}
+
+/** An idle player ignores transport commands until it is prepared. */
+private fun Player.prepareIfIdle() {
+    if (playbackState == Player.STATE_IDLE) prepare()
 }

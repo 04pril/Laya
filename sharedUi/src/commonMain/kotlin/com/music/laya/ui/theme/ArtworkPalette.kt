@@ -151,7 +151,14 @@ fun rememberArtworkPalette(
 fun rememberArtworkTopBandLuminance(
     imageUrl: String?,
     artPx: Int = CARD_ART_PX,
-): Float? = rememberArtworkSeed(imageUrl, artPx)?.topBandLuminance
+): Float? = rememberArtworkSeed(imageUrl, artPx)?.bandLuminances?.first()
+
+/** The artwork's relative luminance in [LUMINANCE_BANDS] even bands from the top down; null until it has been read. */
+@Composable
+internal fun rememberArtworkBandLuminances(
+    imageUrl: String?,
+    artPx: Int = CARD_ART_PX,
+): List<Float>? = rememberArtworkSeed(imageUrl, artPx)?.bandLuminances
 
 /**
  * The pale tint the player sets its secondary text and glyphs in, or null
@@ -235,13 +242,13 @@ private const val TINT_FADE_MS = 260
 
 /**
  * The raw artwork colours: what the page is mostly made of, its brightest
- * note, and what its bottom edge averages out to.
+ * note, what its bottom edge averages out to, and how light it is down its height.
  */
 private data class Seed(
     val dominant: Color,
     val vibrant: Color,
     val edge: Color,
-    val topBandLuminance: Float,
+    val bandLuminances: List<Float>,
 )
 
 private fun seedOf(bitmap: ImageBitmap): Seed? {
@@ -271,7 +278,7 @@ private fun seedOf(bitmap: ImageBitmap): Seed? {
         dominant = Color(dominant.rgb),
         vibrant = Color(vibrant.rgb),
         edge = bitmap.bottomEdgeColor(),
-        topBandLuminance = bitmap.topBandRelativeLuminance(),
+        bandLuminances = List(LUMINANCE_BANDS, bitmap::bandRelativeLuminance),
     )
 }
 
@@ -283,7 +290,7 @@ private fun ArtworkKeyColors.toSeed() = Seed(
     dominant = background,
     vibrant = accent,
     edge = background,
-    topBandLuminance = relativeLuminance(background.toArgb()),
+    bandLuminances = List(LUMINANCE_BANDS) { relativeLuminance(background.toArgb()) },
 )
 
 private const val SWATCH_COUNT = 24
@@ -322,15 +329,16 @@ private const val EDGE_BAND = 0.18f
 
 /**
  * The status inset occupies only the upper sliver of the full-bleed hero on a
- * phone. Keep this tight so titles or faces lower in the cover do not decide
- * the icon colour for pixels that are never behind the system bar.
+ * phone. Keep the bands tight so titles or faces lower in the cover do not
+ * decide the icon colour for pixels that are not behind the system bar.
  */
-private const val TOP_BAND = 0.10f
+private const val LUMINANCE_BANDS = 10
 
-private fun ImageBitmap.topBandRelativeLuminance(): Float {
-    val band = (height * TOP_BAND).toInt().coerceIn(1, height)
-    val pixels = IntArray(width * band)
-    readPixels(pixels, startX = 0, startY = 0, width = width, height = band)
+private fun ImageBitmap.bandRelativeLuminance(index: Int): Float {
+    val top = (height * index / LUMINANCE_BANDS).coerceIn(0, height - 1)
+    val rows = (height / LUMINANCE_BANDS).coerceIn(1, height - top)
+    val pixels = IntArray(width * rows)
+    readPixels(pixels, startX = 0, startY = top, width = width, height = rows)
     return averageRelativeLuminance(pixels)
 }
 

@@ -301,6 +301,8 @@
     <string name="discord_token">Discord-Token</string>
     <string name="discord_token_description">Füge deinen Discord-Konto-Token ein. Er bleibt verschlüsselt auf diesem Gerät gespeichert und wird nur an Discord gesendet.</string>
     <string name="discord_token_rejected">Discord hat diesen Token abgelehnt.</string>
+    <string name="discord_sign_in_refused">Discord hat deine Anmeldung abgelehnt.</string>
+    <string name="discord_sign_in_check_failed">Deine Discord-Anmeldung konnte nicht überprüft werden. Versuche es erneut.</string>
     <string name="discord_token_warning">Discord bietet keine API, mit der Apps deine Presence festlegen können. Diese Funktion meldet sich daher als dein Konto an und nutzt Discords Protokoll. Dein Token bleibt verschlüsselt auf diesem Gerät gespeichert und wird nur an Discord gesendet. Er gewährt Zugriff auf dein gesamtes Konto, und Kontoautomatisierung verstößt gegen Discords Nutzungsbedingungen. Verwende ihn nur, wenn du dieses Risiko akzeptierst.</string>
     <string name="dislike">Nicht gefällt mir</string>
     <string name="done">Fertig</string>
@@ -1458,4 +1460,7 @@
     <string name="direct_source_stream">Direkt von der Quelle streamen</string>
     <string name="direct_source_stream_subtitle">Ab dem ersten Ton von Quellen über YouTube abspielen, ohne Wechsel mitten im Song</string>
     <string name="direct_source_stream_in_party">Aus, solange du in einer „Gemeinsam hören“-Party bist</string>
+    <string name="tile_playback">Abspielen oder Pausieren</string>
+    <string name="tile_playing">Spielt</string>
+    <string name="tile_paused">Pausiert</string>
 </resources>

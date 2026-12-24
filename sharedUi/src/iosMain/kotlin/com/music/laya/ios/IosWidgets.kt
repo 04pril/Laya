@@ -1,13 +1,22 @@
 package com.music.laya.ios
 
+import com.music.laya.data.LikeState
 import com.music.laya.data.YtMusicRepository
+import com.music.laya.data.model.HEADER_ART_PX
+import com.music.laya.data.model.LikeStatus
 import com.music.laya.data.model.SearchFilter
 import com.music.laya.data.model.SearchResult
+import com.music.laya.data.model.Song
+import com.music.laya.data.model.artworkAt
+import com.music.laya.data.settings.AppSettings
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import platform.Foundation.NSString
 import platform.Foundation.stringByRemovingPercentEncoding
 
@@ -34,7 +43,7 @@ interface WidgetHost {
 }
 
 /** What the widgets show of the playing track: the fields of Android's MediaWidgetSnapshot. */
-internal data class WidgetState(
+private data class WidgetState(
     val mediaId: String?,
     val title: String,
     val artist: String,
@@ -46,6 +55,8 @@ internal data class WidgetState(
     val canLike: Boolean,
     val shuffleEnabled: Boolean,
 )
+
+private data class WidgetPlayback(val song: Song?, val playing: Boolean, val hasPrevious: Boolean, val hasNext: Boolean)
 
 /**
  * The widgets' way into the app. Their buttons (an App Intent run in this process) and links (laya://widget/…) arrive
@@ -61,9 +72,37 @@ object IosWidgets {
     /** The commands that need no UI, run straight on the shared player when none is up. */
     private val headless = setOf("toggle", "next", "previous", "shuffle")
 
-    internal fun publish(s: WidgetState) = host?.publish(
-        s.mediaId, s.title, s.artist, s.artworkUrl, s.isPlaying, s.hasPrevious, s.hasNext, s.isLiked, s.canLike, s.shuffleEnabled,
-    )
+    private val scope = MainScope()
+    private var playbackObserver: Job? = null
+
+    internal fun observePlayback(player: IosPlayer) {
+        if (playbackObserver?.isActive == true) return
+        playbackObserver = scope.launch {
+            val playback = widgetSnapshots {
+                WidgetPlayback(player.song, player.isPlaying || player.isLoading, player.hasPrevious, player.hasNext)
+            }
+            combine(playback, LikeState.overrides, IosAuth.signedIn, AppSettings.shuffleEnabled) { state, likes, signedIn, shuffle ->
+                val song = state.song
+                WidgetState(
+                    song?.videoId, song?.title.orEmpty(), song?.artist.orEmpty(),
+                    song?.artworkAt(HEADER_ART_PX) ?: song?.thumbnailUrl,
+                    state.playing, state.hasPrevious, state.hasNext,
+                    song != null && likes[song.videoId] == LikeStatus.LIKE,
+                    signedIn && song != null && song.localUri == null,
+                    shuffle,
+                )
+            }.distinctUntilChanged().collect(::publish)
+        }
+    }
+
+    private fun observedPlayer(engine: AudioEngine): IosPlayer =
+        IosPlayer.shared(engine).also(::observePlayback)
+
+    private fun publish(s: WidgetState) {
+        host?.publish(
+            s.mediaId, s.title, s.artist, s.artworkUrl, s.isPlaying, s.hasPrevious, s.hasNext, s.isLiked, s.canLike, s.shuffleEnabled,
+        )
+    }
 
     private val queue = Channel<String>(Channel.UNLIMITED)
     internal val commands: Flow<String> = queue.receiveAsFlow()
@@ -79,18 +118,31 @@ object IosWidgets {
             com.music.laya.data.recognition.MusicRecognizer.cancel()
             return true
         }
+        if (command == "toggle" && (if (ready) IosPlayer.instance?.song == null else engine == null)) return true
+        val requestedPlaying = when (command) {
+            "transport_play" -> true
+            "transport_pause" -> false
+            else -> null
+        }
         // An AudioPlaybackIntent tap with the app's UI gone: iOS launched this process in the background and
         // refuses to bring any UI up (continue-in-foreground from a widget is denied, NSCocoaErrorDomain 3072),
         // so transport commands run headless on the shared player, which restores its queue in init.
         val e = engine
-        if (!ready && e != null && command in headless) {
+        if (requestedPlaying != null && e == null) return true
+        if (e != null && (requestedPlaying != null || (!ready && command in headless))) {
             platform.darwin.dispatch_async(platform.darwin.dispatch_get_main_queue()) {
-                val p = IosPlayer.shared(e)
+                if (IosPlayer.instance == null && IosPlayerStore.load() == null) return@dispatch_async
+                val p = observedPlayer(e)
+                if (p.song == null) return@dispatch_async
+                if (requestedPlaying != null) {
+                    if (!requestedPlaying || (!p.isPlaying && !p.isLoading)) p.setPlaying(requestedPlaying)
+                    return@dispatch_async
+                }
                 when (command) {
                     "toggle" -> p.togglePlayPause()
                     "next" -> p.next()
                     "previous" -> p.previous()
-                    "shuffle" -> p.setShuffle(!com.music.laya.data.settings.AppSettings.shuffleEnabled.value)
+                    "shuffle" -> p.setShuffle(!AppSettings.shuffleEnabled.value)
                 }
             }
             return true
@@ -106,8 +158,8 @@ object IosWidgets {
      */
     fun playRequest(query: String?, done: (Boolean) -> Unit) {
         val e = engine ?: return done(false)
-        MainScope().launch {
-            val player = IosPlayer.shared(e)
+        scope.launch {
+            val player = observedPlayer(e)
             val words = query?.trim().orEmpty()
             if (words.isEmpty()) {
                 if (player.song == null) return@launch done(false)

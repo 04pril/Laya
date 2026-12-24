@@ -30,6 +30,8 @@ import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.sources.SourceKind
 import com.music.laya.data.sources.SourceRegistry
@@ -477,6 +479,7 @@ fun MediaItem.toSong() = Song(
     playbackSourceId = mediaMetadata.extras?.getString(EXTRA_PLAYBACK_SOURCE_ID),
     localUri = localSourceUri,
     localPath = localSourcePath,
+    videoType = personalUploadVideoType(mediaMetadata.extras?.getBoolean(EXTRA_PERSONAL_UPLOAD) == true),
 )
 
 /**
@@ -702,6 +705,9 @@ private const val EXTRA_SOURCE_HI_RES = "laya.sourceHiRes"
 private const val EXTRA_IS_VIDEO = "laya.isVideo"
 private const val EXTRA_VIDEO_ORIGIN = "laya.isVideoOrigin"
 
+/** The listener's own YouTube Music upload, kept on the item: the in-memory upload list forgets it on a restart. */
+private const val EXTRA_PERSONAL_UPLOAD = "laya.personalUpload"
+
 /** Set only on the replacement item produced by [QualityUpgrade]. */
 const val EXTRA_QUALITY_UPGRADED = "laya.qualityUpgraded"
 
@@ -894,7 +900,8 @@ fun Song.toMediaItem(): MediaItem {
                     artistId != null || albumId != null || setVideoId != null ||
                     isExplicit != null || isVideo || isVideoOrigin || isRegularYouTube || radioName != null ||
                     sourceQuality != null ||
-                    playbackSource != null || playbackSourceType != null || playbackSourceId != null
+                    playbackSource != null || playbackSourceType != null || playbackSourceId != null ||
+                    isPersonalUpload()
                 ) {
                     setExtras(bundleOf(*exportedMetadataExtras(isLocal)))
                 }
@@ -941,6 +948,7 @@ internal fun Song.exportedMetadataExtras(isLocal: Boolean): Array<Pair<String, A
     EXTRA_VIDEO_ORIGIN to isVideoOrigin,
     EXTRA_SOURCE_QUALITY to sourceQuality,
     EXTRA_SOURCE_HI_RES to sourceHiRes,
+    EXTRA_PERSONAL_UPLOAD to isPersonalUpload(),
 )
 
 /**

@@ -5,6 +5,9 @@ import com.music.laya.data.model.ArtistRef
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.canvas.LockScreenCanvas
+import com.music.laya.data.innertube.UploadedTracks
+import com.music.laya.data.model.isPersonalUpload
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -497,6 +500,59 @@ class BoundedContextPersistenceTest {
             ),
         )
         assertNull(BoundedContextPersistence.encode(illegalUnanchored))
+    }
+
+    @Test
+    fun `a personal upload is still one after its queue is restored in a new process`() {
+        val source = QueueSource("Uploads", PlaybackSourceType.BROWSE, "FEmusic_library_privately_owned_tracks")
+        val canonical = List(2) { song("track-$it") }
+        UploadedTracks.mark("track-0")
+        val raw = try {
+            requireNotNull(
+                BoundedContextPersistence.encode(
+                    state(
+                        canonical,
+                        source,
+                        QueueWindow(2).startAt(0).snapshot(),
+                        entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+                        currentIndex = 0,
+                        sourceSnapshot = context(canonical, source),
+                    ),
+                ),
+            )
+        } finally {
+            // A restart: the in-memory upload list starts empty.
+            UploadedTracks.forget("track-0")
+        }
+        val restored = requireNotNull(BoundedContextPersistence.decode(raw))
+
+        val current = restored.entries.single().song
+        assertTrue(current.isPersonalUpload())
+        assertFalse(LockScreenCanvas.searchable(current))
+        assertTrue(restored.context.songs[0].isPersonalUpload())
+        assertFalse(restored.context.songs[1].isPersonalUpload())
+        assertTrue(LockScreenCanvas.searchable(restored.context.songs[1]))
+        assertEquals(2, Regex("\"personalUpload\"").findAll(raw).count()) // the upload's entry and context row only
+    }
+
+    @Test
+    fun `an ordinary song's stored form gains no upload field`() {
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val canonical = List(2) { song("track-$it") }
+        val raw = requireNotNull(
+            BoundedContextPersistence.encode(
+                state(
+                    canonical,
+                    source,
+                    QueueWindow(2).startAt(0).snapshot(),
+                    entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+                    currentIndex = 0,
+                    sourceSnapshot = context(canonical, source),
+                ),
+            ),
+        )
+
+        assertFalse(raw.contains("personalUpload"))
     }
 
     private fun context(

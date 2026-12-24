@@ -405,8 +405,9 @@ class AudioSourceBadgeLayoutTest {
         val remaining = on.texts.single { it.first.matches(Regex("^-\\d{3}:\\d\\d$")) }.second
         val source = assertNotNull(on.textBounds(sourceName))
         assertEquals(off.bounds, on.bounds)
-        assertTrue(source.left > remaining.right && source.right <= badge.left, "$remaining | $source | $badge")
-        assertEquals(on.axis(), (source.left + badge.right + off.badgeLead()) / 2, 1.5f, "Read right to left, still centred together")
+        // The scrubber runs left to right in every language, and the badge row on its line with it.
+        assertTrue(source.left >= badge.right && source.right < remaining.left, "$badge | $source | $remaining")
+        assertEquals(on.axis(), (badge.left - off.badgeLead() + source.right) / 2, 1.5f, "Still centred together")
 
         val narrowOff = render(1080, false)
         val narrowOn = render(1080, true)

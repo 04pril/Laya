@@ -54,8 +54,7 @@ internal fun discordClose(code: Short?, reason: String?): String {
 }
 
 /**
- * Discord accepts the socket before rejecting a bad token, so that loop runs about once a second for
- * as long as playback lives. Written out in full it would push everything else out of the track log.
+ * Frequent reconnects would push everything else out of the track log if written out in full.
  */
 internal class DiscordGatewayLog(
     private val clock: () -> Long,
@@ -98,6 +97,8 @@ internal class DiscordGatewayLog(
 
     fun clientClosed() = log("Discord gateway client_closed")
 
+    fun authenticationRefused() = log("Discord gateway retries_stopped reason=authentication_refused")
+
     private companion object {
         const val FULL_ATTEMPTS = 8
     }
@@ -108,6 +109,7 @@ internal enum class DiscordPushOutcome(val text: String) {
     DUPLICATE("already_delivered"),
     TIMEOUT("session_wait_timeout"),
     RPC_CLOSED("failed stage=waiting_for_session error=rpc_closed"),
+    AUTHENTICATION_REFUSED("failed stage=waiting_for_session error=authentication_refused"),
     SOCKET_DOWN("failed stage=socket_send error=socket_down"),
 }
 

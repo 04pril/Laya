@@ -301,6 +301,8 @@
     <string name="discord_token">Discord टोकन</string>
     <string name="discord_token_description">अपना Discord खाता टोकन पेस्ट करें। यह इस डिवाइस पर एन्क्रिप्टेड रहता है और केवल Discord को भेजा जाता है।</string>
     <string name="discord_token_rejected">Discord ने वह टोकन अस्वीकार कर दिया।</string>
+    <string name="discord_sign_in_refused">Discord ने आपका साइन-इन अस्वीकार कर दिया।</string>
+    <string name="discord_sign_in_check_failed">आपके Discord साइन-इन की पुष्टि नहीं हो सकी। फिर से कोशिश करें।</string>
     <string name="discord_token_warning">Discord कोई ऐसा API नहीं देता जिससे ऐप्स आपकी प्रेज़ेंस सेट कर सकें, इसलिए यह फ़ीचर आपके खाते के रूप में साइन इन करता है और Discord के प्रोटोकॉल का इस्तेमाल करता है। आपका टोकन इस डिवाइस पर एन्क्रिप्टेड रहता है और केवल Discord को भेजा जाता है। यह आपके पूरे खाते तक पहुंच देता है, और खाता ऑटोमेशन Discord की शर्तों का उल्लंघन करता है। इसे तभी इस्तेमाल करें जब आप यह जोखिम स्वीकार करते हों।</string>
     <string name="dislike">नापसंद</string>
     <string name="done">हो गया</string>
@@ -1458,4 +1460,7 @@
     <string name="direct_source_stream">सीधे सोर्स से स्ट्रीम</string>
     <string name="direct_source_stream_subtitle">पहले सुर से ही YouTube से ऊपर के सोर्स से चलाएं, गाने के बीच में बदलाव नहीं</string>
     <string name="direct_source_stream_in_party">साथ में सुनें पार्टी में रहते समय बंद</string>
+    <string name="tile_playback">चलाएं या रोकें</string>
+    <string name="tile_playing">चल रहा है</string>
+    <string name="tile_paused">रुका हुआ</string>
 </resources>

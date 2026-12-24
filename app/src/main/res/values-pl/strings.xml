@@ -299,6 +299,8 @@
     <string name="discord_token">Token Discord</string>
     <string name="discord_token_description">Wklej token swojego konta Discord. Pozostaje on zaszyfrowany na tym urządzeniu i jest wysyłany tylko do Discorda.</string>
     <string name="discord_token_rejected">Discord odrzucił ten token.</string>
+    <string name="discord_sign_in_refused">Discord odrzucił logowanie.</string>
+    <string name="discord_sign_in_check_failed">Nie udało się zweryfikować logowania do Discorda. Spróbuj ponownie.</string>
     <string name="discord_token_warning">Discord nie oferuje API, które pozwala aplikacjom na ustawianie statusu aktywności, więc ta funkcja loguje się na twoje konto i używa protokołu Discorda. Twój token pozostaje zaszyfrowany na tym urządzeniu i jest wysyłany tylko do Discorda. Daje dostęp do całego konta, a automatyzacja konta narusza regulamin Discorda. Używaj tylko jeśli akceptujesz to ryzyko.</string>
     <string name="dislike">Nie lubię</string>
     <string name="done">Gotowe</string>
@@ -1495,4 +1497,7 @@
     <string name="direct_source_stream">Strumień prosto ze źródła</string>
     <string name="direct_source_stream_subtitle">Odtwarzaj ze źródeł powyżej YouTube od pierwszej nuty, bez zmiany w trakcie utworu</string>
     <string name="direct_source_stream_in_party">Wyłączone podczas imprezy Słuchajcie razem</string>
+    <string name="tile_playback">Odtwórz lub wstrzymaj</string>
+    <string name="tile_playing">Odtwarzanie</string>
+    <string name="tile_paused">Wstrzymano</string>
 </resources>

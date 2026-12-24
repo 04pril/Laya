@@ -527,6 +527,75 @@ data class HomeFeed(
     val chips: List<MoodGenre> = emptyList(),
 )
 
+/** One Home load, shared by its parallel shelf requests and its scroll/prefetch callers. */
+class HomeFeedLoad {
+    private var feed = emptyList<HomeShelf>()
+    private val supplements = mutableListOf<HomeShelf>()
+    private var recents: HomeShelf? = null
+    private var next: String? = null
+    private var inFlight: String? = null
+    private var failed = false
+    private val consumed = mutableSetOf<String>()
+
+    val retryingContinuation: Boolean get() = failed
+    var chips: List<MoodGenre> = emptyList()
+        private set
+
+    val shelves: List<HomeShelf>
+        get() {
+            val primary = listOfNotNull(recents).appendDistinct(feed)
+            return primary.appendDistinct(supplements)
+        }
+
+    fun firstPage(page: HomeFeed) {
+        feed = emptyList<HomeShelf>().appendDistinct(page.shelves)
+        next = page.continuation
+        chips = page.chips
+    }
+
+    fun refreshedWith(page: HomeFeed?): HomeFeedLoad =
+        if (page == null) this else HomeFeedLoad().apply { firstPage(page) }
+
+    fun addSupplement(shelves: List<HomeShelf>) {
+        supplements += shelves
+    }
+
+    fun replaceRecents(shelf: HomeShelf) {
+        recents = shelf
+    }
+
+    fun claimContinuation(): String? {
+        if (inFlight != null) return null
+        return next?.also { inFlight = it }
+    }
+
+    fun finishContinuation(token: String, page: HomeFeed?): Boolean {
+        if (inFlight != token) return false
+        inFlight = null
+        failed = page == null
+        if (page == null) return false
+        consumed += token
+        val merged = feed.appendDistinct(page.shelves)
+        val added = merged.size > feed.size
+        feed = merged
+        next = page.continuation?.takeIf { added && it !in consumed }
+        return added
+    }
+
+    private fun List<HomeShelf>.appendDistinct(added: List<HomeShelf>): List<HomeShelf> {
+        var shelves = this
+        val titles = mapTo(HashSet()) { it.title.lowercase() }
+        for (shelf in added) {
+            val title = shelf.title.lowercase()
+            if (title !in titles && listOf(shelf).withoutRepeatsOf(shelves).isNotEmpty()) {
+                titles += title
+                shelves = shelves + shelf
+            }
+        }
+        return shelves
+    }
+}
+
 /** One server-defined group of the buttons shown on Explore. */
 data class MoodGenreSection(
     val title: String,

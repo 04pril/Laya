@@ -45,8 +45,11 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +61,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -68,18 +73,28 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import coil3.compose.AsyncImage
 import com.music.laya.auth.SignedIn
 import com.music.laya.data.LikeState
+import com.music.laya.data.canvas.CanvasArtwork
+import com.music.laya.data.canvas.CanvasRepository
+import com.music.laya.data.canvas.LockScreenCanvas
 import com.music.laya.data.model.LikeStatus
+import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.download.Downloads
 import com.music.laya.playback.ACTION_TOGGLE_FAVORITE
 import com.music.laya.playback.ServiceLyrics
 import com.music.laya.playback.rememberMediaController
 import com.music.laya.playback.rememberPlayerState
+import com.music.laya.ui.player.CanvasArtworkPlayer
+import com.music.laya.ui.player.LocalLyricsShadow
 import com.music.laya.ui.player.LyricsOnShow
 import com.music.laya.ui.player.SyncedLyricsPanel
 import com.music.laya.ui.player.rememberMiniAutoMixArtwork
@@ -174,6 +189,12 @@ private val REFLECTION_BLUR = 7.dp
 /** How far past the screen the blurred layer reaches. */
 private val BLUR_MARGIN = 40.dp
 
+/** Under the lock screen's text: dark and soft, so it reads as depth on a light cover and vanishes on a dark one. */
+private val TEXT_SHADOW = Shadow(Color.Black.copy(alpha = 0.3f), Offset(0f, 1f), blurRadius = 8f)
+
+/** A clip this close to 1:1 fills the square cover without cropping anything that matters. */
+private val SQUARE_CLIP = 0.9f..1.1f
+
 /** Sizes the two covers are fetched at: the sharp one fills a phone's width; the blurred one needs little. */
 private const val COVER_PX = 1080
 private const val BACKDROP_PX = 240
@@ -195,6 +216,7 @@ private fun LockScreen(onClose: () -> Unit) {
     val signedIn by SignedIn.state(context).collectAsState()
     val lyricsInteractive by AppSettings.lockScreenLyricsInteractive.collectAsState()
     val showProgress by AppSettings.lockScreenProgress.collectAsState()
+    val lockCanvas = rememberLockScreenCanvas(song)
 
     Box(
         Modifier
@@ -251,8 +273,7 @@ private fun LockScreen(onClose: () -> Unit) {
                     )
                 }
             }
-            artwork(
-                cover,
+            Box(
                 Modifier
                     .offset(y = top)
                     .size(side)
@@ -269,107 +290,160 @@ private fun LockScreen(onClose: () -> Unit) {
                             blendMode = BlendMode.DstIn,
                         )
                     },
-            )
-        }
-        Column(
-            Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(horizontal = 24.dp, vertical = 16.dp),
-        ) {
-            Clock()
-            Box(Modifier.fillMaxWidth().height(260.dp).padding(top = 16.dp)) {
-                val lines = lyrics
-                // Only timed lyrics: plain text can't follow the song, so none is shown rather than that.
-                if (song != null && lines != null && lines.any { it.timeMs > 0 }) {
-                    SyncedLyricsPanel(
-                        lines = lines,
-                        trackKey = song.videoId,
-                        position = state.position,
-                        looking = false,
-                        isPlaying = state.isPlaying,
-                        onSeekToLine = { if (lyricsInteractive) controller?.seekTo(it) },
-                        centerFocus = true,
-                        subLines = subLines,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    // Read-only unless the setting says otherwise: this takes the
-                    // touches so the lines can be neither tapped nor scrolled,
-                    // and leaves them unconsumed for the swipe-up behind.
-                    if (!lyricsInteractive) {
-                        Box(
-                            Modifier.fillMaxSize().pointerInput(Unit) {
-                                awaitPointerEventScope { while (true) awaitPointerEvent() }
-                            },
+            ) {
+                artwork(cover, Modifier.fillMaxSize())
+                // Over the still cover, and only once a square frame is on screen. The reflections stay the still
+                // cover: blurring video three times a frame isn't worth the battery.
+                lockCanvas?.let { clip ->
+                    var square by remember(clip) { mutableStateOf<Boolean?>(null) }
+                    var rendered by remember(clip) { mutableStateOf(false) }
+                    // Known not to be square: unmounted, so nothing keeps decoding behind the still cover.
+                    if (square != false) {
+                        CanvasArtworkPlayer(
+                            canvas = clip,
+                            isPlaying = state.isPlaying,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { alpha = if (rendered && square == true) 1f else 0f },
+                            // 0 while it loads: not an answer yet.
+                            onAspectRatioChanged = { if (it > 0f) square = it in SQUARE_CLIP },
+                            onRenderedChanged = { rendered = it },
                         )
                     }
                 }
             }
-            Spacer(Modifier.weight(1f))
-            if (song != null) {
-                Text(
-                    song.title,
-                    color = Color.White,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    song.artist,
-                    color = Color.White.copy(alpha = 0.7f),
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (showProgress && state.durationMs > 0L) {
-                Spacer(Modifier.height(16.dp))
-                Progress(state.position.positionMs, state.durationMs) { controller?.seekTo(it) }
-            }
-            Spacer(Modifier.height(20.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
+        }
+        // A soft shadow under every word, lyrics included, so white text stays readable on a white cover; on a dark
+        // one it can't be seen. The backdrop itself is left as it is.
+        CompositionLocalProvider(
+            LocalTextStyle provides LocalTextStyle.current.copy(shadow = TEXT_SHADOW),
+            LocalLyricsShadow provides TEXT_SHADOW,
+        ) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .safeDrawingPadding()
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
             ) {
-                TransportButton(Icons.Rounded.SkipPrevious, stringResource(R.string.lock_screen_previous)) {
-                    controller?.seekToPrevious()
+                Clock()
+                Box(Modifier.fillMaxWidth().height(260.dp).padding(top = 16.dp)) {
+                    val lines = lyrics
+                    // Only timed lyrics: plain text can't follow the song, so none is shown rather than that.
+                    if (song != null && lines != null && lines.any { it.timeMs > 0 }) {
+                        SyncedLyricsPanel(
+                            lines = lines,
+                            trackKey = song.videoId,
+                            position = state.position,
+                            looking = false,
+                            isPlaying = state.isPlaying,
+                            onSeekToLine = { if (lyricsInteractive) controller?.seekTo(it) },
+                            centerFocus = true,
+                            subLines = subLines,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        // Read-only unless the setting says otherwise: this takes the
+                        // touches so the lines can be neither tapped nor scrolled,
+                        // and leaves them unconsumed for the swipe-up behind.
+                        if (!lyricsInteractive) {
+                            Box(
+                                Modifier.fillMaxSize().pointerInput(Unit) {
+                                    awaitPointerEventScope { while (true) awaitPointerEvent() }
+                                },
+                            )
+                        }
+                    }
                 }
-                TransportButton(
-                    if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    stringResource(R.string.lock_screen_play_pause),
-                    size = 64,
+                Spacer(Modifier.weight(1f))
+                if (song != null) {
+                    Text(
+                        song.title,
+                        color = Color.White,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        song.artist,
+                        color = Color.White.copy(alpha = 0.7f),
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (showProgress && state.durationMs > 0L) {
+                    Spacer(Modifier.height(16.dp))
+                    Progress(state.position.positionMs, state.durationMs) { controller?.seekTo(it) }
+                }
+                Spacer(Modifier.height(20.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    controller?.run { if (isPlaying) pause() else play() }
-                }
-                TransportButton(Icons.Rounded.SkipNext, stringResource(R.string.lock_screen_next)) {
-                    controller?.seekToNext()
-                }
-                // The notification's Favorite, on the same terms: signed in, and
-                // not a file on the device.
-                if (signedIn && song != null && song.localUri == null) {
-                    val liked = likes[song.videoId] == LikeStatus.LIKE
+                    TransportButton(Icons.Rounded.SkipPrevious, stringResource(R.string.lock_screen_previous)) {
+                        controller?.seekToPrevious()
+                    }
                     TransportButton(
-                        if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                        stringResource(R.string.lock_screen_like),
-                        tint = if (liked) Color(0xFFFF4D5E) else Color.White,
-                    ) { controller?.toggleFavorite() }
+                        if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        stringResource(R.string.lock_screen_play_pause),
+                        size = 64,
+                    ) {
+                        controller?.run { if (isPlaying) pause() else play() }
+                    }
+                    TransportButton(Icons.Rounded.SkipNext, stringResource(R.string.lock_screen_next)) {
+                        controller?.seekToNext()
+                    }
+                    // The notification's Favorite, on the same terms: signed in, and
+                    // not a file on the device.
+                    if (signedIn && song != null && song.localUri == null) {
+                        val liked = likes[song.videoId] == LikeStatus.LIKE
+                        TransportButton(
+                            if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            stringResource(R.string.lock_screen_like),
+                            tint = if (liked) Color(0xFFFF4D5E) else Color.White,
+                        ) { controller?.toggleFavorite() }
+                    }
                 }
+                Spacer(Modifier.height(20.dp))
+                Text(
+                    stringResource(R.string.lock_screen_unlock),
+                    color = Color.White.copy(alpha = 0.6f),
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .clip(CircleShape)
+                        .clickable(onClick = onClose)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                )
             }
-            Spacer(Modifier.height(20.dp))
-            Text(
-                stringResource(R.string.lock_screen_unlock),
-                color = Color.White.copy(alpha = 0.6f),
-                fontSize = 14.sp,
-                modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .clip(CircleShape)
-                    .clickable(onClick = onClose)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-            )
         }
     }
+}
+
+/**
+ * The motion art for [song] (see [CanvasRepository.lockScreenCanvasFor]) under the player's own rules
+ * ([LockScreenCanvas.allowed]), and only while this screen is started: stopped (the screen off, the phone unlocked),
+ * it unmounts the clip, which releases its decoder. Null while there is none.
+ */
+@Composable
+private fun rememberLockScreenCanvas(song: Song?): CanvasArtwork? {
+    val enabled by AppSettings.animatedCanvas.collectAsState()
+    val overCellular by AppSettings.canvasOverCellular.collectAsState()
+    val metered by AppSettings.meteredConnection.collectAsState()
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val allowed = LockScreenCanvas.allowed(enabled, overCellular, metered)
+    var found by remember(song?.videoId) { mutableStateOf<CanvasArtwork?>(null) }
+    LaunchedEffect(song?.videoId, song?.albumName, allowed) {
+        // The download record is asked too: it still knows an upload a rebuilt Song may have lost the marker for.
+        if (!allowed || song == null || Downloads.isPersonalUpload(song)) {
+            found = null
+            return@LaunchedEffect
+        }
+        // The album lands a beat after the track; a miss without it is asked again then, a hit is kept.
+        found = CanvasRepository.lockScreenCanvasFor(song) ?: found
+    }
+    return found?.takeIf { allowed && lifecycle.isAtLeast(Lifecycle.State.STARTED) }
 }
 
 @Composable

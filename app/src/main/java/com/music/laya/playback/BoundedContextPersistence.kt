@@ -6,6 +6,8 @@ import com.music.laya.data.model.ArtistRef
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -513,6 +515,8 @@ object BoundedContextPersistence {
         val playbackSource: String? = null,
         val playbackSourceType: String? = null,
         val playbackSourceId: String? = null,
+        /** The listener's own YouTube Music upload. Null, so left out of the JSON, for every other song. */
+        val personalUpload: Boolean? = null,
     ) {
         fun toSong(): Song? {
             if (videoId.isBlank()) return null
@@ -548,6 +552,7 @@ object BoundedContextPersistence {
                 playbackSource = playbackSource,
                 playbackSourceType = sourceType,
                 playbackSourceId = playbackSourceId,
+                videoType = personalUploadVideoType(personalUpload == true),
             )
         }
 
@@ -579,6 +584,7 @@ object BoundedContextPersistence {
                 playbackSource = song.playbackSource,
                 playbackSourceType = song.playbackSourceType?.name,
                 playbackSourceId = song.playbackSourceId,
+                personalUpload = true.takeIf { song.isPersonalUpload() },
             )
         }
     }

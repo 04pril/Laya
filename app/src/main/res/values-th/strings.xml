@@ -320,6 +320,8 @@
     <string name="discord_token">โทเคน Discord</string>
     <string name="discord_token_description">วางโทเคนบัญชี Discord ของคุณ โทเคนจะถูกเข้ารหัสไว้ในอุปกรณ์นี้และส่งไปยัง Discord เท่านั้น</string>
     <string name="discord_token_rejected">Discord ปฏิเสธโทเคนนั้น</string>
+    <string name="discord_sign_in_refused">Discord ปฏิเสธการเข้าสู่ระบบของคุณ</string>
+    <string name="discord_sign_in_check_failed">ตรวจสอบการเข้าสู่ระบบ Discord ไม่ได้ โปรดลองอีกครั้ง</string>
     <string name="discord_token_warning">Discord ไม่มี API ให้แอปตั้งค่าสถานะของคุณ ฟีเจอร์นี้จึงลงชื่อเข้าใช้ในนามบัญชีของคุณและใช้โปรโตคอลของ Discord โทเคนของคุณจะถูกเข้ารหัสไว้ในอุปกรณ์นี้และส่งไปยัง Discord เท่านั้น แต่มันให้สิทธิ์เข้าถึงบัญชีทั้งหมดของคุณ และการทำงานอัตโนมัติกับบัญชีถือเป็นการละเมิดข้อกำหนดของ Discord ใช้ฟีเจอร์นี้เฉพาะเมื่อคุณยอมรับความเสี่ยงนี้</string>
     <string name="dislike">ไม่ชอบ</string>
     <string name="done">เสร็จสิ้น</string>
@@ -1441,4 +1443,7 @@
     <string name="direct_source_stream">สตรีมตรงจากแหล่งที่มา</string>
     <string name="direct_source_stream_subtitle">เล่นจากแหล่งที่อยู่เหนือ YouTube ตั้งแต่โน้ตแรก ไม่สลับกลางเพลง</string>
     <string name="direct_source_stream_in_party">ปิดอยู่ขณะอยู่ในปาร์ตี้ฟังด้วยกัน</string>
+    <string name="tile_playback">เล่นหรือหยุดชั่วคราว</string>
+    <string name="tile_playing">กำลังเล่น</string>
+    <string name="tile_paused">หยุดชั่วคราว</string>
 </resources>

@@ -1,4 +1,8 @@
 "Recognize Music" = "辨識音樂";
+"Play or Pause" = "播放或暫停";
+"Resume or pause Laya without opening it." = "無需打開 Laya 即可繼續播放或暫停。";
+"Playing" = "正在播放";
+"Paused" = "已暫停";
 "Identify the song playing around you with Laya." = "用 Laya 辨識你周圍正在播放的歌曲。";
 "Now playing" = "正在播放";
 "Album art with the track and playback controls." = "專輯封面，附帶曲目和播放控制。";

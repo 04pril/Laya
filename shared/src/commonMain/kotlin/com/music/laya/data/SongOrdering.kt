@@ -31,6 +31,22 @@ fun List<Song>.sortedByTitle(): List<Song> =
     sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
 
 /**
+ * Oldest first. A catalogue row carries no added date, so its place in the
+ * running order stands in for one: a playlist is appended to as songs are
+ * added. A row without a date takes the newest date of the rows above it, so
+ * one just added to a dated Spotify playlist, whose date only arrives when the
+ * page loads again, sorts as the newest and not below the oldest. A page with
+ * no dates at all keeps its position order.
+ */
+fun List<Song>.byDateAdded(): List<Song> {
+    var latest = Long.MIN_VALUE
+    val dates = map { song ->
+        song.localDateAddedSeconds?.also { latest = maxOf(latest, it) } ?: latest
+    }
+    return indices.sortedWith(compareBy({ dates[it] }, { it })).map { this[it] }
+}
+
+/**
  * Whether a track list is one album's own tracks rather than an artist's mixed
  * rows: every song names the same album and at least one carries a tag number.
  * Only then does a numbered row show the tag's number rather than its place.

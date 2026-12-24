@@ -1,6 +1,9 @@
 package com.music.laya
 
+import com.music.laya.data.canvas.LockScreenCanvas
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.data.settings.DownloadQuality
@@ -8,6 +11,7 @@ import com.music.laya.data.sources.SourceResolver
 import com.music.laya.data.sources.StreamRequest
 import com.music.laya.download.DownloadStore
 import com.music.laya.download.SavedSongMetadata
+import com.music.laya.download.isPersonalUpload
 import com.music.laya.download.resolvedDownloadDates
 import com.music.laya.download.youtubeDownloadBadge
 import kotlinx.serialization.json.Json
@@ -45,6 +49,33 @@ class DownloadStoreTest {
         )
 
         assertNull(old.dateAddedSeconds)
+    }
+
+    @Test
+    fun `a downloaded personal upload keeps its marker through the saved record`() {
+        val json = Json { ignoreUnknownKeys = true }
+        val saved = SavedSongMetadata(videoId = "upl", title = "Demo", artist = "Me", uri = "file:///demo.webm", personalUpload = true)
+        val reloaded = json.decodeFromString<SavedSongMetadata>(json.encodeToString(SavedSongMetadata.serializer(), saved))
+
+        assertTrue(reloaded.isPersonalUpload(privateCollectionTracks = emptySet()))
+        val song = Song(videoId = reloaded.videoId, title = reloaded.title, artist = reloaded.artist, thumbnailUrl = null,
+            localUri = reloaded.uri, videoType = personalUploadVideoType(reloaded.isPersonalUpload(emptySet())))
+        assertTrue(song.isPersonalUpload())
+        assertFalse(LockScreenCanvas.searchable(song))
+    }
+
+    @Test
+    fun `an older download record is an upload only through an upload release it came with`() {
+        val old = Json.decodeFromString<SavedSongMetadata>(
+            """{"videoId":"abc","title":"Song","artist":"Artist","uri":"file:///song.webm"}""",
+        )
+
+        assertFalse(old.personalUpload)
+        assertFalse(old.isPersonalUpload(privateCollectionTracks = emptySet()))
+        assertTrue(old.isPersonalUpload(privateCollectionTracks = setOf("abc")))
+        val catalogue = Song(videoId = old.videoId, title = old.title, artist = old.artist, thumbnailUrl = null,
+            localUri = old.uri, videoType = personalUploadVideoType(old.isPersonalUpload(emptySet())))
+        assertTrue(LockScreenCanvas.searchable(catalogue))
     }
 
     @Test

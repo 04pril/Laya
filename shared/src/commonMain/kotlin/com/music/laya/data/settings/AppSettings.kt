@@ -6,10 +6,12 @@ import com.music.laya.playback.AutoMixArtworkPreferences
 import com.music.laya.playback.EqLayout
 import com.music.laya.playback.EqualizerPreset
 import com.music.laya.playback.ReverbSettings
+import com.my.kizzy.rpc.UserInfo
 import com.russhwolf.settings.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import okio.ByteString.Companion.encodeUtf8
 
 
 /**
@@ -921,6 +923,20 @@ object AppSettings {
      */
     val discordToken = MutableStateFlow("")
 
+    class DiscordSignIn internal constructor(val token: String, val refused: Boolean = false)
+    class DiscordProfile internal constructor(
+        val signIn: DiscordSignIn,
+        val username: String,
+        val name: String,
+        val avatar: String?,
+    )
+
+    private val discordSignInLock = kotlinx.atomicfu.locks.SynchronizedObject()
+    private val _discordSignIn = MutableStateFlow(DiscordSignIn(""))
+    val discordSignIn = _discordSignIn.asStateFlow()
+    private val _discordProfile = MutableStateFlow<DiscordProfile?>(null)
+    val discordProfile = _discordProfile.asStateFlow()
+
     /**
      * Who the token belongs to, cached at login. Kept so the settings screen
      * can show the account without a round trip every time it opens, and can
@@ -1291,10 +1307,23 @@ object AppSettings {
             ?: HomeDialTileStyle.GLASS
         homeArtistDialOrder.value = readIdList(KEY_HOME_ARTIST_DIAL_ORDER)
         hiddenFromDial.value = readIdList(KEY_HIDDEN_FROM_DIAL).toSet()
-        discordToken.value = host.discordToken.orEmpty()
-        discordUsername.value = prefs.getString(KEY_DISCORD_USERNAME, "").orEmpty()
-        discordName.value = prefs.getString(KEY_DISCORD_NAME, "").orEmpty()
-        discordAvatar.value = prefs.getString(KEY_DISCORD_AVATAR, "").orEmpty()
+        val storedDiscordToken = host.discordToken.orEmpty()
+        val refused = storedDiscordToken.isNotEmpty() && prefs.getBoolean(KEY_DISCORD_SIGN_IN_REFUSED, false)
+        val signIn = _discordSignIn.value.takeIf { it.token == storedDiscordToken && it.refused == refused }
+            ?: DiscordSignIn(storedDiscordToken, refused)
+        val profile = if (!refused && storedDiscordToken.isNotEmpty() &&
+            prefs.getString(KEY_DISCORD_PROFILE_OWNER, null) == discordProfileOwner(storedDiscordToken)
+        ) {
+            DiscordProfile(
+                signIn,
+                prefs.getString(KEY_DISCORD_USERNAME, "").orEmpty(),
+                prefs.getString(KEY_DISCORD_NAME, "").orEmpty(),
+                prefs.getString(KEY_DISCORD_AVATAR, null),
+            )
+        } else null
+        publishDiscordProfile(profile)
+        discordToken.value = storedDiscordToken
+        _discordSignIn.value = signIn
         discordRpcEnabled.value = prefs.getBoolean(KEY_DISCORD_RPC_ENABLED, true)
         discordUseDetails.value = prefs.getBoolean(KEY_DISCORD_USE_DETAILS, false)
         discordShowAudioQuality.value = prefs.getBoolean(KEY_DISCORD_SHOW_AUDIO_QUALITY, true)
@@ -2215,20 +2244,60 @@ object AppSettings {
     }
 
     /** Writes through to the encrypted store; pass "" to disconnect. */
-    fun setDiscordToken(value: String) {
-        discordToken.value = value
-        host.discordToken = value.ifEmpty { null }
+    fun setDiscordToken(value: String, verifiedProfile: UserInfo? = null) {
+        kotlinx.atomicfu.locks.synchronized(discordSignInLock) {
+            val current = _discordSignIn.value
+            if (verifiedProfile == null && current.token == value && !current.refused) return
+            val signIn = DiscordSignIn(value)
+            val profile = verifiedProfile?.let { DiscordProfile(signIn, it.username, it.name, it.avatar) }
+            host.discordToken = value.ifEmpty { null }
+            persistDiscordProfile(prefs.edit().remove(KEY_DISCORD_SIGN_IN_REFUSED), profile)
+            publishDiscordProfile(profile)
+            discordToken.value = value
+            _discordSignIn.value = signIn
+        }
     }
 
-    fun setDiscordAccount(username: String, name: String, avatar: String?) {
-        discordUsername.value = username
-        discordName.value = name
-        discordAvatar.value = avatar.orEmpty()
-        prefs.edit()
-            .putString(KEY_DISCORD_USERNAME, username)
-            .putString(KEY_DISCORD_NAME, name)
-            .putString(KEY_DISCORD_AVATAR, avatar.orEmpty())
-            .apply()
+    fun refuseDiscordSignIn(signIn: DiscordSignIn): Boolean =
+        kotlinx.atomicfu.locks.synchronized(discordSignInLock) {
+            if (_discordSignIn.value !== signIn || signIn.refused || signIn.token.isEmpty()) {
+                return@synchronized false
+            }
+            prefs.edit().putBoolean(KEY_DISCORD_SIGN_IN_REFUSED, true).apply()
+            publishDiscordProfile(null)
+            _discordSignIn.value = DiscordSignIn(signIn.token, refused = true)
+            true
+        }
+
+    fun updateDiscordProfile(signIn: DiscordSignIn, info: UserInfo) {
+        kotlinx.atomicfu.locks.synchronized(discordSignInLock) {
+            if (_discordSignIn.value !== signIn || signIn.refused || signIn.token.isEmpty()) return
+            val profile = DiscordProfile(signIn, info.username, info.name, info.avatar)
+            persistDiscordProfile(prefs.edit(), profile)
+            publishDiscordProfile(profile)
+        }
+    }
+
+    private fun publishDiscordProfile(profile: DiscordProfile?) {
+        _discordProfile.value = profile
+        discordUsername.value = profile?.username.orEmpty()
+        discordName.value = profile?.name.orEmpty()
+        discordAvatar.value = profile?.avatar.orEmpty()
+    }
+
+    private fun discordProfileOwner(token: String) = token.encodeUtf8().sha256().hex()
+
+    private fun persistDiscordProfile(editor: Prefs.Editor, profile: DiscordProfile?) {
+        editor.remove(KEY_DISCORD_PROFILE_OWNER)
+        if (profile == null) {
+            editor.remove(KEY_DISCORD_USERNAME).remove(KEY_DISCORD_NAME).remove(KEY_DISCORD_AVATAR)
+        } else {
+            editor.putString(KEY_DISCORD_USERNAME, profile.username)
+                .putString(KEY_DISCORD_NAME, profile.name)
+                .putString(KEY_DISCORD_AVATAR, profile.avatar.orEmpty())
+                .putString(KEY_DISCORD_PROFILE_OWNER, discordProfileOwner(profile.signIn.token))
+        }
+        editor.apply()
     }
 
     fun setDiscordRpcEnabled(value: Boolean) {
@@ -2519,7 +2588,6 @@ object AppSettings {
     /** Forgets the account: token and cached profile. */
     fun clearDiscordAccount() {
         setDiscordToken("")
-        setDiscordAccount("", "", null)
     }
 
     // ── Backup ──────────────────────────────────────────────────────────────
@@ -2557,9 +2625,11 @@ object AppSettings {
      */
     fun importPrefs(values: Map<String, Any?>) {
         if (!this::prefs.isInitialized) return
-        val kept = host.dumpPrefs().filterKeys { it in SECRETS || it in DEVICE_LOCAL }
-        host.replacePrefs(kept + values.filterKeys { it !in SECRETS && it !in DEVICE_LOCAL })
-        reload()
+        kotlinx.atomicfu.locks.synchronized(discordSignInLock) {
+            val kept = host.dumpPrefs().filterKeys { it in SECRETS || it in DEVICE_LOCAL }
+            host.replacePrefs(kept + values.filterKeys { it !in SECRETS && it !in DEVICE_LOCAL })
+            reload()
+        }
     }
 
     /**
@@ -2674,6 +2744,11 @@ object AppSettings {
         KEY_LOCAL_MUSIC_FOLDER_URI,
         KEY_LAST_VERSION_CODE,
         KEY_ONBOARDING_COMPLETE,
+        KEY_DISCORD_SIGN_IN_REFUSED,
+        KEY_DISCORD_PROFILE_OWNER,
+        KEY_DISCORD_USERNAME,
+        KEY_DISCORD_NAME,
+        KEY_DISCORD_AVATAR,
     )
 
     const val DEFAULT_CACHE_LIMIT_BYTES = 512L * 1024 * 1024
@@ -2867,6 +2942,8 @@ object AppSettings {
     private const val KEY_DISCORD_NAME = "discord_name"
     private const val KEY_DISCORD_AVATAR = "discord_avatar"
     private const val KEY_DISCORD_RPC_ENABLED = "discord_rpc_enabled"
+    private const val KEY_DISCORD_SIGN_IN_REFUSED = "discord_sign_in_refused"
+    private const val KEY_DISCORD_PROFILE_OWNER = "discord_profile_owner"
     private const val KEY_DISCORD_USE_DETAILS = "discord_use_details"
     private const val KEY_DISCORD_SHOW_AUDIO_QUALITY = "discord_show_audio_quality"
     private const val KEY_DISCORD_ADVANCED_MODE = "discord_advanced_mode"

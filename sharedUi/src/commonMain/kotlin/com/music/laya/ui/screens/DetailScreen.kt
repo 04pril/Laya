@@ -45,7 +45,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -126,6 +125,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Album
 import com.music.laya.data.YtMusicRepository
+import com.music.laya.data.byDateAdded
 import com.music.laya.data.matchesSearch
 import com.music.laya.data.sortedForLibrary
 import com.music.laya.data.useTrackTags
@@ -176,8 +176,16 @@ import com.music.laya.ui.haptics.Haptic
 import com.music.laya.ui.haptics.rememberHaptics
 import com.music.laya.ui.icons.LayaIcons
 import com.music.laya.ui.player.CanvasArtworkPlayer
+import com.music.laya.ui.player.PlayerPlatform
 import com.music.laya.ui.theme.ArtworkPalette
 import com.music.laya.ui.theme.rememberArtworkPalette
+import com.music.laya.ui.theme.rememberArtworkBandLuminances
+import com.music.laya.ui.theme.topBandScrimAlpha
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
 import kotlin.math.roundToInt
 
 const val ARTIST_TRACKS_PAGE_PREFIX = "artist-tracks:"
@@ -193,6 +201,25 @@ private const val SLEEVE_FRACTION = 0.76f
 
 /** ...and of its height, so a landscape window still shows the title under it. */
 private const val SLEEVE_MAX_HEIGHT = 0.5f
+
+/** Narrower than this and upright, a release's cover runs edge to edge instead of sitting in a frame. */
+private val FULL_BLEED_MAX_WIDTH = 600.dp
+
+/** The release cover, framed or full-bleed — what the layout tests measure. */
+internal const val DETAIL_COVER_TAG = "detail_cover"
+
+/** The placeholder a full-bleed cover that won't load is drawn as. */
+internal const val DETAIL_COVER_PLACEHOLDER_TAG = "detail_cover_placeholder"
+
+/** The glyph's share of a full-bleed placeholder: about the framed sleeve's glyph, on a band twice its width. */
+private const val BLEED_PLACEHOLDER_ICON = 0.28f
+
+/**
+ * Whether a release page's cover runs edge to edge, as an artist's photo does: an upright phone only.
+ * A tablet, an iPad in any window, a phone on its side and an iPhone Duo, folded or open, keep the frame.
+ */
+internal fun releaseCoverBleeds(width: Dp, height: Dp, expandedPhone: Boolean, iPad: Boolean): Boolean =
+    width < FULL_BLEED_MAX_WIDTH && height > width && !expandedPhone && !iPad
 
 private val SLEEVE_SHAPE = RoundedCornerShape(12.dp)
 private val SLEEVE_SHADOW = 18.dp
@@ -272,10 +299,11 @@ private fun String.looksLikeCredit() = CREDIT_SEPARATOR.containsMatchIn(this)
  * taken off the sleeve for whatever is playing. See [rememberArtworkPalette]
  * for how those are derived and kept legible.
  *
- * A release is one layer: the list, sleeve and all, on a flat colour. An
- * artist page adds [PageBackground] under it — the photograph, dissolving into
- * the tint — since that picture runs edge to edge up under the bar. Nothing in
- * either is re-blurred while the page scrolls.
+ * An artist page, and a release with a cover on an upright phone, add
+ * [PageBackground] under the list — the photograph or cover, dissolving into
+ * the tint — since that picture runs edge to edge up under the bar. Anywhere
+ * else a release is one layer: the list, framed sleeve and all, on a flat
+ * colour. Nothing in either is re-blurred while the page scrolls.
  */
 @Composable
 fun DetailScreen(
@@ -293,8 +321,8 @@ fun DetailScreen(
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
-    activeShelf: HomeShelf? = null,
-    onActiveShelfChange: (HomeShelf?) -> Unit = {},
+    activeShelfGrid: ArtistShelfGridState? = null,
+    onActiveShelfChange: (ArtistShelfGridState?) -> Unit = {},
     /**
      * Holding one of the album cards on an artist page — the same menu the
      * shelves on every other tab open, so a release can be queued from
@@ -380,6 +408,24 @@ fun DetailScreen(
         rawSongs.withIndex().associate { (i, s) -> s.videoId to ((if (byTag) s.trackNumber else null) ?: (i + 1)) }
     }
     val isArtist = page.type == BrowseType.ARTIST
+    // A page opened from a link (no title yet) or an album opened by name has no
+    // cover until it loads, and nearly always one after: it waits at the
+    // full-bleed height, so the controls stay where they are when the cover comes.
+    val coverToCome = rememberSaveable(page.browseId) {
+        page.thumbnailUrl == null && (page.title.isBlank() || page.browseId.startsWith("MPRE"))
+    }
+    // A release first shown framed, with no cover, keeps its frame if one turns
+    // up later: the cover goes into it rather than the header changing shape
+    // under the reader. Reopened, it bleeds like any other.
+    var settledFramed by rememberSaveable(page.browseId) {
+        mutableStateOf(page.thumbnailUrl == null && !coverToCome)
+    }
+    val songsLoading = page.songs is UiState.Loading
+    LaunchedEffect(page.browseId, songsLoading) {
+        if (!songsLoading && page.thumbnailUrl == null) settledFramed = true
+    }
+    val coverExpected = songsLoading && coverToCome
+    val coverMayBleed = !isArtist && (page.thumbnailUrl != null || coverExpected) && !settledFramed
     // Whether the top release card's album is already saved isn't on the shelf
     // item; it is read off the album once, as soon as the card is known.
     val topReleaseId = if (isArtist) page.sections.topRelease()?.browseId else null
@@ -524,20 +570,15 @@ fun DetailScreen(
         else page.sections + HomeShelf(albumVersionsTitle, page.albumVersions)
     }
     AnimatedContent(
-        targetState = activeShelf,
+        targetState = activeShelfGrid,
         transitionSpec = {
             fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(180))
         },
         label = "artist_shelf_transition",
         modifier = modifier.fillMaxSize(),
-    ) { targetShelf ->
-        if (targetShelf == null) {
-            // An artist's photograph dissolves into [ArtworkPalette.wash]; a
-            // release's sleeve sits framed on one flat colour with nothing to
-            // dissolve, so it takes the same [ArtworkPalette.background] the
-            // bars at either end of the screen are already fading into.
-            val pageColor = if (isArtist) palette.wash else palette.background
-            BoxWithConstraints(Modifier.fillMaxSize().background(pageColor)) {
+    ) { targetGrid ->
+        if (targetGrid == null) {
+            BoxWithConstraints(Modifier.fillMaxSize()) {
                 // Measured rather than read off the window. The player runs
                 // full-screen at every window size, so this page's own width in
                 // landscape is the *whole* window. Straight off that width, the ratio hands back
@@ -551,12 +592,23 @@ fun DetailScreen(
                 // A folder's grid view: the same column count the Library's
                 // "Show all" grids reach at this width.
                 val gridColumns = libraryGrid(maxWidth - PAGE_GUTTER * 2).columns
+                // Not under the reorder list, which doesn't scroll with [listState].
+                val coverBleeds = coverMayBleed && reorder == null && releaseCoverBleeds(
+                    maxWidth, maxHeight, PlayerPlatform.host.isExpandedPhone, PlayerPlatform.host.isIPad,
+                )
 
-                // The artist photo is drawn behind the list rather than in it, so
-                // both need to agree on its height without being able to ask each
-                // other — see [artHeight]. A release has no such layer: its sleeve
-                // is an ordinary item at the top of the list.
-                if (isArtist) {
+                // A photograph or cover run edge to edge dissolves into
+                // [ArtworkPalette.wash]; a framed sleeve sits on one flat colour
+                // with nothing to dissolve, so it takes the same
+                // [ArtworkPalette.background] the bars at either end of the
+                // screen are already fading into.
+                Box(Modifier.matchParentSize().background(if (isArtist || coverBleeds) palette.wash else palette.background))
+
+                // The edge-to-edge picture is drawn behind the list rather than in
+                // it, so both need to agree on its height without being able to ask
+                // each other — see [artHeight]. A framed sleeve has no such layer:
+                // it is an ordinary item at the top of the list.
+                if (isArtist || coverBleeds) {
                     PageBackground(
                         page = page,
                         palette = palette,
@@ -564,6 +616,8 @@ fun DetailScreen(
                         artHeight = artHeight,
                         listState = listState,
                         heroUrl = appleArt?.heroUrl,
+                        statusVeil = coverBleeds,
+                        placeholder = page.placeholderIcon().takeIf { coverBleeds },
                         modifier = Modifier.matchParentSize(),
                     )
                 }
@@ -573,8 +627,8 @@ fun DetailScreen(
                 } else LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    // The artist photo runs edge-to-edge up under the glass bar;
-                    // a release header clears the bar itself, see [ReleaseHeader].
+                    // An edge-to-edge picture runs up under the glass bar; a
+                    // framed header clears the bar itself, see [ReleaseHeader].
                     contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding()),
                 ) {
             item(key = "header") {
@@ -585,6 +639,7 @@ fun DetailScreen(
                         page = page,
                         palette = palette,
                         sleeveSize = sleeveSize,
+                        artHeight = artHeight.takeIf { coverBleeds },
                         canvas = canvas,
                         songs = songs,
                         onPlay = { onPlay(songs) },
@@ -851,7 +906,7 @@ fun DetailScreen(
                     SectionHeading(
                         title = shelf.title,
                         palette = palette,
-                        onShowAll = if (canShowAll) { { onActiveShelfChange(shelf) } } else null,
+                        onShowAll = if (canShowAll) { { onActiveShelfChange(ArtistShelfGridState(page, shelf)) } } else null,
                         horizontalPadding = ARTIST_CONTENT_GUTTER,
                     )
                     val carouselState = rememberLazyListState()
@@ -899,8 +954,8 @@ fun DetailScreen(
     }
 } else {
     ArtistShelfGridPage(
-        shelf = targetShelf,
-        active = targetShelf == activeShelf,
+        state = targetGrid,
+        active = targetGrid === activeShelfGrid,
         palette = palette,
         onItemClick = onSectionItemClick,
         onItemLongPress = onSectionItemLongPress,
@@ -911,20 +966,22 @@ fun DetailScreen(
 }
 
 /**
- * An album or playlist, laid out as Apple Music does: the sleeve framed in the
- * middle of the page, the title, credit and meta under it, then Shuffle, a
- * labelled Play pill and Add to Library across one row.
+ * An album or playlist, laid out as Apple Music does: the cover, the title,
+ * credit and meta under it, then Shuffle, a labelled Play pill and Add to
+ * Library across one row.
  *
- * One flat page colour behind all of it — the sleeve is a picture *on* the
- * page, not the page's top edge, so there is nothing to blend into and no
- * layer drawn behind the list. Search, sort and the overflow menu are the top
- * bar's, not this header's.
+ * With [artHeight] the cover runs edge to edge behind the top of the page,
+ * drawn by [PageBackground]; this item only holds its place, as [ArtistHeader]
+ * does. Without it the sleeve is framed in the middle of the page on one flat
+ * colour — a picture *on* the page, not its top edge. Search, sort and the
+ * overflow menu are the top bar's, not this header's.
  */
 @Composable
 private fun ReleaseHeader(
     page: DetailPage,
     palette: ArtworkPalette,
     sleeveSize: Dp,
+    artHeight: Dp?,
     canvas: CanvasArtwork?,
     songs: List<Song>,
     onPlay: () -> Unit,
@@ -945,16 +1002,19 @@ private fun ReleaseHeader(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            // Clear of the floating bar, which the sleeve no longer runs under.
-            .padding(top = topBarContentPadding(), bottom = 18.dp),
+            // A framed sleeve clears the floating bar; a full-bleed cover runs under it.
+            .padding(top = if (artHeight == null) topBarContentPadding() else 0.dp, bottom = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
+        if (artHeight != null) {
+            Spacer(Modifier.fillMaxWidth().height(artHeight + HEADER_DROP - ARTIST_HEADER_LIFT))
+        } else Box(
             Modifier
                 .size(sleeveSize)
                 .shadow(SLEEVE_SHADOW, SLEEVE_SHAPE)
                 .background(palette.elevated)
-                .thumbnailBorder(SLEEVE_SHAPE),
+                .thumbnailBorder(SLEEVE_SHAPE)
+                .testTag(DETAIL_COVER_TAG),
         ) {
             // A cover that isn't there, or wouldn't load — a device folder, a
             // playlist with nothing on it yet, files with no picture — gets a
@@ -989,7 +1049,7 @@ private fun ReleaseHeader(
             }
         }
 
-        Spacer(Modifier.height(20.dp))
+        if (artHeight == null) Spacer(Modifier.height(20.dp))
         Text(
             text = page.title,
             style = MaterialTheme.typography.headlineMedium,
@@ -1248,25 +1308,8 @@ fun List<Song>.sortedForDetail(sort: SongSort): List<Song> = when (sort) {
     SongSort.DEFAULT -> this
     SongSort.TITLE_ASC -> sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
     SongSort.TITLE_DESC -> sortedWith(compareByDescending(String.CASE_INSENSITIVE_ORDER) { it.title })
-    // A catalogue row carries no added date, so its place in the running
-    // order stands in for one: a playlist is appended to as songs are added,
-    // and reversed that puts the most recent addition on top. Rows that do
-    // carry a MediaStore timestamp — device tracks, downloads — are dated
-    // properly, with the position order left to break the ties.
-    SongSort.DATE_ADDED_ASC -> withIndex()
-        .sortedWith(
-            compareBy<IndexedValue<Song>> { (_, song) ->
-                song.localDateAddedSeconds ?: Long.MAX_VALUE
-            }.thenBy { (position, _) -> position },
-        )
-        .map { it.value }
-    SongSort.DATE_ADDED_DESC -> withIndex()
-        .sortedWith(
-            compareByDescending<IndexedValue<Song>> { (_, song) ->
-                song.localDateAddedSeconds ?: Long.MIN_VALUE
-            }.thenByDescending { (position, _) -> position },
-        )
-        .map { it.value }
+    SongSort.DATE_ADDED_ASC -> byDateAdded()
+    SongSort.DATE_ADDED_DESC -> byDateAdded().asReversed()
 }
 
 /**
@@ -1419,9 +1462,10 @@ private fun ArtistHeader(
 }
 
 /**
- * Everything on an artist page that is colour rather than words: the photo,
- * with its foot dissolved into the solid [ArtworkPalette.wash] the page is
- * painted in. A release page has no such layer — its sleeve is framed.
+ * Everything on an artist page, or a release whose cover runs edge to edge,
+ * that is colour rather than words: the photo or cover, with its foot dissolved
+ * into the solid [ArtworkPalette.wash] the page is painted in. A framed sleeve
+ * has no such layer.
  *
  * A layer of its own so the list can be scrolled over it rather than carry it.
  * It follows the scroll instead of being scrolled: the list owns the gesture
@@ -1442,6 +1486,10 @@ private fun PageBackground(
     artHeight: Dp,
     listState: LazyListState,
     heroUrl: String? = null,
+    /** A release cover's: settles the status bar and the top bar's circles over it. */
+    statusVeil: Boolean = false,
+    /** What a release's cover that won't load is drawn as, as its framed sleeve would be. */
+    placeholder: ImageVector? = null,
     modifier: Modifier = Modifier,
 ) {
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
@@ -1450,21 +1498,54 @@ private fun PageBackground(
     val softenFoot = canvas == null && !reduceDynamicBlur &&
         isRenderEffectSupported()
     val art = heroUrl ?: page.thumbnailUrl.artworkAt(HEADER_ART_PX)
+    // Kept drawn under [art], so the band never blanks to the backdrop colour
+    // while [art] loads: the picture last shown, for when the page's own cover
+    // or Apple's photo replaces it, else a release's card-sized cover — the one
+    // the card it was opened from already fetched. A layer of its own, so its
+    // model only changes once [art] covers it.
+    var drawn by remember { mutableStateOf<String?>(null) }
+    val under = drawn ?: page.thumbnailUrl.artworkAt(CARD_ART_PX).takeIf { heroUrl == null }
+    var artFailed by remember(art) { mutableStateOf(false) }
+    var underFailed by remember(under) { mutableStateOf(false) }
 
     Box(modifier.clipToBounds()) {
         Box(
             Modifier
                 .fillMaxWidth()
                 .height(artHeight)
-                .offset { IntOffset(0, listState.headerTop(artHeight.toPx()).roundToInt()) },
+                .offset { IntOffset(0, listState.headerTop(artHeight.toPx()).roundToInt()) }
+                .background(palette.elevated)
+                .testTag(DETAIL_COVER_TAG),
         ) {
+            // Only once there is nothing to show: not while a cover is on its way,
+            // so a loading one doesn't flash a glyph first.
+            if (placeholder != null && art != null && artFailed && (under == null || underFailed)) {
+                CoverPlaceholder(
+                    icon = placeholder,
+                    base = palette.elevated,
+                    tint = palette.onBackgroundVariant,
+                    iconFraction = BLEED_PLACEHOLDER_ICON,
+                    modifier = Modifier.matchParentSize().testTag(DETAIL_COVER_PLACEHOLDER_TAG),
+                )
+            }
+            if (under != null) {
+                AsyncImage(
+                    model = under,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    onState = { underFailed = it is AsyncImagePainter.State.Error },
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
             AsyncImage(
                 model = art,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(palette.elevated),
+                onState = {
+                    artFailed = it is AsyncImagePainter.State.Error
+                    if (it is AsyncImagePainter.State.Success) drawn = art
+                },
+                modifier = Modifier.matchParentSize(),
             )
 
             // Above the still art but below the scrim, so the scrim that
@@ -1512,17 +1593,93 @@ private fun PageBackground(
                     .matchParentSize()
                     .background(
                         Brush.verticalGradient(
-                            0.45f to Color.Transparent,
-                            0.65f to palette.wash.copy(alpha = 0.30f),
-                            0.82f to palette.wash.copy(alpha = 0.72f),
-                            0.94f to palette.wash.copy(alpha = 0.95f),
-                            1.00f to palette.wash,
+                            *FOOT_FADE.map { (stop, alpha) ->
+                                stop to if (alpha == 0f) Color.Transparent else palette.wash.copy(alpha = alpha)
+                            }.toTypedArray(),
                         ),
                     ),
             )
         }
+
+        // Pinned to the top rather than scrolled with the cover: the status
+        // glyphs stay put, and need it for as long as cover is under them.
+        if (statusVeil) StatusVeil(page.thumbnailUrl, palette, listState, artHeight)
     }
 }
+
+/** Where the cover's foot fades into the page colour: share of its height to the wash's opacity. */
+private val FOOT_FADE = listOf(0.45f to 0f, 0.65f to 0.30f, 0.82f to 0.72f, 0.94f to 0.95f, 1f to 1f)
+
+/**
+ * How much of the cover still shows at [y] on screen, its top at [artTop], once
+ * [FOOT_FADE] is laid over it: 1 on the picture, 0 on the page colour.
+ */
+internal fun coverShowing(y: Float, artTop: Float, artHeight: Float): Float {
+    val share = (y - artTop) / artHeight
+    val (firstStop, _) = FOOT_FADE.first()
+    if (share <= firstStop) return 1f
+    val upper = FOOT_FADE.indexOfFirst { (stop, _) -> stop >= share }.takeIf { it > 0 } ?: return 0f
+    val (from, fromAlpha) = FOOT_FADE[upper - 1]
+    val (to, toAlpha) = FOOT_FADE[upper]
+    return 1f - (fromAlpha + (toAlpha - fromAlpha) * (share - from) / (to - from))
+}
+
+/**
+ * The status bar and top bar over a release cover.
+ *
+ * The status glyphs follow the theme, not the cover — dark on the light theme,
+ * light on the dark one — and so does the page tint this is drawn in, so it
+ * always pulls the band away from the glyphs. Only as hard as the strip of the
+ * cover now under them needs: barely over a dark one in dark mode, most of the
+ * way over a white one, following the scroll. It goes as the cover under the
+ * glyphs dissolves into the page colour, which needs no help.
+ */
+@Composable
+private fun StatusVeil(coverUrl: String?, palette: ArtworkPalette, listState: LazyListState, artHeight: Dp) {
+    val darkGlyphs = MaterialTheme.colorScheme.background.luminance() >= 0.5f
+    val bands = rememberArtworkBandLuminances(coverUrl)
+    val read by animateFloatAsState(
+        targetValue = if (bands == null) 0f else 1f,
+        animationSpec = tween(STATUS_VEIL_FADE_MS),
+        label = "statusVeil",
+    )
+    // The middle of the status bar, where its glyphs are.
+    val glyphLine = WindowInsets.statusBars.getTop(LocalDensity.current) / 2f
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(topBarContentPadding())
+            .graphicsLayer {
+                val artPx = artHeight.toPx()
+                val artTop = listState.headerTop(artPx)
+                val luminance = bands?.luminanceAt((glyphLine - artTop) / artPx)
+                val clash = luminance?.let { if (darkGlyphs) 1f - it else it }
+                val unread = topBandScrimAlpha(null)
+                val strength = unread + (topBandScrimAlpha(clash) - unread) * read
+                alpha = strength * coverShowing(glyphLine, artTop, artPx)
+            }
+            .background(
+                // Eased to nothing, so the foot of the band leaves no line.
+                Brush.verticalGradient(
+                    *Array(STATUS_VEIL_STOPS) { i ->
+                        val t = i / (STATUS_VEIL_STOPS - 1f)
+                        t to palette.background.copy(alpha = (1f - t) * (1f - t))
+                    },
+                ),
+            ),
+    )
+}
+
+/** These bands' value at [share] of the way down the cover, eased between the middles of the two it falls between. */
+internal fun List<Float>.luminanceAt(share: Float): Float {
+    val position = (share * size - 0.5f).coerceIn(0f, lastIndex.toFloat())
+    val band = position.toInt()
+    val next = (band + 1).coerceAtMost(lastIndex)
+    return this[band] + (this[next] - this[band]) * (position - band)
+}
+
+private const val STATUS_VEIL_STOPS = 8
+private const val STATUS_VEIL_FADE_MS = 260
 
 /**
  * Where the top of the artwork currently is.
@@ -2316,7 +2473,7 @@ private fun SectionCard(
 
 @Composable
 private fun ArtistShelfGridPage(
-    shelf: HomeShelf,
+    state: ArtistShelfGridState,
     active: Boolean,
     palette: ArtworkPalette,
     onItemClick: (ShelfItem) -> Unit,
@@ -2324,17 +2481,11 @@ private fun ArtistShelfGridPage(
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
 ) {
-    val gridState = rememberLazyGridState()
-    var cards by remember(shelf) { mutableStateOf(shelf.items) }
-    var needsFirstPage by remember(shelf) { mutableStateOf(shelf.moreBrowseId != null) }
-    var next by remember(shelf) { mutableStateOf(shelf.continuation.takeIf { shelf.moreBrowseId == null }) }
-    var failed by remember(shelf) { mutableStateOf(false) }
-    val seenTokens = remember(shelf) { mutableSetOf<String>() }
     BoxWithConstraints(modifier.fillMaxSize().background(palette.background)) {
         val grid = libraryGrid(maxWidth - PAGE_GUTTER * 2)
         LazyVerticalGrid(
             columns = GridCells.Fixed(grid.columns),
-            state = gridState,
+            state = state.position,
             contentPadding = PaddingValues(
                 top = topBarContentPadding(),
                 bottom = contentPadding.calculateBottomPadding() + 16.dp,
@@ -2345,7 +2496,7 @@ private fun ArtistShelfGridPage(
                 .fillMaxSize()
                 .padding(horizontal = PAGE_GUTTER),
         ) {
-            items(cards, key = { it.browseId ?: it.title }) { item ->
+            items(state.cards, key = { it.browseId ?: it.title }) { item ->
                 SectionCard(
                     item = item,
                     palette = palette,
@@ -2354,29 +2505,19 @@ private fun ArtistShelfGridPage(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            if (needsFirstPage || next != null) {
+            if (state.needsFirstPage || state.next != null) {
                 item(key = "shelf-loading", span = { GridItemSpan(maxLineSpan) }) {
-                    if (active && !failed) {
-                        LaunchedEffect(shelf, needsFirstPage, next) {
-                            val token = next
-                            YtMusicRepository.artistShelfPage(shelf, token).fold(
-                                onSuccess = { result ->
-                                    val firstPage = needsFirstPage
-                                    // Keep the landing cards if the linked page carries only part of the shelf.
-                                    val combined = if (firstPage) result.items + cards else cards + result.items
-                                    cards = combined.distinctBy { it.browseId }
-                                    token?.let(seenTokens::add)
-                                    needsFirstPage = false
-                                    next = result.continuation?.takeUnless { it in seenTokens }
-                                        ?: shelf.continuation?.takeIf { firstPage && result.items.isEmpty() }
-                                },
-                                onFailure = { failed = true },
+                    if (active && !state.failed) {
+                        LaunchedEffect(state, state.needsFirstPage, state.next) {
+                            YtMusicRepository.artistShelfPage(state.shelf, state.next).fold(
+                                onSuccess = { state.acceptPage(it.items, it.continuation) },
+                                onFailure = { state.failed = true },
                             )
                         }
                     }
                     Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                        if (failed) {
-                            TextButton(onClick = { failed = false }) { Text(stringResource(Res.string.retry)) }
+                        if (state.failed) {
+                            TextButton(onClick = { state.failed = false }) { Text(stringResource(Res.string.retry)) }
                         } else {
                             CircularProgressIndicator(Modifier.size(24.dp), color = palette.accent)
                         }

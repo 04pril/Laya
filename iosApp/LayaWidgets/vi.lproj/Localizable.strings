@@ -1,4 +1,8 @@
 "Recognize Music" = "Nhận diện nhạc";
+"Play or Pause" = "Phát hoặc tạm dừng";
+"Resume or pause Laya without opening it." = "Tiếp tục hoặc tạm dừng Laya mà không cần mở ứng dụng.";
+"Playing" = "Đang phát";
+"Paused" = "Đã tạm dừng";
 "Identify the song playing around you with Laya." = "Dùng Laya để nhận diện bài hát đang phát quanh bạn.";
 "Now playing" = "Đang phát";
 "Album art with the track and playback controls." = "Ảnh bìa album cùng bài hát và nút điều khiển phát.";

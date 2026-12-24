@@ -98,6 +98,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
@@ -114,6 +115,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -200,6 +202,12 @@ private fun textDirectionFor(text: String): androidx.compose.ui.text.style.TextD
 /** Whether this text should align to the right end of its box. */
 private fun alignsRight(text: String, alignEnd: Boolean, laneLocked: Boolean): Boolean =
     if (laneLocked) alignEnd else isRtl(text)
+
+/**
+ * A shadow under every lyric line, for a panel drawn straight over artwork with nothing dimming it: Android's lock
+ * screen, where white words on a white cover vanished. Null (none) everywhere else, the in-app player included.
+ */
+val LocalLyricsShadow = staticCompositionLocalOf<Shadow?> { null }
 
 /** Compute per-voice text style with absolute physical alignment based on the voice's own text direction. */
 private fun voiceStyle(
@@ -2344,6 +2352,7 @@ internal fun LyricsPanel(
                                 letterSpacing = 1.3.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 11.5.sp,
+                                shadow = LocalLyricsShadow.current,
                             ),
                             color = Color.White.copy(alpha = 0.9f),
                         )
@@ -2483,6 +2492,7 @@ internal fun LyricsPanel(
                         lineHeight = if (stacked) STACKED_LYRIC_LINE_HEIGHT else 41.sp,
                         fontWeight = FontWeight.ExtraBold,
                         textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
+                        shadow = LocalLyricsShadow.current,
                     )
                 } else {
                     MaterialTheme.typography.headlineMedium.copy(
@@ -2490,6 +2500,7 @@ internal fun LyricsPanel(
                         lineHeight = 38.sp,
                         fontWeight = FontWeight.ExtraBold,
                         textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
+                        shadow = LocalLyricsShadow.current,
                     )
                 }
                 // The stack sits fractionally back and the playing line comes

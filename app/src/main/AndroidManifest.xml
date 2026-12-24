@@ -126,6 +126,23 @@
         <activity android:name=".proxy.AppProxySettingsActivity" android:exported="false" />
         <activity android:name=".proxy.AppProxyRelaunchActivity" android:exported="false"
             android:process=":proxy_relaunch" android:excludeFromRecents="true" android:noHistory="true" />
+        <service
+            android:name=".widget.PlaybackTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_widget_play"
+            android:label="@string/tile_playback"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+        <activity
+            android:name=".widget.PlaybackShortcutActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay" />
         <activity
             android:name=".recognition.RecognizeActivity"
             android:exported="false"

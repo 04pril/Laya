@@ -46,8 +46,9 @@ import com.music.laya.data.model.Account
 import com.music.laya.data.model.AccountChannel
 import com.music.laya.data.model.BrowseType
 import com.music.laya.data.model.DetailPage
+import com.music.laya.data.model.HomeFeed
+import com.music.laya.data.model.HomeFeedLoad
 import com.music.laya.data.model.HomeShelf
-import com.music.laya.data.model.withoutRepeatsOf
 import com.music.laya.data.model.LibraryPage
 import com.music.laya.data.model.LibraryState
 import com.music.laya.data.model.LikeStatus
@@ -115,7 +116,6 @@ import com.music.laya.data.LocalGroup
 import com.music.laya.data.LocalGroups
 import com.music.laya.data.matchesSearch
 import com.music.laya.widget.LikedWidgetSongs
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -183,16 +183,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * Token for the next page of Home shelves; null once there's nothing
-     * more. Declared here rather than by [loadMoreHome] because [init] calls
-     * [loadHome] synchronously up to its first suspension point — a property
-     * declared after [init] would still be null when that runs.
-     */
-    private var homeContinuation: String? = null
+    private inner class HomeLoad(val feed: HomeFeedLoad = HomeFeedLoad()) {
+        val account = _activeAccountId.value
+        val profile = _activeProfileId.value
+        val signedIn = _signedIn.value
+        val mode = com.music.laya.data.settings.IosCustomization.playbackMode.value
 
-    /** Titles already on screen, so a later page can't repeat a shelf. */
-    private val homeSeenTitles = mutableSetOf<String>()
+        fun matchesIdentity() = account == _activeAccountId.value &&
+            profile == _activeProfileId.value && signedIn == _signedIn.value &&
+            mode == com.music.laya.data.settings.IosCustomization.playbackMode.value
+
+        fun isCurrent() = this === homeLoad && matchesIdentity()
+    }
+
+    private var homeLoad: HomeLoad? = null
 
     private val _homeLoadingMore = MutableStateFlow(false)
 
@@ -214,15 +218,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val homeReady: StateFlow<Boolean> = combine(_home, _homeRecentlyPlayedLoading, AppSettings.onboardingComplete) { home, recents, complete ->
         !complete || home !is UiState.Loading && !recents
     }.stateIn(viewModelScope, SharingStarted.Eagerly, !AppSettings.onboardingComplete.value)
-    private val homeLoadGeneration = AtomicLong(0L)
     private val _homeMusicUnavailable = MutableStateFlow(false)
     val homeMusicUnavailable: StateFlow<Boolean> = _homeMusicUnavailable.asStateFlow()
 
-    private suspend fun showOfflineHomeRecents(identity: String?, generation: Long) {
+    private suspend fun showOfflineHomeRecents(load: HomeLoad) {
         val recent = com.music.laya.data.stats.ListeningStats.recentTracks(20)
-        if (!isCurrentHomeLoad(identity, generation)) return
+        if (!load.isCurrent()) return
         val cards = recent.map { ShelfItem(it.title, it.artist, it.art, videoId = it.id, browseId = null) }
-        if (cards.isNotEmpty()) publishHomeShelves(listOf(HomeShelf("Recents", cards)), prepend = true)
+        if (cards.isNotEmpty()) {
+            load.feed.replaceRecents(HomeShelf("Recents", cards))
+            publishHomeShelves(load)
+        }
         if (_home.value !is UiState.Success) _home.value = UiState.Success(emptyList())
     }
 
@@ -2246,8 +2252,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             when (feed) {
                 Feed.HOME -> {
-                    refreshHome(identity)
-                    _homeChip.value?.let(::selectHomeChip)
+                    if (refreshHome()) _homeChip.value?.let(::selectHomeChip)
                 }
                 Feed.EXPLORE -> fetchExplore()
                 Feed.LIBRARY -> fetchLibrary(identity)
@@ -2369,13 +2374,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadHome() {
-        val identity = listenerKey()
-        val generation = homeLoadGeneration.incrementAndGet()
+        val load = HomeLoad().also { homeLoad = it }
         _home.value = UiState.Loading
-        homeContinuation = null
-        homeSeenTitles.clear()
         _homeLoadingMore.value = false
-        _homeRecentlyPlayedLoading.value = _signedIn.value
+        _homeRecentlyPlayedLoading.value = load.signedIn
         // The core feed plus one browse per supplement. Recently played is left
         // out: it has its own skeleton at the head of the page rather than the
         // one at the tail.
@@ -2385,35 +2387,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     YtMusicRepository.home()
                         .onSuccess { feed ->
-                            if (!isCurrentHomeLoad(identity, generation)) return@onSuccess
-                            _homeMusicUnavailable.value = false
-                            homeContinuation = feed.continuation
-                            _homeChips.value = feed.chips
-                            publishHomeShelves(feed.shelves)
+                            if (load.isCurrent()) {
+                                load.feed.firstPage(feed)
+                                publishHomeFirstPage(load)
+                            }
                         }
                         .onFailure { failure ->
-                            if (isCurrentHomeLoad(identity, generation)) {
+                            if (load.isCurrent()) {
                                 _homeMusicUnavailable.value = failure is com.music.laya.data.innertube.YouTubeMusicUnavailableException
                                 if (_homeMusicUnavailable.value && RegularYouTube.libraryDirect) {
-                                    showOfflineHomeRecents(identity, generation)
+                                    showOfflineHomeRecents(load)
                                 } else if (_home.value !is UiState.Success) _home.value = UiState.Error(failure.friendly())
                             }
                         }
                 } finally {
-                    homeShelfRequestSettled(identity, generation)
+                    homeShelfRequestSettled(load)
                 }
             }
-            if (_signedIn.value) {
+            if (load.signedIn) {
                 launch {
                     YtMusicRepository.homeRecentlyPlayed()
                         .onSuccess { shelf ->
-                            if (isCurrentHomeLoad(identity, generation)) {
+                            if (load.isCurrent()) {
                                 _homeRecentlyPlayedLoading.value = false
-                                shelf?.let { publishHomeShelves(listOf(it), prepend = true) }
+                                shelf?.let {
+                                    load.feed.replaceRecents(it)
+                                    publishHomeShelves(load)
+                                }
                             }
                         }
                         .onFailure {
-                            if (isCurrentHomeLoad(identity, generation)) _homeRecentlyPlayedLoading.value = false
+                            if (load.isCurrent()) _homeRecentlyPlayedLoading.value = false
                         }
                 }
             }
@@ -2421,10 +2425,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 launch {
                     try {
                         YtMusicRepository.homeSupplement(browseId).onSuccess { shelves ->
-                            if (isCurrentHomeLoad(identity, generation)) publishHomeShelves(shelves)
+                            if (load.isCurrent()) {
+                                load.feed.addSupplement(shelves)
+                                publishHomeShelves(load)
+                            }
                         }
                     } finally {
-                        homeShelfRequestSettled(identity, generation)
+                        homeShelfRequestSettled(load)
                     }
                 }
             }
@@ -2435,79 +2442,71 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * One of the parallel first-page requests has finished. Ignored once a newer
      * load has taken over, which has already reset the count for its own fan-out.
      */
-    private fun homeShelfRequestSettled(identity: String?, generation: Long) {
-        if (!isCurrentHomeLoad(identity, generation)) return
+    private fun homeShelfRequestSettled(load: HomeLoad) {
+        if (!load.isCurrent()) return
         _homePendingShelves.value = (_homePendingShelves.value - 1).coerceAtLeast(0)
         if (_homePendingShelves.value == 0 && _home.value is UiState.Loading) _home.value = UiState.Success(emptyList())
     }
 
-    private fun isCurrentHomeLoad(identity: String?, generation: Long) =
-        identity == listenerKey() && generation == homeLoadGeneration.get()
+    private fun publishHomeShelves(load: HomeLoad) {
+        val shelves = load.feed.shelves
+        if (shelves.isNotEmpty()) _home.value = UiState.Success(shelves)
+    }
 
-    private fun publishHomeShelves(shelves: List<HomeShelf>, prepend: Boolean = false) {
-        val existing = (_home.value as? UiState.Success)?.data.orEmpty()
-        if (prepend) {
-            // YouTube's core home can also contain a stale "Recently played"
-            // shelf. The dedicated history endpoint wins and replaces it.
-            val replacing = shelves.map { it.title.lowercase(Locale.ROOT) }.toSet()
-            homeSeenTitles.addAll(replacing)
-            _home.value = UiState.Success(shelves + existing.filterNot {
-                it.title.lowercase(Locale.ROOT) in replacing
-            })
-            return
-        }
-        val added = shelves.withoutRepeatsOf(existing)
-            .filter { homeSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
-        if (added.isNotEmpty()) _home.value = UiState.Success(existing + added)
+    private fun publishHomeFirstPage(load: HomeLoad) {
+        _homeMusicUnavailable.value = false
+        _homeChips.value = load.feed.chips
+        publishHomeShelves(load)
+        loadMoreHome()
     }
 
     /** Refreshes the core feed without blanking the current Play page first. */
-    private suspend fun refreshHome(identity: String?) = coroutineScope {
-        val recent = if (_signedIn.value) async { YtMusicRepository.homeRecentlyPlayed() } else null
-        val homeResult = YtMusicRepository.home()
-        homeResult.onSuccess { feed ->
-            if (identity != listenerKey()) return@onSuccess
-            _homeMusicUnavailable.value = false
-            homeContinuation = feed.continuation
-            _homeChips.value = feed.chips
-            homeSeenTitles.clear()
-            val shelves = feed.shelves.withoutRepeatsOf(emptyList())
-                .filter { homeSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
-            if (shelves.isNotEmpty()) _home.value = UiState.Success(shelves)
-        }
-        if (homeResult.exceptionOrNull() is com.music.laya.data.innertube.YouTubeMusicUnavailableException && identity == listenerKey()) {
+    private suspend fun refreshHome(): Boolean {
+        val previous = homeLoad
+        val context = HomeLoad()
+        val original = previous?.feed ?: context.feed
+        val result = YtMusicRepository.home()
+        if (homeLoad !== previous || !context.matchesIdentity()) return false
+        if (result.exceptionOrNull() is com.music.laya.data.innertube.YouTubeMusicUnavailableException) {
             _homeMusicUnavailable.value = true
-            if (RegularYouTube.libraryDirect) showOfflineHomeRecents(identity, homeLoadGeneration.get())
+            if (RegularYouTube.libraryDirect && previous?.isCurrent() == true) showOfflineHomeRecents(previous)
         }
-        recent?.await()?.onSuccess { shelf ->
-            if (identity == listenerKey()) shelf?.let { publishHomeShelves(listOf(it), prepend = true) }
+        val replacement = original.refreshedWith(result.getOrNull())
+        if (replacement === original) return false
+        val load = HomeLoad(replacement).also { homeLoad = it }
+        _homeLoadingMore.value = false
+        _homePendingShelves.value = 0
+        _homeRecentlyPlayedLoading.value = false
+        publishHomeFirstPage(load)
+        if (load.signedIn) YtMusicRepository.homeRecentlyPlayed().onSuccess { shelf ->
+            if (load.isCurrent() && shelf != null) {
+                load.feed.replaceRecents(shelf)
+                publishHomeShelves(load)
+            }
         }
+        return load.isCurrent()
     }
 
     /**
      * Called as the Home list nears its end. A no-op while a page is already
-     * in flight, once the feed is exhausted, or before the first page has
-     * loaded — [homeContinuation] covers all three by construction.
+     * (including the automatic second page), or when no token is available.
      */
     fun loadMoreHome() {
-        val token = homeContinuation ?: return
-        if (_homeLoadingMore.value) return
-        val identity = listenerKey()
-        _homeLoadingMore.value = true
+        val load = homeLoad?.takeIf { it.isCurrent() } ?: return
+        val token = load.feed.claimContinuation() ?: return
+        // Restarting the tail observer on every failed retry would keep it requesting the same page.
+        _homeLoadingMore.value = !load.feed.retryingContinuation
         viewModelScope.launch {
-            YtMusicRepository.moreHome(token).onSuccess { feed ->
-                if (identity == listenerKey()) {
-                    val existing = (_home.value as? UiState.Success)?.data ?: emptyList()
-                    val added = feed.shelves.withoutRepeatsOf(existing)
-                        .filter { homeSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
-                    // A page with nothing new signals the feed has looped back on
-                    // itself rather than run dry with a token still attached —
-                    // treat it the same as exhausted so scrolling can't spin here.
-                    homeContinuation = feed.continuation.takeIf { added.isNotEmpty() }
-                    if (added.isNotEmpty()) _home.value = UiState.Success(existing + added)
+            var page: HomeFeed? = null
+            try {
+                page = YtMusicRepository.moreHome(token).getOrNull()
+            } finally {
+                val added = load.feed.finishContinuation(token, page)
+                if (load.isCurrent()) {
+                    if (added) publishHomeShelves(load)
+                    _homeLoadingMore.value = false
                 }
             }
-            if (identity == listenerKey()) _homeLoadingMore.value = false
         }
     }
 

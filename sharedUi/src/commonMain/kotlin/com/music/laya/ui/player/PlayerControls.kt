@@ -109,7 +109,10 @@ import androidx.compose.ui.layout.HorizontalAlignmentLine
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -237,6 +240,9 @@ internal fun PlayerScrubber(
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
     // One clock for the bar and the "Mixing" label, so they breathe on the same beat.
     val mixPulse = rememberMixPulse({ mixBlend.value }, enabled = !reduceAnimation)
+    // Left to right in every language, as the transport below: the bar fills from the left, the
+    // elapsed time under that end and the remaining time under the other.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
     Column(Modifier.fillMaxWidth()) {
         ThinSlider(
             value = shown,
@@ -298,6 +304,7 @@ internal fun PlayerScrubber(
                 MixingLabel(mixPulse, Modifier.align(Alignment.Center))
             }
         }
+    }
     }
 }
 
@@ -816,6 +823,9 @@ internal fun TransportRow(
     }
     val playTouch = if (compact) 76.dp else PLAYER_PLAY_TOUCH_SIZE
     val skipSize = if (compact || portraitPhone) 44.dp else PLAYER_SKIP_ICON_SIZE
+    // Left to right in every language, as Apple Music and Spotify keep it: a transport reads like a
+    // tape, not like text. In RTL a Row would otherwise put previous on the right and next on the left.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
     Row(
         modifier = Modifier.fillMaxWidth().then(
             if (portraitPhone) Modifier.padding(horizontal = PORTRAIT_TRANSPORT_INSET) else Modifier,
@@ -865,6 +875,7 @@ internal fun TransportRow(
             enabled = nextEnabled,
             haptic = Haptic.SkipNext,
         )
+    }
     }
 }
 

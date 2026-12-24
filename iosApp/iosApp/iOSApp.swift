@@ -88,6 +88,19 @@ final class StatusBarHost: UIViewController, UIGestureRecognizerDelegate {
         tap.delegate = self
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
+        // Compose shows its first dialog or popup by un-hiding its layers window, sized to the whole screen.
+        NotificationCenter.default.addObserver(self, selector: #selector(fitComposeLayers),
+                                               name: UIWindow.didBecomeVisibleNotification, object: nil)
+    }
+
+    /// Compose 1.10 draws dialogs, popups and bottom sheets in its own UIWindow, made at the screen's bounds and never
+    /// resized with the scene, so a rotated iPad or a resized window left them at the old size. That window is known
+    /// only by its level. Compose 1.11 draws layers in the app window, and this can go.
+    @objc private func fitComposeLayers() {
+        guard let main = view.window, let scene = main.windowScene else { return }
+        for window in scene.windows where window !== main && window.windowLevel == .alert + 1 && window.frame != main.frame {
+            window.frame = main.frame
+        }
     }
 
     private let scrollToTopProbe = ScrollToTopProbe()
@@ -105,6 +118,7 @@ final class StatusBarHost: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        fitComposeLayers()
         guard let content else { return }
         // Keep the Compose viewport clear of Duo's system status column.
         // Use the current window's native safe rectangle on expanded phones;

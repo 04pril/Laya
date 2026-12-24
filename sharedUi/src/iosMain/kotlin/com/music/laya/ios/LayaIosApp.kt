@@ -133,6 +133,8 @@ import kotlinx.coroutines.sync.withLock
 import com.music.laya.data.lyrics.DownloadedLyricsStore
 import com.music.laya.data.lyrics.SavedLyricsStatus
 import com.music.laya.data.lyrics.SavedTrackLyrics
+import com.music.laya.data.model.HomeFeed
+import com.music.laya.data.model.HomeFeedLoad
 import com.music.laya.data.model.HomeShelf
 import com.music.laya.data.model.LikeStatus
 import com.music.laya.data.model.MoodGenreSection
@@ -176,6 +178,7 @@ import com.music.laya.ui.theme.LayaTheme
 import com.music.laya.ui.utils.guardSheetFromContentTouches
 import com.music.laya.ui.player.NowPlayingScreen
 import com.music.laya.ui.player.QueueActions
+import com.music.laya.ui.screens.ArtistShelfGridState
 import com.music.laya.ui.screens.DetailScreen
 import com.music.laya.ui.screens.ExploreScreen
 import com.music.laya.ui.screens.localizedTab
@@ -187,7 +190,6 @@ import androidx.compose.runtime.key
 import com.music.laya.data.model.BrowseType
 import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.MoodGenre
-import com.music.laya.data.model.withoutRepeatsOf
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.DockPreferences
 import com.music.laya.data.settings.DockTab
@@ -465,12 +467,17 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var home by remember { mutableStateOf<UiState<List<HomeShelf>>>(UiState.Loading) }
     var explore by remember { mutableStateOf<UiState<List<MoodGenreSection>>>(UiState.Loading) }
     // Mirrors MainViewModel: core feed + supplements + signed-in Recents load in parallel and publish as they land.
-    val homeShelves = remember { mutableListOf<HomeShelf>() }
-    val homeSeen = remember { mutableSetOf<String>() }
-    var homeContinuation by remember { mutableStateOf<String?>(null) }
+    val sessionVersion by IosAuth.sessionVersion.collectAsState()
+    fun homeIdentity() = Triple(IosAuth.sessionVersion.value, IosCustomization.playbackMode.value, proxyMode)
+    class HomeLoad(val feed: HomeFeedLoad = HomeFeedLoad()) {
+        val identity = homeIdentity()
+    }
+    var homeLoad by remember { mutableStateOf<HomeLoad?>(null) }
+    fun isCurrentHome(load: HomeLoad) = homeLoad === load && load.identity == homeIdentity()
     var homeMusicUnavailable by remember { mutableStateOf(false) }
     var homePaging by remember { mutableStateOf(false) }
     var homePending by remember { mutableIntStateOf(0) }
+    var homeRefreshing by remember { mutableStateOf(false) }
     var recentsLoading by remember { mutableStateOf(false) }
     // The launch logo holds until Home (and its Recents) has landed, so the app opens on a filled page.
     LaunchedEffect(home !is UiState.Loading && !recentsLoading, onboardingComplete) {
@@ -481,78 +488,124 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var homeChip by remember { mutableStateOf<MoodGenre?>(null) }
     var homeChipShelves by remember { mutableStateOf<UiState<List<HomeShelf>>>(UiState.Loading) }
     var homeChipJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    fun publishHome(shelves: List<HomeShelf>, prepend: Boolean = false) {
-        if (prepend) {
-            val titles = shelves.map { it.title.lowercase() }.toSet()
-            homeSeen += titles
-            homeShelves.removeAll { it.title.lowercase() in titles }
-            homeShelves.addAll(0, shelves)
-        } else {
-            val added = shelves.withoutRepeatsOf(homeShelves).filter { homeSeen.add(it.title.lowercase()) }
-            if (added.isEmpty()) return
-            homeShelves += added
-        }
-        home = UiState.Success(homeShelves.toList())
-    }
-    suspend fun loadHomeFeeds() = coroutineScope {
-        homeShelves.clear(); homeSeen.clear(); homeContinuation = null; homePaging = false
-        recentsLoading = signedIn
-        homePending = 1 + YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.size
-        launch {
-            YtMusicRepository.home()
-                .onSuccess {
-                    homeMusicUnavailable = false
-                    homeContinuation = it.continuation
-                    homeChips = it.chips
-                    publishHome(it.shelves)
-                }
-                .onFailure { failure ->
-                    homeMusicUnavailable = failure is YouTubeMusicUnavailableException
-                    if (homeMusicUnavailable && IosNative.host?.regularYouTubeLibraryDirect() == true) {
-                        val recents = ListeningStats.recentTracks(20).map {
-                            ShelfItem(it.title, it.artist, it.art, videoId = it.id, browseId = null)
-                        }
-                        if (recents.isNotEmpty()) publishHome(listOf(HomeShelf("Recents", recents)), prepend = true)
-                        val layout = HomeLayoutPreferences.layout.value
-                        val showPins = layout.isVisible(HomeSection.MY_PLAYLIST.id, homePlaylistProfile)
-                        if (homeShelves.isNotEmpty() || showPins) {
-                            home = UiState.Success(homeShelves.toList())
-                        } else home = UiState.Error(friendly(failure))
-                    } else if (home !is UiState.Success || homeShelves.isEmpty()) {
-                        home = UiState.Error(friendly(failure))
-                    }
-                }
-            homePending--
-        }
-        if (signedIn) launch {
-            YtMusicRepository.homeRecentlyPlayed().onSuccess { shelf -> shelf?.let { publishHome(listOf(it), prepend = true) } }
-            recentsLoading = false
-        }
-        YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.forEach { id ->
-            launch {
-                YtMusicRepository.homeSupplement(id).onSuccess { publishHome(it) }
-                homePending--
-            }
-        }
-    }
-    suspend fun loadHome() {
-        loadHomeFeeds()
-        // Every request has answered and none added a shelf (an empty feed returns before setting it): Home is empty,
-        // not loading. Left as Loading, the skeleton never ended and My Playlist, which needs no request, never showed.
-        if (home is UiState.Loading) home = UiState.Success(homeShelves.toList())
+    fun publishHome(load: HomeLoad) {
+        val shelves = load.feed.shelves
+        if (shelves.isNotEmpty()) home = UiState.Success(shelves)
     }
     fun loadMoreHome() {
-        val token = homeContinuation ?: return
-        if (homePaging) return
-        homePaging = true
+        val load = homeLoad?.takeIf(::isCurrentHome) ?: return
+        val token = load.feed.claimContinuation() ?: return
+        homePaging = !load.feed.retryingContinuation
         scope.launch {
-            YtMusicRepository.moreHome(token).onSuccess { feed ->
-                val before = homeShelves.size
-                publishHome(feed.shelves)
-                // A page with nothing new means the feed looped back on itself; treat as exhausted.
-                homeContinuation = feed.continuation.takeIf { homeShelves.size > before }
+            var page: HomeFeed? = null
+            try {
+                page = YtMusicRepository.moreHome(token).getOrNull()
+            } finally {
+                val added = load.feed.finishContinuation(token, page)
+                if (isCurrentHome(load)) {
+                    if (added) publishHome(load)
+                    homePaging = false
+                }
             }
-            homePaging = false
+        }
+    }
+    fun publishHomeFirstPage(load: HomeLoad) {
+        homeMusicUnavailable = false
+        homeChips = load.feed.chips
+        publishHome(load)
+        loadMoreHome()
+    }
+    suspend fun refreshHomeRecents(load: HomeLoad) {
+        YtMusicRepository.homeRecentlyPlayed().onSuccess { shelf ->
+            if (isCurrentHome(load) && shelf != null) {
+                load.feed.replaceRecents(shelf)
+                publishHome(load)
+            }
+        }
+    }
+    suspend fun refreshOfflineHomeRecents(load: HomeLoad) {
+        val cards = ListeningStats.recentTracks(20).map {
+            ShelfItem(it.title, it.artist, it.art, videoId = it.id, browseId = null)
+        }
+        if (isCurrentHome(load) && cards.isNotEmpty()) {
+            load.feed.replaceRecents(HomeShelf("Recents", cards))
+            publishHome(load)
+        }
+    }
+    suspend fun loadHome(refreshed: HomeFeedLoad? = null) {
+        val load = HomeLoad(refreshed ?: HomeFeedLoad()).also { homeLoad = it }
+        if (refreshed == null) home = UiState.Loading
+        homeRefreshing = refreshed != null
+        homePaging = false
+        recentsLoading = IosAuth.signedIn.value
+        homePending = YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.size + if (refreshed == null) 1 else 0
+        try {
+            if (refreshed != null) publishHomeFirstPage(load)
+            coroutineScope {
+                if (refreshed == null) launch {
+                    YtMusicRepository.home()
+                        .onSuccess {
+                            if (!isCurrentHome(load)) return@onSuccess
+                            load.feed.firstPage(it)
+                            publishHomeFirstPage(load)
+                        }
+                        .onFailure { failure ->
+                            if (!isCurrentHome(load)) return@onFailure
+                            homeMusicUnavailable = failure is YouTubeMusicUnavailableException
+                            if (homeMusicUnavailable && IosNative.host?.regularYouTubeLibraryDirect() == true) {
+                                refreshOfflineHomeRecents(load)
+                                if (!isCurrentHome(load)) return@onFailure
+                                val layout = HomeLayoutPreferences.layout.value
+                                val showPins = layout.isVisible(HomeSection.MY_PLAYLIST.id, homePlaylistProfile)
+                                val shelves = load.feed.shelves
+                                home = if (shelves.isNotEmpty() || showPins) UiState.Success(shelves)
+                                    else UiState.Error(friendly(failure))
+                            } else if (home !is UiState.Success || load.feed.shelves.isEmpty()) {
+                                home = UiState.Error(friendly(failure))
+                            }
+                        }
+                    if (isCurrentHome(load)) homePending--
+                }
+                if (IosAuth.signedIn.value) launch {
+                    refreshHomeRecents(load)
+                    if (isCurrentHome(load)) recentsLoading = false
+                }
+                YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.forEach { id ->
+                    launch {
+                        YtMusicRepository.homeSupplement(id).onSuccess {
+                            if (isCurrentHome(load)) {
+                                load.feed.addSupplement(it)
+                                publishHome(load)
+                            }
+                        }
+                        if (isCurrentHome(load)) homePending--
+                    }
+                }
+            }
+            if (isCurrentHome(load) && home is UiState.Loading) home = UiState.Success(load.feed.shelves)
+        } finally {
+            if (refreshed != null && isCurrentHome(load)) homeRefreshing = false
+        }
+    }
+    suspend fun refreshHome() {
+        if (homeRefreshing) return
+        val previous = homeLoad
+        val identity = homeIdentity()
+        val original = previous?.feed ?: HomeFeedLoad()
+        homeRefreshing = true
+        try {
+            val result = YtMusicRepository.home()
+            if (homeLoad !== previous || identity != homeIdentity()) return
+            if (result.exceptionOrNull() is YouTubeMusicUnavailableException) {
+                homeMusicUnavailable = true
+                if (IosNative.host?.regularYouTubeLibraryDirect() == true && previous != null && isCurrentHome(previous)) {
+                    refreshOfflineHomeRecents(previous)
+                }
+            }
+            val replacement = original.refreshedWith(result.getOrNull())
+            if (replacement !== original) loadHome(replacement)
+        } finally {
+            if (homeLoad === previous && identity == homeIdentity()) homeRefreshing = false
         }
     }
     suspend fun loadExplore() = coroutineScope {
@@ -568,19 +621,18 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             }
         }
     }
-    LaunchedEffect(Unit) { loadHome() }
+    LaunchedEffect(sessionVersion, playbackMode, proxyMode) { loadHome() }
     LaunchedEffect(showDiscoveryTabs) {
         if (showDiscoveryTabs && explore !is UiState.Success) loadExplore()
     }
     // Recents is the account's history: each play YouTube registers makes it stale (MainViewModel's homeStale).
     LaunchedEffect(Unit) {
         PlaybackTracker.registeredPlays.drop(1).collect {
-            if (signedIn) YtMusicRepository.homeRecentlyPlayed().onSuccess { shelf -> shelf?.let { publishHome(listOf(it), prepend = true) } }
+            if (IosAuth.signedIn.value) homeLoad?.takeIf(::isCurrentHome)?.let { refreshHomeRecents(it) }
         }
     }
 
     // Library: same calls MainViewModel.fetchLibrary makes (liked songs beyond page one are synced into LikeState).
-    val sessionVersion by IosAuth.sessionVersion.collectAsState()
     var library by remember(sessionVersion) { mutableStateOf<UiState<LibraryPage>>(UiState.Loading) }
     var creatingPlaylist by remember(sessionVersion) { mutableStateOf(false) }
     // The songs a new playlist starts with, when it's made from Add to playlist.
@@ -592,7 +644,6 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     var pendingPlaylists by remember(sessionVersion) { mutableStateOf<List<ShelfItem>>(emptyList()) }
     var deletedPlaylists by remember(sessionVersion) { mutableStateOf(emptySet<String>()) }
     var libraryRefreshing by remember { mutableStateOf(false) }
-    var homeRefreshing by remember { mutableStateOf(false) }
     val playlistsShelf = YtMusicRepository.PLAYLISTS_SHELF
     fun playlistId(browseId: String?) = browseId?.let(IosRegularYouTube::editablePlaylistId)
     fun visiblePlaylists(items: List<ShelfItem>) = items.filterNot { playlistId(it.browseId) in deletedPlaylists }
@@ -810,7 +861,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 (!signedIn && (page is IosPage.Account || page is IosPage.History))
         }
         library = UiState.Loading
-        if (signedIn) { loadLibrary(); loadHome() }
+        if (signedIn) loadLibrary()
     }
     /** As MainViewModel.removeFromHistory: the row goes at once and comes back if YouTube refuses. */
     fun removeFromHistory(songs: List<Song>) {
@@ -918,21 +969,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         }
     }
 
-    // Home-screen widgets (IosWidgets), as Android's publishWidgetState and LikedWidgetSongs: what they draw, and
-    // their buttons and links, which run here.
+    // The process-owned widget observer stays attached when the UI goes away.
     LaunchedEffect(player) {
-        snapshotFlow {
-            val song = player.song
-            WidgetState(
-                song?.videoId, song?.title.orEmpty(), song?.artist.orEmpty(), song?.artworkAt(HEADER_ART_PX) ?: song?.thumbnailUrl,
-                // What was asked for, not whether audio is out yet: a tap flips the glyph at once (playWhenReady).
-                isPlaying = player.isPlaying || player.isLoading,
-                hasPrevious = player.hasPrevious, hasNext = player.hasNext,
-                isLiked = song != null && isLiked(song.videoId),
-                canLike = signedIn && song != null && song.localUri == null,
-                shuffleEnabled = shuffle,
-            )
-        }.distinctUntilChanged().collect { IosWidgets.publish(it) }
+        IosWidgets.observePlayback(player)
     }
     // The lock screen's Like / Favorite, under the widget's rule plus: not a download, not an addon's track —
     // neither has a YouTube rating to set.
@@ -2124,6 +2163,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         // One page of the stack (null: the tab's own page). A function of the page so the page under the
                         // top one can be drawn too, behind a back swipe or a push, as UINavigationController shows it.
                         val pageStates = rememberSaveableStateHolder()
+                        val artistShelves = remember { mutableStateMapOf<IosPage.Detail, ArtistShelfGridState>() }
+                        fun activeArtistGrid(page: IosPage.Detail) = artistShelves[page]?.forPage(page.page)
+                        val refreshedGrids = artistShelves.keys.filter { it in stack && activeArtistGrid(it) == null }
+                        val artistStateKeys = remember { mutableMapOf<String, IosPage.Detail>() }
                         val renderPage: @Composable (IosPage?, IosTab, Boolean) -> Unit = { top, pageTab, settled ->
                         // A detail page draws its own header up under the status bar (as Android's edge to edge does), so only the other pages are inset here.
                         // Pages that draw behind the status bar themselves (Android's edge-to-edge detail and Replay).
@@ -2133,7 +2176,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             null -> {
                                 when (top) {
                                     is IosPage.Detail -> key(top) {
-                                        var activeShelf by remember { mutableStateOf<HomeShelf?>(null) }
+                                        val activeShelf = activeArtistGrid(top)
                                         // The Downloads page is rebuilt as songs are saved or deleted.
                                         val downloaded by IosDownloads.indexVersion.collectAsState()
                                         val loaded = if (top.page.browseId == DOWNLOADS_BROWSE_ID) remember(downloaded) { IosDownloads.page() } else top.page
@@ -2239,8 +2282,10 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                                 }
                                             },
                                             contentPadding = noPadding,
-                                            activeShelf = activeShelf,
-                                            onActiveShelfChange = { activeShelf = it },
+                                            activeShelfGrid = activeShelf,
+                                            onActiveShelfChange = {
+                                                if (it == null) artistShelves.remove(top) else artistShelves[top] = it
+                                            },
                                             artistTracksTitle = if (page.browseId.startsWith(IosRegularYouTube.ARTIST_PREFIX)) {
                                                 iosText("YouTube 업로드", "YouTube uploads")
                                             } else null,
@@ -2498,9 +2543,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     }
                                 },
                                 onItemLongPress = ::shelfMenu,
-                                onRetry = { scope.launch { home = UiState.Loading; loadHome() } },
+                                onRetry = { scope.launch { loadHome() } },
                                 refreshing = homeRefreshing,
-                                onRefresh = { scope.launch { homeRefreshing = true; loadHome(); homeRefreshing = false } },
+                                onRefresh = { scope.launch { refreshHome() } },
                                 pullState = homePull,
                                 contentPadding = noPadding,
                                 title = iosText("지금 듣기", "Listen now"),
@@ -2822,8 +2867,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 IconButton(
                                     // A settings category closes before Settings itself does.
                                     onClick = {
-                                        val onSettings = stack.lastOrNull() === IosPage.Settings
-                                        if (!(onSettings && com.music.laya.ui.screens.SettingsPages.closePage())) stack = stack.dropLast(1)
+                                        val current = stack.lastOrNull()
+                                        when {
+                                            current is IosPage.Detail && activeArtistGrid(current) != null -> artistShelves.remove(current)
+                                            current === IosPage.Settings && com.music.laya.ui.screens.SettingsPages.closePage() -> Unit
+                                            else -> stack = stack.dropLast(1)
+                                        }
                                     },
                                     modifier = Modifier.align(Alignment.TopStart).then(if (onDetail) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier).padding(8.dp)
                                         .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f), CircleShape),
@@ -3031,6 +3080,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                         // came back scrolled to the top.
                         layers.forEach { layer ->
                             val layerKey = stateKey(layer.page, layer.tab, layer.index)
+                            val artist = (layer.page as? IosPage.Detail)?.takeIf { it.page.type == BrowseType.ARTIST }
+                            if (artist != null) SideEffect { artistStateKeys[layerKey] = artist }
                             key(layerKey) {
                                 Box(Modifier.fillMaxSize().then(layer.modifier)) {
                                     pageStates.SaveableStateProvider(layerKey) { renderPage(layer.page, layer.tab, layer.settled) }
@@ -3040,17 +3091,31 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                 }
                             }
                         }
+                        SideEffect {
+                            refreshedGrids.forEach(artistShelves::remove)
+                            val live = stack.toSet() + layers.mapNotNull { it.page }
+                            artistShelves.keys.filter { it !in live }.forEach(artistShelves::remove)
+                            val closed = artistStateKeys.filterValues { it !in live }
+                            closed.keys.forEach { key ->
+                                pageStates.removeState(key)
+                                artistStateKeys.remove(key)
+                            }
+                        }
                         // iOS's back swipe: a drag rightwards from the left edge leaves the page, as UINavigationController's
                         // would. Pages are a Compose stack here, so there was no back gesture at all (#18).
                         if (stack.isNotEmpty()) Box(
                             Modifier.align(Alignment.CenterStart).fillMaxHeight().width(20.dp)
-                                .pointerInput(stack.size) {
+                                .pointerInput(stack.size, stack.lastOrNull()) {
                                     var dragged = 0f
+                                    val artist = stack.lastOrNull() as? IosPage.Detail
+                                    fun shelfOpen() = artist != null && activeArtistGrid(artist) != null
                                     fun settleBack() { scope.launch { pageShift.animateTo(0f, spring(dampingRatio = 1f, stiffness = 600f)) } }
                                     detectHorizontalDragGestures(
                                         onDragStart = { dragged = 0f },
                                         onDragEnd = {
-                                            if (dragged > 72.dp.toPx()) scope.launch {
+                                            if (dragged > 72.dp.toPx() && shelfOpen()) {
+                                                artist?.let(artistShelves::remove)
+                                            } else if (dragged > 72.dp.toPx()) scope.launch {
                                                 // Off to the right with the finger's momentum, then the page under it.
                                                 pageShift.animateTo(pageWidth, tween(160))
                                                 focusManager.clearFocus()
@@ -3063,7 +3128,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                     ) { change, amount ->
                                         change.consume()
                                         dragged += amount
-                                        scope.launch { pageShift.snapTo(dragged.coerceAtLeast(0f)) }
+                                        if (!shelfOpen()) scope.launch { pageShift.snapTo(dragged.coerceAtLeast(0f)) }
                                     }
                                 },
                         )

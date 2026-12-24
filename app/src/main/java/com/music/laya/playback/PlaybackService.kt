@@ -176,6 +176,7 @@ import com.music.laya.playback.smart.AutomixAnalysisSource
 import com.music.laya.playback.smart.VersionAudioAligner
 import com.music.laya.widget.MediaWidget
 import com.music.laya.widget.MediaWidgetSnapshot
+import com.music.laya.widget.widgetPlaybackRequested
 import com.music.laya.wear.WearBridge
 import com.my.kizzy.gateway.DiscordPresencePush
 import kotlinx.coroutines.CompletableDeferred
@@ -1171,6 +1172,12 @@ class PlaybackService : MediaLibraryService() {
                 metrics.buffering(id, activePlayer.playWhenReady && activePlayer.playbackState == Player.STATE_BUFFERING)
             }
             updateAudioEffectSession(activePlayer)
+            if (events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) && activePlayer.currentMediaItem != null) {
+                val reported = mediaSession?.player ?: activePlayer
+                if (reported.widgetPlaybackRequested() != MediaWidgetSnapshot.load(this@PlaybackService).isPlaying) {
+                    publishWidgetState()
+                }
+            }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -7209,7 +7216,12 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun publishWidgetState(playing: Boolean? = null) {
         val exoPlayer = player ?: return
-        val song = exoPlayer.currentMediaItem?.toSong() ?: return
+        val song = exoPlayer.currentMediaItem?.toSong()
+        if (song == null) {
+            MediaWidgetSnapshot.save(this, MediaWidgetSnapshot.EMPTY)
+            MediaWidget.refresh(this)
+            return
+        }
         // LikeState only knows ratings this process has seen: a fresh service
         // started from the widget or a restart has none until something seeds
         // it. Unknown is not "not liked", so keep what was last published for
@@ -7226,7 +7238,7 @@ class PlaybackService : MediaLibraryService() {
             // playWhenReady, not isPlaying — see MediaWidgetSnapshot.isPlaying.
             // Through the session player, which answers for Cast or the watch
             // while one of them is the speaker.
-            isPlaying = playing ?: reported.playWhenReady,
+            isPlaying = reported.widgetPlaybackRequested(playing),
             hasPrevious = exoPlayer.hasPreviousMediaItem(),
             hasNext = exoPlayer.hasNextMediaItem(),
             isLiked = liked,
@@ -8572,11 +8584,11 @@ class PlaybackService : MediaLibraryService() {
     private fun observeDiscord() {
         scope.launch {
             combine(
-                AppSettings.discordToken,
+                AppSettings.discordSignIn,
                 AppSettings.discordRpcEnabled,
-            ) { token, enabled -> token.takeIf { enabled && it.isNotBlank() } }
+            ) { signIn, enabled -> signIn.takeIf { enabled && !it.refused && it.token.isNotBlank() } }
                 .distinctUntilChanged()
-                .collectLatest { token ->
+                .collectLatest { signIn ->
                     // Torn down before anything is built, so switching accounts
                     // can't leave the old one's socket up publishing under a
                     // profile the user has just disconnected.
@@ -8606,12 +8618,14 @@ class PlaybackService : MediaLibraryService() {
                     }
                     discordRpc = null
 
-                    if (token == null) return@collectLatest
-                    discordRpc = DiscordRPC(this@PlaybackService, token)
+                    if (signIn == null || AppSettings.discordSignIn.value !== signIn) return@collectLatest
+                    val rpc = DiscordRPC(this@PlaybackService, signIn)
+                    discordRpc = rpc
                     // A presence that only appeared at the next track change
                     // would make turning the switch on look like it had done
                     // nothing for the length of a song.
-                    player?.takeIf { it.isPlaying }?.let(::pushDiscordPresence)
+                    val playing = player?.takeIf { it.isPlaying }
+                    if (playing != null) pushDiscordPresence(playing) else rpc.wakeUp()
                 }
         }
 
@@ -8699,10 +8713,11 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun pushDiscordPresence(exoPlayer: ExoPlayer) {
         val rpc = discordRpc ?: run {
+            val signIn = AppSettings.discordSignIn.value
             TrackLog.i(
                 "Laya",
                 "Discord push not_attempted enabled=${AppSettings.discordRpcEnabled.value} " +
-                    "accountConnected=${AppSettings.discordToken.value.isNotBlank()}",
+                    "accountConnected=${!signIn.refused && signIn.token.isNotBlank()}",
                 about = exoPlayer.currentMediaItem?.mediaId,
             )
             return

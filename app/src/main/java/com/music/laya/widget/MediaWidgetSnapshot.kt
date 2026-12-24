@@ -1,6 +1,8 @@
 package com.music.laya.widget
 
 import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Everything a home-screen widget needs to know about playback.
@@ -50,6 +52,9 @@ internal data class MediaWidgetSnapshot(
 
     companion object {
 
+        private val _live = MutableStateFlow<MediaWidgetSnapshot?>(null)
+        val live = _live.asStateFlow()
+
         val EMPTY = MediaWidgetSnapshot(
             mediaId = null,
             title = "",
@@ -73,6 +78,7 @@ internal data class MediaWidgetSnapshot(
                 .putBoolean(KEY_CAN_LIKE, snapshot.canLike)
                 .putBoolean(KEY_SHUFFLE, snapshot.shuffleEnabled)
                 .apply()
+            _live.value = snapshot
         }
 
         /** The last state published by the live playback service. */

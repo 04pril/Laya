@@ -93,3 +93,5 @@
 "INTENT_QUERY" = "검색어";
 "INTENT_QUERY_PROMPT" = "무엇을 재생할까요?";
 "INTENT_NOTHING_PLAYED" = "재생할 곡이 없습니다";
+"Play or Pause" = "재생/일시 정지";
+"Playing" = "재생 중";

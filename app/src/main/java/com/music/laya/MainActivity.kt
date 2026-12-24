@@ -345,6 +345,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import com.music.laya.ui.player.LocalPlayerDock
 import com.music.laya.ui.player.PlayerDock
 import com.music.laya.ui.screens.ARTIST_TRACKS_PAGE_PREFIX
+import com.music.laya.ui.screens.ArtistShelfGridState
 import com.music.laya.ui.screens.DetailScreen
 import com.music.laya.ui.screens.sortedForDetail
 import com.music.laya.ui.screens.ExploreScreen
@@ -741,7 +742,6 @@ private fun LayaApp(
     var confirmJioSaavn by remember { mutableStateOf(false) }
     var editingPartyServer by remember { mutableStateOf(false) }
     var editingSignatureApi by remember { mutableStateOf(false) }
-    var detailActiveShelf by remember { mutableStateOf<HomeShelf?>(null) }
     var librarySortMenuOpen by remember { mutableStateOf(false) }
     var showAppLanguage by remember { mutableStateOf(false) }
     var showTranslationLanguage by remember { mutableStateOf(false) }
@@ -1041,8 +1041,6 @@ private fun LayaApp(
     val pickerPlaylists = remember(playlists, spotifyPlaylists, spotifyProfile) {
         playlists + spotifyPlaylists.filter(SpotifyAccount::owns).map { it.asUserPlaylist() }
     }
-
-    LaunchedEffect(topDetail?.browseId) { detailActiveShelf = null }
 
     // The Downloads page is a snapshot of the folder, taken when it was opened.
     // Saving a track or deleting one while it is on screen changes what belongs
@@ -1407,11 +1405,23 @@ private fun LayaApp(
     // to the same route starts fresh.
     val pageStates = rememberSaveableStateHolder()
     val pageKeysSeen = remember { mutableSetOf<String>() }
-    val livePageKeys = navigator.entries.map { AppDestination.Route(it).key } +
-        detailStack.mapIndexed { index, page -> AppDestination.Release(page.browseId, depth = index).key }
+    val detailActiveShelves = remember { androidx.compose.runtime.mutableStateMapOf<String, ArtistShelfGridState>() }
+    val topDetailKey = detail?.let { AppDestination.Release(it.browseId, depth = detailStack.lastIndex).key }
+    val topDetailActiveShelf = detail?.let { page -> topDetailKey?.let(detailActiveShelves::get)?.forPage(page) }
+    val liveDetails = detailStack.mapIndexed { index, page ->
+        AppDestination.Release(page.browseId, depth = index).key to page
+    }
+    val livePageKeys = navigator.entries.map { AppDestination.Route(it).key } + liveDetails.map { it.first }
+    SideEffect {
+        liveDetails.forEach { (key, page) ->
+            val grid = detailActiveShelves[key]
+            if (grid != null && grid.forPage(page) == null) detailActiveShelves.remove(key)
+        }
+    }
     val cleanPageStates: () -> Unit = {
         val gone = pageKeysSeen.filter { it !in livePageKeys }
         gone.forEach(pageStates::removeState)
+        gone.forEach(detailActiveShelves::remove)
         pageKeysSeen.removeAll(gone.toSet())
     }
     val detailTitleDrop = with(LocalDensity.current) { DETAIL_TITLE_DROP.toPx() }
@@ -3070,7 +3080,7 @@ private fun LayaApp(
         }
         // An artist page's shelf opened in place: back folds it before it
         // leaves the page. Only while that page is the one on screen.
-        BackHandler(enabled = detail != null && detailActiveShelf != null) { detailActiveShelf = null }
+        BackHandler(enabled = topDetailActiveShelf != null) { topDetailKey?.let(detailActiveShelves::remove) }
         // Replay's stories and its share sheet are drawn over everything, and
         // unwind in the order they were opened. Only while there is a summary
         // to draw them from — otherwise back would spend a step closing
@@ -3106,7 +3116,7 @@ private fun LayaApp(
                     searchTab = dockOrder.indexOf(TAB_SEARCH),
                     reduceMotion = reducePlayerMotion,
                     gesture = pageBackGesture,
-                    canSwipeBack = !showNowPlaying && detailActiveShelf == null,
+                    canSwipeBack = !showNowPlaying && topDetailActiveShelf == null,
                     onBack = { pageFocus.clearFocus(); goBack() },
                     onSettled = cleanPageStates,
                     background = {},
@@ -3139,6 +3149,7 @@ private fun LayaApp(
                     // The page and its chrome move together, including while another page is on top.
                     val route = pageRoute
                     val detail = page
+                    val detailActiveShelf = detail?.let { detailActiveShelves[key]?.forPage(it) }
                     val selectedTab = (destination as? AppDestination.Tab)?.index ?: selectedTab
                     val isLocalDetail = detail?.browseId.isDeviceFolder()
                     val isReleaseDetail = detail != null && !isLocalDetail && detail.type != BrowseType.ARTIST
@@ -3501,8 +3512,10 @@ private fun LayaApp(
                                 currentSong = player.song,
                                 isPlaying = player.isPlaying,
                                 listState = pageDetailListState,
-                                activeShelf = detailActiveShelf,
-                                onActiveShelfChange = { detailActiveShelf = it },
+                                activeShelfGrid = detailActiveShelf,
+                                onActiveShelfChange = {
+                                    if (it == null) detailActiveShelves.remove(key) else detailActiveShelves[key] = it
+                                },
                                 onShowAllArtistSongs = viewModel::openArtistTracks,
                                 // Album/playlist playback hands the page snapshot to
                                 // the service, which then owns continuation loading.
@@ -4027,7 +4040,7 @@ private fun LayaApp(
                         AppRoute.HomeLayout -> org.jetbrains.compose.resources.stringResource(SharedRes.string.home_sections)
                         AppRoute.Replay -> stringResource(R.string.replay)
                         null -> when {
-                            detail != null && detailActiveShelf != null -> detailActiveShelf?.title.orEmpty()
+                            detail != null && detailActiveShelf != null -> detailActiveShelf.shelf.title
                             detail != null -> detail.title
                             selectedMoodGenre != null -> selectedMoodGenre?.title.orEmpty()
                             else -> tabs[selectedTab].let {
@@ -4058,7 +4071,7 @@ private fun LayaApp(
                     // The same step the back gesture takes — see [goBack] —
                     // offered on anything pushed over a tab.
                     onBack = when {
-                        detail != null && detailActiveShelf != null -> ({ detailActiveShelf = null })
+                        detail != null && detailActiveShelf != null -> ({ detailActiveShelves.remove(key); Unit })
                         route != null || detail != null || selectedMoodGenre != null -> goBack
                         else -> null
                     },

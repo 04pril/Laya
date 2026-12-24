@@ -3,6 +3,8 @@ package com.music.laya.playback
 import android.content.Context
 import android.content.SharedPreferences
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -39,12 +41,7 @@ object LastPlayed {
         }
         val safeIndex = index.coerceIn(songs.indices)
         val bounds = window(songs.size, safeIndex)
-        val stored = StoredQueue(
-            tracks = songs.subList(bounds.first, bounds.last + 1).map { StoredTrack.from(it) },
-        )
-        val encoded = runCatching {
-            json.encodeToString(StoredQueue.serializer(), stored)
-        }.getOrNull() ?: return
+        val encoded = encodeTracks(songs.subList(bounds.first, bounds.last + 1)) ?: return
         prefs.edit()
             .putString(KEY_QUEUE, encoded)
             .putInt(KEY_INDEX, safeIndex - bounds.first)
@@ -63,12 +60,7 @@ object LastPlayed {
         }
         val safeIndex = index.coerceIn(songs.indices)
         val bounds = window(songs.size, safeIndex)
-        val stored = StoredQueue(
-            tracks = songs.subList(bounds.first, bounds.last + 1).map { StoredTrack.from(it) },
-        )
-        val encoded = runCatching {
-            json.encodeToString(StoredQueue.serializer(), stored)
-        }.getOrNull() ?: return
+        val encoded = encodeTracks(songs.subList(bounds.first, bounds.last + 1)) ?: return
         prefs.edit()
             .putString(KEY_QUEUE, encoded)
             .putInt(KEY_INDEX, safeIndex - bounds.first)
@@ -117,6 +109,15 @@ object LastPlayed {
         prefs.edit().clear().commit()
     }
 
+    /** The stored form of [songs], as [saveQueue] writes it. Visible to JVM tests. */
+    internal fun encodeTracks(songs: List<Song>): String? = runCatching {
+        json.encodeToString(StoredQueue.serializer(), StoredQueue(tracks = songs.map { StoredTrack.from(it) }))
+    }.getOrNull()
+
+    /** The songs [encodeTracks] wrote, as [load] reads them back. Visible to JVM tests. */
+    internal fun decodeTracks(raw: String): List<Song>? =
+        runCatching { json.decodeFromString<StoredQueue>(raw) }.getOrNull()?.tracks?.map(StoredTrack::toSong)
+
     @Serializable
     private data class StoredQueue(
         val tracks: List<StoredTrack>,
@@ -149,6 +150,8 @@ object LastPlayed {
         val source: String? = null,
         val sourceType: String? = null,
         val sourceId: String? = null,
+        /** The listener's own YouTube Music upload. Left out of the JSON when false, so other tracks don't grow. */
+        val upload: Boolean = false,
     ) {
         fun toSong(): Song {
             val resolvedTier = when (tier) {
@@ -177,6 +180,7 @@ object LastPlayed {
                 playbackSourceId = sourceId,
                 localUri = local,
                 localPath = path,
+                videoType = personalUploadVideoType(upload),
             )
         }
 
@@ -200,6 +204,7 @@ object LastPlayed {
                 source = song.playbackSource,
                 sourceType = song.playbackSourceType?.name,
                 sourceId = song.playbackSourceId,
+                upload = song.isPersonalUpload(),
             )
         }
     }
