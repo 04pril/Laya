@@ -5,11 +5,13 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -84,22 +86,31 @@ internal object AndroidSpotifyHarvest {
                 cookieManager.setAcceptThirdPartyCookies(this, true)
                 addJavascriptInterface(TokenBridge(deferred), BRIDGE_NAME)
 
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                val documentStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+                if (documentStart) {
                     WebViewCompat.addDocumentStartJavaScript(this, hookScript, setOf(SPOTIFY_ORIGIN))
-                } else {
-                    webViewClient = object : WebViewClient() {
-                        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                            inject(view, url)
-                        }
+                }
+                // Always attach a WebViewClient: without one, loadUrl("https://open.spotify.com/")
+                // dispatches ACTION_VIEW to the system and launches the installed Spotify app.
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                        !isAllowedHarvestUrl(request.url)
 
-                        override fun onPageFinished(view: WebView, url: String?) {
-                            inject(view, url)
-                        }
+                    @Deprecated("Deprecated in Java")
+                    override fun shouldOverrideUrlLoading(view: WebView, url: String?): Boolean =
+                        !isAllowedHarvestUrl(url?.let(Uri::parse))
 
-                        private fun inject(view: WebView, url: String?) {
-                            if (url?.startsWith("$SPOTIFY_ORIGIN/") == true) {
-                                view.evaluateJavascript(hookScript, null)
-                            }
+                    override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                        if (!documentStart) inject(view, url)
+                    }
+
+                    override fun onPageFinished(view: WebView, url: String?) {
+                        if (!documentStart) inject(view, url)
+                    }
+
+                    private fun inject(view: WebView, url: String?) {
+                        if (url?.startsWith("$SPOTIFY_ORIGIN/") == true) {
+                            view.evaluateJavascript(hookScript, null)
                         }
                     }
                 }
@@ -126,6 +137,14 @@ internal object AndroidSpotifyHarvest {
                 webView?.destroy()
             }
         }
+    }
+
+    /** Keeps the hidden harvest WebView inside Spotify HTTPS pages and blocks app/intent redirects. */
+    internal fun isAllowedHarvestUrl(uri: Uri?): Boolean {
+        if (uri == null) return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.lowercase() ?: return false
+        return host == "spotify.com" || host.endsWith(".spotify.com")
     }
 
     /** Receives raw `/api/token` response bodies from the hooked page. */

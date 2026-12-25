@@ -467,6 +467,9 @@ fun SettingsScreen(
                     )
                 }
             }
+            host.connectRow?.let { connectRow ->
+                row("Laya Connect", "connect", "handoff", "devices", "phone", "computer", "연결", "기기") { connectRow() }
+            }
         }
 
         // The row that used to sit at the top of this group was called

@@ -148,6 +148,10 @@ interface PlayerHost {
     /** Make the watch the speaker. */
     fun selectWatchOutput() = Unit
 
+    val connectOutput: StateFlow<ConnectOutputUi> get() = NoConnect
+
+    fun openConnectPicker() = Unit
+
     /** The device picker the output drawer's Cast row opens, in the pipeline dialog's card. */
     @Composable
     fun CastDialog(hazeState: HazeState, onDismiss: () -> Unit) = Unit
@@ -208,6 +212,15 @@ internal fun MusicVideoSurface(
 ) = PlayerPlatform.host.MusicVideo(videoId, scale, onRenderedChanged, modifier)
 
 private val NoWatch = MutableStateFlow(WatchOutputUi())
+
+private val NoConnect = MutableStateFlow(ConnectOutputUi())
+
+data class ConnectOutputUi(
+    val available: Boolean = false,
+    val title: String = "",
+    val subtitle: String = "",
+    val active: Boolean = false,
+)
 
 /** What the output drawer needs to draw the watch's row. */
 data class WatchOutputUi(

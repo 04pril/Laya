@@ -104,6 +104,7 @@ interface SettingsHost {
     /** Android only: the lock-screen player's switch and the permissions it needs. */
     val lockScreenRow: (@Composable () -> Unit)? get() = null
     val supportedLinksRow: (@Composable () -> Unit)? get() = null
+    val connectRow: (@Composable () -> Unit)? get() = null
 
     @Composable fun versionName(): String = ""
     @Composable fun appLanguageName(): String = ""

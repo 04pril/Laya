@@ -305,6 +305,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val artistLabel = stringResource(Res.string.artist_label)
     // The process singleton: a widget intent may have built it, queue restored, before any UI existed.
     val player = remember { IosPlayer.shared(engine) }
+    LaunchedEffect(player) { IosConnect.attach(player) }
     var nowPlayingOpen by remember { mutableStateOf(false) }
     var playbackInfoOpen by remember(nowPlayingOpen) { mutableStateOf(false) }
     // Pushed pages (one global stack; a tab tap clears it) and the long-press menu.
@@ -3800,6 +3801,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                             .width(60.dp),
                     )
                 }
+                IosConnectOverlay()
             }
         }
     }

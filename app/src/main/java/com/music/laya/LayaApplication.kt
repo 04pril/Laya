@@ -264,6 +264,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         // The public "apps open right now" count; see Presence.
         com.music.laya.data.presence.AndroidPresence.install(this)
         backgroundInit.join()
+        com.music.laya.connect.AndroidConnect.init(this)
         // Each time the app comes to the front, a held Tidal / Qobuz session is renewed (at most once an
         // hour a provider): it then lasts a full term from the last use, not from the last captcha (#72).
         val lastEarlyRenewal = mutableMapOf<String, Long>()

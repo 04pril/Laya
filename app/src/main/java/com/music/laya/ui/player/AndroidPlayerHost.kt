@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.laya.R
+import com.music.laya.connect.AndroidConnect
 import com.music.laya.data.NerdStats
 import com.music.laya.data.TrackLog
 import com.music.laya.data.canvas.CanvasArtwork
@@ -266,6 +267,26 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         CastController.state
             .map { CastUi(supported = it.supported, connectedName = it.connectedName, connecting = it.connecting) }
             .stateIn(scope, SharingStarted.Eagerly, CastUi())
+    }
+
+    override val connectOutput: StateFlow<ConnectOutputUi> by lazy {
+        combine(AndroidConnect.enabled, AndroidConnect.state) { enabled, state ->
+            val remote = state.remotePlaying.takeIf { enabled }
+            ConnectOutputUi(
+                available = true,
+                title = app.getString(R.string.connect_title),
+                subtitle = when {
+                    remote != null -> app.getString(R.string.connect_moved_to, remote.name)
+                    enabled -> app.getString(R.string.connect_choose_device)
+                    else -> app.getString(R.string.connect_turn_on)
+                },
+                active = remote != null,
+            )
+        }.stateIn(scope, SharingStarted.Eagerly, ConnectOutputUi())
+    }
+
+    override fun openConnectPicker() {
+        AndroidConnect.pickerOpen.value = true
     }
 
     @Composable

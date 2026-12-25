@@ -1017,6 +1017,57 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         start(at)
     }
 
+    internal fun connectLoad(tracks: List<PartyTrack>, at: Int, positionMs: Long, play: Boolean, shuffle: Boolean): String {
+        require(at in tracks.indices)
+        val entries = tracks.map { it.toQueueSong().let { s -> s.asQueueEntry(s.queueTier) } }
+        val entryId = requireNotNull(entries[at].queueEntryId)
+        val fromMs = positionMs.coerceAtLeast(0)
+        AppSettings.setShuffleEnabled(shuffle)
+        if (!play) stopAndDismiss()
+        resetMix()
+        preShuffle = emptyList()
+        connectCastFailedEntry = null
+        if (play) {
+            start(at, fromMs, connectQueue = entries)
+        } else {
+            queue = entries
+            index = at
+            pendingMs = fromMs
+            durationMs = tracks[at].durationMs ?: 0L
+            position.seeks++
+            position.report(fromMs)
+            IosPlayerStore.saveQueue(queue, index)
+            saveState()
+            if (IosCast.active) castLoad(entries[at], fromMs, play = false, connect = true)
+            announce()
+        }
+        return entryId
+    }
+
+    internal val connectIsPlaying: Boolean
+        get() = isPlaying || (isLoading && (castLoading == null || castLoadPlay))
+
+    internal fun connectLoadFailed(entryId: String, play: Boolean): Boolean =
+        connectCastFailedEntry == entryId || (play && !isLoading && !isPlaying && pendingMs != null)
+
+    internal fun connectPause(entryId: String) {
+        if (song?.queueEntryId != entryId || ListenTogether.state.value.inParty) return
+        if (IosCast.active) {
+            startJob?.cancel()
+            startJob = null
+            castReconcileJob?.cancel()
+            castLoading = null
+            castLoadSubmitted = false
+            castLoadPlay = false
+            handing = false
+            startupRequest = null
+            pendingMs = position.positionMs
+            isLoading = false
+            isPlaying = false
+        }
+        setPlaying(false)
+    }
+
     /** Replaces what follows the playing track with the party's, keeping the entries already here. */
     internal fun partyUpcoming(tracks: List<PartyTrack>) {
         val head = queue.take(index + 1)
@@ -2444,7 +2495,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     private fun start(i: Int, fromMs: Long = 0, request: IosPlaybackRequest = playbackRequest(), promote: Boolean = false,
-                      recovering: Boolean = false) {
+                      recovering: Boolean = false, connectQueue: List<Song>? = null) {
         cancelAutoMixVisual()
         // The last pair's seek-bar marker and nerd stats' "analysed": automix() states this pair's once the track
         // reports a length.
@@ -2453,11 +2504,11 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         transitionAtMs = -1
         // A track starting: what the last one's versions were playing is no longer wanted.
         versionOpened.clear()
-        if (i !in queue.indices) return
+        if (i !in (connectQueue ?: queue).indices) return
         val hadPendingSwap = pendingSwap != null
         pendingSwap = null
         restorePendingVersion()
-        val song = queue[i]
+        val song = (connectQueue ?: queue)[i]
         val candidate = preparedNext
         clearSlowStarts()
         var promoteSkip: String? = null
@@ -2490,6 +2541,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         ListeningRecorder.onStopped() // as PlaybackService on a transition: repeat-one's second pass must not continue the first
         // YouTube history: close the outgoing play. A retry of the same track mid-way (recover) is not a new play.
         if (fromMs == 0L || song.videoId != this.song?.videoId) { PlaybackTracker.onTrackChanged(trackedSec); trackedSec = 0 }
+        if (connectQueue != null) queue = connectQueue
         index = i
         NerdStats.onTrackTransition(song.videoId)
         TrackLog.onTrackStarted(song.videoId)
@@ -2514,7 +2566,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         startJob?.cancel()
         if (IosCast.active) {
             if (mixContinuation != null && queue.lastIndex - index <= 1) loadMixPage()
-            return castLoad(song, fromMs, play = true)
+            return castLoad(song, fromMs, play = true, connect = connectQueue != null)
         }
         queuedOpened = null
         if (prepared != null) {
@@ -2676,11 +2728,14 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private fun resumeOut() = if (IosCast.active) IosCast.native?.play() else engine.resume()
 
     /** The track whose load the receiver has not answered yet; its status, not the old one's, is believed meanwhile. */
-    private var castLoading: String? = null
+    private var castLoading by mutableStateOf<String?>(null)
     /** Whether the listener wants [castLoading] playing: asked of the receiver when its URL resolves, so a later tap counts. */
-    private var castLoadPlay = false
+    private var castLoadPlay by mutableStateOf(false)
     /** False while [castLoad] is still resolving the URL so ticks from an earlier item with the same id cannot clear [castLoading]. */
     private var castLoadSubmitted = false
+    private val connectCastPrefix = "laya-connect:"
+    private var connectCastPlaySent = false
+    private var connectCastFailedEntry by mutableStateOf<String?>(null)
     private var castSeekAt = 0.0
     private var castReconcileJob: Job? = null
 
@@ -2691,15 +2746,21 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         return CastItem(o.url, o.mime, s.videoId, s.title, s.artist, s.albumName, s.thumbnailUrl?.takeIf { it.startsWith("http") })
     }
 
-    private fun castLoad(s: Song, at: Long, play: Boolean, reuseQueued: Boolean = true) {
+    private fun castLoad(s: Song, at: Long, play: Boolean, reuseQueued: Boolean = true, connect: Boolean = false) {
         val native = IosCast.native ?: return
-        castLoading = s.videoId
+        if (!connect) castLoading?.takeIf { it.startsWith(connectCastPrefix) }?.let {
+            connectCastFailedEntry = it.removePrefix(connectCastPrefix)
+        }
+        val mediaId = if (connect) connectCastPrefix + requireNotNull(s.queueEntryId) else s.videoId
+        castLoading = mediaId
         castLoadPlay = play
         castLoadSubmitted = false
+        connectCastPlaySent = false
+        if (connect) isPlaying = false
         isLoading = true
         position.report(at)
         pendingMs = null
-        if (reuseQueued && play && at == 0L && native.jumpTo(s.videoId)) {
+        if (!connect && reuseQueued && play && at == 0L && native.jumpTo(s.videoId)) {
             castLoadSubmitted = true
             announce()
             castReconcile()
@@ -2707,8 +2768,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         } // already queued there: instant
         startJob = scope.launch {
             val item = castItem(s, patient = false)
+            if (connect && castLoading != mediaId) return@launch
             if (item == null || !IosCast.active || song?.videoId != s.videoId) {
                 if (item == null) {
+                    if (connect) connectCastFailedEntry = s.queueEntryId
                     IosPlayerHost.showMessage(Res.string.cant_cast_track)
                     castLoading = null
                     castLoadSubmitted = false
@@ -2717,7 +2780,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 return@launch
             }
             castLoadSubmitted = true
-            native.load(item, at, castLoadPlay)
+            if (connect) {
+                // A late receiver load must stay paused until this generation has been confirmed.
+                native.load(CastItem(item.url, item.mimeType, mediaId, item.title, item.artist, item.album, item.artworkUrl), at, false)
+            } else {
+                native.load(item, at, castLoadPlay)
+            }
             announce()
         }
     }
@@ -2731,11 +2799,16 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         syncTransition()
         IosVolume.setter = { IosCast.native?.setVolume(it) }
         // A session that outlived the app and is already on this track keeps going instead of restarting.
-        if (resumed && IosCast.native?.currentMediaId() == s.videoId) { pendingMs = null; castReconcile() } else castLoad(s, at, play = playing)
+        if (resumed && castTrackId(IosCast.native?.currentMediaId()) == s.videoId) {
+            pendingMs = null; castReconcile()
+        } else castLoad(s, at, play = playing)
     }
 
     /** The receiver let go: its place comes back to the phone, paused unless the listener chose "Stop casting" while it played. */
     internal fun castEnded(resumeHere: Boolean) {
+        castLoading?.takeIf { it.startsWith(connectCastPrefix) }?.let {
+            connectCastFailedEntry = it.removePrefix(connectCastPrefix)
+        }
         castLoading = null
         castLoadSubmitted = false
         IosVolume.setter = ::setLocalVolume
@@ -2748,19 +2821,51 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         if (resumeHere && was) start(index, at) else pendingMs = at
     }
 
+    private fun castTrackId(mediaId: String?): String? {
+        if (mediaId == null || !mediaId.startsWith(connectCastPrefix)) return mediaId
+        val entryId = mediaId.removePrefix(connectCastPrefix)
+        return queue.firstOrNull { it.queueEntryId == entryId }?.videoId
+    }
+
     internal fun castStatus(mediaId: String?, positionMs: Long, durationMs: Long, state: Int) {
         val loading = castLoading
+        val trackId = castTrackId(mediaId)
         if (loading != null) {
             if (!castLoadSubmitted) return
-            if (state == 5) { castLoading = null; castLoadSubmitted = false; isLoading = false; IosPlayerHost.showMessage(Res.string.cant_cast_track); return }
+            val connect = loading.startsWith(connectCastPrefix)
+            if (state == 5) {
+                if (connect) {
+                    if (mediaId != null && mediaId != loading) return
+                    connectCastFailedEntry = loading.removePrefix(connectCastPrefix)
+                }
+                castLoading = null; castLoadSubmitted = false; isLoading = false
+                IosPlayerHost.showMessage(Res.string.cant_cast_track)
+                return
+            }
             if (mediaId != loading || state !in 1..2) return
+            if (connect && castLoadPlay && state == 2) {
+                if (ListenTogether.state.value.inParty) {
+                    connectCastFailedEntry = loading.removePrefix(connectCastPrefix)
+                    castLoading = null
+                    castLoadSubmitted = false
+                    isLoading = false
+                    return
+                }
+                if (!connectCastPlaySent) {
+                    connectCastPlaySent = true
+                    IosCast.native?.play()
+                }
+                return
+            }
             castLoading = null
             castLoadSubmitted = false
             castReconcile()
-        } else if (mediaId != null && mediaId != song?.videoId) { // the receiver moved on by itself, or its own remote did
-            val to = queue.indices.filter { queue[it].videoId == mediaId }.minByOrNull { kotlin.math.abs(it - index) } ?: return
+        } else if (mediaId != null && trackId == null) {
+            return
+        } else if (trackId != null && trackId != song?.videoId) { // the receiver moved on by itself, or its own remote did
+            val to = queue.indices.filter { queue[it].videoId == trackId }.minByOrNull { kotlin.math.abs(it - index) } ?: return
             index = to
-            NerdStats.onTrackTransition(mediaId)
+            NerdStats.onTrackTransition(trackId)
             IosPlayerStore.saveQueue(queue, index)
             announce()
             castReconcile()

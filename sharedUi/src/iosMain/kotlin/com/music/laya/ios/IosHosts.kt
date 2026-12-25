@@ -7,6 +7,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.material.icons.rounded.Lock
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.all_cache_cleared
+import com.music.laya.sharedui.resources.connect_choose_device
+import com.music.laya.sharedui.resources.connect_moved_to
+import com.music.laya.sharedui.resources.connect_title
+import com.music.laya.sharedui.resources.connect_turn_on
 import com.music.laya.sharedui.resources.folder_unavailable
 import com.music.laya.sharedui.resources.laya_folder_only
 import com.music.laya.sharedui.resources.stop_using_folder
@@ -24,12 +28,14 @@ import com.music.laya.data.lyrics.LyricsTranslation
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.LyricsDisplayMode
 import com.music.laya.data.settings.LastPlayerScreen
 import com.music.laya.data.settings.LibraryViewType
 import com.music.laya.ui.AppUiHost
 import com.music.laya.ui.player.AudioOutputDevice
 import com.music.laya.ui.player.CanvasVideoSpec
+import com.music.laya.ui.player.ConnectOutputUi
 import com.music.laya.ui.player.LyricsRomanizationResult
 import com.music.laya.ui.player.LyricsTranslationResult
 import com.music.laya.ui.player.OutputFormatUi
@@ -45,7 +51,9 @@ import platform.UIKit.UIUserInterfaceIdiomPad
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
@@ -59,6 +67,7 @@ internal object IosSettingsHost : SettingsHost {
     override val hasAutomix = true
     override val hasLiquidGlassOption = false
     override val party = IosParty.info
+    override val connectRow: (@Composable () -> Unit) = { IosConnectSettingsRow() }
     override val hasDownloads = true
     override val carIntegrationName = "CarPlay"
 
@@ -206,6 +215,23 @@ internal object IosPlayerHost : PlayerHost {
     override val outputFormat = MutableStateFlow(OutputFormatUi())
     override val party = IosParty.ui
     override val castState = IosCast.ui
+    override val connectOutput: StateFlow<ConnectOutputUi> by lazy {
+        combine(IosConnect.enabled, IosConnect.state, IosCustomization.language) { enabled, state, _ ->
+            val remote = state.remotePlaying.takeIf { enabled }
+            ConnectOutputUi(
+                available = true,
+                title = getString(Res.string.connect_title),
+                subtitle = when {
+                    remote != null -> getString(Res.string.connect_moved_to, remote.name)
+                    !enabled -> getString(Res.string.connect_turn_on)
+                    else -> getString(Res.string.connect_choose_device)
+                },
+                active = remote != null,
+            )
+        }.stateIn(MainScope(), SharingStarted.Eagerly, ConnectOutputUi())
+    }
+
+    override fun openConnectPicker() { IosConnect.pickerOpen.value = true }
 
     @Composable
     override fun CastDialog(hazeState: HazeState, onDismiss: () -> Unit) = IosCastDialog(hazeState, onDismiss)

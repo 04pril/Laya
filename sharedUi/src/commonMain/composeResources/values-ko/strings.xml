@@ -1286,4 +1286,36 @@
     <string name="usb_software_volume">볼륨 조절이 없는 DAC에 앱 볼륨 사용</string>
     <string name="usb_software_volume_subtitle">USB 직접 출력을 유지하며 볼륨을 조절합니다. 최대 볼륨에서만 원본 비트가 유지됩니다.</string>
     <string name="bit_perfect_dac_software_volume_subtitle">USB 출력 전에 앱에서 음량을 조절합니다. 0 dB에서만 원본 그대로 출력됩니다</string>
+
+    <string name="connect_title">Laya Connect</string>
+    <string name="connect_setting_subtitle">이 기기와 컴퓨터의 Laya 사이에서 재생을 이어갈 수 있습니다. 같은 Wi-Fi 네트워크에 있는 기기가 이 기기를 찾을 수 있으며, 페어링하려면 이 기기에서 승인해야 합니다.</string>
+    <string name="connect_turn_on">Laya Connect 켜기</string>
+    <string name="connect_choose_device">다른 기기에서 재생</string>
+    <string name="connect_this_device">이 기기</string>
+    <string name="connect_playing_here">여기서 재생 중</string>
+    <string name="connect_bring_here">탭하여 %1$s에서 재생하던 음악을 여기서 이어 듣기</string>
+    <string name="connect_start_failed">이 네트워크에서 Laya Connect를 시작하지 못했습니다.</string>
+    <string name="connect_searching">이 네트워크에서 Laya를 찾는 중…</string>
+    <string name="connect_offline">이 네트워크에 없음</string>
+    <string name="connect_paused">일시 정지 · %1$s</string>
+    <string name="connect_tap_to_play">탭하여 이 기기에서 재생</string>
+    <string name="connect_tap_to_pair">탭하여 페어링</string>
+    <string name="connect_forget">기기 삭제</string>
+    <string name="connect_pair_incoming">%1$s에서 연결을 요청합니다</string>
+    <string name="connect_pair_outgoing">페어링 중: %1$s</string>
+    <string name="connect_pair_incoming_hint">다른 기기에 같은 코드가 표시되는지 확인한 뒤 수락하세요.</string>
+    <string name="connect_pair_outgoing_hint">%1$s에 같은 코드가 표시되는지 확인한 뒤 해당 기기에서 수락하세요.</string>
+    <string name="connect_accept">수락</string>
+    <string name="connect_decline">거절</string>
+    <string name="connect_moved_to">%1$s에서 재생 중</string>
+    <string name="connect_moved_here">%1$s에서 재생하던 음악을 가져왔습니다</string>
+    <string name="connect_failed">%1$s: %2$s</string>
+    <string name="connect_reason_busy">다른 기기가 이미 재생을 넘기는 중입니다.</string>
+    <string name="connect_reason_declined">페어링이 거절되었습니다.</string>
+    <string name="connect_reason_timeout">다른 기기가 제때 응답하지 않았습니다.</string>
+    <string name="connect_reason_nothing">재생 중인 곡이 없습니다.</string>
+    <string name="connect_reason_local">이 기기의 파일은 다른 기기에서 재생할 수 없습니다.</string>
+    <string name="connect_reason_party">함께 듣기 중에는 사용할 수 없습니다.</string>
+    <string name="connect_reason_version">두 기기 모두 Laya를 업데이트하세요.</string>
+    <string name="connect_reason_unavailable">다른 기기에 연결하지 못했습니다.</string>
 </resources>

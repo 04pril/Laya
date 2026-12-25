@@ -514,6 +514,7 @@ class MainActivity : AppCompatActivity() {
                     val inPictureInPicture by com.music.laya.ui.player.VideoPictureInPicture.active
                         .collectAsStateWithLifecycle()
                     if (inPictureInPicture) com.music.laya.ui.player.PictureInPictureVideo()
+                    else com.music.laya.connect.AndroidConnectOverlay()
                     // The logo in the look of the launcher icon picked in Settings: white for the Clear ones.
                     val splashLogo = remember {
                         if (com.music.laya.AppIcon.current(this@MainActivity).name.contains("Clear")) {
