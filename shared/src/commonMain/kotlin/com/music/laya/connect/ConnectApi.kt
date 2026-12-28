@@ -30,6 +30,8 @@ interface ConnectDiscovery {
     fun stop()
 }
 
+class ConnectStorageException : IllegalStateException("Connect storage unavailable")
+
 interface ConnectStore {
     fun get(key: String): String?
     fun put(key: String, value: String?)

@@ -1118,8 +1118,15 @@ object YtMusicRepository {
         title: String,
         privacy: PlaylistPrivacy,
         videoIds: List<String> = emptyList(),
-    ): Result<String> = call("playlist:create") {
-        Innertube.createPlaylist(title, privacy, videoIds = videoIds)
+    ): Result<String> = createPlaylist(title, privacy, videoIds, writeGuard = null)
+
+    internal suspend fun createPlaylist(
+        title: String,
+        privacy: PlaylistPrivacy,
+        videoIds: List<String>,
+        writeGuard: (() -> Boolean)?,
+    ): Result<String> = call("playlist:create", retry = writeGuard == null) {
+        Innertube.createPlaylist(title, privacy, null, videoIds, writeGuard)
     }
 
     /**
@@ -1131,8 +1138,15 @@ object YtMusicRepository {
     suspend fun addToPlaylist(
         playlistId: String,
         videoIds: List<String>,
-    ): Result<Map<String, String>> =
-        call("playlist:add") { Innertube.addToPlaylist(playlistId, videoIds) }
+    ): Result<Map<String, String>> = addToPlaylist(playlistId, videoIds, writeGuard = null)
+
+    internal suspend fun addToPlaylist(
+        playlistId: String,
+        videoIds: List<String>,
+        writeGuard: (() -> Boolean)?,
+    ): Result<Map<String, String>> = call("playlist:add", retry = writeGuard == null) {
+        Innertube.addToPlaylist(playlistId, videoIds, writeGuard)
+    }
 
     /** [entries] are (setVideoId, videoId) pairs — see [Song.setVideoId]. */
     suspend fun removeFromPlaylist(
@@ -1240,7 +1254,7 @@ object YtMusicRepository {
             }
         }
 
-    private suspend fun <T> call(label: String, block: suspend () -> T): Result<T> =
+    private suspend fun <T> call(label: String, retry: Boolean = true, block: suspend () -> T): Result<T> =
         withContext(ioDispatcher) {
             runCatching { block() }.recoverCatching { failure ->
                 // Context cookies can rotate while a process is alive. Refresh
@@ -1248,7 +1262,7 @@ object YtMusicRepository {
                 val rejected = failure.message?.contains("401") == true ||
                     failure.message?.contains("403") == true ||
                     failure.message?.contains("rejected", true) == true
-                if (!rejected || Innertube.cookie == null) throw failure
+                if (!retry || !rejected || Innertube.cookie == null) throw failure
                 Log.w(TAG, "$label rejected; refreshing active session context once")
                 Innertube.refreshSessionScope()
                 block()

@@ -7,6 +7,55 @@ internal object IosPlaybackStartPolicy {
     fun servingConfig(sourceConfigId: String?, configId: String?) = sourceConfigId ?: configId
     fun retryRecordedPick(explicit: Boolean, pickedMix: String?, recorded: Boolean) =
         explicit && pickedMix == null && recorded
+
+    /** Whether the current [entry] is the one playback gave up on: only the listener's own Play starts that again. */
+    fun awaitsListener(gaveUpEntry: String?, entry: String?, pending: Boolean) =
+        pending && gaveUpEntry != null && gaveUpEntry == entry
+
+    /** Whether Play on a given-up [track] only catches up with a party that is still playing it. */
+    fun rejoinsParty(awaitsListener: Boolean, partyPlaying: Boolean, partyTrack: String?, track: String?) =
+        awaitsListener && partyPlaying && track != null && partyTrack == track
+
+    /** Of the [unproven] sources, those shown at fault by the copy from [serving] playing; one of them playing shows nothing. */
+    fun provenFaults(unproven: Set<String>, serving: String?): Set<String> =
+        if (serving in unproven) emptySet() else unproven
+
+    /** What a stream that failed in the player says about the source [config] that served it. */
+    fun sourceFailure(loopbackDown: Boolean, direct: Boolean, config: String?, directFailed: Set<String>) = when {
+        loopbackDown || config == null -> SourceFailure.NOT_ITS_FAULT
+        direct && config !in directFailed -> SourceFailure.FRESH_ATTEMPT
+        else -> SourceFailure.RECORD
+    }
+}
+
+/** Which sources failed for one queue entry: kept while that entry restarts, dropped when another one starts. */
+internal class EntryFailures {
+    private var entry: String? = null
+    /** Source configs that failed to play it. */
+    val sources = mutableSetOf<String>()
+    /** Direct Source Stream's sources that already had their fresh attempt at it (see IosPlayer.onError). */
+    val direct = mutableSetOf<String>()
+
+    /** [next] is the entry starting; true when it is not the one these are about, however the queue came to hold it. */
+    fun begin(next: String): Boolean {
+        if (next == entry) return false
+        entry = next
+        clear()
+        return true
+    }
+
+    fun clear() {
+        sources.clear()
+        direct.clear()
+    }
+}
+
+internal enum class SourceFailure {
+    /** Our own loopback server went, or no source served it. */
+    NOT_ITS_FAULT,
+    /** A direct stream's first failure: its link may only have expired. */
+    FRESH_ATTEMPT,
+    RECORD,
 }
 
 /**

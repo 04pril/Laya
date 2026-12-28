@@ -5,9 +5,14 @@ import android.os.SystemClock
 import android.view.View
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
@@ -15,12 +20,40 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.platform.LocalView
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.app.MultiWindowModeChangedInfo
+import androidx.core.util.Consumer
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.window.layout.FoldingFeature
+import androidx.window.layout.WindowInfoTracker
+import com.music.laya.ui.theme.findActivity
+import kotlinx.coroutines.flow.map
 
 internal actual fun uptimeMillis(): Long = SystemClock.uptimeMillis()
 
 // RenderEffect, API 31+; `Modifier.blur` is a no-op below it.
 internal actual val renderEffectBlurSupported: Boolean
     get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+@Composable
+internal actual fun isUnfoldedPlayerWindow(): Boolean {
+    val activity = LocalContext.current.findActivity() as? ComponentActivity ?: return false
+    var multiWindow by remember(activity) { mutableStateOf(activity.isInMultiWindowMode) }
+    DisposableEffect(activity) {
+        val listener = Consumer<MultiWindowModeChangedInfo> { multiWindow = it.isInMultiWindowMode }
+        activity.addOnMultiWindowModeChangedListener(listener)
+        onDispose { activity.removeOnMultiWindowModeChangedListener(listener) }
+    }
+    if (multiWindow) return false
+
+    val unfolded by remember(activity) {
+        WindowInfoTracker.getOrCreate(activity).windowLayoutInfo(activity).map { info ->
+            info.displayFeatures.any {
+                it is FoldingFeature && it.state == FoldingFeature.State.FLAT && !it.isSeparating
+            }
+        }
+    }.collectAsStateWithLifecycle(initialValue = false)
+    return unfolded
+}
 
 @Composable
 internal actual fun KeepScreenOn(enabled: Boolean) {

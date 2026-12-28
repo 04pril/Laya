@@ -1,8 +1,11 @@
 package com.music.laya.data.settings
 
+import com.music.laya.data.YtMusicRepository
+import com.music.laya.data.innertube.RegularYouTubeParser
+import com.music.laya.data.model.BrowseType
+import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.HomeShelf
 import com.music.laya.data.model.ShelfItem
-import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
 import com.music.laya.data.spotify.SpotifyImporter
 import com.music.laya.data.spotify.SpotifyLibrary
@@ -53,27 +56,50 @@ enum class HomeSection(val english: String, val korean: String, vararg aliases: 
 private fun normalizedTitle(title: String) = title.trim().lowercase().replace('’', '\'')
     .replace(Regex("\\s+"), " ")
 
+private fun youtubePlaylistKey(id: String): String? {
+    val prefix = RegularYouTubeParser.PLAYLIST_PREFIX
+    val regular = when {
+        id.startsWith(prefix) -> RegularYouTubeParser.directPlaylistId("VL" + id.removePrefix(prefix))
+        else -> RegularYouTubeParser.directPlaylistId(id)
+    } ?: return null
+    return regular.takeIf { it.startsWith(prefix) }?.takeUnless {
+        val raw = it.removePrefix(prefix)
+        raw.startsWith("SE") || raw.startsWith("MPRE")
+    }
+}
+
+private fun playlistKey(id: String): String = youtubePlaylistKey(id) ?: id
+
 @Serializable
 data class HomePlaylist(val id: String, val title: String, val image: String?, val subtitle: String) {
     fun asCard() = ShelfItem(title, subtitle, image, videoId = null, browseId = id)
+
+    fun matches(otherId: String): Boolean = playlistKey(id) == playlistKey(otherId)
 
     companion object {
         fun fromSpotify(playlist: SpotifyPlaylist) =
             HomePlaylist(SPOTIFY_PAGE_PREFIX + playlist.id, playlist.name, playlist.imageUrl, "Spotify")
 
         fun fromCard(card: ShelfItem): HomePlaylist? = card.browseId?.takeIf {
-            it.startsWith("VL") && it.length > 2 && !it.startsWith("VLOLAK")
+            youtubePlaylistKey(it) != null
         }?.let { HomePlaylist(it, card.title, card.thumbnailUrl, card.subtitle) }
+
+        fun fromDetail(page: DetailPage): HomePlaylist? {
+            if (page.type != BrowseType.PLAYLIST) return null
+            val id = page.browseId
+            val spotify = id.startsWith(SPOTIFY_PAGE_PREFIX) &&
+                SpotifyImporter.extractPlaylistId(id)?.let { SPOTIFY_PAGE_PREFIX + it == id } == true
+            if (!spotify && youtubePlaylistKey(id) == null) return null
+            return HomePlaylist(id, page.title, page.thumbnailUrl, page.subtitle)
+        }
 
         fun youtubeBrowseId(link: String): String? {
             val input = link.trim()
             if (!input.startsWith("https://", true) && !input.startsWith("http://", true)) return null
             val url = runCatching { Url(input) }.getOrNull() ?: return null
             if (url.host.lowercase() !in setOf("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")) return null
-            val playlist = url.parameters["list"]?.takeIf {
-                it.matches(Regex("[A-Za-z0-9_-]{2,120}")) && !it.startsWith("RD") && !it.startsWith("OLAK")
-            } ?: return null
-            return "VL$playlist"
+            val playlist = url.parameters["list"]?.takeIf { it.length <= 120 } ?: return null
+            return "VL$playlist".takeIf { youtubePlaylistKey(it) != null }
         }
 
         suspend fun fromLink(link: String): HomePlaylist? {
@@ -144,7 +170,15 @@ object HomeLayoutPreferences {
         val current = value.value
         val key = profile ?: "guest"
         update(current.copy(playlistsByProfile = if (playlists.isEmpty()) current.playlistsByProfile - key
-            else current.playlistsByProfile + (key to playlists.distinctBy { it.id })))
+            else current.playlistsByProfile + (key to playlists.distinctBy { playlistKey(it.id) })))
+    }
+
+    fun togglePlaylist(profile: String?, item: HomePlaylist): Boolean {
+        val current = value.value.playlists(profile)
+        val remaining = current.filterNot { it.matches(item.id) }
+        val added = remaining.size == current.size
+        setPlaylists(profile, if (added) current + item else remaining)
+        return added
     }
 
     fun resetSections() = update(value.value.copy(order = emptyList(), hidden = emptySet()))

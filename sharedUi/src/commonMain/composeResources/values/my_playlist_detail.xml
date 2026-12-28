@@ -1,0 +1,5 @@
+<resources>
+    <string name="add_to_my_playlist">Add to My Playlist</string>
+    <string name="remove_from_my_playlist">Remove from My Playlist</string>
+    <string name="home_playlist_removed">Removed from My Playlist</string>
+</resources>

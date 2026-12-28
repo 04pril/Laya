@@ -2,6 +2,9 @@ package com.music.laya.data.stats
 
 import com.music.laya.data.DebugLog
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.PartyCatalogueStatus
+import com.music.laya.data.model.ShelfItem
+import com.music.laya.playback.PartySyncLogic
 import com.music.laya.platform.currentTimeMillis
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.platform.localOffsetMillis
@@ -163,6 +166,10 @@ object ListeningStats {
             if (track.albumId == null) track.albumId = song.albumId
             if (track.artistId == null) track.artistId = song.artistId
             if (track.art == null) track.art = song.thumbnailUrl
+            val status = PartySyncLogic.catalogueStatusForStorage(song)
+            if (status == PartyCatalogueStatus.PRIVATE ||
+                status == PartyCatalogueStatus.PUBLIC && track.partyCatalogueStatus != PartyCatalogueStatus.PRIVATE
+            ) track.partyCatalogueStatus = status
             if (countsAsPlay) track.plays++
 
             // Day-level sub-bucket for the track.
@@ -644,6 +651,7 @@ object ListeningStats {
                                 artistId = entry.artistId,
                                 albumId = entry.albumId,
                                 albumName = entry.album,
+                                partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(entry.id, entry.partyCatalogueStatus),
                             ),
                             ms = ms,
                             plays = plays,
@@ -662,6 +670,7 @@ object ListeningStats {
                                 artistId = it.artistId,
                                 albumId = it.albumId,
                                 albumName = it.album,
+                                partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(it.id, it.partyCatalogueStatus),
                             ),
                             ms = it.ms,
                             plays = it.plays,
@@ -883,7 +892,13 @@ data class TrackEntry(
     var last: Long = 0L,
     /** Per-day breakdown for weekly queries. Key: "YYYY-MM-DD". */
     var days: MutableMap<String, DayStats> = mutableMapOf(),
+    var partyCatalogueStatus: PartyCatalogueStatus? = null,
 ) {
+    fun toRecentShelfItem(): ShelfItem = ShelfItem(
+        title, artist, art, videoId = id, browseId = null,
+        partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(id, partyCatalogueStatus),
+    )
+
     fun absorb(other: TrackEntry) {
         ms += other.ms
         plays += other.plays
@@ -892,6 +907,13 @@ data class TrackEntry(
         if (albumId == null) albumId = other.albumId
         if (artistId == null) artistId = other.artistId
         if (art == null) art = other.art
+        partyCatalogueStatus = when {
+            partyCatalogueStatus == PartyCatalogueStatus.PRIVATE || other.partyCatalogueStatus == PartyCatalogueStatus.PRIVATE ->
+                PartyCatalogueStatus.PRIVATE
+            partyCatalogueStatus == PartyCatalogueStatus.PUBLIC || other.partyCatalogueStatus == PartyCatalogueStatus.PUBLIC ->
+                PartyCatalogueStatus.PUBLIC
+            else -> partyCatalogueStatus ?: other.partyCatalogueStatus
+        }
         // Merge per-day sub-buckets.
         if (other.days.isNotEmpty()) {
             other.days.forEach { (dateKey, stats) ->

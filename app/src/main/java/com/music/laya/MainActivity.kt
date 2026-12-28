@@ -154,12 +154,14 @@ import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.SearchFilter
 import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.ShelfItem
+import com.music.laya.data.model.toSong
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.isUnresolvedSpotify
 import com.music.laya.data.model.UiState
 import com.music.laya.data.model.UserPlaylist
 import com.music.laya.data.model.EntityType
 import com.music.laya.data.model.SearchHistoryEntity
+import com.music.laya.data.model.toSearchHistoryEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
@@ -183,6 +185,8 @@ import com.music.laya.ui.navigation.AppRoute
 import com.music.laya.ui.components.SpotifyImportAlert
 import com.music.laya.ui.screens.WearOsScreen
 import com.music.laya.ui.screens.AccountAndScrobblingScreen
+import com.music.laya.ui.screens.DevicePlaylistExportDialog
+import com.music.laya.ui.screens.shufflePlaylist
 import com.music.laya.ui.screens.DiscordDialog
 import com.music.laya.ui.screens.DiscordDialogHost
 import com.music.laya.ui.screens.DiscordScreen
@@ -2381,16 +2385,7 @@ private fun LayaApp(
      * credit belongs in the field the player, mini player and everything
      * downstream read.
      */
-    val shelfSong: (ShelfItem) -> Song? = { item ->
-        item.videoId?.let { videoId ->
-            Song(
-                videoId = videoId,
-                title = item.title,
-                artist = InnertubeParser.artistFromSubtitle(item.subtitle),
-                thumbnailUrl = item.thumbnailUrl,
-            )
-        }
-    }
+    val shelfSong: (ShelfItem) -> Song? = ShelfItem::toSong
 
     /**
      * Holding a card on a feed whose shelves mix tracks with collections —
@@ -2420,7 +2415,7 @@ private fun LayaApp(
      * otherwise a track queued from an album card reaches the player and the
      * download folder with nothing to file it under.
      */
-    val withBrowseSongs: (BrowseTarget, (List<Song>) -> Unit) -> Unit = { target, action ->
+    fun withBrowseSongs(target: BrowseTarget, keepUnresolvedSpotify: Boolean, action: (List<Song>) -> Unit) {
         val stamp: (List<Song>) -> Unit = { songs ->
             action(
                 songs.map { song ->
@@ -2441,7 +2436,7 @@ private fun LayaApp(
             target.songs.isNotEmpty() -> stamp(target.songs)
             target.browseId == null ->
                 Toast.makeText(context, context.getString(R.string.no_tracks_here), Toast.LENGTH_SHORT).show()
-            else -> viewModel.collectSongs(target.browseId, target.thumbnailUrl) { result ->
+            else -> viewModel.collectSongs(target.browseId, target.thumbnailUrl, keepUnresolvedSpotify) { result ->
                 result.fold(
                     onSuccess = stamp,
                     onFailure = {
@@ -2922,8 +2917,9 @@ private fun LayaApp(
             shuffleEnabled = shuffleEnabled,
             autoplayEnabled = autoplayEnabled,
             autoplayPausedByRepeat = autoplayEnabled && isAutoplayPausedByRepeat(player.repeatMode),
-            // Only the heart reads this; with Spotify like sync on it is offered signed out of YouTube too.
-            signedIn = (signedIn || spotifyLikes) && !song.isRegularYouTube,
+            // Only the heart reads this; with Spotify like sync on it is offered signed out of YouTube too, except on an
+            // upload, which Spotify never gets.
+            signedIn = (signedIn || (spotifyLikes && viewModel.mirrorsLikes(song))) && !song.isRegularYouTube,
             likeStatus = likeStatuses[song.videoId] ?: LikeStatus.INDIFFERENT,
             onToggleLike = { viewModel.toggleLike(song) },
             // The service owns both the queue and the Shuffle state. Keeping
@@ -3241,6 +3237,7 @@ private fun LayaApp(
                             liveLibraryShelf(pageRoute.shelf, libraryState, spotifyShelfItems(spotifyPlaylists)).let { shelf ->
                                 LibraryGridPage(
                                     shelf = shelf,
+                                    homePlaylistProfile = homePlaylistProfile,
                                     gridState = libraryShowAllGridState,
                                     onItemClick = onLibraryItemClick,
                                     onItemLongPress = onBrowseLongPress,
@@ -3549,6 +3546,7 @@ private fun LayaApp(
                             )
                             DetailScreen(
                                 page = page,
+                                homePlaylistProfile = homePlaylistProfile,
                                 artistTracksTitle = if (page.browseId.startsWith(com.music.laya.data.innertube.RegularYouTube.ARTIST_PREFIX)) stringResource(R.string.youtube_uploads) else null,
                                 currentSong = player.song,
                                 isPlaying = player.isPlaying,
@@ -3802,36 +3800,18 @@ private fun LayaApp(
                                 // order — play the one tapped and build a station from it.
                                 onSongClick = { songs, index ->
                                     songs.getOrNull(index)?.let { song ->
-                                        if (!song.isRegularYouTube) viewModel.recordEntity(SearchHistoryEntity(
-                                            id = song.videoId,
-                                            title = song.title,
-                                            subtitle = song.artist.ifEmpty { "" },
-                                            artworkUrl = song.thumbnailUrl,
-                                            entityType = EntityType.TRACK,
-                                        ))
+                                        if (!song.isRegularYouTube) viewModel.recordEntity(song.toSearchHistoryEntity())
                                         playRadio(song, QueueSource(searchLabel, PlaybackSourceType.SEARCH))
                                     }
                                 },
                                 onSongLongPress = openSongMenu,
                                 onSongSwipe = onSongSwipe,
                                 onTopResultPlay = { song ->
-                                    if (!song.isRegularYouTube) viewModel.recordEntity(SearchHistoryEntity(
-                                        id = song.videoId,
-                                        title = song.title,
-                                        subtitle = song.artist.ifEmpty { "" },
-                                        artworkUrl = song.thumbnailUrl,
-                                        entityType = EntityType.TRACK,
-                                    ))
+                                    if (!song.isRegularYouTube) viewModel.recordEntity(song.toSearchHistoryEntity())
                                     playRadio(song, QueueSource(searchLabel, PlaybackSourceType.SEARCH))
                                 },
                                 onTopResultPlaylist = { song ->
-                                    if (!song.isRegularYouTube) viewModel.recordEntity(SearchHistoryEntity(
-                                        id = song.videoId,
-                                        title = song.title,
-                                        subtitle = song.artist.ifEmpty { "" },
-                                        artworkUrl = song.thumbnailUrl,
-                                        entityType = EntityType.TRACK,
-                                    ))
+                                    if (!song.isRegularYouTube) viewModel.recordEntity(song.toSearchHistoryEntity())
                                     viewModel.loadPlaylists()
                                     playlistTarget = song
                                 },
@@ -3888,16 +3868,13 @@ private fun LayaApp(
                                     // must not update its timestamp and push it to the top.
                                     when (entity.entityType) {
                                         EntityType.TRACK -> {
-                                            // Play the track by its video id
-                                            playRadio(
-                                                com.music.laya.data.model.Song(
-                                                    videoId = entity.id,
-                                                    title = entity.title,
-                                                    artist = entity.subtitle,
-                                                    thumbnailUrl = entity.artworkUrl,
-                                                ),
-                                                QueueSource(entity.title, PlaybackSourceType.SEARCH),
-                                            )
+                                            if (entity.id.startsWith("q:")) {
+                                                viewModel.searchFor(entity.title)
+                                            } else {
+                                                entity.toSong()?.let { song ->
+                                                    playRadio(song, QueueSource(entity.title, PlaybackSourceType.SEARCH))
+                                                }
+                                            }
                                         }
                                         EntityType.ALBUM, EntityType.ARTIST, EntityType.PLAYLIST -> {
                                             viewModel.openDetail(
@@ -3967,6 +3944,7 @@ private fun LayaApp(
                             )
                             else -> LibraryScreen(
                                 signedIn = signedIn,
+                                homePlaylistProfile = homePlaylistProfile,
                                 state = libraryState,
                                 listState = libraryListState,
                                 onShelfItemClick = onLibraryItemClick,
@@ -4893,7 +4871,7 @@ private fun LayaApp(
                 signedIn = signedIn && !song.isRegularYouTube,
                 likeStatus = likeStatuses[song.videoId] ?: LikeStatus.INDIFFERENT,
                 spotifyConnected = spotifyConnected,
-                spotifyLikes = spotifyLikes && !song.isRegularYouTube,
+                spotifyLikes = spotifyLikes && !song.isRegularYouTube && viewModel.mirrorsLikes(song),
                 onPlayNext = { playNext(song); songActions = null },
                 onAddToQueue = { addToQueue(song); songActions = null },
                 onAddToEndOfQueue = if (showAddToEndOfQueue) ({ addToEndOfQueue(song); songActions = null }) else null,
@@ -5243,6 +5221,24 @@ private fun LayaApp(
             )
         }
 
+        var exportingDevicePlaylistId by remember(signedIn, activeAccountId, activeProfileId) {
+            mutableStateOf<String?>(null)
+        }
+        exportingDevicePlaylistId?.let { id ->
+            localPlaylists.firstOrNull { it.browseId == id }?.let { playlist ->
+                DevicePlaylistExportDialog(
+                    title = playlist.title,
+                    songs = playlist.songs,
+                    isCurrentAccount = viewModel::canExportPlaylist,
+                    onDismiss = { exportingDevicePlaylistId = null },
+                    onCreated = {
+                        viewModel.loadLibrary()
+                        viewModel.loadPlaylists()
+                    },
+                )
+            }
+        }
+
         if (showSpotifyImportDialog) {
             BackHandler { showSpotifyImportDialog = false }
             SpotifyImportAlert(
@@ -5280,11 +5276,9 @@ private fun LayaApp(
             // Every row here closes the menu first: the tracks may still have to
             // be fetched, and leaving the sheet up over a request nothing on it
             // reports on reads as a tap that didn't land.
-            val act: ((List<Song>) -> Unit) -> () -> Unit = { action ->
-                {
-                    browseActions = null
-                    withBrowseSongs(target, action)
-                }
+            fun act(keepUnresolvedSpotify: Boolean = false, action: (List<Song>) -> Unit): () -> Unit = {
+                browseActions = null
+                withBrowseSongs(target, keepUnresolvedSpotify, action)
             }
             // Whose playlist this is, asked here rather than carried in by
             // whatever opened the sheet.
@@ -5316,9 +5310,8 @@ private fun LayaApp(
                 ?: localPickerPlaylists.firstOrNull { it.pageId == target.browseId }
             val remote = target.browseId?.startsWith("local:") == false
             // A device playlist can contain online tracks (including Spotify imports), but never has a share URL.
-            val downloadable = remote || localPlaylists.any { playlist ->
-                playlist.browseId == target.browseId && playlist.songs.any { it.canDownload() }
-            }
+            val devicePlaylist = localPlaylists.firstOrNull { it.browseId == target.browseId }
+            val downloadable = remote || devicePlaylist?.songs?.any { it.canDownload() } == true
             val pinnedPlaylists by AppSettings.pinnedPlaylists.collectAsStateWithLifecycle()
             val libraryIds = remember(libraryState, spotifyPlaylists) {
                 com.music.laya.ui.screens.libraryPlaylistIds((libraryState as? UiState.Success)?.data, spotifyPlaylists)
@@ -5336,12 +5329,12 @@ private fun LayaApp(
                     browseMenuOrigin = null
                 },
                 startRenaming = browseRenameInSheet,
-                onPlayNext = act(playSongsNext),
-                onAddToQueue = act(addSongsToQueue),
-                onAddToEndOfQueue = if (showAddToEndOfQueue) act(addSongsToEndOfQueue) else null,
+                onPlayNext = act(action = playSongsNext),
+                onAddToQueue = act(action = addSongsToQueue),
+                onAddToEndOfQueue = if (showAddToEndOfQueue) act(action = addSongsToEndOfQueue) else null,
                 onPlay = act { songs -> play(songs, 0, shuffle = false) }.takeIf { target.fromCard },
-                onShuffle = act { songs ->
-                    if (songs.isNotEmpty()) play(songs, songs.indices.random(), shuffle = true)
+                onShuffle = act(keepUnresolvedSpotify = true) { songs ->
+                    shufflePlaylist(songs, scope) { ready -> play(ready, ready.indices.random(), shuffle = true) }
                 }.takeIf { target.fromCard },
                 onOpen = target.browseId
                     ?.takeIf { target.fromCard }
@@ -5380,6 +5373,12 @@ private fun LayaApp(
                             },
                     )
                 }.takeIf { downloadable },
+                onExportToYtm = devicePlaylist?.takeIf { signedIn }?.let { device ->
+                    {
+                        browseActions = null
+                        exportingDevicePlaylistId = device.browseId
+                    }
+                },
                 // The same link a share off YouTube Music's own overflow
                 // gives — built from the browse id rather than fetched,
                 // since nothing about it depends on the tracks or the
@@ -5555,8 +5554,15 @@ private fun LayaApp(
         // ---- Google sign-in (full screen WebView) ----
         webSession?.let { mode ->
             val captureActive = remember(mode) { java.util.concurrent.atomic.AtomicBoolean(true) }
-            DisposableEffect(captureActive) { onDispose { captureActive.set(false) } }
-            BackHandler { webSession = null }
+            fun cancelCapture() {
+                if (captureActive.getAndSet(false)) viewModel.cancelWebSessionValidation()
+            }
+            fun closeLogin() {
+                cancelCapture()
+                webSession = null
+            }
+            DisposableEffect(captureActive) { onDispose { cancelCapture() } }
+            BackHandler { closeLogin() }
             // Raised by "Use this channel", read by the browser as "take the
             // session from the page as it now stands". A counter rather than a
             // flag so a second tap, after a failed first one, is still a new
@@ -5574,7 +5580,7 @@ private fun LayaApp(
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(onClick = { webSession = null }) {
+                        IconButton(onClick = { closeLogin() }) {
                             Icon(
                                 Icons.Rounded.Close,
                                 contentDescription = stringResource(R.string.close),
@@ -5627,7 +5633,8 @@ private fun LayaApp(
                             confirmingProfile = false
                             captureFailed = true
                         },
-                        onCaptured = { session ->
+                        onCaptured = capture@{ session ->
+                            if (!captureActive.get() || webSession != mode) return@capture
                             viewModel.onWebSession(session, mode) { accepted ->
                                 // A cancelled/replaced sign-in must not redirect a later Settings/Search visit.
                                 if (!captureActive.get() || webSession != mode) return@onWebSession

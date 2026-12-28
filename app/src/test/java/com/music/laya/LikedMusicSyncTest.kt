@@ -4,8 +4,14 @@ import com.music.laya.data.LikeState
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.YtMusicRepository.SongPage
 import com.music.laya.data.innertube.InnertubeParser
+import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.LikeStatus
+import com.music.laya.data.model.PRIVATELY_OWNED_TRACK
 import com.music.laya.data.model.Song
+import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.spotify.SpotifyAccount
+import com.music.laya.data.spotify.SpotifyAccount.LikeSync
+import com.music.laya.data.spotify.SpotifyLibrary
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -15,6 +21,7 @@ import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -35,6 +42,9 @@ class LikedMusicSyncTest {
     @After
     fun tearDown() {
         LikeState.clear()
+        SpotifyLibrary.auth = null
+        AppSettings.spotifyLikeSync.value = false
+        AppSettings.spotifySpdcToken.value = ""
     }
 
     // ---- A. Pagination beyond the old 1000-song (10 page) boundary ---------
@@ -233,5 +243,79 @@ class LikedMusicSyncTest {
         LikeState.rememberStated("abc123", LikeStatus.INDIFFERENT)
 
         assertEquals(LikeStatus.LIKE, LikeState.overrides.value["abc123"])
+    }
+
+    // ---- E. Spotify like sync never hears of an upload or a device file ------
+
+    /** Turns like sync on and counts the requests to Spotify: each asks for a token first, and gets none here. */
+    private fun countSpotifyRequests(): () -> Int {
+        var requests = 0
+        SpotifyLibrary.auth = SpotifyLibrary.Auth { requests++; null }
+        AppSettings.spotifyLikeSync.value = true
+        AppSettings.spotifySpdcToken.value = "token"
+        return { requests }
+    }
+
+    @Test
+    fun `an upload recorded by the liked check never reaches Spotify, even by id alone`() = runBlocking {
+        val requests = countSpotifyRequests()
+        val upload = song("uploadSeen1").copy(videoType = PRIVATELY_OWNED_TRACK)
+
+        SpotifyAccount.checkLiked(upload)
+
+        assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike(upload.videoId, liked = true))
+        assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike(upload.videoId, liked = false))
+        // A copy of the row that lost the marker, public link and all.
+        val unmarked = song(upload.videoId).copy(albumId = "MPREb_public")
+        SpotifyAccount.checkLiked(unmarked)
+        assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike(upload.videoId, liked = true, song = unmarked))
+        assertFalse(SpotifyAccount.mirrorsLikes(unmarked))
+        assertEquals(0, requests())
+    }
+
+    @Test
+    fun `an upload no liked check recorded never reaches Spotify`() = runBlocking {
+        val requests = countSpotifyRequests()
+        val upload = song("uploadNew01").copy(videoType = PRIVATELY_OWNED_TRACK)
+        assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike(upload.videoId, liked = true, song = upload))
+
+        UploadedTracks.mark("uploadNew02")
+        try {
+            assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike("uploadNew02", liked = true))
+        } finally {
+            UploadedTracks.forget("uploadNew02")
+        }
+        assertEquals(0, requests())
+    }
+
+    @Test
+    fun `a file on the device never reaches Spotify`() = runBlocking {
+        val requests = countSpotifyRequests()
+        for (id in listOf("content://media/external/audio/media/7", "local:file:a.mp3", "device-audio:1", "webdav:https://nas/a.mp3")) {
+            val file = song(id)
+            SpotifyAccount.checkLiked(file)
+            assertEquals(id, LikeSync.PRIVATE, SpotifyAccount.syncLike(id, liked = true))
+            assertEquals(id, LikeSync.PRIVATE, SpotifyAccount.syncLike(id, liked = true, song = file))
+            assertFalse(id, SpotifyAccount.mirrorsLikes(file))
+        }
+        assertEquals(0, requests())
+    }
+
+    @Test
+    fun `a downloaded catalogue song still syncs`() = runBlocking {
+        val requests = countSpotifyRequests()
+        val downloaded = song("catalogue01").copy(albumId = "MPREb_public", localUri = "content://media/external/audio/media/8")
+        assertTrue(SpotifyAccount.mirrorsLikes(downloaded))
+        // Refused for want of a token, which only a request asks for.
+        assertEquals(LikeSync.FAILED, SpotifyAccount.syncLike(downloaded.videoId, liked = true, song = downloaded))
+        assertTrue(requests() > 0)
+    }
+
+    @Test
+    fun `adding an upload to a Spotify playlist still looks it up`() = runBlocking {
+        val requests = countSpotifyRequests()
+        val upload = song("uploadAdd01").copy(videoType = PRIVATELY_OWNED_TRACK)
+        assertTrue(runCatching { SpotifyAccount.add("playlist", listOf(upload)) }.isFailure)
+        assertTrue(requests() > 0)
     }
 }

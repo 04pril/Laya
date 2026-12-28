@@ -2,10 +2,12 @@ package com.music.laya.playback
 
 import com.music.laya.data.canvas.LockScreenCanvas
 import com.music.laya.data.innertube.UploadedTracks
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.isPersonalUpload
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -41,10 +43,34 @@ class LastPlayedTest {
     }
 
     @Test
-    fun `an ordinary song's stored form is unchanged`() {
-        assertEquals(
-            """{"tracks":[{"id":"lp-plain","title":"Title lp-plain","artist":"Artist","tier":"CONTEXT"}]}""",
-            LastPlayed.encodeTracks(listOf(song("lp-plain"))),
+    fun `rebuilt rows retain catalogue status without changing ordinary rows`() {
+        val songs = listOf(
+            song("lp-unknown1").copy(partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED),
+            song("lp-private1").copy(partyCatalogueStatus = PartyCatalogueStatus.PRIVATE),
+            song("lp-public01").copy(partyCatalogueStatus = PartyCatalogueStatus.PUBLIC),
+            song("src:lp-ordinary"),
         )
+        val raw = try {
+            requireNotNull(LastPlayed.encodeTracks(songs))
+        } finally {
+            UploadedTracks.forget(songs[1].videoId)
+        }
+        val restored = requireNotNull(LastPlayed.decodeTracks(raw))
+
+        assertEquals(
+            listOf(PartyCatalogueStatus.UNVERIFIED, PartyCatalogueStatus.PRIVATE, PartyCatalogueStatus.PUBLIC, null),
+            restored.map(Song::partyCatalogueStatus),
+        )
+        assertTrue(PartySyncLogic.isShareable(restored[2]))
+    }
+
+    @Test
+    fun `legacy cached YouTube row is unverified without changing its stored form`() {
+        val legacy = """{"tracks":[{"id":"lp-legacy01","title":"Title lp-legacy01","artist":"Artist","tier":"CONTEXT"}]}"""
+        assertEquals(legacy, LastPlayed.encodeTracks(listOf(song("lp-legacy01"))))
+        val restored = requireNotNull(LastPlayed.decodeTracks(legacy)).single()
+        assertEquals(PartyCatalogueStatus.UNVERIFIED, restored.partyCatalogueStatus)
+        assertNull(restored.videoType)
+        assertFalse(PartySyncLogic.isShareable(restored))
     }
 }

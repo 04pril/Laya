@@ -4,12 +4,18 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.media3.common.Player
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.PartyCatalogueStatus
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /**
  * Persists the user's personal queue, index, playhead, and playing state before
  * entering a Listen Together party, and restores it when the user leaves.
+ *
+ * Files on the device and private uploads come along: a party never hears of
+ * them, so this is the only place they are kept while one is on.
  *
  * Backed by SharedPreferences so the personal queue survives process death or
  * recreation while in a party.
@@ -51,14 +57,9 @@ object PartyPersonalQueueStash {
             }
             return false
         }
-        val songs = (0 until player.mediaItemCount).mapNotNull { idx ->
-            player.getMediaItemAt(idx).toSong().takeUnless { it.isDeviceFile() }
-        }
-        if (songs.isEmpty()) return false
-        val safeIndex = player.currentMediaItemIndex.coerceIn(0, songs.size - 1)
         stash(
-            songs = songs,
-            index = safeIndex,
+            songs = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).toSong() },
+            index = player.currentMediaItemIndex,
             positionMs = player.currentPosition.coerceAtLeast(0L),
             wasPlaying = player.playWhenReady,
         )
@@ -72,12 +73,23 @@ object PartyPersonalQueueStash {
         positionMs: Long,
         wasPlaying: Boolean,
     ) {
-        val songs = allSongs.filterNot { it.isDeviceFile() }
-        if (songs.isEmpty()) return
-        val idx = currentEntryId?.let { id -> songs.indexOfFirst { it.queueEntryId == id } }
+        if (allSongs.isEmpty()) return
+        val idx = currentEntryId?.let { id -> allSongs.indexOfFirst { it.queueEntryId == id } }
             ?.takeIf { it >= 0 }
-            ?: fallbackIndex.coerceIn(songs.indices)
-        stash(songs, idx, positionMs, wasPlaying)
+            ?: fallbackIndex.coerceIn(allSongs.indices)
+        stash(allSongs, idx, positionMs, wasPlaying)
+    }
+
+    /** Adds [songs] to the end of the stashed queue's own section, to come back with it on leaving. */
+    fun append(songs: List<Song>) {
+        val stashed = load() ?: return
+        val at = QueueTimeline.findUserQueueInsertionIndex(stashed.songs, stashed.index, isNext = false)
+        stash(
+            songs = stashed.songs.take(at) + songs + stashed.songs.drop(at),
+            index = stashed.index,
+            positionMs = stashed.positionMs,
+            wasPlaying = stashed.wasPlaying,
+        )
     }
 
     fun stash(songs: List<Song>, index: Int, positionMs: Long, wasPlaying: Boolean) {
@@ -148,6 +160,9 @@ object PartyPersonalQueueStash {
         val source: String? = null,
         val sourceType: String? = null,
         val sourceId: String? = null,
+        /** The listener's own YouTube Music upload. Left out of the JSON when false, so other tracks don't grow. */
+        val upload: Boolean = false,
+        val partyCatalogueStatus: PartyCatalogueStatus? = null,
     ) {
         fun toSong(): Song {
             val resolvedTier = tier?.let { runCatching { com.music.laya.data.model.QueueTier.valueOf(it) }.getOrNull() }
@@ -172,6 +187,8 @@ object PartyPersonalQueueStash {
                 playbackSourceId = sourceId,
                 localUri = local,
                 localPath = path,
+                videoType = personalUploadVideoType(upload),
+                partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(id, partyCatalogueStatus),
             )
         }
 
@@ -195,12 +212,11 @@ object PartyPersonalQueueStash {
                 source = song.playbackSource,
                 sourceType = song.playbackSourceType?.name,
                 sourceId = song.playbackSourceId,
+                upload = song.isPersonalUpload(),
+                partyCatalogueStatus = PartySyncLogic.catalogueStatusForStorage(song),
             )
         }
     }
-
-    private fun Song.isDeviceFile(): Boolean =
-        videoId.startsWith("content://") || videoId.startsWith("file://")
 
     private const val PREFS_NAME = "laya_party_queue_stash"
     private const val KEY_STASH = "stashed_queue"

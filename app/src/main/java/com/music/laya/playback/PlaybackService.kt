@@ -370,13 +370,19 @@ private const val MAX_RECOVERIES = 2
 
 internal enum class PlaybackErrorAction { RETRY, STAY, SKIP }
 
+/** Why playback stopped on a track, which decides what the listener is told. */
+internal enum class ParkedReason { INTERRUPTED, NOTHING_NEXT, SKIP_LIMIT }
+
 internal data class ParkedPlayback(
     val mediaId: String,
     val errorCodeName: String,
+    val reason: ParkedReason = ParkedReason.INTERRUPTED,
     val retryRequested: Boolean = false,
 ) {
+    fun awaitsRetry(currentMediaId: String?): Boolean = currentMediaId == mediaId && !retryRequested
+
     fun requestRetry(currentMediaId: String?): ParkedPlayback? =
-        if (currentMediaId == mediaId && !retryRequested) copy(retryRequested = true) else null
+        if (awaitsRetry(currentMediaId)) copy(retryRequested = true) else null
 
     fun errorFor(currentMediaId: String?): String? =
         errorCodeName.takeIf { currentMediaId == mediaId }
@@ -384,6 +390,47 @@ internal data class ParkedPlayback(
 
 private val parkedPlaybackState = MutableStateFlow<ParkedPlayback?>(null)
 internal val parkedPlayback = parkedPlaybackState.asStateFlow()
+
+/**
+ * Whether playback has given up on the current track and waits for a Play press.
+ * A parked player is idle; one that is preparing again, or that answers for a
+ * receiver, never is.
+ */
+internal fun Player.isParked(parked: ParkedPlayback? = parkedPlayback.value): Boolean =
+    parked != null && playbackState == Player.STATE_IDLE && parked.awaitsRetry(currentMediaItem?.mediaId)
+
+internal class SessionPlayIntent(
+    private val session: Player,
+    private val listeners: Set<Player.Listener>,
+) {
+    private var reported = session.playWhenReady
+
+    // ForwardingPlayer already delivers the underlying player's callback to these listeners.
+    fun forwarded(playWhenReady: Boolean) {
+        reported = playWhenReady
+    }
+
+    fun announce(flags: FlagSet.Builder? = null) {
+        val current = session.playWhenReady
+        if (current == reported) return
+        reported = current
+        listeners.forEach { it.onPlayWhenReadyChanged(current, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE) }
+        if (flags != null) {
+            flags.add(Player.EVENT_PLAY_WHEN_READY_CHANGED)
+        } else {
+            val events = Player.Events(FlagSet.Builder().add(Player.EVENT_PLAY_WHEN_READY_CHANGED).build())
+            listeners.forEach { it.onEvents(session, events) }
+        }
+    }
+}
+
+/** Why giving up on a track that never started ends playback, or null when the queue moves past it. */
+internal fun skipParkReason(withinSkipLimit: Boolean, hasNext: Boolean): ParkedReason? = when {
+    // First, because retrying the last track by hand counts towards the limit too.
+    !hasNext -> ParkedReason.NOTHING_NEXT
+    !withinSkipLimit -> ParkedReason.SKIP_LIMIT
+    else -> null
+}
 
 internal fun playbackErrorAction(neverStarted: Boolean, permanent: Boolean, attempts: Int): PlaybackErrorAction =
     when {
@@ -410,6 +457,7 @@ internal fun playbackErrorAction(neverStarted: Boolean, permanent: Boolean, atte
 class PlaybackService : MediaLibraryService() {
 
     private var mediaSession: MediaLibrarySession? = null
+    private val sessionPlayIntent get() = (mediaSession?.player as? SessionPlayer)?.playIntent
     private val searchResults = ConcurrentHashMap<String, List<Song>>()
     private val searchBrowseResults = ConcurrentHashMap<String, List<BrowseItem>>()
     private val songCache = ConcurrentHashMap<String, Song>()
@@ -1162,6 +1210,12 @@ class PlaybackService : MediaLibraryService() {
         override fun onEvents(player: Player, events: Player.Events) {
             val activePlayer = this@PlaybackService.player ?: return
             if (player !== activePlayer) return
+            if (events.containsAny(
+                    Player.EVENT_PLAYBACK_STATE_CHANGED,
+                    Player.EVENT_MEDIA_ITEM_TRANSITION,
+                    Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                )
+            ) sessionPlayIntent?.announce()
             startupSeek?.let { (owner, seek) ->
                 startupSeek = null
                 if (owner === activePlayer && activePlayer.isPlaying &&
@@ -1266,6 +1320,7 @@ class PlaybackService : MediaLibraryService() {
          * on the audio, which is what the media notification shows too.
          */
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            sessionPlayIntent?.forwarded(playWhenReady)
             player?.let {
                 PlaybackStartupDiagnostics.log(
                     "playWhenReady: playWhenReady=$playWhenReady reason=${PlaybackStartupNames.playWhenReadyReason(reason)} " +
@@ -2480,6 +2535,7 @@ class PlaybackService : MediaLibraryService() {
         deferPlayToParty = { partySync?.shouldDeferPlay() == true },
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
         requestParkedPlaybackRetry = { requestParkedPlaybackRetry(player) },
+        onCastTakeover = ::dropParkedPlayback,
         cast = speakers,
         logTransport = ::logStartupTransport,
     ) { lastPublishedSubtitle }
@@ -2608,12 +2664,16 @@ class PlaybackService : MediaLibraryService() {
      * Whether Like is offered for [item] — the player's own rule, so no surface
      * shows a heart the player doesn't: there has to be an account to record it
      * against, and a local file, download, or Regular YouTube item cannot be rated.
+     * Spotify alone never takes an upload's.
      */
     private fun canLike(item: MediaItem?): Boolean {
         val song = item?.toSong() ?: return false
         if (song.localUri != null || song.isRegularYouTube) return false
-        return SignedIn.state(this).value || spotifySyncReady()
+        return SignedIn.state(this).value || (spotifySyncReady() && spotifyTakesLike(song))
     }
+
+    private fun spotifyTakesLike(song: Song): Boolean =
+        !Downloads.isPersonalUpload(song) && SpotifyAccount.mirrorsLikes(song)
 
     /** Favorite and Shuffle: the only actions shown on the phone notification. */
     private fun notificationButtons(): List<CommandButton> {
@@ -3854,6 +3914,8 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         val current = exoPlayer.currentMediaItem?.toSong() ?: return
+        // Suggestions go to the whole party, so nothing it is not told about may seed them.
+        if (party.inParty && !current.isShareableWithParty()) return
         if (AppSettings.dontRepeatSuggestions.value) sessionSongHistory += current
         // In a party the server's queue is the one being topped up, and this
         // player's copy of it lags behind by however long reconcile is held off
@@ -3997,7 +4059,8 @@ class PlaybackService : MediaLibraryService() {
                 val room = PARTY_AUTOPLAY_QUEUE_SIZE - waiting.count { it.fromAutoplay }
                 val queued = waiting.map { it.toSong() }
                 val fresh = suggestions.filterNot { candidate ->
-                    queued.any { QueueBuilder.isSameRecording(it, candidate, matchAlternateCredits = true) }
+                    !candidate.isShareableWithParty() ||
+                        queued.any { QueueBuilder.isSameRecording(it, candidate, matchAlternateCredits = true) }
                 }.take(room.coerceAtLeast(0))
                 if (fresh.isEmpty()) return@withContext true
                 ListenTogether.queueAdd(fresh.map { it.toPartyTrack(0L) })
@@ -4216,6 +4279,7 @@ class PlaybackService : MediaLibraryService() {
         val ytSignedIn = SignedIn.state(this).value
         val spotifyOnly = !ytSignedIn && spotifySyncReady()
         if (!ytSignedIn && !spotifyOnly) return
+        if (spotifyOnly && song != null && !spotifyTakesLike(song)) return
         favoriteActionJob?.cancel()
         val previous = LikeState.overrides.value[videoId] ?: LikeStatus.INDIFFERENT
         val target = if (previous == LikeStatus.LIKE) {
@@ -4868,7 +4932,27 @@ class PlaybackService : MediaLibraryService() {
         val retry = parkedPlaybackState.value?.requestRetry(player.currentMediaItem?.mediaId) ?: return false
         parkedPlaybackState.value = retry
         recoveries.remove(retry.mediaId)
+        sessionPlayIntent?.announce()
         return true
+    }
+
+    /**
+     * Leaves the current track where it failed, for a Play press to retry.
+     * Nothing is parked once something else has prepared the player again, or
+     * while a receiver is the speaker and this phone's failure is not heard.
+     */
+    private fun park(player: ExoPlayer, error: PlaybackException, parked: ParkedPlayback) {
+        if (player.playerError !== error || speakers.active) return
+        parkedPlaybackState.value = parked
+        sessionPlayIntent?.announce()
+        publishWidgetState()
+    }
+
+    private fun dropParkedPlayback() {
+        if (parkedPlaybackState.value == null) return
+        parkedPlaybackState.value = null
+        sessionPlayIntent?.announce()
+        publishWidgetState()
     }
 
     /**
@@ -4976,6 +5060,9 @@ class PlaybackService : MediaLibraryService() {
     private fun recoverFrom(error: PlaybackException, player: ExoPlayer) {
         val item = player.currentMediaItem ?: return
         val mediaId = item.mediaId
+        // A parked track that fails again was being retried, whoever prepared
+        // it, and is not waiting for a press until it is parked afresh.
+        parkedPlaybackState.value = parkedPlaybackState.value?.copy(retryRequested = true)
         val uri = item.localConfiguration?.uri
         val position = player.currentPosition.coerceAtLeast(0L)
         val attempts = recoveries.getOrDefault(mediaId, 0) + 1
@@ -5131,13 +5218,18 @@ class PlaybackService : MediaLibraryService() {
                 val player = this@PlaybackService.player ?: return@withContext
                 if (player.currentMediaItem?.mediaId != mediaId) return@withContext
                 when (action) {
-                    PlaybackErrorAction.STAY -> {
-                        if (player.playerError === error) {
-                            parkedPlaybackState.value = ParkedPlayback(mediaId, error.errorCodeName)
+                    PlaybackErrorAction.STAY ->
+                        park(player, error, ParkedPlayback(mediaId, error.errorCodeName))
+                    PlaybackErrorAction.SKIP -> {
+                        val reason = skipReason(verdict, error, attempts)
+                        val parkReason = skipParkReason(
+                            withinSkipLimit = reason != null,
+                            hasNext = player.hasNextMediaItem(),
+                        )
+                        if (reason != null) skipPastUnplayable(mediaId, reason)
+                        if (parkReason != null) {
+                            park(player, error, ParkedPlayback(mediaId, error.errorCodeName, parkReason))
                         }
-                    }
-                    PlaybackErrorAction.SKIP -> skipReason(verdict, error, attempts)?.let { reason ->
-                        skipPastUnplayable(mediaId, reason)
                     }
                     PlaybackErrorAction.RETRY -> {
                         TrackLog.d("Laya", "retrying $mediaId from ${position}ms")
@@ -5386,8 +5478,8 @@ class PlaybackService : MediaLibraryService() {
      * this method's; by here the answer is yes.
      *
      * With nothing after it there is nowhere to go, and stopping is then the
-     * correct end state rather than a failure to recover: the error stays on the
-     * player, which is what puts a message in front of the listener — see
+     * correct end state rather than a failure to recover: the caller parks the
+     * track, which is what puts a message in front of the listener — see
      * `rememberPlayerState` in
      * [PlayerConnection][com.music.laya.playback.PlayerConnection].
      */
@@ -9164,6 +9256,7 @@ class PlaybackService : MediaLibraryService() {
         /** @see PartySync.onLockedTransport */
         private val lockedTransport: (Boolean) -> Boolean,
         private val requestParkedPlaybackRetry: () -> Boolean,
+        private val onCastTakeover: () -> Unit,
         /** Cast or the watch, whichever is the speaker — its clock is what this reports. */
         private val cast: RemoteSpeaker,
         private val logTransport: (String, StartupTransportOutcome, Player) -> Unit,
@@ -9175,7 +9268,7 @@ class PlaybackService : MediaLibraryService() {
         // announces them — it is paused, and as far as it knows nothing is
         // happening.
         private val listeners = CopyOnWriteArraySet<Player.Listener>()
-        private var reportedPlayWhenReady = false
+        val playIntent = SessionPlayIntent(this, listeners)
         private var reportedPlaybackState = Player.STATE_IDLE
         private var reportedIsPlaying = false
 
@@ -9254,7 +9347,12 @@ class PlaybackService : MediaLibraryService() {
         // clock is stale, so everything that describes playback is the
         // receiver's. The queue, the metadata and the commands stay the
         // phone's.
-        override fun getPlayWhenReady() = if (cast.active) cast.playWhenReady else super.getPlayWhenReady()
+        //
+        // A parked track is reported as not playing, or Media3's play/pause key
+        // — which the notification's button sends before Android 13 — reads the
+        // play request the error left standing and pauses instead of retrying.
+        override fun getPlayWhenReady() =
+            if (cast.active) cast.playWhenReady else super.getPlayWhenReady() && !isParked()
 
         override fun isPlaying() = if (cast.active) cast.isPlaying else super.isPlaying()
 
@@ -9356,16 +9454,9 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onRemotePlaybackChanged() {
             val flags = FlagSet.Builder()
-            val playWhenReady = getPlayWhenReady()
             val state = getPlaybackState()
             val playing = isPlaying()
-            if (playWhenReady != reportedPlayWhenReady) {
-                reportedPlayWhenReady = playWhenReady
-                flags.add(Player.EVENT_PLAY_WHEN_READY_CHANGED)
-                listeners.forEach {
-                    it.onPlayWhenReadyChanged(playWhenReady, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
-                }
-            }
+            playIntent.announce(flags)
             if (state != reportedPlaybackState) {
                 reportedPlaybackState = state
                 flags.add(Player.EVENT_PLAYBACK_STATE_CHANGED)
@@ -9399,6 +9490,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onRemoteRouteChanged() {
+            if (cast.active) onCastTakeover()
             val info = getDeviceInfo()
             listeners.forEach { it.onDeviceInfoChanged(info) }
             val events = Player.Events(FlagSet.Builder().add(Player.EVENT_DEVICE_INFO_CHANGED).build())
@@ -9438,6 +9530,18 @@ class PlaybackService : MediaLibraryService() {
          */
         private fun locked(): Boolean = ListenTogether.state.value.controlsLocked
 
+        /**
+         * Whether Play only catches this phone up: it retries a parked track the
+         * party is still playing. Published, the position it failed at would
+         * pull everyone back.
+         */
+        private fun retryRejoinsParty(): Boolean {
+            val party = ListenTogether.state.value
+            val mediaId = wrappedPlayer.currentMediaItem?.mediaId ?: return false
+            return party.inParty && party.playback.isPlaying && party.playback.track?.videoId == mediaId &&
+                wrappedPlayer.playWhenReady && parkedPlaybackState.value?.mediaId == mediaId
+        }
+
         override fun play() {
             // Locked, this plays only here — the party carries on untouched and
             // this device rejoins it wherever it has got to. See
@@ -9446,7 +9550,7 @@ class PlaybackService : MediaLibraryService() {
                 logTransport("play", StartupTransportOutcome.LOCKED_PARTY, this)
                 return
             }
-            onUserIntent()
+            if (!retryRejoinsParty()) onUserIntent()
             // Held back only when a party will schedule the start for everyone
             // at once — see [PartySync.shouldDeferPlay], which starts the player
             // itself on the party's instant, and starts it anyway if the party
@@ -9505,7 +9609,7 @@ class PlaybackService : MediaLibraryService() {
                 logTransport(command, StartupTransportOutcome.LOCKED_PARTY, this)
                 return
             }
-            onUserIntent()
+            if (!(playWhenReady && retryRejoinsParty())) onUserIntent()
             if (playWhenReady && deferPlayToParty()) {
                 logTransport(command, StartupTransportOutcome.DEFERRED_PARTY, this)
                 return

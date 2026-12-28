@@ -3,8 +3,11 @@ package com.music.laya.ios
 import com.music.laya.data.listentogether.ListenTogether
 import com.music.laya.data.listentogether.partyQueueIndexOf
 import com.music.laya.data.listentogether.partyUpcomingAfter
+import com.music.laya.data.model.Song
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.platform.nanoTime
 import com.music.laya.playback.PartyDriftCorrector
+import com.music.laya.playback.PartyOwnTracks
 import com.music.laya.playback.PartySyncLogic
 import com.music.laya.playback.toPartyTrack
 import kotlinx.coroutines.CoroutineScope
@@ -46,6 +49,13 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
     private var pendingIntentVideoId: String? = null
     private var quietUntilMs = 0L
     private val clock = TimeSource.Monotonic.markNow()
+
+    /** Which of this listener's own files and uploads the party has to leave playing. */
+    private val ownTracks = PartyOwnTracks()
+
+    /** @see PartySyncLogic.isShareable, with what the download records still know about uploads. */
+    private fun isShareable(song: Song) =
+        PartySyncLogic.isShareable(song) && !IosPlayerStore.isDownloadedUpload(song.videoId)
 
     private fun nowMs() = clock.elapsedNow().inWholeMilliseconds
 
@@ -139,6 +149,7 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
 
     fun reconcile() {
         val party = ListenTogether.state.value
+        ownTracks.follow(party) { player.queue.map { PartyOwnTracks.entryKey(it.videoId, it.queueEntryId) } }
         if (!party.inParty) {
             loadingVideoId = null
             locallyPaused = false
@@ -148,6 +159,20 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
         if (detached) return
         if (!party.controlsLocked) locallyPaused = false
         if (nowMs() < quietUntilMs) return
+        // A file or an upload this listener put on since joining: the party cannot follow it, and it
+        // should not be taken from under them. Until playback returns to a track everyone can play.
+        val alone = player.song?.let { song ->
+            ownTracks.leftAlone(party, song.videoId, song.queueEntryId) {
+                !PartySyncLogic.isPrivateSource(song) && !IosPlayerStore.isDownloadedUpload(song.videoId)
+            }
+        } == true
+        if (ownTracks.shouldTell(alone)) {
+            IosPlayerHost.showMessage(PartySyncLogic.notSharedNotice(korean = IosCustomization.language.value == "ko"))
+        }
+        if (alone) {
+            loadingVideoId = null
+            return
+        }
         val target = party.playback
         val track = target.track
         if (track == null) {
@@ -224,6 +249,14 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
         val party = ListenTogether.state.value
         if (!party.inParty || player.isLoading) return
         val song = player.song ?: return
+        // A file or an upload is never told to the party, title and cover included. The one the party is
+        // already on, from an app that still shares them, can still be paused and moved within.
+        val shareable = isShareable(song)
+        // Nor is a track that would not play here: sent as it stands, paused, it would stop everyone's music.
+        if ((!shareable || player.awaitsListener) && party.playback.track?.videoId != song.videoId) {
+            quietUntilMs = 0L
+            return
+        }
         val track = song.toPartyTrack(player.durationMs)
         val position = player.position.positionMs.coerceAtLeast(0L)
         val basePlayback = party.playback.seq
@@ -231,20 +264,23 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
         var playbackControls = 0
         var queueControls = 0
 
-        val (shareable, shareIndex) = PartySyncLogic.queueForPartyPublish(
-            songs = player.queue,
-            currentIndex = player.index,
-            currentVideoId = song.videoId,
-            currentDurationMs = player.durationMs,
-        )
-        // Compared from the playing track on, by track and section, not by index or history.
-        val partyAt = partyQueueIndexOf(party.queue, party.playback, song.videoId)
-        if (partyAt < 0 || shareIndex < 0 ||
-            shareable.drop(shareIndex).map { it.videoId to it.fromAutoplay } !=
-            party.queue.items.drop(partyAt).map { it.videoId to it.fromAutoplay }
-        ) {
-            ListenTogether.setQueue(shareable, shareIndex)
-            queueControls++
+        if (shareable) {
+            val (tracks, trackIndex) = PartySyncLogic.queueForPartyPublish(
+                songs = player.queue,
+                currentIndex = player.index,
+                currentVideoId = song.videoId,
+                currentDurationMs = player.durationMs,
+                shareable = ::isShareable,
+            )
+            // Compared from the playing track on, by track and section, not by index or history.
+            val partyAt = partyQueueIndexOf(party.queue, party.playback, song.videoId)
+            if (partyAt < 0 || trackIndex < 0 ||
+                tracks.drop(trackIndex).map { it.videoId to it.fromAutoplay } !=
+                party.queue.items.drop(partyAt).map { it.videoId to it.fromAutoplay }
+            ) {
+                ListenTogether.setQueue(tracks, trackIndex)
+                queueControls++
+            }
         }
 
         // After the queue, never before: a track change pointing into a running order nobody has yet plays the wrong song.
@@ -253,6 +289,8 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
                 ListenTogether.setTrack(track, position, player.isPlaying)
                 playbackControls++
             }
+            // This device could not play the track; that is no reason to pause it for the others.
+            player.awaitsListener && party.playback.isPlaying -> Unit
             player.isPlaying && !party.playback.isPlaying -> {
                 ListenTogether.play(position)
                 playbackControls++

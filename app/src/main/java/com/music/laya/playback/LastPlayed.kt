@@ -2,6 +2,7 @@ package com.music.laya.playback
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.model.personalUploadVideoType
@@ -152,6 +153,7 @@ object LastPlayed {
         val sourceId: String? = null,
         /** The listener's own YouTube Music upload. Left out of the JSON when false, so other tracks don't grow. */
         val upload: Boolean = false,
+        val partyCatalogueStatus: PartyCatalogueStatus? = null,
     ) {
         fun toSong(): Song {
             val resolvedTier = when (tier) {
@@ -181,6 +183,7 @@ object LastPlayed {
                 localUri = local,
                 localPath = path,
                 videoType = personalUploadVideoType(upload),
+                partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(id, partyCatalogueStatus),
             )
         }
 
@@ -205,6 +208,7 @@ object LastPlayed {
                 sourceType = song.playbackSourceType?.name,
                 sourceId = song.playbackSourceId,
                 upload = song.isPersonalUpload(),
+                partyCatalogueStatus = PartySyncLogic.catalogueStatusForStorage(song),
             )
         }
     }

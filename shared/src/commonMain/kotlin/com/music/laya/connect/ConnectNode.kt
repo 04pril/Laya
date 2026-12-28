@@ -28,15 +28,26 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-class ConnectNode(
+class ConnectNode internal constructor(
     store: ConnectStore,
     private val discovery: ConnectDiscovery,
     private val player: ConnectPlayer,
     private val deviceName: String,
     private val platform: ConnectPlatform,
-    private val preferredPort: Int = CONNECT_PREFERRED_PORT,
-    private val clock: () -> Long = ::currentTimeMillis,
+    private val preferredPort: Int,
+    private val clock: () -> Long,
+    private val listen: (Int) -> ConnectServer,
 ) {
+    constructor(
+        store: ConnectStore,
+        discovery: ConnectDiscovery,
+        player: ConnectPlayer,
+        deviceName: String,
+        platform: ConnectPlatform,
+        preferredPort: Int = CONNECT_PREFERRED_PORT,
+        clock: () -> Long = ::currentTimeMillis,
+    ) : this(store, discovery, player, deviceName, platform, preferredPort, clock, ConnectTransport::listen)
+
     private val peers = ConnectPeers(store)
     private val identity = ConnectIdentity(peers.deviceId(), deviceName.ifBlank { "Laya" }, platform)
     private val initialState = ConnectState(self = identity)
@@ -46,21 +57,33 @@ class ConnectNode(
     private val lifecycle = SynchronizedObject()
     private val lock = SynchronizedObject()
     private var active: Run? = null
+    private var listenFailed = false
     private var noticeSeq = 0L
 
-    fun start() {
+    fun start() = start(afterListenFailure = false)
+
+    fun retryStart() = start(afterListenFailure = true)
+
+    private fun start(afterListenFailure: Boolean) {
         val run = synchronized(lock) {
             if (active != null) return
+            if (afterListenFailure && !listenFailed) return
+            listenFailed = false
+            mutableState.value = initialState
             Run().also { active = it }
         }
         run.scope.launch { run.start() }
     }
 
-    fun stop() = synchronized(lifecycle) {
-        val run = synchronized(lock) {
+    fun stop() = stopRun()
+
+    private fun stopRun(failed: Run? = null) = synchronized(lifecycle) {
+        val run = synchronized(lock) selectRun@{
             val old = active
+            if (failed != null && old !== failed) return@selectRun null
             active = null
-            mutableState.value = initialState
+            listenFailed = false
+            mutableState.value = if (failed != null) initialState.copy(error = ConnectReason.UNAVAILABLE) else initialState
             old
         } ?: return@synchronized
 
@@ -96,10 +119,16 @@ class ConnectNode(
 
     fun forget(peerId: String) {
         synchronized(lock) {
-            peers.remove(peerId)
-            val run = active ?: return
-            run.sessions[peerId]?.link?.close()
-            run.publish()
+            val run = active
+            try {
+                peers.remove(peerId)
+                if (run == null) return
+                run.sessions[peerId]?.link?.close()
+                run.publish()
+            } catch (e: ConnectStorageException) {
+                run?.markStorageFailedLocked()
+                throw e
+            }
         }
     }
 
@@ -156,6 +185,7 @@ class ConnectNode(
         var pendingAccept: PendingAccept? = null
         var promptOwner: Any? = null
 
+        private var storageFailed = false
         private val services = mutableMapOf<String, ConnectService>()
         private val instanceToId = mutableMapOf<String, String>()
         private val remote = mutableMapOf<String, Pair<ConnectPlayback?, Long>>()
@@ -169,7 +199,20 @@ class ConnectNode(
         private val handshake = ConnectHandshake(identity, peers)
 
         fun <T> locked(block: () -> T): T? = synchronized(lock) {
-            if (active === this) block() else null
+            if (active !== this || storageFailed) return@synchronized null
+            try {
+                block()
+            } catch (_: ConnectStorageException) {
+                markStorageFailedLocked()
+                null
+            }
+        }
+
+        fun markStorageFailedLocked() {
+            if (active !== this || storageFailed) return
+            storageFailed = true
+            // Discovery callbacks may be native; teardown must not run on their stack or under lock.
+            scope.launch { stopRun(failed = this@Run) }
         }
 
         fun cancelPairing() {
@@ -183,20 +226,22 @@ class ConnectNode(
             val listener = synchronized(lifecycle) {
                 if (locked { true } != true) return
                 val opened = try {
-                    ConnectTransport.listen(preferredPort)
+                    listen(preferredPort)
                 } catch (e: Exception) {
+                    scope.cancel()
                     synchronized(lock) {
                         active = null
+                        listenFailed = true
                         mutableState.value = initialState.copy(error = e.message ?: e.toString())
                     }
-                    scope.cancel()
                     return
                 }
                 server = opened
-                locked {
-                    mutableState.value = mutableState.value.copy(running = true, port = opened.localPort, error = null)
+                if (locked {
                     publish()
-                }
+                    mutableState.value = mutableState.value.copy(running = true, port = opened.localPort, error = null)
+                    true
+                } != true) return
                 try {
                     discovery.start(identity, opened.localPort, ::found, { instance -> lost(instance) }, ::discoveryError)
                 } catch (e: Exception) {
@@ -251,6 +296,8 @@ class ConnectNode(
             } catch (e: CancellationException) {
                 release(link)
                 throw e
+            } catch (_: ConnectStorageException) {
+                synchronized(lock) { markStorageFailedLocked() }
             } catch (_: Exception) {
             } finally {
                 releasePairingCommit(link)
@@ -337,6 +384,9 @@ class ConnectNode(
                 return adopted || locked { sessions[peerId]?.link?.closed == false } == true
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: ConnectStorageException) {
+                synchronized(lock) { markStorageFailedLocked() }
+                return false
             } catch (e: Exception) {
                 val reason = (e as? ConnectHandshakeException)?.reason ?: ConnectReason.UNAVAILABLE
                 val superseded = reason == ConnectReason.REPLACED ||

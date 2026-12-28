@@ -1,8 +1,16 @@
 package com.music.laya.data.spotify
 
+import com.music.laya.data.innertube.InnertubeParser
 import com.music.laya.data.innertube.UploadedTracks
+import com.music.laya.data.model.PartyCatalogueStatus
+import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.playback.PartySyncLogic
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -23,7 +31,11 @@ class LocalPlaylistStoreTest {
         localPath = "/storage/emulated/0/Music/Track.flac",
         trackNumber = 7,
     )
-    private val online = Song("dQw4w9WgXcQ", "Online track", "Artist", null, isRegularYouTube = true)
+    private val online = Song(
+        "dQw4w9WgXcQ", "Online track", "Artist", null,
+        isRegularYouTube = true,
+        partyCatalogueStatus = PartyCatalogueStatus.PUBLIC,
+    )
     private val downloaded = online.copy(localUri = "content://media/external/audio/media/43", localPath = "/Music/Download.mp3")
 
     @Test
@@ -60,12 +72,73 @@ class LocalPlaylistStoreTest {
     }
 
     @Test
+    fun reopenedPlaylistDoesNotPublishUnverifiedHistoricalTracks() {
+        val historical = online.copy(
+            videoId = "histTest001",
+            title = "Historical track",
+            thumbnailUrl = "https://example.test/historical.jpg",
+            partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED,
+        )
+        val otherSource = online.copy(
+            videoId = "src:playlist-test",
+            isRegularYouTube = false,
+            partyCatalogueStatus = null,
+        )
+        val id = open().savePlaylist("Mixed", listOf(historical, online, otherSource)).id
+        val storedSongs = Json.parseToJsonElement(requireNotNull(raw)).jsonArray.single().jsonObject
+            .getValue("songs").jsonArray
+        assertEquals("UNVERIFIED", storedSongs.first().jsonObject["partyCatalogueStatus"]?.jsonPrimitive?.content)
+
+        val reopened = requireNotNull(open().getPlaylist(id))
+        assertEquals(listOf(historical, online, otherSource), reopened.songs)
+        val queue = reopened.songs.map { it.copy(queueTier = QueueTier.USER_QUEUE) }
+        val (published, _) = PartySyncLogic.queueForPartyPublish(queue, 0, historical.videoId, 0L)
+        assertEquals(listOf(online.videoId, otherSource.videoId), published.map { it.videoId })
+    }
+
+    @Test
+    fun renameKeepsCatalogueProofAfterTheRegistryForgetsTheTrack() {
+        val videoId = "proofTest01"
+        val store = open()
+        val playlist = try {
+            val song = InnertubeParser.parseWatchQueue(Json.parseToJsonElement("""
+                {"playlistPanelVideoRenderer":{
+                    "videoId":"$videoId","title":{"runs":[{"text":"Catalogue track"}]},
+                    "navigationEndpoint":{"watchEndpoint":{
+                        "videoId":"$videoId","watchEndpointMusicSupportedConfigs":{
+                            "watchEndpointMusicConfig":{"musicVideoType":"MUSIC_VIDEO_TYPE_ATV"}
+                        }
+                    }}
+                }}
+            """.trimIndent())).single()
+            assertNull(song.partyCatalogueStatus)
+            store.savePlaylist("Catalogue", listOf(song))
+        } finally {
+            UploadedTracks.forget(videoId)
+        }
+
+        store.renamePlaylist(playlist.id, "Renamed")
+        assertEquals(PartyCatalogueStatus.PUBLIC, store.getPlaylist(playlist.id)?.songs?.single()?.partyCatalogueStatus)
+        assertEquals(PartyCatalogueStatus.PUBLIC, open().getPlaylist(playlist.id)?.songs?.single()?.partyCatalogueStatus)
+    }
+
+    @Test
+    fun reopenedPlaylistPreservesTheOriginalSourceQualityHint() {
+        val lossless = online.copy(sourceQuality = "LOSSLESS")
+        val id = open().savePlaylist("Mixed quality", listOf(lossless, local)).id
+
+        val reopened = requireNotNull(open().getPlaylist(id))
+        assertEquals(listOf("LOSSLESS", null), reopened.songs.map { it.sourceQuality })
+    }
+
+    @Test
     fun loadsExistingPlaylistsWithoutChangingTheirRows() {
         raw = """
             [{"id":"sp_local_123","title":"Imported","songs":[
                 {"videoId":"dQw4w9WgXcQ","title":"Track","artist":"Artist","thumbnailUrl":"https://example.test/art.jpg",
                 "durationText":"3:14","artistId":"artist-id","albumId":"album-id","albumName":"Album","isVideo":true},
-                {"videoId":"abcdefghijk","title":"Other","artist":"Artist","thumbnailUrl":null,"albumName":"null","isVideo":false}
+                {"videoId":"abcdefghijk","title":"Other","artist":"Artist","thumbnailUrl":null,"albumName":"null",
+                "isVideo":false,"partyCatalogueStatus":null}
             ]}]
         """.trimIndent()
         assertEquals(
@@ -74,8 +147,9 @@ class LocalPlaylistStoreTest {
                 "Imported",
                 listOf(
                     Song("dQw4w9WgXcQ", "Track", "Artist", "https://example.test/art.jpg", "3:14",
-                        artistId = "artist-id", albumId = "album-id", albumName = "Album", isVideo = true),
-                    Song("abcdefghijk", "Other", "Artist", null),
+                        artistId = "artist-id", albumId = "album-id", albumName = "Album", isVideo = true,
+                        partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED),
+                    Song("abcdefghijk", "Other", "Artist", null, partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED),
                 ),
             ),
             open().getPlaylist("local:playlist:sp_local_123"),

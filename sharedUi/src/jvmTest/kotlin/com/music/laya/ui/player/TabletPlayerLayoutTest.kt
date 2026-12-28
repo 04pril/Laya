@@ -41,6 +41,19 @@ class TabletPlayerLayoutTest {
         assertTrue(tabletPlayerLayoutAvailable(true, 1024.dp, 1366.dp))
     }
 
+    @Test fun unfoldedLandscapeUsesTwoColumnsAtTabletProportions() {
+        // 2448 × 1848 at 3× density. The same window on a tablet keeps its stacked deck.
+        assertEquals(ExpandedPlayerShape.TwoColumn, expandedPlayerShape(816.dp, 616.dp) { true })
+        assertEquals(ExpandedPlayerShape.Tablet, expandedPlayerShape(816.dp, 616.dp) { false })
+    }
+
+    @Test fun unfoldingPreservesPortraitAndCompactWindowRules() {
+        assertEquals(ExpandedPlayerShape.Tablet, expandedPlayerShape(924.dp, 1224.dp) { true })
+        assertEquals(ExpandedPlayerShape.Phone, expandedPlayerShape(720.dp, 1280.dp) { true })
+        assertNull(expandedPlayerShape(680.dp, 616.dp) { true })
+        assertNull(expandedPlayerShape(816.dp, 540.dp) { true })
+    }
+
     /** #20: the player an Android window of tablet size takes, by its proportions. */
     @Test fun expandedShapeFollowsWindowProportions() {
         val tablet = ExpandedPlayerShape.Tablet

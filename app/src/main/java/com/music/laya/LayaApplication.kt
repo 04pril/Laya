@@ -64,6 +64,9 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         if (com.music.laya.proxy.AppProxyRelaunchActivity.isRelaunchProcess(this)) return
+        com.music.laya.data.innertube.UploadedTracks.install(
+            com.russhwolf.settings.SharedPreferencesSettings(getSharedPreferences("laya_known_uploads", MODE_PRIVATE)),
+        )
         val selectedRoute = com.music.laya.proxy.AppProxyStore.read(this)
         val proxyScope = com.music.laya.proxy.AppProxyStore.scope(this)
         val route = com.music.laya.proxy.AppWireGuard.startAtProcessLaunch(this,

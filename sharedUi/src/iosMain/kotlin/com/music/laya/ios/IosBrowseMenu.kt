@@ -12,10 +12,9 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.Song
 import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
-import com.music.laya.data.spotify.SpotifyImporter
 import com.music.laya.data.spotify.SpotifyLibrary
 import com.music.laya.data.spotify.SpotifyAccount
-import com.music.laya.data.spotify.rowId
+import com.music.laya.data.spotify.matchedRow
 import com.music.laya.sharedui.resources.couldnt_load_tracks
 import com.music.laya.sharedui.resources.no_tracks_here
 import com.music.laya.sharedui.resources.open
@@ -49,6 +48,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -89,6 +89,7 @@ import com.music.laya.sharedui.resources.delete_playlist
 import com.music.laya.sharedui.resources.download_all
 import com.music.laya.sharedui.resources.downloaded
 import com.music.laya.sharedui.resources.downloading
+import com.music.laya.sharedui.resources.export_to_ytm
 import com.music.laya.sharedui.resources.pin
 import com.music.laya.sharedui.resources.pinned_playlist_limit
 import com.music.laya.sharedui.resources.play_next
@@ -97,6 +98,7 @@ import com.music.laya.sharedui.resources.share
 import com.music.laya.sharedui.resources.unpin
 import com.music.laya.ui.components.thumbnailBorder
 import com.music.laya.ui.icons.LayaIcons
+import com.music.laya.ui.screens.shufflePlaylist
 import org.jetbrains.compose.resources.stringResource
 
 /** One row of Android's BrowseActionsSheet, drawn as a sheet row or a compact menu row. */
@@ -118,6 +120,7 @@ private val cardScope = MainScope()
 internal fun withSongs(
     page: DetailPage,
     fetchSongs: (suspend (DetailPage) -> Result<List<Song>>)?,
+    forShuffle: Boolean = false,
     action: (List<Song>) -> Unit,
 ) {
     fun stamp(songs: List<Song>) = action(songs.map { song ->
@@ -128,10 +131,10 @@ internal fun withSongs(
             playbackSourceId = page.browseId,
         )
     })
-    // A Spotify page lists tracks YouTube never matched; those can't be queued or saved. One still being matched
-    // would leave the rest out, so then the whole playlist is fetched and matched instead.
+    // Shuffle needs the original row count, even when no Spotify track matched.
+    fun forAction(rows: List<Song>) = if (forShuffle) rows else rows.filterNot { it.isUnresolvedSpotify }
     val rows = (page.songs as? UiState.Success)?.data.orEmpty()
-    val loaded = if (rows.any { it.isMatchPending }) emptyList() else rows.filterNot { it.isUnresolvedSpotify }
+    val loaded = if (rows.any { it.isMatchPending }) emptyList() else forAction(rows)
     if (loaded.isNotEmpty()) return stamp(loaded)
     cardScope.launch {
         val art = page.thumbnailUrl
@@ -142,7 +145,7 @@ internal fun withSongs(
             }
             fetchSongs != null -> fetchSongs(page)
             page.browseId == DOWNLOADS_BROWSE_ID -> Result.success((IosDownloads.page().songs as? UiState.Success)?.data.orEmpty())
-            page.browseId.startsWith(SPOTIFY_PAGE_PREFIX) -> runCatching { spotifySongs(page.browseId) }
+            page.browseId.startsWith(SPOTIFY_PAGE_PREFIX) -> runCatching { forAction(spotifySongs(page.browseId)) }
             else -> YtMusicRepository.allSongs(page.browseId)
         }.map { songs -> if (art == null) songs else songs.map { if (it.thumbnailUrl == null) it.copy(thumbnailUrl = art) else it } }
         result.fold(
@@ -158,17 +161,11 @@ internal fun IosPlayer.playCollection(songs: List<Song>, index: Int, shuffle: Bo
     play(songs, index, continuation)
 }
 
-/** A Spotify card's tracks as their YouTube matches, the unmatched left out (Android's MainViewModel.spotifySongs). */
 private suspend fun spotifySongs(browseId: String): List<Song> = coroutineScope {
     val gate = Semaphore(6)
     SpotifyLibrary.playableTracks(browseId.removePrefix(SPOTIFY_PAGE_PREFIX)).map { track ->
-        async {
-            gate.withPermit {
-                runCatching { SpotifyImporter.matchTrack(track) }.getOrNull()
-                    ?.let { it.copy(thumbnailUrl = it.thumbnailUrl ?: track.imageUrl, setVideoId = track.rowId) }
-            }
-        }
-    }.awaitAll().filterNotNull()
+        async { gate.withPermit { track.matchedRow() } }
+    }.awaitAll()
 }
 
 /** A regular YouTube card's tracks, read from youtube.com as its page does; null for any other card. */
@@ -205,7 +202,7 @@ private fun releaseShareUrl(page: DetailPage): String? {
 
 /**
  * Android's BrowseActionsSheet rows, in its order: Play and Shuffle (from a card), Play next, Add to queue,
- * Download all, Open (from a card), Share, Pin, Rename, Delete, Delete download. Each row closes the menu first.
+ * Download all, Open (from a card), Share, Pin, Add songs, Export, Rename, Delete, Delete download. Each row closes the menu first.
  * Reorder stays Android's (ponytail: its ReorderPlaylistPage lives in :app; port it to sharedUi to offer it here).
  */
 @Composable
@@ -220,6 +217,7 @@ internal fun rememberBrowseActions(
     onOpen: (() -> Unit)? = null,
     /** Opens Add songs, on the playlist's own page; null hides it. */
     onAddSongs: (() -> Unit)? = null,
+    onExportToYtm: (() -> Unit)? = null,
     /** What the Library lists (libraryPlaylistIds): Pin is offered only for these, Unpin for anything pinned. */
     libraryIds: Set<String>,
     /** A card's tracks where the default fetch can't reach them (a regular YouTube page); null uses the default. */
@@ -234,14 +232,19 @@ internal fun rememberBrowseActions(
     var confirmingDelete by remember(page.browseId) { mutableStateOf(false) }
     var confirmingDeleteDownload by remember(page.browseId) { mutableStateOf(false) }
     val limit = stringResource(Res.string.pinned_playlist_limit, AppSettings.MAX_PINNED_PLAYLISTS)
-    fun act(action: (List<Song>) -> Unit): () -> Unit = { onDismiss(); withSongs(page, fetchSongs, action) }
+    fun act(forShuffle: Boolean = false, action: (List<Song>) -> Unit): () -> Unit = {
+        onDismiss()
+        withSongs(page, fetchSongs, forShuffle, action)
+    }
     return buildList {
         if (fromCard) {
             add(IosBrowseAction(Icons.Rounded.PlayArrow, stringResource(Res.string.play), onClick = act {
                 player.playCollection(it, 0, shuffle = false)
             }))
-            add(IosBrowseAction(LayaIcons.Shuffle, stringResource(Res.string.shuffle), onClick = act {
-                player.playCollection(it, it.indices.random(), shuffle = true)
+            add(IosBrowseAction(LayaIcons.Shuffle, stringResource(Res.string.shuffle), onClick = act(forShuffle = true) { rows ->
+                shufflePlaylist(rows, cardScope) { prepared ->
+                    player.playCollection(prepared, prepared.indices.random(), shuffle = true)
+                }
             }))
         }
         // A page held in hand with nothing on it would queue nothing; a card fetches its tracks first.
@@ -257,7 +260,7 @@ internal fun rememberBrowseActions(
                 icon = when { waiting -> LayaIcons.Clock; downloaded -> LayaIcons.Check; else -> LayaIcons.Download },
                 label = stringResource(Res.string.download_all),
                 value = when { waiting -> stringResource(Res.string.downloading); downloaded -> stringResource(Res.string.downloaded); else -> null },
-                onClick = act(IosDownloads::enqueueAll), // skips what's saved or running, and says how many
+                onClick = act(action = IosDownloads::enqueueAll), // skips what's saved or running, and says how many
             ))
         }
         onOpen?.let { open ->
@@ -283,6 +286,7 @@ internal fun rememberBrowseActions(
             })
         }
         onAddSongs?.let { add(IosBrowseAction(Icons.Rounded.Add, stringResource(Res.string.add_songs)) { onDismiss(); it() }) }
+        onExportToYtm?.let { add(IosBrowseAction(Icons.Rounded.FileUpload, stringResource(Res.string.export_to_ytm)) { onDismiss(); it() }) }
         onRename?.let { add(IosBrowseAction(Icons.Rounded.Edit, stringResource(Res.string.rename)) { onDismiss(); it() }) }
         // Android's two taps in place: the row turns into its own red confirmation, and only that deletes.
         val error = MaterialTheme.colorScheme.error
@@ -318,10 +322,11 @@ internal fun IosBrowseMenu(
     onDelete: (() -> Unit)?,
     onOpen: (() -> Unit)? = null,
     onAddSongs: (() -> Unit)? = null,
+    onExportToYtm: (() -> Unit)? = null,
     libraryIds: Set<String>,
     fetchSongs: (suspend (DetailPage) -> Result<List<Song>>)? = null,
 ) {
-    val actions = rememberBrowseActions(page, player, onDismiss, onRename, onDelete, onOpen, onAddSongs, libraryIds, fetchSongs)
+    val actions = rememberBrowseActions(page, player, onDismiss, onRename, onDelete, onOpen, onAddSongs, onExportToYtm, libraryIds, fetchSongs)
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,

@@ -15,7 +15,10 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.music.laya.playback.ACTION_TOGGLE_FAVORITE
 import com.music.laya.playback.ACTION_TOGGLE_SHUFFLE
+import com.music.laya.playback.ParkedPlayback
 import com.music.laya.playback.PlaybackService
+import com.music.laya.playback.isParked
+import com.music.laya.playback.parkedPlayback
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -140,12 +143,16 @@ class MediaWidgetActions : BroadcastReceiver() {
     }
 }
 
-internal fun Player.widgetPlaybackRequested(playing: Boolean? = null): Boolean =
-    playbackState != Player.STATE_ENDED && (playing ?: playWhenReady)
+/** An error leaves the play request standing, so a parked track has to be told apart from one still being retried. */
+internal fun Player.widgetPlaybackRequested(
+    playing: Boolean? = null,
+    parked: ParkedPlayback? = parkedPlayback.value,
+): Boolean =
+    playbackState != Player.STATE_ENDED && (playing ?: playWhenReady) && !isParked(parked)
 
-internal fun Player.toggleWidgetPlayback() {
+internal fun Player.toggleWidgetPlayback(parked: ParkedPlayback? = parkedPlayback.value) {
     if (mediaItemCount == 0) return
-    if (widgetPlaybackRequested()) {
+    if (widgetPlaybackRequested(parked = parked)) {
         pause()
     } else {
         // At the end of the queue, play() alone has nowhere to go.

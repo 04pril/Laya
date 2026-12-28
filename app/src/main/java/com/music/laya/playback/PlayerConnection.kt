@@ -29,6 +29,7 @@ import com.music.laya.data.model.NOTIFICATION_ART_PX
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.artworkAt
 import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.model.personalUploadVideoType
@@ -39,6 +40,7 @@ import com.music.laya.data.sources.SourceResolver
 import com.music.laya.data.sources.trackUri
 import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.download.Downloads
+import com.music.laya.ui.androidText
 import com.music.laya.ui.rememberIsForeground
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.await
@@ -429,7 +431,23 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
             delay(500)
         }
     }
-    return state.copy(parkedError = parked?.errorFor(state.song?.videoId)?.let(::playbackErrorMessage))
+    val parkedError = parked?.let { track ->
+        track.errorFor(state.song?.videoId)?.let { code -> parkedMessage(track.reason, code) }
+    }
+    return state.copy(parkedError = parkedError)
+}
+
+@Composable
+private fun parkedMessage(reason: ParkedReason, code: String): String = when (reason) {
+    ParkedReason.INTERRUPTED -> playbackErrorMessage(code)
+    ParkedReason.NOTHING_NEXT -> androidText(
+        "이 곡을 재생하지 못했어요. 재생을 누르면 다시 시도해요.",
+        "Couldn't play this song. Press Play to try again.",
+    )
+    ParkedReason.SKIP_LIMIT -> androidText(
+        "여러 곡을 연달아 재생하지 못해 멈췄어요. 재생을 누르면 다시 시도해요.",
+        "Stopped after several songs in a row failed to play. Press Play to try again.",
+    )
 }
 
 private fun playbackErrorMessage(code: String): String = "Playback failed: $code"
@@ -480,6 +498,9 @@ fun MediaItem.toSong() = Song(
     localUri = localSourceUri,
     localPath = localSourcePath,
     videoType = personalUploadVideoType(mediaMetadata.extras?.getBoolean(EXTRA_PERSONAL_UPLOAD) == true),
+    partyCatalogueStatus = mediaMetadata.extras?.getString(EXTRA_PARTY_CATALOGUE_STATUS)?.let { name ->
+        PartyCatalogueStatus.entries.firstOrNull { it.name == name }
+    },
 )
 
 /**
@@ -707,6 +728,7 @@ private const val EXTRA_VIDEO_ORIGIN = "laya.isVideoOrigin"
 
 /** The listener's own YouTube Music upload, kept on the item: the in-memory upload list forgets it on a restart. */
 private const val EXTRA_PERSONAL_UPLOAD = "laya.personalUpload"
+private const val EXTRA_PARTY_CATALOGUE_STATUS = "laya.partyCatalogueStatus"
 
 /** Set only on the replacement item produced by [QualityUpgrade]. */
 const val EXTRA_QUALITY_UPGRADED = "laya.qualityUpgraded"
@@ -901,7 +923,7 @@ fun Song.toMediaItem(): MediaItem {
                     isExplicit != null || isVideo || isVideoOrigin || isRegularYouTube || radioName != null ||
                     sourceQuality != null ||
                     playbackSource != null || playbackSourceType != null || playbackSourceId != null ||
-                    isPersonalUpload()
+                    isPersonalUpload() || PartySyncLogic.catalogueStatusForStorage(this@toMediaItem) != null
                 ) {
                     setExtras(bundleOf(*exportedMetadataExtras(isLocal)))
                 }
@@ -949,6 +971,7 @@ internal fun Song.exportedMetadataExtras(isLocal: Boolean): Array<Pair<String, A
     EXTRA_SOURCE_QUALITY to sourceQuality,
     EXTRA_SOURCE_HI_RES to sourceHiRes,
     EXTRA_PERSONAL_UPLOAD to isPersonalUpload(),
+    EXTRA_PARTY_CATALOGUE_STATUS to PartySyncLogic.catalogueStatusForStorage(this)?.name,
 )
 
 /**

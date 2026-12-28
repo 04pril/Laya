@@ -4,6 +4,7 @@ import com.music.laya.data.listentogether.ListenTogether
 import com.music.laya.data.listentogether.PartyMember
 import com.music.laya.data.listentogether.PartyPlayback
 import com.music.laya.data.listentogether.PartySnapshot
+import com.music.laya.data.listentogether.PartyTrack
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -93,5 +94,17 @@ class PartyHostOnlyControlTest {
         )
         assertTrue(snapshot.hostOnlyControl)
         assertEquals("ABC123", snapshot.code)
+    }
+
+    @Test
+    fun `a built queue applies only to the current membership and track while following`() {
+        val started = state().copy(playback = PartyPlayback(track = PartyTrack("playing")))
+        val target = PartyLoadTarget(started.code, started.you?.memberId, "playing")
+        assertTrue(target.canApply(started, following = true, localVideoId = "previous"))
+        assertFalse(target.canApply(started, following = false, localVideoId = "local:file:mine"))
+        assertFalse(target.canApply(started.copy(code = null), following = true, localVideoId = "restored"))
+        assertFalse(target.canApply(started.copy(you = member("new-member", host = false)), true, null))
+        assertFalse(target.canApply(started.copy(playback = PartyPlayback(track = PartyTrack("next"))), true, null))
+        assertFalse(target.canApply(started, following = true, localVideoId = "playing"))
     }
 }

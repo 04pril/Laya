@@ -24,13 +24,21 @@ import com.music.laya.data.settings.DownloadQuality
 import com.music.laya.data.sources.SourceResolver
 import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.data.sources.lossless.DashAudio
+import com.music.laya.download.DownloadCutShort
 import com.music.laya.download.DownloadHttpFailure
+import com.music.laya.download.DownloadMismatch
+import com.music.laya.download.DownloadNetworkRefused
+import com.music.laya.download.DownloadResponse
+import com.music.laya.download.DownloadRetries
+import com.music.laya.download.downloadResuming
 import com.music.laya.download.hasHlsByteRanges
 import com.music.laya.download.matchesDownloadRange
-import com.music.laya.download.retryDownloadRequest
+import com.music.laya.download.resumedDownloadEnd
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.platform.ktorClient
 import com.music.laya.playback.youtubeSeedFor
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.get
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.header
@@ -39,7 +47,6 @@ import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.HttpResponse
 import io.ktor.http.Url
-import io.ktor.http.contentLength
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -138,6 +145,9 @@ internal object IosDownloads {
     private const val DASH_PLAN_LIMIT = 64
     private const val LYRICS_LOOKUP_MS = 30_000L
 
+    /** URLSession waits 60 s on a silent server; a retry waits this long, or a dead track would hold the queue for four minutes. */
+    private const val RETRY_IDLE_MS = 20_000L
+
     @Serializable
     private data class Entry(
         val id: String, val title: String, val artist: String, val file: String,
@@ -157,7 +167,7 @@ internal object IosDownloads {
 
     private val fs = FileSystem.SYSTEM
     private val json = Json { ignoreUnknownKeys = true }
-    private val client by lazy { ktorClient { } }
+    private val client by lazy { ktorClient { install(HttpTimeout) } }
 
     /**
      * Tidal's FLAC on iOS is a DASH manifest the player reads as a loopback HLS playlist; the stream a download is
@@ -365,11 +375,17 @@ internal object IosDownloads {
         set(id, IosDownloadState.Queued)
         jobs[id] = scope.launch {
             try {
-                gate.withLock { withContext(ioDispatcher) { run(song) } }
+                gate.withLock {
+                    // It may have waited here since the network was last asked about.
+                    if (!AppSettings.downloadsAllowedNow) throw DownloadNetworkRefused()
+                    withContext(ioDispatcher) { run(song) }
+                }
                 clear(id)
             } catch (e: CancellationException) {
                 clear(id)
                 throw e
+            } catch (_: DownloadNetworkRefused) {
+                fail(id, getString(Res.string.download_waiting_wifi))
             } catch (e: Throwable) {
                 TrackLog.w("Laya", "download of $id failed: ${e.message}", about = id)
                 fail(id, e.message?.takeIf { it.length < 80 } ?: getString(Res.string.download_failed_generic))
@@ -610,30 +626,49 @@ internal object IosDownloads {
 
     // ---- Fetching -----------------------------------------------------------
 
+    private fun newRetries() = DownloadRetries { AppSettings.downloadsAllowedNow }
+
+    /** Puts what the shared download code reports into the app's words. [DownloadNetworkRefused] is left to [enqueue]. */
+    private suspend fun <T> worded(fetch: suspend () -> T): T = try {
+        fetch()
+    } catch (e: DownloadHttpFailure) {
+        error(getString(Res.string.download_http_failed, e.status))
+    } catch (e: DownloadCutShort) {
+        error(getString(Res.string.download_stopped_of, e.written, e.total.toString()))
+    } catch (_: DownloadMismatch) {
+        error(getString(Res.string.download_failed_generic))
+    }
+
+    private suspend fun <T> open(
+        url: String, retries: DownloadRetries, configure: HttpRequestBuilder.() -> Unit, consume: suspend (HttpResponse) -> T,
+    ): T {
+        // Every range and segment is its own request, and the network can change between two of them.
+        if (!AppSettings.downloadsAllowedNow) throw DownloadNetworkRefused()
+        return client.prepareGet(url) {
+            configure()
+            if (retries.retrying) timeout { socketTimeoutMillis = RETRY_IDLE_MS }
+        }.execute { response ->
+            if (!response.status.isSuccess()) throw DownloadHttpFailure(response.status.value, response.headers["Retry-After"])
+            currentCoroutineContext().ensureActive()
+            consume(response)
+        }
+    }
+
+    /** One request, asked again while [retries] lasts: [consume] may only hold what it reads, never write it out. */
     private suspend fun <T> fetchResponse(
         url: String,
         configure: HttpRequestBuilder.() -> Unit = {},
         total: Long? = null,
+        retries: DownloadRetries = newRetries(),
         consume: suspend (HttpResponse) -> T,
-    ): T = try {
-        retryDownloadRequest {
+    ): T = worded {
+        retries.attempt {
             var range: String? = null
-            client.prepareGet(url) {
-                configure()
-                range = headers["Range"]
-            }.execute { response ->
-                if (!response.status.isSuccess()) {
-                    throw DownloadHttpFailure(response.status.value, response.headers["Retry-After"])
-                }
-                currentCoroutineContext().ensureActive()
-                if (!matchesDownloadRange(range, response.status.value, response.headers["Content-Range"], total)) {
-                    error(getString(Res.string.download_failed_generic))
-                }
+            open(url, retries, { configure(); range = headers["Range"] }) { response ->
+                if (!matchesDownloadRange(range, response.status.value, response.headers["Content-Range"], total)) throw DownloadMismatch()
                 consume(response)
             }
         }
-    } catch (e: DownloadHttpFailure) {
-        error(getString(Res.string.download_http_failed, e.status))
     }
 
     /** googlevideo paces one long GET to playback speed but serves bounded ranges at line rate, hence ranges (as Android's Downloader.fetch). */
@@ -647,18 +682,27 @@ internal object IosDownloads {
             header("Range", "bytes=0-0")
         }) { it.headers["Content-Range"]?.substringAfter('/', "")?.toLongOrNull() }
             ?: error(getString(Res.string.download_no_length))
+        val retries = newRetries()
         var pos = 0L
         while (pos < total) {
-            val len = minOf(CHUNK_BYTES, PlayerClient.rangeBytesFor(url), total - pos)
+            val from = pos
+            val len = minOf(CHUNK_BYTES, PlayerClient.rangeBytesFor(url), total - from)
             val bytes = fetchResponse(url, {
                 headers.forEach { (k, v) -> header(k, v) }
                 this.headers.remove("Range")
-                header("Range", "bytes=$pos-${pos + len - 1}")
-            }, total) { it.bodyAsBytes() }
+                header("Range", "bytes=$from-${from + len - 1}")
+            }, total, retries) { response ->
+                // Asked for again, a range has to prove it belongs to the file already begun.
+                if (from > 0 && retries.retrying &&
+                    resumedDownloadEnd(from, total, response.status.value, response.headers["Content-Range"]) == null
+                ) throw DownloadMismatch()
+                response.bodyAsBytes()
+            }
             if (bytes.isEmpty() || bytes.size > len) error(getString(Res.string.download_stalled, pos))
             currentCoroutineContext().ensureActive()
             sink.write(bytes)
             pos += bytes.size
+            retries.rangeArrived()
             progress(pos, total)
         }
     }
@@ -712,23 +756,15 @@ internal object IosDownloads {
         response.bodyAsBytes().also { if (it.isEmpty()) error(getString(Res.string.download_stopped, 0L)) }
     }
 
-    /** One plain GET, for a source's file (nothing paces it). */
+    /** One plain GET, for a source's file (nothing paces it), resumed when its connection drops. */
     private suspend fun fetchDirect(url: String, headers: Map<String, String>, sink: BufferedSink, progress: (Long, Long) -> Unit) {
-        fetchResponse(url, { headers.forEach { (k, v) -> header(k, v) } }) { response ->
-            var written = 0L
-            val total = response.contentLength()?.takeIf { it > 0 }
-            val channel = response.bodyAsChannel()
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val n = channel.readAvailable(buffer, 0, buffer.size)
-                currentCoroutineContext().ensureActive()
-                if (n < 0) break
-                sink.write(buffer, 0, n)
-                written += n
-                total?.let { progress(written, it) }
-            }
-            if (total != null && written < total) {
-                error(getString(Res.string.download_stopped_of, written, total.toString()))
+        val retries = newRetries()
+        worded {
+            downloadResuming(headers, sink, retries, progress) { asked, consume ->
+                open(url, retries, { asked.forEach { (k, v) -> header(k, v) } }) { response ->
+                    val channel = response.bodyAsChannel()
+                    consume(DownloadResponse(response.status.value, { response.headers[it] }) { channel.readAvailable(it, 0, it.size) })
+                }
             }
         }
     }
@@ -740,6 +776,8 @@ internal object IosDownloads {
             val bytes = try {
                 fetchPart(url)
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: DownloadNetworkRefused) {
                 throw e
             } catch (_: Exception) {
                 error("Tidal download failed at segment $at")

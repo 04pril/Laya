@@ -289,6 +289,14 @@ object SourceRegistry {
             .forEach(AddonSource::clearCompletedTrackCalls)
     }
 
+    /**
+     * [url] from [configId] failed in the player: that source is asked again for the track rather than answering with
+     * what it kept. Only addons keep stream answers here; the built-in sources ask every time.
+     */
+    fun forgetStream(configId: String, trackId: String, url: String) {
+        (instances[configId] as? AddonSource)?.forgetStream(trackId, url)
+    }
+
     // ── Editing ─────────────────────────────────────────────────────────
 
     /** A keyed addon goes first: it answers by id at once, so it is asked before anything that has to search. */

@@ -294,6 +294,7 @@ object StreamResolver {
             } ?: return null
             val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") { probe(found.url) }
             if (verdict == Probe.OK) {
+                if (uploaded) confirmUpload(videoId)
                 TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
                 return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
             }
@@ -338,8 +339,17 @@ object StreamResolver {
         }
         TrackLog.d(TAG, "resolved $videoId as an upload via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
         val epoch = currentCoroutineContext()[PlaybackResolutionFlights.Epoch]
-        if (epoch != null) epoch.commit { UploadedTracks.mark(videoId) } else UploadedTracks.mark(videoId)
+        val remember = {
+            UploadedTracks.mark(videoId)
+            UploadedTracks.confirm(videoId)
+        }
+        if (epoch != null) epoch.commit(remember) else remember()
         return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+    }
+
+    private suspend fun confirmUpload(videoId: String) {
+        val epoch = currentCoroutineContext()[PlaybackResolutionFlights.Epoch]
+        if (epoch != null) epoch.commit { UploadedTracks.confirm(videoId) } else UploadedTracks.confirm(videoId)
     }
 
     /**

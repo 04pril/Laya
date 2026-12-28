@@ -100,7 +100,9 @@ fun YtMusicLoginScreen(
     // a direct connection if the configured app-local proxy could not be applied.
     val context = LocalContext.current
     val webProxyReady by produceState<Boolean?>(initialValue = null) {
-        value = com.music.laya.proxy.AppProxyWebView.prepare(context)
+        val route = com.music.laya.proxy.AppProxyWebView.prepare(context)
+        value = route != null
+        awaitDispose { route?.close() }
     }
     if (webProxyReady != true || loginProxyError != null) {
         Text(
@@ -186,6 +188,8 @@ fun YtMusicLoginScreen(
                 loadUrl(if (mode == WebSessionMode.SIGN_IN) LOGIN_URL else "$MUSIC_ORIGIN/")
             }
         },
+        // Left alive it would go on loading after its proxy route is given up.
+        onRelease = { it.destroy() },
     )
 }
 

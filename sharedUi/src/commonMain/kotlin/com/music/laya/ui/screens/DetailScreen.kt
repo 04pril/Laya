@@ -89,8 +89,12 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
@@ -152,6 +156,8 @@ import com.music.laya.data.model.artworkAt
 import com.music.laya.data.model.durationMillis
 import com.music.laya.data.model.playingRowMatcher
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.HomeLayoutPreferences
+import com.music.laya.data.settings.HomePlaylist
 import com.music.laya.data.settings.LocalMusicSort
 import com.music.laya.ui.components.DeviceSongFastScroll
 import com.music.laya.ui.components.DownloadedBadge
@@ -339,10 +345,8 @@ fun DetailScreen(
     onAddSongs: (() -> Unit)? = null,
     /**
      * Saves this release to the account's library, or takes it out —
-     * [DetailPage.library] says which way round. Null hides the control
-     * entirely, which is the answer for a guest and for the pages YouTube never
-     * offers to save; there is nothing to show a signed-out user here that
-     * wouldn't just be refused.
+     * [DetailPage.library] says which way round. Null disables account writes
+     * without affecting the local My Playlist action.
      */
     onToggleLibrary: (() -> Unit)? = null,
     /**
@@ -390,8 +394,10 @@ fun DetailScreen(
     reorder: (@Composable (ArtworkPalette) -> Unit)? = null,
     artistTracksTitle: String? = null,
     onShowAllArtistSongs: ((DetailPage) -> Unit)? = null,
+    homePlaylistProfile: String? = null,
 ) {
     val rawSongs = (page.songs as? UiState.Success)?.data.orEmpty()
+    val shufflePlaylist = rememberPlaylistShuffle(onShuffle)
     // A folder keeps its own sort — the one its top bar menu sets — rather
     // than the per-page one a release takes.
     val folderSort = folder?.sort
@@ -643,11 +649,12 @@ fun DetailScreen(
                         canvas = canvas,
                         songs = songs,
                         onPlay = { onPlay(songs) },
-                        onShuffle = { onShuffle(songs) },
+                        onShuffle = { shufflePlaylist(songs) },
                         // A folder's credit says where its tracks live, not who made them.
                         onArtistClick = onArtistClick.takeIf { folder == null },
                         onToggleLibrary = onToggleLibrary,
                         showLibraryPlaceholder = showLibraryPlaceholder,
+                        homePlaylistProfile = homePlaylistProfile,
                         onDownloadAll = (folder?.onDownload ?: onDownloadSongs)?.let { download -> { download(songs) } },
                         onAddSongs = onAddSongs,
                     )
@@ -674,7 +681,7 @@ fun DetailScreen(
                 item(key = "actions") {
                     ActionRow(
                         onPlay = { onPlay(songs) },
-                        onShuffle = { onShuffle(songs) },
+                        onShuffle = { shufflePlaylist(songs) },
                         subscription = page.subscription?.takeIf { onToggleSubscription != null },
                         onToggleSubscription = onToggleSubscription,
                         bottomSpace = 22.dp,
@@ -989,6 +996,7 @@ private fun ReleaseHeader(
     onArtistClick: ((String, String) -> Unit)?,
     onToggleLibrary: (() -> Unit)?,
     showLibraryPlaceholder: Boolean,
+    homePlaylistProfile: String?,
     /** The Cached songs folder's: saves every track on it to Downloads. Null hides it. */
     onDownloadAll: (() -> Unit)? = null,
     onAddSongs: (() -> Unit)? = null,
@@ -1109,10 +1117,10 @@ private fun ReleaseHeader(
             )
         }
 
+        val library = page.library?.takeIf { onToggleLibrary != null }
+        val playlist = if (page.songs is UiState.Success) HomePlaylist.fromDetail(page) else null
+        val usePlaceholder = songs.isNotEmpty() && library == null && showLibraryPlaceholder
         if (songs.isNotEmpty()) {
-            // Only where YouTube said the release can be saved and the caller
-            // is willing to take the write — see [onToggleLibrary].
-            val library = page.library?.takeIf { onToggleLibrary != null }
             Spacer(Modifier.height(18.dp))
             Row(
                 modifier = Modifier
@@ -1184,9 +1192,9 @@ private fun ReleaseHeader(
                         haptic = if (library.saved) Haptic.ToggleOff else Haptic.ToggleOn,
                         size = RELEASE_SIDE_BUTTON,
                     )
+                } else if (playlist != null && usePlaceholder) {
+                    MyPlaylistToggle(playlist, homePlaylistProfile, iconOnly = true)
                 } else if (showLibraryPlaceholder) {
-                    // Shown but greyed out for a guest, rather than leaving a
-                    // hole beside Play.
                     CircleIconButton(
                         icon = LayaIcons.Plus,
                         contentDescription = stringResource(Res.string.add_to_library),
@@ -1204,6 +1212,51 @@ private fun ReleaseHeader(
                     )
                 }
             }
+        }
+        if (playlist != null && !usePlaceholder) {
+            MyPlaylistToggle(playlist, homePlaylistProfile, iconOnly = false)
+        }
+    }
+}
+
+@Composable
+private fun MyPlaylistToggle(item: HomePlaylist, homePlaylistProfile: String?, iconOnly: Boolean) {
+    val layout by HomeLayoutPreferences.layout.collectAsStateWithLifecycle()
+    val saved = layout.playlists(homePlaylistProfile).any { it.matches(item.id) }
+    val icon = if (saved) LayaIcons.Check else LayaIcons.Plus
+    val haptic = if (saved) Haptic.ToggleOff else Haptic.ToggleOn
+    val label = stringResource(if (saved) Res.string.remove_from_my_playlist else Res.string.add_to_my_playlist)
+    val addedMessage = stringResource(Res.string.home_playlist_added)
+    val removedMessage = stringResource(Res.string.home_playlist_removed)
+    val onToggle = {
+        val added = HomeLayoutPreferences.togglePlaylist(homePlaylistProfile, item)
+        PlayerPlatform.host.showMessage(if (added) addedMessage else removedMessage)
+    }
+    val modifier = Modifier.semantics {
+        role = Role.Checkbox
+        toggleableState = ToggleableState(saved)
+    }
+    if (iconOnly) {
+        CircleIconButton(
+            icon = icon,
+            contentDescription = label,
+            onClick = onToggle,
+            haptic = haptic,
+            size = RELEASE_SIDE_BUTTON,
+            modifier = modifier,
+        )
+    } else {
+        val haptics = rememberHaptics()
+        TextButton(
+            onClick = {
+                haptics.play(haptic)
+                onToggle()
+            },
+            modifier = modifier.padding(horizontal = HEADER_GUTTER),
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(label, textAlign = TextAlign.Center)
         }
     }
 }
@@ -1896,10 +1949,11 @@ private fun CircleIconButton(
      * Dimmed rather than dropped, so the row keeps its shape.
      */
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
 ) {
     val haptics = rememberHaptics()
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size(size)
             .alpha(if (enabled) 1f else DISABLED_ACTION_ALPHA)
             .clip(CircleShape)

@@ -10,14 +10,20 @@ import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.HttpAuthHandler
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.music.laya.data.DebugLog as Log
+import com.music.laya.proxy.AppProxyWebView
+import com.music.laya.proxy.WebRoute
+import com.music.laya.proxy.cutNetwork
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -60,22 +66,33 @@ internal object AndroidSpotifyHarvest {
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun harvestViaWebView(context: Context, cookie: String): SpotifyToken.Harvested? {
         val deferred = CompletableDeferred<SpotifyToken.Harvested?>()
-
-        val cookieManager = CookieManager.getInstance().apply {
-            setAcceptCookie(true)
-            setCookie("$SPOTIFY_ORIGIN/", "sp_dc=$cookie; Domain=.spotify.com; Path=/; Secure")
-            setCookie("https://accounts.spotify.com/", "sp_dc=$cookie; Domain=.spotify.com; Path=/; Secure")
-            flush()
-        }
-        // The player caches its token in web storage and skips a fresh
-        // /api/token request if a live one is already sitting there, leaving
-        // the hook with nothing to see — wipe storage so every harvest forces
-        // a real mint.
-        runCatching { WebStorage.getInstance().deleteAllData() }
-
-        val hookScript = SpotifyToken.hookScript("$BRIDGE_NAME.onTokenPayload")
         var webView: WebView? = null
+        val opened = AppProxyWebView.prepareSpotify(context) {
+            webView?.cutNetwork()
+            deferred.complete(null)
+        }
+        val route = when (opened) {
+            is WebRoute.Open -> opened
+            is WebRoute.Refused -> {
+                Log.w(TAG, "Spotify token harvest refused: ${opened.reason}")
+                return null
+            }
+        }
+
         return try {
+            val cookieManager = CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setCookie("$SPOTIFY_ORIGIN/", "sp_dc=$cookie; Domain=.spotify.com; Path=/; Secure")
+                setCookie("https://accounts.spotify.com/", "sp_dc=$cookie; Domain=.spotify.com; Path=/; Secure")
+                flush()
+            }
+            // The player caches its token in web storage and skips a fresh
+            // /api/token request if a live one is already sitting there, leaving
+            // the hook with nothing to see — wipe storage so every harvest forces
+            // a real mint.
+            runCatching { WebStorage.getInstance().deleteAllData() }
+
+            val hookScript = SpotifyToken.hookScript("$BRIDGE_NAME.onTokenPayload")
             val activity = onScreen?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
             val view = WebView(activity ?: context)
             webView = view
@@ -108,6 +125,30 @@ internal object AndroidSpotifyHarvest {
                         if (!documentStart) inject(view, url)
                     }
 
+                    override fun onReceivedHttpAuthRequest(
+                        view: WebView,
+                        handler: HttpAuthHandler,
+                        host: String?,
+                        realm: String?,
+                    ) = AppProxyWebView.answerLogin(route, handler, host, realm)
+
+                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                        if (request.isForMainFrame) giveUp(error.description)
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView,
+                        request: WebResourceRequest,
+                        errorResponse: WebResourceResponse,
+                    ) {
+                        if (request.isForMainFrame) giveUp("HTTP ${errorResponse.statusCode}")
+                    }
+
+                    // No player, no token: waiting out the timeout would only hold SpotifyToken's lock.
+                    private fun giveUp(why: CharSequence?) {
+                        if (deferred.complete(null)) Log.w(TAG, "Spotify page failed to load: $why")
+                    }
+
                     private fun inject(view: WebView, url: String?) {
                         if (url?.startsWith("$SPOTIFY_ORIGIN/") == true) {
                             view.evaluateJavascript(hookScript, null)
@@ -136,6 +177,7 @@ internal object AndroidSpotifyHarvest {
                 webView?.stopLoading()
                 webView?.destroy()
             }
+            route.close()
         }
     }
 

@@ -1,11 +1,13 @@
 package com.music.laya.ios
 
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.UiState
 import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.model.personalUploadVideoType
+import com.music.laya.playback.PartySyncLogic
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -28,6 +30,7 @@ internal object IosPlayerStore {
         val setVideoId: String? = null, val source: String? = null, val sourceType: String? = null, val sourceId: String? = null,
         val regularYouTube: Boolean = false,
         val personalUpload: Boolean = false,
+        val partyCatalogueStatus: PartyCatalogueStatus? = null,
     )
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -58,7 +61,7 @@ internal object IosPlayerStore {
                 it.videoId, it.title, it.artist, it.thumbnailUrl, it.durationText, it.albumName, it.albumId,
                 it.artistId, it.isExplicit, it.isVideo, it.queueTier.name, it.queueEntryId, it.radioName,
                 it.setVideoId, it.playbackSource, it.playbackSourceType?.name, it.playbackSourceId, it.isRegularYouTube,
-                isPersonalUpload(it),
+                isPersonalUpload(it), PartySyncLogic.catalogueStatusForStorage(it),
             )
         }
         d.setObject(json.encodeToString(tracks), "ios_last_queue")
@@ -87,6 +90,7 @@ internal object IosPlayerStore {
                 playbackSourceType = it.sourceType?.let { s -> runCatching { PlaybackSourceType.valueOf(s) }.getOrNull() },
                 playbackSourceId = it.sourceId, isRegularYouTube = it.regularYouTube,
                 videoType = personalUploadVideoType(it.personalUpload || isDownloadedUpload(it.id)),
+                partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(it.id, it.partyCatalogueStatus),
             )
         }
         return Snapshot(

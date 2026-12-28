@@ -1,5 +1,7 @@
 package com.music.laya.data.model
 
+import com.music.laya.data.innertube.InnertubeParser
+
 /** Tier of an item in the playback queue. */
 enum class QueueTier {
     /** Explicitly queued by user ("Play Next", "Add to Queue", or preserved user queue). */
@@ -143,6 +145,7 @@ data class Song(
     val videoType: String? = null,
     /** This search result plays through ordinary YouTube on iOS. */
     val isRegularYouTube: Boolean = false,
+    val partyCatalogueStatus: PartyCatalogueStatus? = null,
 ) {
     /** Legacy derived property: true if and only if [queueTier] is [QueueTier.AUTOPLAY]. */
     val fromAutoplay: Boolean get() = queueTier == QueueTier.AUTOPLAY
@@ -435,7 +438,12 @@ data class ShelfItem(
     val videoId: String?,
     val browseId: String?,
     val isExplicit: Boolean = false,
+    val partyCatalogueStatus: PartyCatalogueStatus? = null,
 )
+
+fun ShelfItem.toSong(): Song? = videoId?.let {
+    Song(it, title, InnertubeParser.artistFromSubtitle(subtitle), thumbnailUrl, partyCatalogueStatus = partyCatalogueStatus)
+}
 
 /**
  * A "Mixed for you" card and its English title, which is what says what kind

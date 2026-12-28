@@ -231,7 +231,10 @@ internal object IosPlayerHost : PlayerHost {
         }.stateIn(MainScope(), SharingStarted.Eagerly, ConnectOutputUi())
     }
 
-    override fun openConnectPicker() { IosConnect.pickerOpen.value = true }
+    override fun openConnectPicker() {
+        IosConnect.retryStart()
+        IosConnect.pickerOpen.value = true
+    }
 
     @Composable
     override fun CastDialog(hazeState: HazeState, onDismiss: () -> Unit) = IosCastDialog(hazeState, onDismiss)

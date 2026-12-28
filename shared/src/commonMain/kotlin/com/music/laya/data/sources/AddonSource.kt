@@ -431,6 +431,7 @@ class AddonSource(
             url = url,
             format = format,
             durationSec = row(trackId)?.durationSec,
+            matchedId = trackId,
             // Served from the addon's own host, the stream is gated the same way
             // its API is — so it is asked for with the same agent. A CDN the
             // addon hands off to is left with the player's own, as before.
@@ -503,6 +504,8 @@ class AddonSource(
     fun clearCompletedTrackCalls() {
         client.clearCompletedTrackCalls()
     }
+
+    internal fun forgetStream(trackId: String, url: String) = client.forgetStream(trackId, url)
 
     private companion object {
         const val TAG = "Laya"

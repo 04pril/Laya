@@ -1,7 +1,12 @@
 package com.music.laya.playback
 
 import android.content.SharedPreferences
+import com.music.laya.data.innertube.UploadedTracks
+import com.music.laya.data.model.PRIVATELY_OWNED_TRACK
+import com.music.laya.data.model.PartyCatalogueStatus
+import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -136,6 +141,90 @@ class PartyPersonalQueueStashTest {
         assertEquals("personal-1", restored.songs[0].videoId)
         assertEquals(15000L, restored.positionMs)
         assertFalse(restored.wasPlaying)
+    }
+
+    @Test
+    fun testDeviceFilesAndUploadsComeBackInPlace() {
+        val file = Song(
+            videoId = "content://media/external/audio/media/42", title = "File", artist = "Artist",
+            thumbnailUrl = null, queueEntryId = "entry-file",
+            localUri = "content://media/external/audio/media/42", localPath = "/music/file.flac",
+        )
+        val upload = Song(
+            videoId = "upload00001", title = "Upload", artist = "Artist", thumbnailUrl = null,
+            queueEntryId = "entry-upload", videoType = PRIVATELY_OWNED_TRACK,
+        )
+        val catalogue = Song(
+            videoId = "catalogue01", title = "Song", artist = "Artist", thumbnailUrl = null, queueEntryId = "entry-song",
+        )
+
+        try {
+            PartyPersonalQueueStash.stashSongs(
+                allSongs = listOf(file, upload, catalogue),
+                currentEntryId = "entry-song",
+                fallbackIndex = 0,
+                positionMs = 5000L,
+                wasPlaying = true,
+            )
+
+            val restored = PartyPersonalQueueStash.load()!!
+            assertEquals(listOf(file.videoId, upload.videoId, catalogue.videoId), restored.songs.map { it.videoId })
+            assertEquals(2, restored.index)
+            assertEquals(file.localUri, restored.songs[0].localUri)
+            assertEquals(file.localPath, restored.songs[0].localPath)
+            assertTrue(restored.songs[1].isPersonalUpload())
+            assertFalse(restored.songs[2].isPersonalUpload())
+        } finally {
+            UploadedTracks.forget(upload.videoId)
+        }
+    }
+
+    @Test
+    fun `legacy stashed YouTube row has no sharing proof`() {
+        val raw = """{"tracks":[
+            {"id":"pq-legacy01","title":"Cached","artist":"Artist"},
+            {"id":"pq-public01","title":"Public","artist":"Artist","partyCatalogueStatus":"PUBLIC"},
+            {"id":"src:party","title":"Other","artist":"Artist"}
+        ]}"""
+        fakePrefs.edit().putString("stashed_queue", raw).commit()
+
+        val restored = requireNotNull(PartyPersonalQueueStash.load()).songs
+        assertEquals(
+            listOf(PartyCatalogueStatus.UNVERIFIED, PartyCatalogueStatus.PUBLIC, null),
+            restored.map(Song::partyCatalogueStatus),
+        )
+        assertNull(restored[0].videoType)
+        assertFalse(PartySyncLogic.isShareable(restored[0]))
+        assertTrue(PartySyncLogic.isShareable(restored[1]))
+    }
+
+    @Test
+    fun testRowsSetAsideInAPartyJoinTheListenersOwnQueue() {
+        fun song(id: String, tier: QueueTier) =
+            Song(videoId = id, title = id, artist = "Artist", thumbnailUrl = null, queueTier = tier)
+        val file = song("content://media/external/audio/media/42", QueueTier.USER_QUEUE)
+
+        PartyPersonalQueueStash.append(listOf(file))
+        assertFalse("nothing was stashed, so there is no queue to come back to", PartyPersonalQueueStash.hasStash())
+
+        PartyPersonalQueueStash.stash(
+            songs = listOf(
+                song("past", QueueTier.CONTEXT),
+                song("playing", QueueTier.CONTEXT),
+                song("queued", QueueTier.USER_QUEUE),
+                song("album", QueueTier.CONTEXT),
+            ),
+            index = 1,
+            positionMs = 9000L,
+            wasPlaying = true,
+        )
+        PartyPersonalQueueStash.append(listOf(file))
+
+        val restored = PartyPersonalQueueStash.load()!!
+        assertEquals(listOf("past", "playing", "queued", file.videoId, "album"), restored.songs.map { it.videoId })
+        assertEquals(1, restored.index)
+        assertEquals(9000L, restored.positionMs)
+        assertTrue(restored.wasPlaying)
     }
 
     private class FakeSharedPreferences : SharedPreferences {

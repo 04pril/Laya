@@ -69,6 +69,7 @@ fun MainViewController(
     // Not NSLog: Kotlin strings passed through its C varargs crash (EXC_BAD_ACCESS).
     DebugLog.sink = DebugLog.Sink { level, tag, message, error -> println("$tag/$level: $message ${error ?: ""}") }
     TrackLog.echo = { level, tag, message, error -> println("$tag/$level: $message ${error ?: ""}") }
+    com.music.laya.data.innertube.UploadedTracks.install(NSUserDefaultsSettings(NSUserDefaults.standardUserDefaults))
     val dir = NSFileManager.defaultManager
         .URLsForDirectory(NSApplicationSupportDirectory, NSUserDomainMask).first().let { (it as platform.Foundation.NSURL).path!! }
     val caches = NSFileManager.defaultManager

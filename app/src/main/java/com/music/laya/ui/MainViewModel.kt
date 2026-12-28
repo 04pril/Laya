@@ -17,7 +17,9 @@ import com.music.laya.data.AppUpdateChecker
 import com.music.laya.data.LocalMediaRepository
 import com.music.laya.data.LikeState
 import com.music.laya.data.YtMusicRepository
+import com.music.laya.data.model.PRIVATELY_OWNED_TRACK
 import com.music.laya.data.model.SPOTIFY_PENDING_PREFIX
+import com.music.laya.data.model.isUnresolvedSpotify
 import com.music.laya.data.spotify.LocalPlaylist
 import com.music.laya.data.spotify.LocalPlaylistStore
 import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
@@ -28,6 +30,7 @@ import com.music.laya.data.spotify.SpotifyPlaylist
 import com.music.laya.data.spotify.SpotifyTrack
 import com.music.laya.data.spotify.asPendingSong
 import com.music.laya.data.spotify.isDeviceFile
+import com.music.laya.data.spotify.matchedRow
 import com.music.laya.data.spotify.rowId
 import com.music.laya.data.lyrics.DownloadedLyricsStore
 import com.music.laya.data.lyrics.EmbeddedLyrics
@@ -70,6 +73,7 @@ import com.music.laya.data.model.SubscriptionState
 import com.music.laya.data.model.UiState
 import com.music.laya.data.model.UserPlaylist
 import com.music.laya.data.model.SearchHistoryEntity
+import com.music.laya.data.model.toSearchHistoryEntity
 import com.music.laya.data.model.EntityType
 import com.music.laya.data.settings.SearchHistory
 import com.music.laya.download.Downloads
@@ -77,6 +81,7 @@ import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -137,6 +142,27 @@ val UserPlaylist.isOnDevice: Boolean get() = playlistId.startsWith("local:playli
 
 fun LocalPlaylist.asUserPlaylist(subtitle: String) =
     UserPlaylist(browseId, title, subtitle, songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl)
+
+internal fun GoogleAccountSession.withDetectedProfiles(channels: List<AccountChannel>): GoogleAccountSession {
+    val detected = channels.map { channel ->
+        val id = profileId(channel.pageId, channel.dataSyncId, channel.name)
+        val known = profiles.firstOrNull { it.profileId == id }
+        if (known != null && id == activeProfileId) {
+            known.copy(name = channel.name, handle = channel.subtitle, avatar = channel.thumbnailUrl)
+        } else {
+            YouTubeProfile(
+                id, channel.name, channel.subtitle, channel.thumbnailUrl, channel.pageId, channel.dataSyncId,
+                isBrandAccount = channel.pageId != null,
+            )
+        }
+    }
+    val merged = profiles.filter { known ->
+        // Discovery can retire unused placeholders, but only a selection can replace the installed profile.
+        val stale = detected.isNotEmpty() && known.profileId != activeProfileId && known.profileId.startsWith("profile:")
+        !stale && detected.none { it.profileId == known.profileId }
+    } + detected
+    return copy(profiles = merged, activeProfileId = activeProfileId ?: merged.firstOrNull()?.profileId)
+}
 
 /** What the Search tab searches: YouTube Music, or the Local Music folder on this device. */
 enum class SearchSource { YOUTUBE, LIBRARY, ADDONS, REGULAR_YOUTUBE }
@@ -232,7 +258,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun showOfflineHomeRecents(load: HomeLoad) {
         val recent = com.music.laya.data.stats.ListeningStats.recentTracks(20)
         if (!load.isCurrent()) return
-        val cards = recent.map { ShelfItem(it.title, it.artist, it.art, videoId = it.id, browseId = null) }
+        val cards = recent.map { it.toRecentShelfItem() }
         if (cards.isNotEmpty()) {
             load.feed.replaceRecents(HomeShelf("Recents", cards))
             publishHomeShelves(load)
@@ -1073,6 +1099,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val activeAccountId: StateFlow<String?> = _activeAccountId.asStateFlow()
     private val _activeProfileId = MutableStateFlow(authStore.activeProfileId)
     val activeProfileId: StateFlow<String?> = _activeProfileId.asStateFlow()
+    private var webSessionValidation: Job? = null
+
+    fun canExportPlaylist(): Boolean {
+        if (!_signedIn.value || webSessionValidation != null) return false
+        val accountId = _activeAccountId.value ?: return false
+        val profileId = _activeProfileId.value ?: return false
+        val account = _googleAccounts.value.firstOrNull {
+            it.accountId == accountId && it.activeProfileId == profileId
+        } ?: return false
+        val profile = account.profiles.firstOrNull { it.profileId == profileId } ?: return false
+        return Innertube.playlistWriteIdentityMatches(account.cookie, profile.pageId, profile.dataSyncId, profile.authUser)
+    }
 
     private val _history = MutableStateFlow<UiState<List<Song>>>(UiState.Loading)
     val history: StateFlow<UiState<List<Song>>> = _history.asStateFlow()
@@ -1182,27 +1220,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * is a one-tap, low-stakes action taken while a song is playing; waiting
      * on a round trip before the heart fills reads as the tap not having
      * registered, and people tap again.
+     *
+     * [song], when the caller has it, tells Spotify like sync what to match on, or that it is an upload Spotify must
+     * not hear about.
      */
-    fun setLike(videoId: String, status: LikeStatus) {
+    fun setLike(videoId: String, status: LikeStatus, song: Song? = null) {
         // With Spotify like sync on, the heart works signed out of YouTube Music too: Spotify alone takes it.
         val spotifyOnly = spotifyOnlyRating()
         if (!spotifyOnly && !requireSignIn()) return
+        val track = withUploadMarker(song ?: Song(videoId, "", "", null))
+        if (spotifyOnly && !SpotifyAccount.mirrorsLikes(track)) return
         val previous = likeStatusOf(videoId)
         if (previous == status) return
         LikeState.set(videoId, status)
         val mirrorSpotify = status == LikeStatus.LIKE || (status == LikeStatus.INDIFFERENT && previous == LikeStatus.LIKE)
         viewModelScope.launch {
             if (spotifyOnly) {
-                val sync = if (mirrorSpotify) SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE) else SpotifyAccount.LikeSync.OFF
+                val sync = if (mirrorSpotify) SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE, track) else SpotifyAccount.LikeSync.OFF
                 if (sync != SpotifyAccount.LikeSync.SYNCED) {
                     if (LikeState.overrides.value[videoId] == status) LikeState.set(videoId, previous)
-                    val notice = if (sync == SpotifyAccount.LikeSync.NO_MATCH) R.string.spotify_like_no_match else R.string.spotify_like_failed
-                    Toast.makeText(getApplication(), text(notice), Toast.LENGTH_SHORT).show()
+                    val notice = when (sync) {
+                        SpotifyAccount.LikeSync.NO_MATCH -> R.string.spotify_like_no_match
+                        SpotifyAccount.LikeSync.PRIVATE -> null
+                        else -> R.string.spotify_like_failed
+                    }
+                    notice?.let { Toast.makeText(getApplication(), text(it), Toast.LENGTH_SHORT).show() }
                 }
                 return@launch
             }
             val ytDeferred = async { YtMusicRepository.rate(videoId, status) }
-            val spDeferred = if (mirrorSpotify) async { SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE) } else null
+            val spDeferred = if (mirrorSpotify) async { SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE, track) } else null
             val ytResult = ytDeferred.await()
             val spSync = spDeferred?.await()
             ytResult.fold(
@@ -1283,15 +1330,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun spotifyOnlyRating() = !_signedIn.value && AppSettings.spotifyLikeSync.value &&
         (SpotifyAccount.connected.value || AppSettings.spotifySpdcToken.value.isNotBlank())
 
+    /** Whether Spotify like sync takes [song]'s heart, which is all the heart does signed out of YouTube Music. */
+    fun mirrorsLikes(song: Song): Boolean = SpotifyAccount.mirrorsLikes(withUploadMarker(song))
+
+    /** [song] with the upload marker its download record still holds, for a row that has lost it. */
+    private fun withUploadMarker(song: Song): Song =
+        if (Downloads.isPersonalUpload(song)) song.copy(videoType = PRIVATELY_OWNED_TRACK) else song
+
     /** The heart: liked becomes neutral, anything else becomes liked. */
-    fun toggleLike(videoId: String) = setLike(
+    fun toggleLike(videoId: String, song: Song? = null) = setLike(
         videoId,
         if (likeStatusOf(videoId) == LikeStatus.LIKE) LikeStatus.INDIFFERENT else LikeStatus.LIKE,
+        song,
     )
 
     /** [toggleLike] for [song]; a Regular YouTube track can't be rated, on either service. */
     fun toggleLike(song: Song) {
-        if (!song.isRegularYouTube) toggleLike(song.videoId)
+        if (!song.isRegularYouTube) toggleLike(song.videoId, song)
     }
 
     /** [toggleDislike] for [song]; null, as for no change, for a Regular YouTube track. */
@@ -2699,23 +2754,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             it is SearchResult.TopTrack || it is SearchResult.Track
         }
         if (fromTypeahead is SearchResult.Track) {
-            recordEntity(SearchHistoryEntity(
-                id = fromTypeahead.song.videoId,
-                title = fromTypeahead.song.title,
-                subtitle = listOfNotNull(fromTypeahead.song.artist).joinToString(" · "),
-                artworkUrl = fromTypeahead.song.thumbnailUrl,
-                entityType = EntityType.TRACK,
-            ))
+            recordEntity(fromTypeahead.song.toSearchHistoryEntity())
             return
         }
         if (fromTypeahead is SearchResult.TopTrack) {
-            recordEntity(SearchHistoryEntity(
-                id = fromTypeahead.song.videoId,
-                title = fromTypeahead.song.title,
-                subtitle = listOfNotNull(fromTypeahead.song.artist).joinToString(" · "),
-                artworkUrl = fromTypeahead.song.thumbnailUrl,
-                entityType = EntityType.TRACK,
-            ))
+            recordEntity(fromTypeahead.song.toSearchHistoryEntity())
             return
         }
         // Fall back to committed search results.
@@ -2723,21 +2766,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             it is SearchResult.TopTrack || it is SearchResult.Track
         }
         if (topResult is SearchResult.Track) {
-            recordEntity(SearchHistoryEntity(
-                id = topResult.song.videoId,
-                title = topResult.song.title,
-                subtitle = listOfNotNull(topResult.song.artist).joinToString(" · "),
-                artworkUrl = topResult.song.thumbnailUrl,
-                entityType = EntityType.TRACK,
-            ))
+            recordEntity(topResult.song.toSearchHistoryEntity())
         } else if (topResult is SearchResult.TopTrack) {
-            recordEntity(SearchHistoryEntity(
-                id = topResult.song.videoId,
-                title = topResult.song.title,
-                subtitle = listOfNotNull(topResult.song.artist).joinToString(" · "),
-                artworkUrl = topResult.song.thumbnailUrl,
-                entityType = EntityType.TRACK,
-            ))
+            recordEntity(topResult.song.toSearchHistoryEntity())
         } else {
             // Fallback: record as a raw-text entity for backwards compatibility
             recordEntity(SearchHistoryEntity(
@@ -3320,6 +3351,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 browseId.startsWith(SPOTIFY_PAGE_PREFIX) -> BrowseType.PLAYLIST
             else -> fallback
         }
+
+        internal fun regularPlaylistRoute(browseId: String, signedIn: Boolean, preferRegular: Boolean): String? = when {
+            RegularYouTube.isLibraryPlaylist(browseId) -> browseId
+            signedIn && preferRegular -> RegularYouTube.directPlaylistId(browseId)
+            else -> null
+        }
     }
 
     /**
@@ -3433,10 +3470,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             openYouTubePlaylist(browseId, title, subtitle, thumbnailUrl, BrowseType.ALBUM)
             return
         }
-        val publicPlaylist = RegularYouTube.directPlaylistId(browseId)
-        if (com.music.laya.data.innertube.RegularYouTube.isLibraryPlaylist(browseId) ||
-            (com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube || _homeMusicUnavailable.value) && publicPlaylist != null) {
-            openYouTubePlaylist(publicPlaylist ?: browseId, title, subtitle, thumbnailUrl, BrowseType.PLAYLIST)
+        val regularPlaylist = regularPlaylistRoute(
+            browseId,
+            signedIn = _signedIn.value,
+            preferRegular = com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube ||
+                _homeMusicUnavailable.value,
+        )
+        if (regularPlaylist != null) {
+            openYouTubePlaylist(regularPlaylist, title, subtitle, thumbnailUrl, BrowseType.PLAYLIST)
             return
         }
         val resolved = browseTypeOf(browseId, type)
@@ -3990,6 +4031,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun collectSongs(
         browseId: String,
         artworkFallback: String? = null,
+        keepUnresolvedSpotify: Boolean = false,
         onResult: (Result<List<Song>>) -> Unit,
     ) {
         viewModelScope.launch {
@@ -3998,7 +4040,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 is UiState.Error -> Result.failure(IllegalStateException(local.message))
                 UiState.Loading -> Result.failure(IllegalStateException(text(R.string.no_tracks_here)))
                 null -> when {
-                    browseId.startsWith(SPOTIFY_PAGE_PREFIX) -> runCatching { spotifySongs(browseId) }
+                    browseId.startsWith(SPOTIFY_PAGE_PREFIX) -> runCatching {
+                        spotifySongs(browseId, keepUnresolvedSpotify)
+                    }.onFailure { if (it is CancellationException) throw it }
                     // An artist's channel isn't a track list; its page's top songs are what its card stands for.
                     browseTypeOf(browseId) == BrowseType.ARTIST -> YtMusicRepository.artistPage(browseId)
                         .mapCatching { page -> page.songs.ifEmpty { error(text(R.string.no_tracks_here)) } }
@@ -4040,22 +4084,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }.also(onPage)
     }
 
-    /** A Spotify card's tracks as their YouTube matches, the unmatched left out — what [openSpotifyPage] ends on. */
-    private suspend fun spotifySongs(browseId: String): List<Song> = coroutineScope {
+    private suspend fun spotifySongs(browseId: String, keepUnresolved: Boolean): List<Song> = coroutineScope {
         val gate = Semaphore(SPOTIFY_MATCH_PARALLELISM)
         spotifyPlaylistTracks(browseId.removePrefix(SPOTIFY_PAGE_PREFIX)).map { track ->
-            async {
-                gate.withPermit {
-                    runCatching { SpotifyImporter.matchTrack(track) }.getOrNull()
-                        ?.let {
-                            it.copy(
-                                thumbnailUrl = it.thumbnailUrl ?: track.imageUrl,
-                                setVideoId = track.rowId,
-                            )
-                        }
-                }
-            }
-        }.awaitAll().filterNotNull()
+            async { gate.withPermit { track.matchedRow() } }
+        }.awaitAll().let { rows -> if (keepUnresolved) rows else rows.filterNot { it.isUnresolvedSpotify } }
     }
 
     /** Pops one page; returns false when there was nothing to pop. */
@@ -4074,17 +4107,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      *   itself reports which channel is active.
      */
     fun loadChannels(force: Boolean = false) {
-        if (!_signedIn.value) return
+        if (!_signedIn.value || webSessionValidation != null) return
         if (_channelsLoading.value) return
         if (!force && _channels.value.isNotEmpty()) return
         viewModelScope.launch {
+            val listener = listenerKey()
             _channelsLoading.value = true
-            YtMusicRepository.accountChannels()
-                .onSuccess {
-                    _channels.value = it
-                    persistDetectedProfiles(it)
+            try {
+                YtMusicRepository.accountChannels().onSuccess {
+                    if (webSessionValidation == null && listener == listenerKey()) {
+                        _channels.value = it
+                        persistDetectedProfiles(it)
+                    }
                 }
-            _channelsLoading.value = false
+            } finally {
+                _channelsLoading.value = false
+            }
         }
     }
 
@@ -4125,107 +4163,117 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             onComplete(false)
             return
         }
-        val oldAccountId = _activeAccountId.value
-        val oldProfileId = _activeProfileId.value
-        viewModelScope.launch {
-            // Validate the exact cookie/profile pair before writing any of it.
-            // The old implementation persisted first and unconditionally set
-            // signedIn=true; a half-finished channel chooser therefore became
-            // a durable broken "Personal" account.
-            Innertube.cookie = session.cookie
-            Innertube.adoptSessionScope(
-                pageId = session.pageId,
-                dataSyncId = session.dataSyncId,
-                authUser = session.authUser,
-                visitorData = session.visitorData,
-                clientVersion = session.clientVersion,
-                loggedIn = true,
-            )
-            Innertube.selectChannel(session.pageId, session.dataSyncId, session.authUser)
-
-            val account = withTimeoutOrNull(20_000L) {
-                var result = YtMusicRepository.account()
-                if (result.isFailure) {
-                    delay(750L)
-                    result = YtMusicRepository.account()
+        cancelWebSessionValidation()
+        val validation = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val owner = currentCoroutineContext()[Job]
+            var accepted = false
+            try {
+                val account = validateWebSession(session)
+                currentCoroutineContext().ensureActive()
+                if (account != null) accepted = commitWebSession(session, mode, account)
+            } finally {
+                if (webSessionValidation === owner) {
+                    if (!accepted) restoreActiveSession()
+                    webSessionValidation = null
                 }
-                result.getOrNull()
             }
-            if (account == null) {
-                restoreActiveSession(oldAccountId, oldProfileId)
-                onComplete(false)
-                return@launch
+            if (accepted) {
+                reloadForAccount()
+                loadChannels(force = true)
             }
+            onComplete(accepted)
+        }
+        webSessionValidation = validation
+        if (!validation.start()) webSessionValidation = null
+    }
 
-            // A channel switch is another identity under the same Google
-            // login, never a new Google account. For a fresh sign-in, matching
-            // a non-empty email upgrades the existing entry instead of adding
-            // a duplicate after cookies rotate.
-            val accountId = when (mode) {
-                WebSessionMode.SWITCH_CHANNEL -> oldAccountId
-                WebSessionMode.SIGN_IN -> authStore.sessions.firstOrNull {
-                    account.email.isNotBlank() && it.email.equals(account.email, ignoreCase = true)
-                }?.accountId ?: sessionId(session.cookie, null)
-            }
-            if (accountId == null) {
-                restoreActiveSession(oldAccountId, oldProfileId)
-                onComplete(false)
-                return@launch
-            }
-            val previous = authStore.sessions.firstOrNull { it.accountId == accountId }
-            val selectedProfileId = profileId(session.pageId, session.dataSyncId, account.name)
-            val profile = YouTubeProfile(
-                profileId = selectedProfileId,
-                name = account.name,
-                handle = account.email,
-                avatar = account.thumbnailUrl,
-                pageId = session.pageId,
-                dataSyncId = session.dataSyncId,
-                authUser = session.authUser,
-                isBrandAccount = session.pageId != null,
-            )
-            val hasRealIdentity = profile.pageId != null || profile.dataSyncId != null
-            val profiles = previous?.profiles.orEmpty().filterNot { known ->
-                known.profileId == profile.profileId ||
-                    (hasRealIdentity && known.profileId.startsWith("profile:"))
-            } + profile
-            val stored = GoogleAccountSession(
-                accountId = accountId,
-                cookie = session.cookie,
-                youTubeCookie = session.youTubeCookie ?: previous?.youTubeCookie,
-                name = account.name,
-                email = account.email,
-                profiles = profiles,
-                activeProfileId = profile.profileId,
-            )
+    private suspend fun validateWebSession(session: CapturedSession): Account? {
+        Innertube.cookie = session.cookie
+        Innertube.adoptSessionScope(
+            pageId = session.pageId,
+            dataSyncId = session.dataSyncId,
+            authUser = session.authUser,
+            visitorData = session.visitorData,
+            clientVersion = session.clientVersion,
+            loggedIn = true,
+        )
+        Innertube.selectChannel(session.pageId, session.dataSyncId, session.authUser)
 
-            val wasSignedIn = _signedIn.value
-            if (wasSignedIn) cacheCurrentListener()
-            authStore.upsertSession(stored)
-            authStore.cookie = session.cookie // legacy compatibility only
-            _googleAccounts.value = authStore.sessions
-            _activeAccountId.value = accountId
-            _activeProfileId.value = profile.profileId
-            _selectedChannelKey.value = profile.profileId
-            _selectedChannelName.value = account.name
-            _account.value = account
-            _channels.value = emptyList()
-            _signedIn.value = true
-
-            // Every resolver verdict and personalised page belongs to the
-            // identity that was active before validation succeeded.
-            StreamResolver.onSessionChanged()
-            if (wasSignedIn) clearListenerState()
-            reloadForAccount()
-            loadChannels(force = true)
-            onComplete(true)
+        return withTimeoutOrNull(20_000L) {
+            var result = YtMusicRepository.account()
+            if (result.isFailure) {
+                delay(750L)
+                result = YtMusicRepository.account()
+            }
+            result.getOrNull()
         }
     }
 
-    /** Put request signing back exactly as it was after a rejected candidate. */
-    private fun restoreActiveSession(accountId: String?, selectedProfileId: String?) {
-        val account = authStore.sessions.firstOrNull { it.accountId == accountId }
-        val profile = account?.profiles?.firstOrNull { it.profileId == selectedProfileId }
+    private fun commitWebSession(session: CapturedSession, mode: WebSessionMode, account: Account): Boolean {
+        // Switching channels never adds a Google account; matching email lets a fresh sign-in rotate a cookie.
+        val accountId = when (mode) {
+            WebSessionMode.SWITCH_CHANNEL -> _activeAccountId.value ?: return false
+            WebSessionMode.SIGN_IN -> authStore.sessions.firstOrNull {
+                account.email.isNotBlank() && it.email.equals(account.email, ignoreCase = true)
+            }?.accountId ?: sessionId(session.cookie, null)
+        }
+        val previous = authStore.sessions.firstOrNull { it.accountId == accountId }
+        val selectedProfileId = profileId(session.pageId, session.dataSyncId, account.name)
+        val profile = YouTubeProfile(
+            profileId = selectedProfileId,
+            name = account.name,
+            handle = account.email,
+            avatar = account.thumbnailUrl,
+            pageId = session.pageId,
+            dataSyncId = session.dataSyncId,
+            authUser = session.authUser,
+            isBrandAccount = session.pageId != null,
+        )
+        val hasRealIdentity = profile.pageId != null || profile.dataSyncId != null
+        val profiles = previous?.profiles.orEmpty().filterNot { known ->
+            known.profileId == profile.profileId ||
+                (hasRealIdentity && known.profileId.startsWith("profile:"))
+        } + profile
+        val stored = GoogleAccountSession(
+            accountId = accountId,
+            cookie = session.cookie,
+            youTubeCookie = session.youTubeCookie ?: previous?.youTubeCookie,
+            name = account.name,
+            email = account.email,
+            profiles = profiles,
+            activeProfileId = profile.profileId,
+        )
+
+        val wasSignedIn = _signedIn.value
+        if (wasSignedIn) cacheCurrentListener()
+        authStore.upsertSession(stored)
+        authStore.cookie = session.cookie // legacy compatibility only
+        _googleAccounts.value = authStore.sessions
+        _activeAccountId.value = accountId
+        _activeProfileId.value = profile.profileId
+        _selectedChannelKey.value = profile.profileId
+        _selectedChannelName.value = account.name
+        _account.value = account
+        _channels.value = emptyList()
+        _signedIn.value = true
+
+        StreamResolver.onSessionChanged()
+        if (wasSignedIn) clearListenerState()
+        return true
+    }
+
+    fun cancelWebSessionValidation() {
+        val validation = webSessionValidation ?: return
+        webSessionValidation = null
+        validation.cancel()
+        restoreActiveSession()
+    }
+
+    private fun restoreActiveSession() {
+        val account = authStore.sessions.firstOrNull { it.accountId == _activeAccountId.value }
+        val profile = account?.profiles?.firstOrNull { it.profileId == _activeProfileId.value }
+        // The cookie setter only clears shell scope and visitor data when the value changes.
+        if (Innertube.cookie == account?.cookie) Innertube.cookie = null
         Innertube.cookie = account?.cookie
         Innertube.selectChannel(profile?.pageId, profile?.dataSyncId, profile?.authUser)
     }
@@ -4234,6 +4282,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun selectProfile(accountId: String, selectedProfileId: String, supplied: YouTubeProfile? = null) {
         val source = _googleAccounts.value.firstOrNull { it.accountId == accountId } ?: return
         val profile = supplied ?: source.profiles.firstOrNull { it.profileId == selectedProfileId } ?: return
+        cancelWebSessionValidation()
         if (accountId == _activeAccountId.value && profile.profileId == _activeProfileId.value) return
         cacheCurrentListener()
         val index = source.profiles.indexOfFirst { it.profileId == profile.profileId }
@@ -4270,6 +4319,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeAccount(accountId: String) {
+        cancelWebSessionValidation()
         val fallback = authStore.removeAccount(accountId)
         _googleAccounts.value = authStore.sessions
         if (fallback == null) { signOut(); return }
@@ -4279,33 +4329,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun persistDetectedProfiles(channels: List<AccountChannel>) {
         val accountId = _activeAccountId.value ?: return
         val current = authStore.sessions.firstOrNull { it.accountId == accountId } ?: return
-        val detected = channels.map { channel -> YouTubeProfile(
-            profileId(channel.pageId, channel.dataSyncId, channel.name), channel.name, channel.subtitle,
-            channel.thumbnailUrl, channel.pageId, channel.dataSyncId,
-            isBrandAccount = channel.pageId != null,
-        ) }
-        // A profile captured before its channel existed carries a provisional,
-        // name-hash id (see profileId()) rather than the pageId/dataSyncId Google
-        // reports here once the channel is live. Once Google actually reports a
-        // channel, that placeholder is stale — it would have been listed here
-        // too if it still lacked real ids — and it's dropped rather than kept
-        // alongside the identity it was standing in for. An empty response
-        // (channel not created yet, or a transient miss) must never drop it.
-        val stalePlaceholder = if (detected.isEmpty()) emptySet() else current.profiles
-            .filter { it.profileId.startsWith("profile:") }
-            .map { it.profileId }
-            .toSet()
-        // Keep the captured active identity if Google's endpoint temporarily
-        // omits it; an empty/partial response must never erase a selection.
-        val profiles = (current.profiles.filter { known ->
-            known.profileId !in stalePlaceholder && detected.none { it.profileId == known.profileId }
-        } + detected)
-        val selected = when {
-            current.activeProfileId != null && current.activeProfileId !in stalePlaceholder -> current.activeProfileId
-            current.activeProfileId in stalePlaceholder -> detected.singleOrNull()?.profileId
-            else -> null
-        } ?: profiles.firstOrNull()?.profileId
-        authStore.upsertSession(current.copy(profiles = profiles, activeProfileId = selected), activate = false)
+        authStore.upsertSession(current.withDetectedProfiles(channels), activate = false)
         _googleAccounts.value = authStore.sessions
     }
 
@@ -4367,6 +4391,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun signOut() {
+        cancelWebSessionValidation()
         // In a multi-account install, sign out removes only the current Google
         // session and restores another one. A legacy single-account install
         // retains the familiar full sign-out behaviour.

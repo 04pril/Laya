@@ -17,6 +17,9 @@ internal actual fun uptimeMillis(): Long = nanoTime() / 1_000_000L
 internal actual val renderEffectBlurSupported: Boolean = true
 
 @Composable
+internal actual fun isUnfoldedPlayerWindow(): Boolean = false
+
+@Composable
 internal actual fun KeepScreenOn(enabled: Boolean) {
     DisposableEffect(enabled) {
         if (enabled) IosScreenAwake.lyrics(true)

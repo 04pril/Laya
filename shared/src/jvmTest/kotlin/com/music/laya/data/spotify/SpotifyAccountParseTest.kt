@@ -1,10 +1,14 @@
 package com.music.laya.data.spotify
 
+import com.music.laya.data.innertube.UploadedTracks
+import com.music.laya.data.model.isPersonalUpload
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class SpotifyAccountParseTest {
     private fun parse(text: String) = Json.parseToJsonElement(text).jsonObject
@@ -95,6 +99,38 @@ class SpotifyAccountParseTest {
         assertEquals(1, spotifyEntryIndex(items.take(2), uri, null))
         assertNull(spotifyEntryIndex(listOf(items[0], items[2]), uri, "ffff"))
     }
+
+    @Test fun watchEntryTellsAnUploadFromAPublicTrack() {
+        fun row(id: String, type: String, menu: String = "") = """{"playlistPanelVideoRenderer":{"videoId":"$id",
+            "title":{"runs":[{"text":"Demo"}]},"longBylineText":{"runs":[{"text":"Me"}]},
+            "navigationEndpoint":{"watchEndpoint":{"watchEndpointMusicSupportedConfigs":{"watchEndpointMusicConfig":{
+            "musicVideoType":"MUSIC_VIDEO_TYPE_$type"}}}},"menu":{"menuRenderer":{"items":[$menu]}}}}"""
+        val delete = """{"menuServiceItemRenderer":{"serviceEndpoint":{"musicDeletePrivatelyOwnedEntityCommand":{"entityId":"e"}}}}"""
+        val page = watchPage(row("public00001", "ATV"), row("upload00001", "PRIVATELY_OWNED_TRACK"), row("upload00002", "ATV", delete))
+
+        try {
+            assertTrue(watchEntry(page, "upload00001")!!.isPersonalUpload())
+            assertTrue(watchEntry(page, "upload00002")!!.isPersonalUpload())
+            val public = watchEntry(page, "public00001")!!
+            assertFalse(public.isPersonalUpload())
+            assertEquals("Demo", public.title)
+        } finally {
+            UploadedTracks.forget("upload00001")
+            UploadedTracks.forget("upload00002")
+            UploadedTracks.forget("public00001")
+        }
+    }
+
+    @Test fun watchEntryTellsNoEntryFromNoAnswer() {
+        assertNull(watchEntry(watchPage(), "upload00001"))
+        for (answer in listOf("{}", """{"contents":{}}""", """{"contents":{"someNewRenderer":{}}}""")) {
+            assertTrue(runCatching { watchEntry(parse(answer), "public00001") }.isFailure, answer)
+        }
+    }
+
+    private fun watchPage(vararg rows: String) = parse(
+        """{"contents":{"singleColumnMusicWatchNextResultsRenderer":{"tabs":[{"playlistPanelRenderer":{"contents":[${rows.joinToString()}]}}]}}}""",
+    )
 
     @Test fun hashesReadQueriesAndMutations() {
         val h = "a".repeat(64); val m = "b".repeat(64)

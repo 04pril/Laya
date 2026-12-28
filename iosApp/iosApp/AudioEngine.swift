@@ -2331,7 +2331,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     private func updateNowPlayingTiming() {
         guard !nowPlaying.isEmpty else { return }
-        let position = seekingToMs.map { Double($0) / 1000 } ?? player.currentTime().seconds
+        let position = (seekingToMs ?? pendingSeekMs).map { Double($0) / 1000 } ?? player.currentTime().seconds
         if let item = player.currentItem, case let duration = streamDuration(of: item), duration.isFinite {
             nowPlaying[MPMediaItemPropertyPlaybackDuration] = duration
         }

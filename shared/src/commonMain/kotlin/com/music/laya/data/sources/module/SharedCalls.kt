@@ -4,6 +4,7 @@ import com.music.laya.platform.ConcurrentMap
 import com.music.laya.platform.currentTimeMillis
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -114,6 +115,15 @@ class SharedCalls<T>(
      */
     fun clearCompleted() {
         removeWhere { !it.work.isActive }
+    }
+
+    /** As [clearCompleted], for the answers [matches] picks out by key and value; the rest are kept. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal fun clearCompleted(matches: (key: String, answer: T) -> Boolean) {
+        entries.keys.toList().forEach { key ->
+            val entry = entries[key]?.takeIf { it.work.isCompleted && !it.work.isCancelled } ?: return@forEach
+            if (entry.work.getCompleted().fold({ matches(key, it) }, { false })) removeIfSame(key, entry)
+        }
     }
 
     /** For tests and diagnostics: how many answers are being held. */

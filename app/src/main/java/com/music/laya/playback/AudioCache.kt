@@ -26,6 +26,7 @@ import androidx.media3.datasource.cache.SimpleCache
 import java.io.IOException
 import com.music.laya.data.innertube.StreamResolver
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.sources.DeviceCodecs
 import com.music.laya.data.sources.SourceKind
@@ -680,14 +681,19 @@ object AudioCache {
                     runCatching {
                         val meta = cache.getContentMetadata(key)
                         if (meta.get(META_ORIGIN, null as String?) == null) return@runCatching
+                        val evidenceKey = catalogueEvidenceKey(song)
+                            ?.takeIf { meta.get(it, null as String?) == null }
                         if (meta.get(META_TITLE, null as String?) != null &&
-                            meta.get(META_ART, null as String?) != null
+                            meta.get(META_ART, null as String?) != null && evidenceKey == null
                         ) {
                             return@runCatching
                         }
                         cache.applyContentMetadataMutations(
                             key,
-                            ContentMetadataMutations().also { describe(it, song, null) },
+                            ContentMetadataMutations().also {
+                                describe(it, song, null)
+                                evidenceKey?.let { key -> it.set(key, "1") }
+                            },
                         )
                     }
                 }
@@ -771,6 +777,7 @@ object AudioCache {
                     mutations.set(META_MEDIA_ID, mediaId)
                     if (usedByPlayback) mutations.set(META_PLAYBACK, "1") else mutations.set(META_ANALYSIS, "1")
                     if (played) mutations.set(META_PLAYED, "1")
+                    song?.let(::catalogueEvidenceKey)?.let { mutations.set(it, "1") }
                     describe(mutations, song, spec.uri)
                 },
             )
@@ -801,6 +808,12 @@ object AudioCache {
         }
         val kind = configId?.let { SourceRegistry.config(it)?.kind }
         return if (kind == SourceKind.JIOSAAVN) Origin.JIOSAAVN else Origin.OTHER
+    }
+
+    private fun catalogueEvidenceKey(song: Song): String? = when (PartySyncLogic.catalogueStatusForStorage(song)) {
+        PartyCatalogueStatus.PRIVATE -> META_PARTY_PRIVATE
+        PartyCatalogueStatus.PUBLIC -> META_PARTY_PUBLIC
+        else -> null
     }
 
     /** Writes what the folder shows about a track into [mutations]. */
@@ -861,6 +874,12 @@ object AudioCache {
             val origin = entries.maxBy { it.bytes }.origin
             val complete = entries.any { it.complete }
             val noted = notedSongs[mediaId]
+            val notedStatus = noted?.let(PartySyncLogic::catalogueStatusForStorage)
+            val storedStatus = when {
+                notedStatus == PartyCatalogueStatus.PRIVATE || field(META_PARTY_PRIVATE) != null -> PartyCatalogueStatus.PRIVATE
+                notedStatus == PartyCatalogueStatus.PUBLIC || field(META_PARTY_PUBLIC) != null -> PartyCatalogueStatus.PUBLIC
+                else -> null
+            }
             val art = field(META_ART) ?: noted?.thumbnailUrl
                 ?: mediaId.takeIf { SourceRegistry.parseTrackKey(it) == null }
                     ?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
@@ -881,6 +900,7 @@ object AudioCache {
                         appContext.getString(R.string.cached_song_partial).takeUnless { complete },
                     ).joinToString(" · "),
                     localDateAddedSeconds = lastUsed / 1000,
+                    partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(mediaId, storedStatus),
                 ),
                 origin = origin,
                 bytes = bytes,
@@ -1094,6 +1114,8 @@ object AudioCache {
     private const val META_ORIGIN = "bc_origin"
     private const val META_MEDIA_ID = "bc_media_id"
     private const val META_TITLE = "bc_title"
+    private const val META_PARTY_PRIVATE = "bc_party_private"
+    private const val META_PARTY_PUBLIC = "bc_party_public"
     private const val META_ARTIST = "bc_artist"
     private const val META_ALBUM = "bc_album"
     private const val META_DURATION = "bc_duration"

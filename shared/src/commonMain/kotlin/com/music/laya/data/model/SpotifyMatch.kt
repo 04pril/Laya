@@ -16,3 +16,10 @@ val Song.isMatchPending: Boolean get() = videoId.startsWith(SPOTIFY_PENDING_PREF
 val Song.isMatchMissing: Boolean get() = videoId.startsWith(SPOTIFY_MISSING_PREFIX)
 
 val Song.isUnresolvedSpotify: Boolean get() = isMatchPending || isMatchMissing
+
+/** Sends the prepared rows to shuffle and returns their count. */
+fun List<Song>.shufflePreparedSongs(onShuffle: (List<Song>) -> Unit): Int {
+    val prepared = if (any(Song::isUnresolvedSpotify)) filterNot(Song::isUnresolvedSpotify) else this
+    if (prepared.isNotEmpty()) onShuffle(prepared)
+    return prepared.size
+}

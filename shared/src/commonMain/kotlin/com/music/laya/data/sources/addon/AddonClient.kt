@@ -526,6 +526,14 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "", apiKey: String = "
         streams.clearCompleted()
     }
 
+    internal fun forgetStream(trackId: String, url: String) {
+        val trackKey = keyOf(trackId)
+        streams.clearCompleted { key, _ -> key == trackKey || key.startsWith("$trackKey|") }
+        searches.clearCompleted { _, answer ->
+            answer.tracks.any { it.id == trackId && it.streamURL == url }
+        }
+    }
+
     /** Parts joined length-prefixed, so no byte a part may contain can act as a delimiter. */
     private fun keyOf(vararg parts: String) = parts.joinToString("|") { "${it.length}:$it" }
 

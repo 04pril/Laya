@@ -1,8 +1,13 @@
 package com.music.laya.data.spotify
 
+import com.music.laya.data.innertube.Innertube
+import com.music.laya.data.innertube.InnertubeParser
 import com.music.laya.data.lyrics.param
+import com.music.laya.data.model.PRIVATELY_OWNED_TRACK
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.sources.SourceTrackKeys
 import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.HttpResponse
@@ -45,6 +50,7 @@ fun spotifyTrackUri(trackId: String) = "spotify:track:$trackId"
 
 private const val TRACK_URI_PREFIX = "spotify:track:"
 private val TRACK_ID = Regex("[A-Za-z0-9]{22}")
+private val YOUTUBE_VIDEO_ID = Regex("[A-Za-z0-9_-]{11}")
 
 /** A real Spotify track id, as opposed to the positional keys a public playlist's rows get. */
 fun isSpotifyTrackId(id: String) = TRACK_ID.matches(id)
@@ -381,12 +387,18 @@ object SpotifyAccount {
 
     // ── Liked Songs sync (AppSettings.spotifyLikeSync) ───────────────────────
 
-    /** What mirroring a heart to Spotify came to: off, done, no Spotify version found, or refused. */
-    enum class LikeSync { OFF, SYNCED, NO_MATCH, FAILED }
+    /**
+     * What mirroring a heart to Spotify came to: off, done, no Spotify version found, refused, or a [PRIVATE] upload or
+     * file Spotify is never told about (see [mirrorsLikes]).
+     */
+    enum class LikeSync { OFF, SYNCED, NO_MATCH, FAILED, PRIVATE }
 
     /** Spotify ids found per YouTube video id this session; null where nothing matched. */
     private val matched = MutableStateFlow<Map<String, String?>>(emptyMap())
-    /** Songs seen by [checkLiked], so a heart tapped later has the title and artist to match on. */
+    /**
+     * Songs [identify] has settled, so a heart tapped later has the title and artist to match on, and an upload stays
+     * one whatever a later copy of its song has lost.
+     */
     private val seen = MutableStateFlow<Map<String, Song>>(emptyMap())
     private val _likedOnSpotify = MutableStateFlow<Set<String>>(emptySet())
     /** Video ids Spotify's Liked Songs is known to hold — the desktop's heart reads this; the phones read LikeState. */
@@ -404,6 +416,36 @@ object SpotifyAccount {
         get() = AppSettings.spotifyLikeSync.value &&
             (_connected.value || AppSettings.spotifySpdcToken.value.isNotBlank())
 
+    /**
+     * Whether [song]'s heart may reach Spotify: never for the listener's own YouTube uploads and files, whose titles
+     * must not go to someone else's search. Says yes to an upload nothing here marks as one; [syncLike] finds those out.
+     */
+    fun mirrorsLikes(song: Song): Boolean =
+        isCatalogueId(song.videoId) && !song.isPersonalUpload() && seen.value[song.videoId]?.isPersonalUpload() != true
+
+    /** A file's id is its address (`content://…`, `local:file:…`, `webdav:…`); a downloaded song keeps its catalogue id. */
+    private fun isCatalogueId(videoId: String): Boolean =
+        YOUTUBE_VIDEO_ID.matches(videoId) || SourceTrackKeys.parse(videoId) != null
+
+    /**
+     * [song], marked if it is an upload. Rows rebuilt from storage (cached songs, home cards) lose that marker, so one
+     * without a title, or without the public artist or album link no upload has, is settled by YouTube's own entry.
+     * Null, and not remembered, when YouTube lists no entry to settle it by.
+     */
+    private suspend fun identify(song: Song): Song? {
+        val settled = song.takeIf { it.isPersonalUpload() }?.copy(videoType = PRIVATELY_OWNED_TRACK)
+            ?: seen.value[song.videoId]
+            ?: song.takeIf {
+                it.title.isNotBlank() &&
+                    (it.artistId != null || it.albumId != null || SourceTrackKeys.parse(it.videoId) != null)
+            }
+            ?: watchEntry(Innertube.next(song.videoId), song.videoId)
+                ?.let { if (it.isPersonalUpload() || song.title.isBlank()) it else song }
+            ?: return null
+        seen.update { it + (song.videoId to settled) }
+        return settled
+    }
+
     private suspend fun matchedId(song: Song): String? {
         matched.value.let { if (song.videoId in it) return it[song.videoId] }
         return spotifyIdOf(song).also { id -> matched.update { it + (song.videoId to id) } }
@@ -411,13 +453,13 @@ object SpotifyAccount {
 
     /**
      * Asks whether Spotify's Liked Songs has [song] (the one now playing), and if so shows it liked: the heart is
-     * filled when either service has it. A rating already set this session is left alone.
+     * filled when either service has it. A rating already set this session is left alone, and Spotify is not asked
+     * about an upload or a file (see [mirrorsLikes]).
      */
     suspend fun checkLiked(song: Song) = withContext(ioDispatcher) {
-        if (!likeSyncOn || song.videoId.isBlank()) return@withContext
-        seen.update { it + (song.videoId to song) }
+        if (!likeSyncOn || !isCatalogueId(song.videoId)) return@withContext
         val id = try {
-            matchedId(song)
+            identify(song)?.takeUnless { it.isPersonalUpload() }?.let { matchedId(it) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -430,16 +472,17 @@ object SpotifyAccount {
 
     /**
      * Does to Spotify's Liked Songs what the heart just did on YouTube Music. [song] gives the title and artist to
-     * match on; without it, one seen by [checkLiked] or YouTube's own entry for [videoId] is used.
+     * match on; without it, one seen by [checkLiked] or YouTube's own entry for [videoId] is used. An upload or a file
+     * is [LikeSync.PRIVATE]: nothing is sent, and a like Spotify already has stays.
      */
     suspend fun syncLike(videoId: String, liked: Boolean, song: Song? = null): LikeSync = withContext(ioDispatcher) {
         if (!likeSyncOn) return@withContext LikeSync.OFF
+        if (!isCatalogueId(videoId)) return@withContext LikeSync.PRIVATE
         likeSyncMutex(videoId).withLock {
             if (!likeSyncOn) return@withLock LikeSync.OFF
-            val track = song?.takeIf { it.title.isNotBlank() } ?: seen.value[videoId]
-                ?: com.music.laya.data.YtMusicRepository.trackLinks(videoId).getOrNull()
-                ?: return@withLock LikeSync.FAILED
             val id = try {
+                val track = identify(song ?: Song(videoId, "", "", null))?.takeUnless { it.isPersonalUpload() }
+                    ?: return@withLock LikeSync.PRIVATE
                 matchedId(track)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -665,6 +708,16 @@ private fun spotifySong(id: String, title: String, artists: List<String>, ms: In
 )
 
 private fun JsonObject.child(key: String): JsonObject? = this[key] as? JsonObject
+
+/**
+ * YouTube's own entry for [videoId] in its `next` [page]. Null when a watch page lists none, as for an upload asked
+ * about signed out; a [page] that is no watch page answers nothing, so it throws like a failed request.
+ */
+internal fun watchEntry(page: JsonObject, videoId: String): Song? =
+    InnertubeParser.parseWatchQueue(page).firstOrNull { it.videoId == videoId } ?: run {
+        check(page.child("contents")?.child("singleColumnMusicWatchNextResultsRenderer") != null) { "not a watch page" }
+        null
+    }
 
 /** `profileAttributes`: the account's id (from its uri), name and largest avatar. */
 internal fun parseProfile(root: JsonObject): SpotifyProfile? {

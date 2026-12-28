@@ -2,6 +2,7 @@ package com.music.laya.playback
 
 import android.content.SharedPreferences
 import com.music.laya.data.model.ArtistRef
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
@@ -526,26 +527,70 @@ class BoundedContextPersistenceTest {
         }
         val restored = requireNotNull(BoundedContextPersistence.decode(raw))
 
-        val current = restored.entries.single().song
-        assertTrue(current.isPersonalUpload())
-        assertFalse(LockScreenCanvas.searchable(current))
-        assertTrue(restored.context.songs[0].isPersonalUpload())
-        assertFalse(restored.context.songs[1].isPersonalUpload())
-        assertTrue(LockScreenCanvas.searchable(restored.context.songs[1]))
+        try {
+            val current = restored.entries.single().song
+            assertTrue(current.isPersonalUpload())
+            assertFalse(LockScreenCanvas.searchable(current))
+            assertTrue(restored.context.songs[0].isPersonalUpload())
+            assertFalse(restored.context.songs[1].isPersonalUpload())
+            assertTrue(LockScreenCanvas.searchable(restored.context.songs[1]))
+        } finally {
+            UploadedTracks.forget("track-0")
+        }
         assertEquals(2, Regex("\"personalUpload\"").findAll(raw).count()) // the upload's entry and context row only
     }
 
     @Test
-    fun `an ordinary song's stored form gains no upload field`() {
+    fun `reopened queue retains catalogue status in context entries and pending tail`() {
         val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
-        val canonical = List(2) { song("track-$it") }
+        val canonical = listOf(
+            song("bc-unknown1").copy(partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED),
+            song("src:bc-ordinary"),
+        )
+        val current = BoundedContextPersistence.Entry(canonical[0].copy(queueEntryId = "current"), 0, 0L)
+        val queued = BoundedContextPersistence.Entry(
+            song("bc-private1").copy(
+                queueTier = QueueTier.USER_QUEUE,
+                queueEntryId = "queued",
+                partyCatalogueStatus = PartyCatalogueStatus.PRIVATE,
+            ),
+        )
+        val pending = song("bc-public01").copy(queueEntryId = "pending", partyCatalogueStatus = PartyCatalogueStatus.PUBLIC)
+        try {
+            BoundedContextPersistence.save(
+                state(
+                    canonical, source, QueueWindow(canonical.size).startAt(0).snapshot(),
+                    entries = listOf(current, queued), currentIndex = 0, sourceSnapshot = context(canonical, source),
+                ).copy(pendingTail = listOf(pending)),
+            )
+        } finally {
+            UploadedTracks.forget(queued.song.videoId)
+        }
+        BoundedContextPersistence.initForTesting(prefs.reopened())
+
+        val restored = requireNotNull(BoundedContextPersistence.load())
+        assertEquals(listOf(PartyCatalogueStatus.UNVERIFIED, null), restored.context.songs.map(Song::partyCatalogueStatus))
+        assertEquals(
+            listOf(PartyCatalogueStatus.UNVERIFIED, PartyCatalogueStatus.PRIVATE),
+            restored.entries.map { it.song.partyCatalogueStatus },
+        )
+        assertEquals(PartyCatalogueStatus.PUBLIC, restored.pendingTail.single().partyCatalogueStatus)
+        assertTrue(PartySyncLogic.isShareable(restored.pendingTail.single()))
+    }
+
+    @Test
+    fun `legacy cached YouTube row is unverified without gaining stored fields`() {
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val cached = song("bc-legacy01")
+        val canonical = listOf(cached)
+        val current = BoundedContextPersistence.Entry(cached.copy(queueEntryId = "current"), 0, 0L)
         val raw = requireNotNull(
             BoundedContextPersistence.encode(
                 state(
                     canonical,
                     source,
-                    QueueWindow(2).startAt(0).snapshot(),
-                    entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+                    QueueWindow(1).startAt(0).snapshot(),
+                    entries = listOf(current),
                     currentIndex = 0,
                     sourceSnapshot = context(canonical, source),
                 ),
@@ -553,6 +598,13 @@ class BoundedContextPersistenceTest {
         )
 
         assertFalse(raw.contains("personalUpload"))
+        assertFalse(raw.contains("partyCatalogueStatus"))
+        val restored = requireNotNull(BoundedContextPersistence.decode(raw))
+        for (row in listOf(restored.context.songs.single(), restored.entries.single().song)) {
+            assertEquals(PartyCatalogueStatus.UNVERIFIED, row.partyCatalogueStatus)
+            assertNull(row.videoType)
+            assertFalse(PartySyncLogic.isShareable(row))
+        }
     }
 
     private fun context(

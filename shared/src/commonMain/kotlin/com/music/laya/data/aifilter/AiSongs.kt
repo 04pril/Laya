@@ -81,7 +81,7 @@ object AiSongs {
     suspend fun check(videoIds: Collection<String>) = withContext(ioDispatcher) {
         load()
         val unknown = videoIds.filter {
-            YOUTUBE_VIDEO_ID.matches(it) && !UploadedTracks.contains(it) && it !in uploaders
+            YOUTUBE_VIDEO_ID.matches(it) && !UploadedTracks.isKnown(it) && it !in uploaders
         }.distinct()
         if (unknown.isEmpty()) return@withContext
         coroutineScope {

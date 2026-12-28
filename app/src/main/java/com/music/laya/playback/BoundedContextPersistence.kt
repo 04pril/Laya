@@ -3,6 +3,7 @@ package com.music.laya.playback
 import android.content.Context
 import android.content.SharedPreferences
 import com.music.laya.data.model.ArtistRef
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
@@ -517,6 +518,7 @@ object BoundedContextPersistence {
         val playbackSourceId: String? = null,
         /** The listener's own YouTube Music upload. Null, so left out of the JSON, for every other song. */
         val personalUpload: Boolean? = null,
+        val partyCatalogueStatus: PartyCatalogueStatus? = null,
     ) {
         fun toSong(): Song? {
             if (videoId.isBlank()) return null
@@ -553,6 +555,7 @@ object BoundedContextPersistence {
                 playbackSourceType = sourceType,
                 playbackSourceId = playbackSourceId,
                 videoType = personalUploadVideoType(personalUpload == true),
+                partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(videoId, partyCatalogueStatus),
             )
         }
 
@@ -585,6 +588,7 @@ object BoundedContextPersistence {
                 playbackSourceType = song.playbackSourceType?.name,
                 playbackSourceId = song.playbackSourceId,
                 personalUpload = true.takeIf { song.isPersonalUpload() },
+                partyCatalogueStatus = PartySyncLogic.catalogueStatusForStorage(song),
             )
         }
     }

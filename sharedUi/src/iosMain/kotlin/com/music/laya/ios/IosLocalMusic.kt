@@ -7,12 +7,14 @@ import com.music.laya.data.NonMusicAudio
 import com.music.laya.data.TagText
 import com.music.laya.data.model.BrowseType
 import com.music.laya.data.model.DetailPage
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.ShelfItem
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.UiState
 import com.music.laya.data.model.durationMillis
 import com.music.laya.data.model.personalUploadVideoType
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.playback.PartySyncLogic
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.couldnt_import_music
@@ -167,7 +169,7 @@ internal object IosLocalMusic {
                 }
             }
             scan(docs, LOCAL_FILE_PREFIX)
-            folder()?.let { selected ->
+            folder(retryFailed = true)?.let { selected ->
                 val root = selected.path
                 if (root != docs && !root.toString().startsWith("$docs/")) scan(root, "$LOCAL_FOLDER_PREFIX${selected.id}:")
             }
@@ -264,14 +266,14 @@ internal object IosLocalMusic {
     private var resolvedFor: String? = null
     private var resolved: NSURL? = null
 
-    private fun folder(): Folder? {
+    private fun folder(retryFailed: Boolean = false): Folder? {
         folderLock.lock()
         try {
             val saved = AppSettings.localMusicFolderUri.value
             val payload = saved.takeIf { it.startsWith(BOOKMARK) }?.removePrefix(BOOKMARK)
             var id = payload?.substringBefore(':', "")?.takeIf { it.isNotEmpty() }
             val encoded = payload?.substringAfter(':')
-            if (saved != resolvedFor) {
+            if (saved != resolvedFor || (retryFailed && resolved == null && encoded != null)) {
                 resolved?.stopAccessingSecurityScopedResource()
                 resolvedFor = saved
                 resolved = encoded
@@ -403,6 +405,8 @@ internal object IosLocalPlaylists {
         val album: String?, val albumId: String?, val artistId: String?, val video: Boolean,
         val regularYouTube: Boolean = false, val videoType: String? = null,
         val personalUpload: Boolean = false,
+        val partyCatalogueStatus: PartyCatalogueStatus? = null,
+        val sourceQuality: String? = null,
     )
 
     @Serializable
@@ -420,34 +424,47 @@ internal object IosLocalPlaylists {
             Playlist(p.id, p.title, p.tracks.map { t ->
                 Song(t.id, t.title, t.artist, t.thumb, durationText = t.duration, albumName = t.album,
                     albumId = t.albumId, artistId = t.artistId, isVideo = t.video, isRegularYouTube = t.regularYouTube,
-                    videoType = personalUploadVideoType(t.personalUpload || IosPlayerStore.isDownloadedUpload(t.id)) ?: t.videoType)
+                    videoType = personalUploadVideoType(t.personalUpload || IosPlayerStore.isDownloadedUpload(t.id)) ?: t.videoType,
+                    partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(t.id, t.partyCatalogueStatus),
+                    sourceQuality = t.sourceQuality)
             })
         }
     }
     private val state = MutableStateFlow(loaded.getOrDefault(emptyList()))
     val playlists = state.asStateFlow()
 
-    private fun save(list: List<Playlist>) {
+    private fun save(list: List<Playlist>): List<Playlist> {
         loaded.getOrThrow()
-        val stored = list.map { p ->
-            Stored(p.id, p.title, p.songs.map { s ->
-                Track(s.videoId, s.title, s.artist, s.thumbnailUrl?.takeUnless { s.isLocalFile || it.startsWith("file:") },
+        val (stored, retained) = list.map { p ->
+            val (tracks, songs) = p.songs.map { s ->
+                val personalUpload = IosPlayerStore.isPersonalUpload(s)
+                val catalogueStatus = PartySyncLogic.catalogueStatusForStorage(s)
+                val catalogue = !personalUpload && PartySyncLogic.isShareableId(s.videoId)
+                val track = Track(s.videoId, s.title, s.artist, s.thumbnailUrl?.takeUnless { s.isLocalFile || it.startsWith("file:") },
                     s.durationText, s.albumName, s.albumId, s.artistId, s.isVideo, s.isRegularYouTube, s.videoType,
-                    IosPlayerStore.isPersonalUpload(s))
-            })
-        }
+                    personalUpload, catalogueStatus,
+                    sourceQuality = s.sourceQuality)
+                track to s.copy(
+                    localUri = s.localUri.takeUnless { catalogue },
+                    localPath = s.localPath.takeUnless { catalogue },
+                    videoType = personalUploadVideoType(personalUpload) ?: s.videoType,
+                    partyCatalogueStatus = catalogueStatus,
+                )
+            }.unzip()
+            Stored(p.id, p.title, tracks) to p.copy(songs = songs)
+        }.unzip()
         val tmp = file.parent!! / "local-playlists.json.tmp"
         fs.write(tmp) { writeUtf8(json.encodeToString(serializer, stored)) }
         fs.atomicMove(tmp, file)
-        state.value = list
+        state.value = retained
+        return retained
     }
 
     fun get(browseId: String) = state.value.firstOrNull { it.browseId == browseId }
 
     fun create(title: String, songs: List<Song>): Playlist {
         val made = Playlist(NSUUID().UUIDString, title, songs.distinctBy { it.videoId })
-        save(listOf(made) + state.value)
-        return made
+        return save(listOf(made) + state.value).first()
     }
 
     fun add(browseId: String, songs: List<Song>): Int? {

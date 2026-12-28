@@ -20,6 +20,7 @@ import com.music.laya.data.model.Song
 import com.music.laya.data.model.SongMenu
 import com.music.laya.data.model.SubscriptionState
 import com.music.laya.data.model.UserPlaylist
+import com.music.laya.data.model.personalUploadVideoType
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -933,7 +934,14 @@ object InnertubeParser {
                 .o("watchEndpoint").s("videoId")
             ?: return null
 
-        if (renderer.isPrivateUpload()) UploadedTracks.mark(videoId)
+        val upload = renderer.isPrivateUpload()
+        val videoType = renderer.findString("musicVideoType")?.removePrefix("MUSIC_VIDEO_TYPE_")
+        if (upload) {
+            UploadedTracks.mark(videoId)
+            UploadedTracks.confirm(videoId)
+        } else {
+            noteCatalogueEvidence(renderer, videoId)
+        }
 
         val columns = renderer.a("flexColumns").orEmpty()
         val title = columns.getOrNull(0)
@@ -1006,7 +1014,7 @@ object InnertubeParser {
             // art where a catalogue track has square album cover art.
             isVideo = rowType == "video" || thumbnails.isNotSquare(),
             isExplicit = renderer.hasExplicitBadge(),
-            videoType = renderer.findString("musicVideoType")?.removePrefix("MUSIC_VIDEO_TYPE_"),
+            videoType = personalUploadVideoType(upload) ?: videoType,
         )
     }
 
@@ -1020,6 +1028,8 @@ object InnertubeParser {
         val videoId = renderer.o("onTap").o("watchEndpoint").s("videoId") ?: return null
         val title = renderer.o("title").runs()
         if (title.isBlank()) return null
+        if (renderer.isPrivateUpload()) UploadedTracks.confirm(videoId)
+        else noteCatalogueEvidence(renderer, videoId)
 
         val subtitleRuns = renderer.o("subtitle").a("runs").orEmpty()
         val subtitle = subtitleRuns.joinToString("") { it.s("text").orEmpty() }
@@ -1463,6 +1473,9 @@ object InnertubeParser {
             // Those same runs link out to the artist and album pages, which is
             // how a track started from the queue knows where it came from.
             val credits = creditsOf(bylineRuns)
+            val upload = renderer.isPrivateUpload()
+            if (upload) UploadedTracks.confirm(videoId)
+            else noteCatalogueEvidence(renderer, videoId)
             out[videoId] = Song(
                 videoId = videoId,
                 title = title,
@@ -1477,10 +1490,22 @@ object InnertubeParser {
                 // matching music video is "Artist • 417M views • 2.4M likes".
                 isVideo = byline.any { it.matches(VIEW_COUNT) },
                 isExplicit = renderer.hasExplicitBadge(),
+                videoType = personalUploadVideoType(upload),
             )
         }
         return out.values.toList()
     }
+
+    private fun noteCatalogueEvidence(renderer: JsonObject, videoId: String) {
+        if (collectRenderers(renderer, "watchEndpoint").any { endpoint ->
+                endpoint.s("videoId") == videoId &&
+                    endpoint.o("watchEndpointMusicSupportedConfigs").o("watchEndpointMusicConfig")
+                        .s("musicVideoType") in PUBLIC_MUSIC_VIDEO_TYPES
+            }
+        ) UploadedTracks.noteCatalogueEvidence(videoId)
+    }
+
+    private val PUBLIC_MUSIC_VIDEO_TYPES = setOf("MUSIC_VIDEO_TYPE_ATV", "MUSIC_VIDEO_TYPE_OMV", "MUSIC_VIDEO_TYPE_UGC")
 
     data class TrackText(val title: String, val artist: String, val album: String? = null)
 

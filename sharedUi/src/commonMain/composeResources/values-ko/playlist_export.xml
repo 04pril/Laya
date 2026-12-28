@@ -1,0 +1,18 @@
+<resources>
+    <string name="export_to_ytm">YouTube Music으로 내보내기</string>
+    <string name="playlist_export_confirm">YouTube Music에 ‘%1$s’라는 새 비공개 재생목록을 만들까요? YouTube Music에 공개된 곡만 추가돼요.</string>
+    <string name="playlist_export_counts">내보낼 수 있는 곡: %1$d곡\n건너뛸 곡: %2$d곡</string>
+    <string name="playlist_export_empty">내보낼 곡이 없어요</string>
+    <string name="playlist_export_no_songs">YouTube Music에 공개된 곡만 내보낼 수 있어요. 새 재생목록은 만들지 않아요.</string>
+    <string name="playlist_export_not_started">내보내기를 시작하지 않았어요</string>
+    <string name="playlist_export_account_mismatch">선택한 YouTube Music 계정을 확인할 수 없어 재생목록을 만들지 않았어요.</string>
+    <string name="playlist_export_creating">‘%1$s’ 비공개 재생목록을 만들고 곡을 추가하는 중…</string>
+    <string name="playlist_export_created">비공개 재생목록을 만들었어요</string>
+    <plurals name="playlist_export_added">
+        <item quantity="other">YouTube Music의 ‘%2$s’ 재생목록에 %1$d곡을 추가했어요.</item>
+    </plurals>
+    <string name="playlist_export_incomplete">내보내기를 마치지 못했어요</string>
+    <string name="playlist_export_partial">‘%1$s’ 재생목록을 만들었어요. %3$d곡 중 %2$d곡이 추가된 것을 확인했어요. 나머지 곡은 YouTube Music에서 확인해 주세요. 다시 내보내면 재생목록이 하나 더 생겨요.</string>
+    <string name="playlist_export_unconfirmed">내보내기 결과를 확인할 수 없어요</string>
+    <string name="playlist_export_check_library">YouTube Music 보관함에 ‘%1$s’ 재생목록이 있는지 확인해 주세요. 다시 내보내면 같은 재생목록이 하나 더 생길 수 있어요.</string>
+</resources>

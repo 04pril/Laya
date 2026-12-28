@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playlist_shuffle_none_prepared">셔플할 수 있는 곡이 없어요 (전체 %2$d곡 중 %1$d곡 준비됨)</string>
+    <string name="playlist_shuffle_partially_prepared">전체 %2$d곡 중 준비된 %1$d곡을 셔플해요</string>
+</resources>

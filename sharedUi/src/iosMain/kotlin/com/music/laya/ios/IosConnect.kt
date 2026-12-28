@@ -11,7 +11,7 @@ import com.music.laya.connect.ConnectPlayback
 import com.music.laya.connect.ConnectPlayer
 import com.music.laya.connect.ConnectReason
 import com.music.laya.connect.ConnectState
-import com.music.laya.connect.ConnectStore
+import com.music.laya.connect.ConnectStorageException
 import com.music.laya.connect.ConnectTracks
 import com.music.laya.connect.IosConnectDiscovery
 import com.music.laya.data.listentogether.ListenTogether
@@ -67,15 +67,6 @@ internal object IosConnect {
     private var node: ConnectNode? = null
     private var mirror: Job? = null
 
-    private val store = object : ConnectStore {
-        override fun get(key: String): String? = prefs.stringForKey(PREFIX + key)
-
-        override fun put(key: String, value: String?) {
-            if (value == null) prefs.removeObjectForKey(PREFIX + key)
-            else prefs.setObject(value, forKey = PREFIX + key)
-        }
-    }
-
     fun attach(player: IosPlayer) {
         attachedPlayers.value = player
         reconcile()
@@ -87,15 +78,25 @@ internal object IosConnect {
         reconcile()
     }
 
+    fun retryStart() = reconcile()
+
     private fun reconcile() {
         wanted = enabled.value && attachedPlayers.value != null
         scope.launch {
             lifecycle.withLock {
                 if (wanted) {
-                    if (node != null) return@withLock
+                    node?.let { existing ->
+                        val current = existing.state.value
+                        if (current.running || current.error != ConnectReason.UNAVAILABLE) {
+                            existing.retryStart()
+                            return@withLock
+                        }
+                        stopNode()
+                    }
                     try {
+                        IosConnectStore.preflight()
                         val created = ConnectNode(
-                            store = store,
+                            store = IosConnectStore,
                             discovery = IosConnectDiscovery(),
                             player = IosConnectPlayer(attachedPlayers),
                             deviceName = UIDevice.currentDevice.name.takeIf { it.isNotBlank() } ?: "iPhone",
@@ -138,7 +139,14 @@ internal object IosConnect {
 
     fun sendTo(id: String) = node?.sendTo(id)
     fun takeFrom(id: String) = node?.takeFrom(id)
-    fun forget(id: String) = node?.forget(id)
+    fun forget(id: String) {
+        try {
+            node?.forget(id)
+        } catch (_: ConnectStorageException) {
+            stopNode()
+            _state.value = ConnectState(error = ConnectReason.UNAVAILABLE)
+        }
+    }
     fun control(id: String, action: ConnectAction, positionMs: Long? = null) = node?.control(id, action, positionMs)
     fun answerPairing(accept: Boolean) = node?.answerPairing(accept)
     fun cancelPairing() = node?.cancelPairing()
@@ -199,7 +207,7 @@ private class IosConnectPlayer(private val attachedPlayers: StateFlow<IosPlayer?
                 val clean = ConnectTracks.sanitizeIncoming(playback) ?: return@withContext ConnectReason.LOCAL_TRACK
                 val targetId = clean.track!!.videoId
                 try {
-                    val load = player.connectLoad(clean.queue, clean.index, clean.positionMs, clean.isPlaying, clean.shuffle)
+                    val load = player.connectLoad(clean.queue, clean.index, clean.positionMs, clean.isPlaying)
                     entryId = load
                     val ready = withTimeoutOrNull(12_000) {
                         snapshotFlow {

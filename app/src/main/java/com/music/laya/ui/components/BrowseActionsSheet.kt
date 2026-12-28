@@ -20,6 +20,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapVert
@@ -50,6 +51,8 @@ import com.music.laya.data.model.UserPlaylist
 import com.music.laya.data.model.artworkAt
 import com.music.laya.download.DownloadState
 import com.music.laya.download.Downloads
+import com.music.laya.sharedui.resources.Res as SharedRes
+import com.music.laya.sharedui.resources.export_to_ytm
 import com.music.laya.ui.icons.LayaIcons
 import java.util.Locale
 
@@ -189,6 +192,7 @@ fun BrowseActionsSheet(
      */
     onRenameInSheet: (() -> Unit)? = null,
     startRenaming: Boolean = false,
+    onExportToYtm: (() -> Unit)? = null,
 ) {
     val menu = presentation == SongActionsPresentation.Menu
     var renaming by remember { mutableStateOf(startRenaming) }
@@ -275,6 +279,13 @@ fun BrowseActionsSheet(
                         else -> null
                     },
                     onClick = download,
+                )
+            }
+            onExportToYtm?.let {
+                ActionRow(
+                    Icons.Rounded.FileUpload,
+                    org.jetbrains.compose.resources.stringResource(SharedRes.string.export_to_ytm),
+                    onClick = it,
                 )
             }
             onOpen?.let {

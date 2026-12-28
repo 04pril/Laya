@@ -9,6 +9,9 @@ internal expect fun uptimeMillis(): Long
 /** Whether `Modifier.blur` actually blurs here, rather than being a no-op. */
 internal expect val renderEffectBlurSupported: Boolean
 
+@Composable
+internal expect fun isUnfoldedPlayerWindow(): Boolean
+
 /** Holds off the display's idle timeout for as long as [enabled]. */
 @Composable
 internal expect fun KeepScreenOn(enabled: Boolean)

@@ -1,6 +1,7 @@
 package com.music.laya.data.model
 
 import com.music.laya.platform.currentTimeMillis
+import com.music.laya.playback.PartySyncLogic
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -25,6 +26,7 @@ data class SearchHistoryEntity(
     val entityType: EntityType,
     /** Timestamp (epoch millis) — updated on each re-tap to bubble it to the top. */
     val timestamp: Long = currentTimeMillis(),
+    val partyCatalogueStatus: PartyCatalogueStatus? = null,
 )
 
 enum class EntityType {
@@ -33,6 +35,15 @@ enum class EntityType {
     @SerialName("ARTIST") ARTIST,
     @SerialName("PLAYLIST") PLAYLIST,
 }
+
+fun Song.toSearchHistoryEntity(): SearchHistoryEntity = SearchHistoryEntity(
+    id = videoId,
+    title = title,
+    subtitle = artist,
+    artworkUrl = thumbnailUrl,
+    entityType = EntityType.TRACK,
+    partyCatalogueStatus = PartySyncLogic.catalogueStatusForStorage(this),
+)
 
 /**
  * The track this entry plays, or null when it isn't one. A raw search term is
@@ -45,5 +56,6 @@ fun SearchHistoryEntity.toSong(): Song? = if (entityType == EntityType.TRACK && 
         title = title,
         artist = subtitle,
         thumbnailUrl = artworkUrl,
+        partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(id, partyCatalogueStatus),
     )
 } else null

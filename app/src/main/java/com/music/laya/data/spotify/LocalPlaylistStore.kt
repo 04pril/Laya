@@ -34,6 +34,7 @@ private fun Song.forDevicePlaylist(): Song {
         downloadFormat = downloadFormat.takeIf { local },
         trackNumber = trackNumber.takeIf { local },
         videoType = personalUploadVideoType(isPersonalUpload()) ?: videoType,
+        partyCatalogueStatus = com.music.laya.playback.PartySyncLogic.catalogueStatusForStorage(this),
     )
 }
 
@@ -127,7 +128,9 @@ open class DevicePlaylistStorage internal constructor() {
                     downloadFormat = song.downloadFormat,
                     trackNumber = song.trackNumber,
                     isRegularYouTube = song.isRegularYouTube,
+                    partyCatalogueStatus = com.music.laya.playback.PartySyncLogic.catalogueStatusForStorage(song),
                     videoType = song.videoType,
+                    sourceQuality = song.sourceQuality,
                 )
             })
         }))
@@ -155,6 +158,8 @@ private data class SavedSong(
     val trackNumber: Int? = null,
     val isRegularYouTube: Boolean = false,
     val videoType: String? = null,
+    val partyCatalogueStatus: com.music.laya.data.model.PartyCatalogueStatus? = null,
+    val sourceQuality: String? = null,
 ) {
     fun toSong() = Song(
         videoId = videoId,
@@ -172,6 +177,8 @@ private data class SavedSong(
         trackNumber = trackNumber?.takeIf { it > 0 },
         isRegularYouTube = isRegularYouTube,
         videoType = videoType,
+        partyCatalogueStatus = com.music.laya.playback.PartySyncLogic.restoredCatalogueStatus(videoId, partyCatalogueStatus),
+        sourceQuality = sourceQuality,
     )
 
     private fun String?.storedValue() = takeUnless { it.isNullOrBlank() || it == "null" }

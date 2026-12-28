@@ -20,9 +20,11 @@ import kotlinx.coroutines.withTimeout
 import okio.ByteString.Companion.encodeUtf8
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.BindException
 import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -34,8 +36,16 @@ import kotlin.test.assertTrue
 class ConnectNodeTest {
     private class MapStore(id: String) : ConnectStore {
         private val values = mutableMapOf(ConnectPeers.KEY_DEVICE_ID to id)
-        @Synchronized override fun get(key: String) = values[key]
+        @Volatile var failPeerReads = false
+        @Volatile var failPeerWrites = false
+
+        @Synchronized override fun get(key: String): String? {
+            if (key == ConnectPeers.KEY_PEERS && failPeerReads) throw ConnectStorageException()
+            return values[key]
+        }
+
         @Synchronized override fun put(key: String, value: String?) {
+            if (key == ConnectPeers.KEY_PEERS && failPeerWrites) throw ConnectStorageException()
             if (value == null) values.remove(key) else values[key] = value
         }
     }
@@ -419,12 +429,140 @@ class ConnectNodeTest {
     }
 
     @Test
+    fun `retry starts the same node after a listen failure without duplicate listeners`() = runBlocking {
+        val discovery = lan.Member()
+        val attempts = AtomicInteger()
+        val phone = ConnectNode(
+            MapStore("phone"), discovery, FakePlayer(), "Pixel", ConnectPlatform.ANDROID,
+            preferredPort = 0, clock = { 12_345L },
+            listen = { port ->
+                if (attempts.incrementAndGet() == 1) throw BindException("listen unavailable")
+                ConnectTransport.listen(port)
+            },
+        ).also { nodes += it }
+
+        phone.start()
+        val failed = withTimeout(15_000) { phone.state.first { it.error != null } }
+        assertFalse(failed.running)
+        assertEquals("listen unavailable", failed.error)
+        assertTrue(discovery.errors.tryReceive().isFailure)
+
+        phone.retryStart()
+        phone.retryStart()
+        val running = withTimeout(15_000) { phone.state.first { it.running } }
+        withTimeout(15_000) { discovery.errors.receive() }
+        assertEquals(failed.self, running.self)
+        assertNull(running.error)
+        assertEquals(2, attempts.get())
+    }
+
+    @Test
+    fun `startup reports unavailable storage without starting discovery`() = runBlocking {
+        val store = MapStore("phone").apply { failPeerReads = true }
+        val discovery = lan.Member()
+        val phone = node(store, FakePlayer(), "Pixel", ConnectPlatform.ANDROID, discovery)
+        phone.start()
+
+        val stopped = withTimeout(15_000) { phone.state.first { it.error == ConnectReason.UNAVAILABLE } }
+        assertFalse(stopped.running)
+        assertTrue(discovery.errors.tryReceive().isFailure)
+        phone.retryStart()
+        assertEquals(stopped, phone.state.value)
+    }
+
+    @Test
+    fun `a discovery callback contains unavailable storage and closes the run`() = runBlocking {
+        val store = MapStore("phone")
+        val discovery = lan.Member()
+        val closed = CompletableDeferred<Unit>()
+        val attempts = AtomicInteger()
+        val phone = ConnectNode(
+            store, discovery, FakePlayer(), "Pixel", ConnectPlatform.ANDROID,
+            preferredPort = 0, clock = { 12_345L },
+            listen = { port ->
+                attempts.incrementAndGet()
+                val server = ConnectTransport.listen(port)
+                object : ConnectServer by server {
+                    override fun close() {
+                        server.close()
+                        closed.complete(Unit)
+                    }
+                }
+            },
+        ).also { nodes += it }
+        phone.start()
+        withTimeout(15_000) { discovery.errors.receive() }
+        store.failPeerReads = true
+
+        discovery.advertise(ConnectService("peer", "peer", "Peer", ConnectPlatform.DESKTOP, PROTOCOL_VERSION, "127.0.0.1", 1))
+
+        val stopped = withTimeout(15_000) { phone.state.first { it.error == ConnectReason.UNAVAILABLE } }
+        withTimeout(15_000) { closed.await() }
+        assertFalse(stopped.running)
+        assertEquals(0, stopped.port)
+        phone.retryStart()
+        assertEquals(stopped, phone.state.value)
+        assertEquals(1, attempts.get())
+    }
+
+    @Test
+    fun `a rejected pairing write stops the run and preserves existing pairings`() = runBlocking {
+        val store = MapStore("phone")
+        val existing = ConnectIdentity("existing", "Existing", ConnectPlatform.DESKTOP)
+        ConnectPeers(store).put(existing, "0123456789abcdef0123456789abcdef".encodeUtf8())
+        val saved = assertNotNull(store.get(ConnectPeers.KEY_PEERS))
+        val phone = node(store, FakePlayer(), "Pixel", ConnectPlatform.ANDROID)
+        val pc = node(MapStore("desktop"), FakePlayer(), "PC", ConnectPlatform.DESKTOP)
+        phone.start()
+        pc.start()
+        pc.awaitDevice(phone.id) { it.online }
+        pc.pair(phone.id)
+        phone.awaitPairing(incoming = true)
+
+        store.failPeerWrites = true
+        phone.answerPairing(true)
+
+        val stopped = withTimeout(15_000) { phone.state.first { it.error == ConnectReason.UNAVAILABLE } }
+        assertFalse(stopped.running)
+        assertNull(stopped.pairing)
+        assertEquals(saved, store.get(ConnectPeers.KEY_PEERS))
+    }
+
+    @Test
+    fun `a peer read failure during session cleanup stops the run`() = runBlocking {
+        val store = MapStore("desktop")
+        val rawPeer = ConnectIdentity("phone", "Pixel", ConnectPlatform.ANDROID)
+        val pc = node(store, FakePlayer(), "PC", ConnectPlatform.DESKTOP)
+        val rawPeers = ConnectPeers(MapStore(rawPeer.id))
+        val key = "0123456789abcdef0123456789abcdef".encodeUtf8()
+        ConnectPeers(store).put(rawPeer, key)
+        rawPeers.put(pc.state.value.self!!, key)
+        pc.start()
+        val port = withTimeout(15_000) { pc.state.first { it.running } }.port
+        val link = ConnectLink(ConnectTransport.connect("127.0.0.1", port, 5_000))
+        try {
+            ConnectHandshake(rawPeer, rawPeers).asClient(link, false, pc.id, { _, _, _ -> }, {})
+            pc.awaitDevice(rawPeer.id) { it.connected }
+
+            store.failPeerReads = true
+            link.close(ConnectReason.DISCONNECTED)
+
+            val stopped = withTimeout(15_000) { pc.state.first { it.error == ConnectReason.UNAVAILABLE } }
+            assertFalse(stopped.running)
+        } finally {
+            link.close()
+        }
+    }
+
+    @Test
     fun `async discovery error is published only for its running node`() = runBlocking {
         val discovery = lan.Member()
         val phone = node(MapStore("phone"), FakePlayer(), "Pixel", ConnectPlatform.ANDROID, discovery)
         phone.start()
         val report = withTimeout(15_000) { discovery.errors.receive() }
         report("Local Network permission denied")
+        phone.retryStart()
+        assertTrue(phone.state.value.running)
         assertEquals("Local Network permission denied", phone.state.value.error)
         phone.stop()
         phone.start()

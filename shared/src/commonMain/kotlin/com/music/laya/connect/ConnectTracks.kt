@@ -11,7 +11,7 @@ object ConnectTracks {
     private val RESERVED_IDS = setOf("local_music", "quick_picks")
 
     fun isShareableId(videoId: String): Boolean =
-        videoId !in RESERVED_IDS && YOUTUBE_VIDEO_ID.matches(videoId) && !UploadedTracks.contains(videoId)
+        videoId !in RESERVED_IDS && YOUTUBE_VIDEO_ID.matches(videoId) && !UploadedTracks.isKnown(videoId)
 
     fun isShareable(song: Song): Boolean =
         song.localUri == null && song.localPath == null && !song.isPersonalUpload() && isShareableId(song.videoId)

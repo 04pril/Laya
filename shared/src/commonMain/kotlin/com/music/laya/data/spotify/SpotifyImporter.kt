@@ -9,6 +9,7 @@ import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.NetHttp
 import com.music.laya.platform.ioDispatcher
+import com.music.laya.playback.PartySyncLogic
 import com.fleeksoft.ksoup.Ksoup
 import io.ktor.http.URLBuilder
 import io.ktor.http.Url
@@ -198,13 +199,19 @@ object SpotifyImporter {
      * best candidate by title, artist, length and album, and failing that the
      * search's first hit.
      */
-    suspend fun matchTrack(track: SpotifyTrack): Song? {
+    suspend fun matchTrack(track: SpotifyTrack): Song? =
+        matchTrack(track, YtMusicRepository::search)
+
+    internal suspend fun matchTrack(
+        track: SpotifyTrack,
+        search: suspend (String, SearchFilter) -> Result<List<SearchResult>>,
+    ): Song? {
         val query = listOf(track.title, track.artist).filter { it.isNotBlank() }.joinToString(" ")
-        val candidates = YtMusicRepository.search(query, SearchFilter.SONGS).getOrNull()
+        val candidates = search(query, SearchFilter.SONGS).getOrNull()
             ?.filterIsInstance<SearchResult.Track>()
             ?.map { it.song }
             .orEmpty()
-        return TrackMatcher.best(
+        val matchedSong = TrackMatcher.best(
             candidates,
             TrackMatcher.Target(
                 title = track.title,
@@ -213,6 +220,12 @@ object SpotifyImporter {
                 album = track.album,
             ),
         ) ?: candidates.firstOrNull()
+        return matchedSong?.withCatalogueEvidence()
+    }
+
+    private fun Song.withCatalogueEvidence(): Song {
+        val status = PartySyncLogic.catalogueStatusForStorage(this)
+        return if (status == partyCatalogueStatus) this else copy(partyCatalogueStatus = status)
     }
 
     /** Tracks the embed page lists before it cuts off. */
@@ -282,6 +295,14 @@ object SpotifyImporter {
         tracks: List<SpotifyImportTrack>,
         language: String? = null,
         onProgress: (completed: Int, total: Int) -> Unit,
+    ): Pair<List<Song>, List<SpotifyImportTrack>> =
+        resolveToSongs(tracks, language, YtMusicRepository::search, onProgress)
+
+    internal suspend fun resolveToSongs(
+        tracks: List<SpotifyImportTrack>,
+        language: String?,
+        search: suspend (String, SearchFilter) -> Result<List<SearchResult>>,
+        onProgress: (completed: Int, total: Int) -> Unit,
     ): Pair<List<Song>, List<SpotifyImportTrack>> = coroutineScope {
         val total = tracks.size
         val completedCount = AtomicInt(0)
@@ -307,7 +328,7 @@ object SpotifyImporter {
                         "${track.title} ${track.artist}".trim()
                     }
 
-                    val searchResult = YtMusicRepository.search(query, SearchFilter.SONGS).getOrNull()
+                    val searchResult = search(query, SearchFilter.SONGS).getOrNull()
                     val candidates = searchResult?.filterIsInstance<SearchResult.Track>()?.map { it.song }.orEmpty()
 
                     val target = TrackMatcher.Target(
@@ -333,14 +354,15 @@ object SpotifyImporter {
                         bestMatch
                     }
 
-                    val done = completedCount.addAndFetch(1)
-                    onProgress(done, total)
-
-                    if (matchedSong != null) {
-                        Pair(matchedSong, null)
+                    val result = if (matchedSong != null) {
+                        Pair(matchedSong.withCatalogueEvidence(), null)
                     } else {
                         Pair(null, track)
                     }
+
+                    val done = completedCount.addAndFetch(1)
+                    onProgress(done, total)
+                    result
                 }
             }
         }

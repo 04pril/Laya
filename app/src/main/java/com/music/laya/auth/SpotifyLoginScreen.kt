@@ -5,19 +5,45 @@ import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.HttpAuthHandler
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
+import com.music.laya.R
+import com.music.laya.proxy.AppProxyWebView
+import com.music.laya.proxy.WebRoute
+import com.music.laya.proxy.WebRouteRefusal
+import com.music.laya.proxy.cutNetwork
+import com.music.laya.ui.androidText
+import kotlinx.coroutines.awaitCancellation
 
 private const val LOGIN_URL =
     "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
@@ -117,7 +143,6 @@ fun clearSpotifyWebSession() {
  * flickers, drops parts of the page, and on some devices takes the app down in
  * Chromium's draw functor.
  */
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun SpotifyLoginScreen(
     onConnected: (String) -> Unit,
@@ -125,7 +150,127 @@ fun SpotifyLoginScreen(
     // A TV remote has no touch: the page must take focus itself, or the D-pad never reaches it.
     focusPageOnLoad: Boolean = false,
 ) {
+    var attempt by remember { mutableIntStateOf(0) }
+    key(attempt) { SpotifyLoginAttempt(onConnected, onRetry = { attempt++ }, modifier, focusPageOnLoad) }
+}
+
+@Composable
+private fun SpotifyLoginAttempt(
+    onConnected: (String) -> Unit,
+    onRetry: () -> Unit,
+    modifier: Modifier,
+    focusPageOnLoad: Boolean,
+) {
+    val context = LocalContext.current
     var webView by remember { mutableStateOf<WebView?>(null) }
+    var route by remember { mutableStateOf<WebRoute?>(null) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        val opened = AppProxyWebView.prepareSpotify(context) {
+            webView?.cutNetwork()
+            route = WebRoute.Refused(WebRouteRefusal.BUSY)
+        }
+        if (route == null) route = opened
+        if (opened is WebRoute.Open) {
+            try {
+                awaitCancellation()
+            } finally {
+                opened.close()
+            }
+        }
+    }
+
+    val error = loadError
+    when (val current = route) {
+        null -> Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        is WebRoute.Refused -> LoginFailure(refusalText(current.reason), detail = null, onRetry, modifier)
+        is WebRoute.Open -> if (error != null) {
+            LoginFailure(
+                if (current.proxied) {
+                    androidText(
+                        "프록시를 통해 Spotify 페이지를 열지 못했습니다. 프록시 주소와 로그인 정보를 확인한 뒤 다시 시도해 주세요.",
+                        "Couldn't open Spotify through the proxy. Check the proxy's address and login, then try again.",
+                    )
+                } else {
+                    androidText(
+                        "Spotify 페이지를 열지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.",
+                        "Couldn't open Spotify. Check your internet connection, then try again.",
+                    )
+                },
+                detail = error,
+                onRetry,
+                modifier,
+            )
+        } else {
+            SpotifyLoginPage(
+                route = current,
+                onConnected = onConnected,
+                onLoadFailed = { loadError = it },
+                webView = webView,
+                onWebView = { webView = it },
+                modifier = modifier,
+                focusPageOnLoad = focusPageOnLoad,
+            )
+        }
+    }
+}
+
+@Composable
+private fun refusalText(reason: WebRouteRefusal): String = when (reason) {
+    WebRouteRefusal.RESTART_NEEDED -> androidText(
+        "바꾼 프록시 설정이 아직 적용되지 않았습니다. Laya를 다시 연 뒤 로그인해 주세요.",
+        "Your new proxy settings aren't in use yet. Reopen Laya, then sign in.",
+    )
+    WebRouteRefusal.TUNNEL_DOWN -> androidText(
+        "WireGuard를 시작하지 못해 Spotify 페이지를 열지 않았습니다. WireGuard 설정을 확인하고 Laya를 다시 열어 주세요.",
+        "WireGuard didn't start, so the Spotify page wasn't opened. Check the WireGuard settings and reopen Laya.",
+    )
+    WebRouteRefusal.SOCKS_LOGIN -> androidText(
+        "Android 브라우저는 사용자 이름과 비밀번호가 필요한 SOCKS5 프록시에 로그인할 수 없습니다. HTTP 또는 HTTPS 프록시를 사용해 주세요.",
+        "Android's browser can't sign in to a SOCKS5 proxy with a user name and password. Use an HTTP or HTTPS proxy instead.",
+    )
+    WebRouteRefusal.NOT_APPLIED -> androidText(
+        "브라우저 프록시 설정을 바꾸지 못했습니다. Android System WebView를 업데이트한 뒤 다시 시도해 주세요.",
+        "Couldn't change the browser's proxy setting. Update Android System WebView, then try again.",
+    )
+    WebRouteRefusal.BUSY -> androidText(
+        "다른 로그인 또는 인증 페이지가 프록시를 사용하고 있습니다. 그 페이지를 닫은 뒤 다시 시도해 주세요.",
+        "Another sign-in or verification page is using the proxy. Close it, then try again.",
+    )
+}
+
+@Composable
+private fun LoginFailure(message: String, detail: String?, onRetry: () -> Unit, modifier: Modifier) {
+    Column(
+        modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(message, textAlign = TextAlign.Center)
+        if (!detail.isNullOrBlank()) {
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+        }
+        Button(onClick = onRetry) { Text(stringResource(R.string.retry)) }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun SpotifyLoginPage(
+    route: WebRoute.Open,
+    onConnected: (String) -> Unit,
+    onLoadFailed: (String) -> Unit,
+    webView: WebView?,
+    onWebView: (WebView?) -> Unit,
+    modifier: Modifier,
+    focusPageOnLoad: Boolean,
+) {
     var canGoBack by remember { mutableStateOf(false) }
 
     AndroidView(
@@ -160,32 +305,67 @@ fun SpotifyLoginScreen(
                         request: WebResourceRequest,
                     ): Boolean = !isLoginHost(request.url)
 
+                    override fun onReceivedHttpAuthRequest(
+                        view: WebView,
+                        handler: HttpAuthHandler,
+                        host: String?,
+                        realm: String?,
+                    ) = AppProxyWebView.answerLogin(route, handler, host, realm)
+
+                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) =
+                        failed(view, request, error.description?.toString().orEmpty())
+
+                    override fun onReceivedHttpError(
+                        view: WebView,
+                        request: WebResourceRequest,
+                        errorResponse: WebResourceResponse,
+                    ) {
+                        // Spotify explains a 4xx on the page itself; a proxy's 407 and a server error leave it blank.
+                        val status = errorResponse.statusCode
+                        if (status == 407 || status >= 500) failed(view, request, "HTTP $status")
+                    }
+
+                    private fun failed(view: WebView, request: WebResourceRequest, why: String) {
+                        // The player page itself isn't needed: its cookie is already there.
+                        if (request.isForMainFrame && !finish(view, request.url.toString())) onLoadFailed(why)
+                    }
+
                     override fun onPageFinished(view: WebView, url: String?) {
                         canGoBack = view.canGoBack()
                         if (focusPageOnLoad && !sent) {
                             view.requestFocus()
                             view.evaluateJavascript(DPAD_NAV_JS, null)
                         }
-                        if (sent || url?.startsWith("https://open.spotify.com") != true) return
-                        val raw = CookieManager.getInstance().getCookie("https://open.spotify.com") ?: return
+                        finish(view, url)
+                    }
+
+                    /** Hands the session over once the sign-in has landed on the player; true when it has. */
+                    private fun finish(view: WebView, url: String?): Boolean {
+                        if (sent) return true
+                        if (url?.startsWith("https://open.spotify.com") != true) return false
+                        val raw = CookieManager.getInstance().getCookie("https://open.spotify.com") ?: return false
                         val token = raw.split(";")
                             .map { it.trim() }
                             .firstOrNull { it.startsWith("sp_dc=") }
                             ?.substringAfter("=")
                             ?.takeIf { it.isNotBlank() }
-                            ?: return
+                            ?: return false
                         sent = true
                         // Hide before handing over, so the web player this
                         // landed on doesn't flash up as the overlay tears down.
                         view.visibility = View.GONE
                         onConnected(token)
+                        return true
                     }
                 }
-                webView = this
+                onWebView(this)
                 loadUrl(LOGIN_URL)
             }
         },
-        onRelease = { it.destroy() },
+        onRelease = {
+            onWebView(null)
+            it.destroy()
+        },
     )
 
     BackHandler(enabled = canGoBack) {

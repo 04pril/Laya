@@ -286,6 +286,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
     }
 
     override fun openConnectPicker() {
+        AndroidConnect.retryStart()
         AndroidConnect.pickerOpen.value = true
     }
 

@@ -229,32 +229,19 @@ fun HomeLayoutScreen(
         }
     }
     if (choosing) {
-        HomePlaylistPicker(
-            signedIn = profile != null,
-            selected = selected,
-            onAdd = { item ->
-                val current = HomeLayoutPreferences.layout.value.playlists(profile)
-                HomeLayoutPreferences.setPlaylists(profile, current + item)
-            },
-            onToggle = { item ->
-                val current = HomeLayoutPreferences.layout.value.playlists(profile)
-                HomeLayoutPreferences.setPlaylists(profile,
-                    if (current.any { it.id == item.id }) current.filterNot { it.id == item.id } else current + item)
-            },
-            onDismiss = { choosing = false },
-        )
+        HomePlaylistPicker(profile, selected, onDismiss = { choosing = false })
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HomePlaylistPicker(
-    signedIn: Boolean,
+internal fun HomePlaylistPicker(
+    profile: String?,
     selected: List<HomePlaylist>,
-    onToggle: (HomePlaylist) -> Unit,
-    onAdd: (HomePlaylist) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val signedIn = profile != null
+    val onToggle: (HomePlaylist) -> Unit = { HomeLayoutPreferences.togglePlaylist(profile, it) }
     var query by rememberSaveable { mutableStateOf("") }
     var url by rememberSaveable { mutableStateOf("") }
     var urlMessage by remember { mutableStateOf<StringResource?>(null) }
@@ -285,7 +272,6 @@ private fun HomePlaylistPicker(
         }
     }
 
-    val checked = selected.mapTo(mutableSetOf()) { it.id }
     fun addUrl() {
         if (adding || url.isBlank()) return
         val input = url
@@ -297,7 +283,8 @@ private fun HomePlaylistPicker(
                 if (item == null) {
                     urlMessage = Res.string.home_playlist_link_invalid
                 } else {
-                    onAdd(item)
+                    val current = HomeLayoutPreferences.layout.value.playlists(profile)
+                    HomeLayoutPreferences.setPlaylists(profile, current + item)
                     url = ""
                     urlMessage = Res.string.home_playlist_added
                 }
@@ -358,7 +345,6 @@ private fun HomePlaylistPicker(
                     disconnected = Res.string.home_playlists_sign_in,
                     query = query,
                     selected = selected.filterNot { it.id.startsWith(SPOTIFY_PAGE_PREFIX) },
-                    checked = checked,
                     onRetry = { retryYouTube++ },
                     onToggle = onToggle,
                 )
@@ -369,7 +355,6 @@ private fun HomePlaylistPicker(
                     disconnected = Res.string.home_playlist_spotify_connect,
                     query = query,
                     selected = selected.filter { it.id.startsWith(SPOTIFY_PAGE_PREFIX) },
-                    checked = checked,
                     onRetry = { retrySpotify++ },
                     onToggle = onToggle,
                 )
@@ -385,12 +370,12 @@ private fun LazyListScope.playlistGroup(
     disconnected: StringResource,
     query: String,
     selected: List<HomePlaylist>,
-    checked: Set<String>,
     onRetry: () -> Unit,
     onToggle: (HomePlaylist) -> Unit,
 ) {
     val available = if (connected) (result as? UiState.Success)?.data.orEmpty() else emptyList()
-    val matching = (selected + available).distinctBy(HomePlaylist::id).filter {
+    val unselected = available.filterNot { item -> selected.any { it.matches(item.id) } }
+    val matching = (selected + unselected).filter {
         it.title.contains(query.trim(), ignoreCase = true)
     }
     item {
@@ -414,7 +399,7 @@ private fun LazyListScope.playlistGroup(
     items(matching, key = { it.id }) { playlist ->
         ListItem(
             headlineContent = { Text(playlist.title) },
-            trailingContent = { Checkbox(checked = playlist.id in checked, onCheckedChange = null) },
+            trailingContent = { Checkbox(checked = playlist in selected, onCheckedChange = null) },
             modifier = Modifier.clickable { onToggle(playlist) },
         )
     }

@@ -18,6 +18,17 @@ fun matchesDownloadRange(requested: String?, status: Int, contentRange: String?,
     return end < stated && (total == null || stated == total)
 }
 
+/**
+ * Where the body of a resumed download ends (exclusive), or null unless the response is a 206 for the bytes from
+ * [start] of a file stated to be [total] long. Stricter than [matchesDownloadRange], since these bytes are joined to
+ * ones from an earlier connection.
+ */
+fun resumedDownloadEnd(start: Long, total: Long, status: Int, contentRange: String?): Long? {
+    if (status != 206 || !matchesDownloadRange("bytes=$start-", status, contentRange, total)) return null
+    val (_, last, stated) = RESPONSE_RANGE.matchEntire(contentRange.orEmpty().trim())?.destructured ?: return null
+    return if (stated.toLongOrNull() == total) last.toLong() + 1 else null
+}
+
 private val REQUESTED_RANGE = Regex("""bytes=(\d+)-(\d*)""", RegexOption.IGNORE_CASE)
 private val RESPONSE_RANGE = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
 

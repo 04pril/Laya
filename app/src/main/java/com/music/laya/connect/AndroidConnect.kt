@@ -52,6 +52,14 @@ object AndroidConnect {
         reconcile()
     }
 
+    fun retryStart() {
+        scope.launch {
+            lifecycle.withLock {
+                if (wanted.value) node?.retryStart()
+            }
+        }
+    }
+
     private fun reconcile() = scope.launch {
         lifecycle.withLock {
             val on = wanted.value
@@ -62,7 +70,11 @@ object AndroidConnect {
                 false
             }
             if (on) {
-                if (!wanted.value || node != null) return@withLock
+                if (!wanted.value) return@withLock
+                node?.let {
+                    it.retryStart()
+                    return@withLock
+                }
                 if (!persisted) {
                     _state.value = ConnectState(error = "settings")
                     return@withLock
