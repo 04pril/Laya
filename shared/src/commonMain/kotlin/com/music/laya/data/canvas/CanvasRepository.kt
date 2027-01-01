@@ -120,6 +120,36 @@ object CanvasRepository {
     }
 
     /**
+     * The clip for [song] on Android's lock-screen player: the motion art Apple and Tidal publish, then the
+     * community index's, whose clips come in any shape, so the caller keeps only a square one. Never Spotify's
+     * Canvas, whatever "Prefer Spotify Canvas" says. Null without a request for anything
+     * [LockScreenCanvas.searchable] turns down. Null when there is none. Never throws.
+     */
+    suspend fun lockScreenCanvasFor(song: Song): CanvasArtwork? = lockScreenCanvasFor(song) { title, artist, album ->
+        firstHit(
+            { AppleMusicCanvas.search(title, artist, album) },
+            { TidalCanvas.search(title, artist, album) },
+            { CommunityCanvas.search(title, artist, album) },
+        ) { it.matches(title, artist, album) }
+    }
+
+    internal suspend fun lockScreenCanvasFor(
+        song: Song,
+        lookUp: suspend (title: String, artist: String, album: String?) -> CanvasArtwork?,
+    ): CanvasArtwork? {
+        if (!LockScreenCanvas.searchable(song)) return null
+        val title = song.title.cleaned()
+        val artist = song.artist.cleaned()
+        if (title.isBlank() || artist.isBlank()) return null
+        // What the player already settled on is the same clip, unless it is Spotify's.
+        cached(song)?.takeIf(LockScreenCanvas::shows)?.let { return it }
+        val album = song.albumName
+        return resolve("lock|song|${song.videoId}", album != null) {
+            firstHit({ lookUp(title, artist, album) }) { LockScreenCanvas.shows(it) && it.matches(title, artist, album) }
+        }
+    }
+
+    /**
      * A canvas already worked out for [song], without going near the network.
      *
      * Lets a caller paint what it knows before it starts waiting on anything —

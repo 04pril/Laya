@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.core.os.bundleOf
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -26,22 +27,27 @@ import androidx.media3.session.SessionToken
 import com.music.laya.data.model.ArtistRef
 import com.music.laya.data.model.NOTIFICATION_ART_PX
 import com.music.laya.data.model.PlaybackSourceType
+import com.music.laya.data.model.QueueEntryIdentity
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.artworkAt
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
+import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.sources.SourceKind
 import com.music.laya.data.sources.SourceRegistry
 import com.music.laya.data.sources.SourceResolver
 import com.music.laya.data.sources.trackUri
 import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.download.Downloads
+import com.music.laya.ui.androidText
 import com.music.laya.ui.rememberIsForeground
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.await
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /** Snapshot of playback state, driven by the MediaController. */
 data class PlayerState(
@@ -59,6 +65,7 @@ data class PlayerState(
      */
     val durationMs: Long = 0L,
     val error: String? = null,
+    val parkedError: String? = null,
     /** True while ExoPlayer is buffering — including our own stream-URL resolution. */
     val isLoading: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
@@ -122,6 +129,7 @@ suspend fun MediaController.playBoundedContext(
     source: QueueSource,
     continuationToken: String?,
     shuffle: Boolean = QueueShuffle.enabled.value,
+    tap: PlaybackTap = PlaybackTap.now(),
 ) {
     val token = BoundedContextRequests.put(
         BoundedContextRequests.Request(
@@ -137,7 +145,7 @@ suspend fun MediaController.playBoundedContext(
             SessionCommand(ACTION_START_BOUNDED_CONTEXT, Bundle.EMPTY),
             // Keep the existing key until the service-side command rename. The
             // value is now a process-local request token, never a Song list.
-            bundleOf(EXTRA_BOUNDED_CONTEXT_SONGS to token),
+            bundleOf(EXTRA_BOUNDED_CONTEXT_SONGS to token, EXTRA_PLAY_TAP_ID to tap.id, EXTRA_PLAY_TAP_AT to tap.startedAt),
         ).await()
     } catch (error: Throwable) {
         BoundedContextRequests.discard(token)
@@ -182,11 +190,25 @@ fun MediaController.revertToOriginal() {
 /**
  * Asks the service to smoothly transition the playing track to another version/rendition.
  */
-/** [play]: start playback once the version is in place, for a caller that paused while resolving it. */
-fun MediaController.swapToVersion(targetSong: Song, play: Boolean = false) {
+/**
+ * [play]: start playback once the version is in place, for a caller that paused while resolving it.
+ * [from]: the entry it was resolved for; nothing happens once another one is playing.
+ * [lastPause]: the [pauseCount] the caller's own pause made; playback paused again since stays paused.
+ */
+fun MediaController.swapToVersion(
+    targetSong: Song,
+    play: Boolean = false,
+    from: QueueEntryIdentity? = null,
+    lastPause: Int = Int.MAX_VALUE,
+) {
     sendCustomCommand(
         SessionCommand(ACTION_SWAP_VERSION, Bundle.EMPTY),
-        bundleOf(EXTRA_SWAP_MEDIA_ITEM to targetSong.toSongBundle(), EXTRA_SWAP_PLAY to play),
+        bundleOf(
+            EXTRA_SWAP_MEDIA_ITEM to targetSong.toSongBundle(),
+            EXTRA_SWAP_PLAY to play,
+            EXTRA_SWAP_FROM to from?.let { listOf(it).toBundle() },
+            EXTRA_SWAP_LAST_PAUSE to lastPause,
+        ),
     )
 }
 
@@ -237,7 +259,7 @@ fun Song.toSongBundle(): Bundle = bundleOf(
     "playbackSource" to playbackSource,
     "playbackSourceType" to playbackSourceType?.name,
     "playbackSourceId" to playbackSourceId,
-    "isExplicit" to (isExplicit ?: false),
+    "isExplicit" to isExplicit,
     "queueTier" to queueTier.name,
     "queueEntryId" to queueEntryId,
     // `bundleOf` has no overload for a list of strings, so the two halves of
@@ -273,7 +295,7 @@ fun songFromBundle(b: Bundle): Song {
         playbackSource = b.getString("playbackSource"),
         playbackSourceType = b.getString("playbackSourceType")?.let { runCatching { com.music.laya.data.model.PlaybackSourceType.valueOf(it) }.getOrNull() },
         playbackSourceId = b.getString("playbackSourceId"),
-        isExplicit = if (b.containsKey("isExplicit")) b.getBoolean("isExplicit") else null,
+        isExplicit = b.getNullableBoolean("isExplicit"),
         queueTier = queueTier,
         queueEntryId = b.getString("queueEntryId"),
     )
@@ -307,6 +329,7 @@ fun MediaController.setQueueDragActive(active: Boolean) {
 fun rememberPlayerState(controller: MediaController?): PlayerState {
     val position = remember { PlaybackPosition() }
     var state by remember { mutableStateOf(PlayerState(position = position)) }
+    val parked by parkedPlayback.collectAsStateWithLifecycle()
 
     DisposableEffect(controller) {
         val player = controller ?: return@DisposableEffect onDispose {}
@@ -330,7 +353,6 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
         var queueChanged = false
 
         fun sync(
-            error: String? = null,
             rebuildQueue: Boolean = false,
             refreshCurrentQueueItem: Boolean = false,
         ) {
@@ -351,7 +373,7 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
                 song = item?.toSong(),
                 isPlaying = player.isPlaying,
                 durationMs = steadyDuration(player.duration, item?.mediaId, state),
-                error = error,
+                error = player.playerError?.errorCodeName?.let(::playbackErrorMessage),
                 isLoading = player.playbackState == Player.STATE_BUFFERING,
                 repeatMode = player.repeatMode,
                 queue = queueSnapshot,
@@ -400,13 +422,9 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
                 position.seeks++
             }
             override fun onEvents(p: Player, events: Player.Events) = sync(
-                error = state.error,
                 rebuildQueue = queueChanged.also { queueChanged = false },
                 refreshCurrentQueueItem = events.contains(Player.EVENT_MEDIA_METADATA_CHANGED),
             )
-            override fun onPlayerErrorChanged(error: androidx.media3.common.PlaybackException?) {
-                sync(error?.let { "Playback failed: ${it.errorCodeName}" })
-            }
         }
         player.addListener(listener)
         sync(rebuildQueue = true)
@@ -428,8 +446,26 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
             delay(500)
         }
     }
-    return state
+    val parkedError = parked?.let { track ->
+        track.errorFor(state.song?.videoId)?.let { code -> parkedMessage(track.reason, code) }
+    }
+    return state.copy(parkedError = parkedError)
 }
+
+@Composable
+private fun parkedMessage(reason: ParkedReason, code: String): String = when (reason) {
+    ParkedReason.INTERRUPTED -> playbackErrorMessage(code)
+    ParkedReason.NOTHING_NEXT -> androidText(
+        "이 곡을 재생하지 못했어요. 재생을 누르면 다시 시도해요.",
+        "Couldn't play this song. Press Play to try again.",
+    )
+    ParkedReason.SKIP_LIMIT -> androidText(
+        "여러 곡을 연달아 재생하지 못해 멈췄어요. 재생을 누르면 다시 시도해요.",
+        "Stopped after several songs in a row failed to play. Press Play to try again.",
+    )
+}
+
+private fun playbackErrorMessage(code: String): String = "Playback failed: $code"
 
 /**
  * The player's duration, except while the same song re-opens: a quality upgrade or a version swap rebuilds the
@@ -453,14 +489,13 @@ fun MediaItem.toSong() = Song(
     videoId = mediaId,
     title = mediaMetadata.title?.toString().orEmpty(),
     artist = mediaMetadata.artist?.toString().orEmpty(),
-    thumbnailUrl = mediaMetadata.artworkUri?.toString(),
+    thumbnailUrl = LocalMediaSources.localArtwork(this, mediaMetadata.artworkUri?.toString()),
     durationText = mediaMetadata.extras?.getString(EXTRA_DURATION),
     artistId = mediaMetadata.extras?.getString(EXTRA_ARTIST_ID),
     artists = mediaMetadata.extras?.artistsFromBundle() ?: emptyList(),
     albumId = mediaMetadata.extras?.getString(EXTRA_ALBUM_ID),
     albumName = mediaMetadata.albumTitle?.toString(),
-    isExplicit = mediaMetadata.extras?.takeIf { it.containsKey(EXTRA_EXPLICIT) }
-        ?.getBoolean(EXTRA_EXPLICIT),
+    isExplicit = mediaMetadata.extras?.getNullableBoolean(EXTRA_EXPLICIT),
     isRegularYouTube = mediaMetadata.extras?.getBoolean("laya.regularYouTube") == true,
     isVideo = mediaMetadata.extras?.getBoolean(EXTRA_IS_VIDEO) == true,
     isVideoOrigin = mediaMetadata.extras?.getBoolean(EXTRA_VIDEO_ORIGIN) == true ||
@@ -475,9 +510,134 @@ fun MediaItem.toSong() = Song(
     playbackSourceType = mediaMetadata.extras?.getString(EXTRA_PLAYBACK_SOURCE_TYPE)
         ?.let { runCatching { PlaybackSourceType.valueOf(it) }.getOrNull() },
     playbackSourceId = mediaMetadata.extras?.getString(EXTRA_PLAYBACK_SOURCE_ID),
-    localUri = mediaMetadata.extras?.getString(EXTRA_LOCAL_URI),
-    localPath = mediaMetadata.extras?.getString(EXTRA_LOCAL_PATH),
+    localUri = localSourceUri,
+    localPath = localSourcePath,
+    videoType = personalUploadVideoType(mediaMetadata.extras?.getBoolean(EXTRA_PERSONAL_UPLOAD) == true),
+    partyCatalogueStatus = mediaMetadata.extras?.getString(EXTRA_PARTY_CATALOGUE_STATUS)?.let { name ->
+        PartyCatalogueStatus.entries.firstOrNull { it.name == name }
+    },
 )
+
+/**
+ * Device-local addresses of queued tracks, held in this process only. They never
+ * ride in [MediaMetadata.extras]: Media3 copies those to every connected
+ * controller and into the platform session's public metadata, so a filesystem
+ * path there is readable by any app that connects. The item itself carries only
+ * [EXTRA_IS_LOCAL]. A cover stored as a file is published under an opaque
+ * stand-in (see [exportedArtwork]) for the same reason.
+ *
+ * Each built item keeps its own record for as long as the item is alive, so a
+ * queued track never loses it; the per-id record that answers for copies of
+ * the item (a controller's, a rebuilt one) is bounded, because browsing a large
+ * library builds an item per row.
+ */
+internal object LocalMediaSources {
+    data class Source(val uri: String?, val path: String?, val artwork: String? = null)
+
+    const val CAPACITY = 1024
+    private const val ARTWORK_SCHEME = "laya-art"
+
+    // Identity-based weak key so two equal MediaItem instances (e.g. a browse copy and a live queued item)
+    // keep distinct entries and GC of one never evicts the other.
+    private class IdentityWeakKey(
+        referent: Any,
+        queue: java.lang.ref.ReferenceQueue<Any>? = null,
+    ) : java.lang.ref.WeakReference<Any>(referent, queue) {
+        private val hash = System.identityHashCode(referent)
+        override fun hashCode(): Int = hash
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is IdentityWeakKey) return false
+            val self = get()
+            val that = other.get()
+            return self != null && self === that
+        }
+    }
+
+    private val lock = Any()
+    private val refQueue = java.lang.ref.ReferenceQueue<Any>()
+    private val byItem = HashMap<IdentityWeakKey, Pair<String, Source>>()
+    private val byMediaId = lru<Source>()
+    private val artworkByToken = lru<String>()
+
+    private fun <V> lru() = object : LinkedHashMap<String, V>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>): Boolean = size > CAPACITY
+    }
+
+    private fun expungeStaleLocked() {
+        while (true) {
+            val ref = refQueue.poll() ?: break
+            byItem.remove(ref)
+        }
+    }
+
+    /** Remembers [source] for [item], merged into what [mediaId] already knew: a known address is never forgotten for a null. */
+    fun record(item: Any, mediaId: String, source: Source) {
+        if (source.uri == null && source.path == null && source.artwork == null) return
+        synchronized(lock) {
+            expungeStaleLocked()
+            val known = byItem[IdentityWeakKey(item)]?.second
+                ?: byMediaId[mediaId]
+                ?: byItem.values.firstOrNull { it.first == mediaId }?.second
+            val merged = Source(
+                uri = source.uri ?: known?.uri,
+                path = source.path ?: known?.path,
+                artwork = source.artwork ?: known?.artwork,
+            )
+            byItem[IdentityWeakKey(item, refQueue)] = mediaId to merged
+            byMediaId[mediaId] = merged
+        }
+    }
+
+    fun source(item: Any?, mediaId: String): Source? = synchronized(lock) {
+        expungeStaleLocked()
+        item?.let { byItem[IdentityWeakKey(it)] }?.second
+            ?: byMediaId[mediaId]
+            ?: byItem.values.firstOrNull { it.first == mediaId }?.second
+    }
+
+    /**
+     * What a cover is published as. A `file://` or `content://` cover names a
+     * local path or MediaStore entry on the device, so it goes out as
+     * `laya-art://local/<digest>`, which only [localArtwork] in this process can
+     * turn back into the local URI.
+     */
+    fun exportedArtwork(artwork: String?): String? {
+        if (artwork == null ||
+            (!artwork.startsWith("file:", ignoreCase = true) && !artwork.startsWith("content:", ignoreCase = true))
+        ) return artwork
+        val token = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(artwork.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        synchronized(lock) { artworkByToken[token] = artwork }
+        return "$ARTWORK_SCHEME://local/$token"
+    }
+
+    /** The cover [exported] stands in for, or [exported] itself when it is not a stand-in. */
+    fun localArtwork(item: Any?, exported: String?): String? {
+        if (exported == null || !exported.startsWith("$ARTWORK_SCHEME://local/")) return exported
+        val token = exported.substringAfterLast('/')
+        return synchronized(lock) {
+            expungeStaleLocked()
+            artworkByToken[token]
+                ?: item?.let { byItem[IdentityWeakKey(it)] }?.second?.artwork
+                ?: byItem.values.firstNotNullOfOrNull { (_, source) ->
+                    source.artwork?.takeIf { exportedArtwork(it) == exported }
+                }
+        }
+    }
+}
+
+private val MediaItem.isLocalSource: Boolean
+    get() = mediaMetadata.extras?.getBoolean(EXTRA_IS_LOCAL) == true
+
+/** @see Song.localUri */
+internal val MediaItem.localSourceUri: String?
+    get() = if (isLocalSource) LocalMediaSources.source(this, mediaId)?.uri else null
+
+/** @see Song.localPath */
+internal val MediaItem.localSourcePath: String?
+    get() = if (isLocalSource) LocalMediaSources.source(this, mediaId)?.path else null
 
 internal val mediaItemTiers = java.util.Collections.synchronizedMap(java.util.WeakHashMap<MediaItem, QueueTier>())
 internal val mediaItemEntryIds = java.util.Collections.synchronizedMap(java.util.WeakHashMap<MediaItem, String>())
@@ -552,11 +712,8 @@ private const val EXTRA_ALBUM_ID = "laya.albumId"
 /** @see Song.setVideoId */
 private const val EXTRA_SET_VIDEO_ID = "laya.setVideoId"
 
-/** @see Song.localUri */
-internal const val EXTRA_LOCAL_URI = "laya.localUri"
-
-/** @see Song.localPath */
-internal const val EXTRA_LOCAL_PATH = "laya.localPath"
+/** Whether the item plays off the device; its address stays in [LocalMediaSources]. */
+internal const val EXTRA_IS_LOCAL = "laya.isLocal"
 
 /**
  * How long the track runs, as the row that queued it said.
@@ -571,6 +728,9 @@ internal const val EXTRA_LOCAL_PATH = "laya.localPath"
 private const val EXTRA_DURATION = "laya.durationText"
 private const val EXTRA_EXPLICIT = "laya.explicit"
 
+@Suppress("DEPRECATION")
+private fun Bundle.getNullableBoolean(key: String): Boolean? = get(key) as? Boolean
+
 /**
  * @see Song.sourceQuality — carried so an addon row rebuilt from the queue
  * (a restore, a reorder) keeps the `&mix=` its first item had; see
@@ -580,6 +740,10 @@ private const val EXTRA_SOURCE_QUALITY = "laya.sourceQuality"
 private const val EXTRA_SOURCE_HI_RES = "laya.sourceHiRes"
 private const val EXTRA_IS_VIDEO = "laya.isVideo"
 private const val EXTRA_VIDEO_ORIGIN = "laya.isVideoOrigin"
+
+/** The listener's own YouTube Music upload, kept on the item: the in-memory upload list forgets it on a restart. */
+private const val EXTRA_PERSONAL_UPLOAD = "laya.personalUpload"
+private const val EXTRA_PARTY_CATALOGUE_STATUS = "laya.partyCatalogueStatus"
 
 /** Set only on the replacement item produced by [QualityUpgrade]. */
 const val EXTRA_QUALITY_UPGRADED = "laya.qualityUpgraded"
@@ -723,6 +887,7 @@ fun Song.toMediaItem(): MediaItem {
         // reach.
         else -> "laya://watch?v=$videoId${matchQuery()}"
     }
+    val artwork = artworkAt(NOTIFICATION_ART_PX)
     return MediaItem.Builder()
         .setMediaId(videoId)
         .setUri(resolvePlaybackUri(uriString, localPath))
@@ -743,7 +908,7 @@ fun Song.toMediaItem(): MediaItem {
             // Sized here rather than left as stored: this is what the lock
             // screen, the notification and Android Auto draw, all of them
             // large, and none of them go back for a better copy later.
-            .setArtworkUri(artworkAt(NOTIFICATION_ART_PX)?.toUri())
+            .setArtworkUri(LocalMediaSources.exportedArtwork(artwork)?.toUri())
             // System media surfaces (One UI's Now Bar, Android Auto, Assistant)
             // classify a session by its media type; untyped sessions get treated
             // as generic audio and lose the music-specific card.
@@ -766,36 +931,16 @@ fun Song.toMediaItem(): MediaItem {
             // back a null duration and later matching loses the `&d=` it
             // depends on.
             .apply {
+                val isLocal = offlineUri != null || localPath != null
                 if (queueTier != QueueTier.CONTEXT || queueEntryId != null || fromAutoplay ||
-                    offlineUri != null || durationText != null ||
+                    isLocal || durationText != null ||
                     artistId != null || albumId != null || setVideoId != null ||
                     isExplicit != null || isVideo || isVideoOrigin || isRegularYouTube || radioName != null ||
                     sourceQuality != null ||
-                    playbackSource != null || playbackSourceType != null || playbackSourceId != null
+                    playbackSource != null || playbackSourceType != null || playbackSourceId != null ||
+                    isPersonalUpload() || PartySyncLogic.catalogueStatusForStorage(this@toMediaItem) != null
                 ) {
-                    setExtras(
-                        bundleOf(
-                            EXTRA_QUEUE_TIER to queueTier.name,
-                            EXTRA_QUEUE_ENTRY_ID to queueEntryId,
-                            EXTRA_FROM_AUTOPLAY to fromAutoplay,
-                            EXTRA_RADIO_NAME to radioName,
-                            EXTRA_PLAYBACK_SOURCE to playbackSource,
-                            EXTRA_PLAYBACK_SOURCE_TYPE to playbackSourceType?.name,
-                            EXTRA_PLAYBACK_SOURCE_ID to playbackSourceId,
-                            EXTRA_LOCAL_URI to offlineUri,
-                            EXTRA_LOCAL_PATH to localPath,
-                            EXTRA_DURATION to durationText,
-                            EXTRA_ARTIST_ID to artistId,
-                            EXTRA_ALBUM_ID to albumId,
-                            EXTRA_SET_VIDEO_ID to setVideoId,
-                            EXTRA_EXPLICIT to isExplicit,
-                            "laya.regularYouTube" to isRegularYouTube,
-                            EXTRA_IS_VIDEO to isVideo,
-                            EXTRA_VIDEO_ORIGIN to isVideoOrigin,
-                            EXTRA_SOURCE_QUALITY to sourceQuality,
-                            EXTRA_SOURCE_HI_RES to sourceHiRes,
-                        ),
-                    )
+                    setExtras(bundleOf(*exportedMetadataExtras(isLocal)))
                 }
             }
             .build(),
@@ -804,8 +949,45 @@ fun Song.toMediaItem(): MediaItem {
     .also { item ->
         queueEntryId?.let { mediaItemEntryIds[item] = it }
         mediaItemTiers[item] = queueTier
+        LocalMediaSources.record(
+            item,
+            videoId,
+            LocalMediaSources.Source(
+                uri = offlineUri,
+                path = localPath,
+                artwork = artwork?.takeIf { LocalMediaSources.exportedArtwork(it) != it },
+            ),
+        )
     }
 }
+
+/**
+ * The extras a queue item carries across the session. Every connected
+ * controller and the platform session can read these, so a local track says
+ * only that it is local, never where it lives — see [LocalMediaSources].
+ */
+internal fun Song.exportedMetadataExtras(isLocal: Boolean): Array<Pair<String, Any?>> = arrayOf(
+    EXTRA_QUEUE_TIER to queueTier.name,
+    EXTRA_QUEUE_ENTRY_ID to queueEntryId,
+    EXTRA_FROM_AUTOPLAY to fromAutoplay,
+    EXTRA_RADIO_NAME to radioName,
+    EXTRA_PLAYBACK_SOURCE to playbackSource,
+    EXTRA_PLAYBACK_SOURCE_TYPE to playbackSourceType?.name,
+    EXTRA_PLAYBACK_SOURCE_ID to playbackSourceId,
+    EXTRA_IS_LOCAL to isLocal,
+    EXTRA_DURATION to durationText,
+    EXTRA_ARTIST_ID to artistId,
+    EXTRA_ALBUM_ID to albumId,
+    EXTRA_SET_VIDEO_ID to setVideoId,
+    EXTRA_EXPLICIT to isExplicit,
+    "laya.regularYouTube" to isRegularYouTube,
+    EXTRA_IS_VIDEO to isVideo,
+    EXTRA_VIDEO_ORIGIN to isVideoOrigin,
+    EXTRA_SOURCE_QUALITY to sourceQuality,
+    EXTRA_SOURCE_HI_RES to sourceHiRes,
+    EXTRA_PERSONAL_UPLOAD to isPersonalUpload(),
+    EXTRA_PARTY_CATALOGUE_STATUS to PartySyncLogic.catalogueStatusForStorage(this)?.name,
+)
 
 /**
  * The current song reopened through YouTube alone, bypassing every substitute
@@ -890,58 +1072,147 @@ fun mediaIdIn(uri: Uri): String? = if (uri.authority == "source") {
     uri.getQueryParameter("v")
 }
 
-/**
- * Replaces the queue with [songs] and starts it.
- *
- * Suspending because of the mapping: [toMediaItem] is not the cheap struct copy
- * it looks like — it builds a URI and a metadata bundle per track, and asks
- * [Downloads] whether the file it has on record for the track is still on disk,
- * which is a `stat` per downloaded song. One track's worth of that is nothing.
- * A playlist's worth is hundreds of milliseconds of it, and run inline it lands
- * on the frame that handles the tap, so the page freezes before the music
- * starts. Built off the main thread and handed to the player back on it, which
- * is where Media3 requires the call to be made.
- */
-suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int) {
+internal data class FullQueueRequest(val songs: List<Song>, val index: Int, val tap: PlaybackTap)
+
+internal val fullQueueRequests = ConcurrentHashMap<Long, FullQueueRequest>()
+
+/** The service starts the playable window before building the rest of the queue. */
+suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int, tap: PlaybackTap = PlaybackTap.now()) {
     if (songs.isEmpty()) return
-    sendCustomCommand(
-        SessionCommand(ACTION_CLEAR_BOUNDED_CONTEXT, Bundle.EMPTY),
-        Bundle.EMPTY,
-    ).await()
-    // A queue started while shuffle is on goes in shuffled rather than being
-    // played out of order — see [QueueShuffle]. The track the user picked still
-    // leads, so it ends up at the top instead of at [startIndex].
-    val shuffled = QueueShuffle.enabled.value
-    val items = withContext(Dispatchers.Default) {
-        val songsWithIds = songs.map { song ->
-            if (song.queueEntryId == null) song.copy(queueEntryId = java.util.UUID.randomUUID().toString()) else song
-        }
-        val contextEntries = songsWithIds.filter { it.queueTier == QueueTier.CONTEXT }
-        val canonicalIndexMap = contextEntries.mapIndexed { idx, s -> s.queueEntryId!! to idx }.toMap()
-
-        val queue = if (shuffled) {
-            QueueShuffle.startingOrder(songsWithIds, startIndex.coerceIn(songsWithIds.indices))
-        } else {
-            songsWithIds
-        }
-        val mediaItems = queue.map { song ->
-            val item = song.toMediaItem()
-            val cIndex = if (song.queueTier == QueueTier.CONTEXT) {
-                canonicalIndexMap[song.queueEntryId]
-            } else null
-            if (cIndex != null) QueueShuffle.withQueueMetadata(item, newCanonicalIndex = cIndex) else item
-        }
-
-        val canonicalMediaItems = contextEntries.mapIndexed { idx, s ->
-            QueueShuffle.withQueueMetadata(s.toMediaItem(), newCanonicalIndex = idx)
-        }
-        QueueShuffle.setCanonicalContext(canonicalMediaItems)
-
-        mediaItems
+    fullQueueRequests[tap.id] = FullQueueRequest(songs, startIndex, tap)
+    try {
+        sendCustomCommand(
+            SessionCommand(ACTION_START_FULL_QUEUE, Bundle.EMPTY),
+            bundleOf(EXTRA_PLAY_TAP_ID to tap.id),
+        ).await()
+    } finally {
+        fullQueueRequests.remove(tap.id)
     }
-    setMediaItems(items, queueStartIndex(startIndex, items.size, shuffled), 0L)
-    prepare()
-    play()
+}
+
+data class AppendToCurrentListResult(
+    val addedCount: Int,
+    val partyFull: Boolean = false,
+)
+
+private val appendRequestIds = java.util.concurrent.atomic.AtomicLong(0L)
+internal val appendToCurrentListRequests = ConcurrentHashMap<Long, List<Song>>()
+
+/** Appends [songs] to the end of the current playing list (after CONTEXT, ahead of AutoPlay). */
+suspend fun MediaController.appendToCurrentList(songs: List<Song>): AppendToCurrentListResult {
+    if (songs.isEmpty()) return AppendToCurrentListResult(0)
+    val id = appendRequestIds.incrementAndGet()
+    appendToCurrentListRequests[id] = songs.toList()
+    return try {
+        val result = sendCustomCommand(
+            SessionCommand(ACTION_APPEND_TO_CURRENT_LIST, Bundle.EMPTY),
+            bundleOf(EXTRA_APPEND_REQUEST_ID to id),
+        ).await()
+        AppendToCurrentListResult(
+            addedCount = result.extras.getInt(EXTRA_APPEND_COUNT, 0),
+            partyFull = result.extras.getBoolean(EXTRA_APPEND_PARTY_FULL, false),
+        )
+    } finally {
+        appendToCurrentListRequests.remove(id)
+    }
+}
+
+internal class FullQueuePlan(songs: List<Song>, index: Int, private val shuffled: Boolean) {
+    private val selected = index.coerceIn(songs.indices)
+    private val records = songs.map { song ->
+        if (song.queueEntryId == null) song.copy(queueEntryId = java.util.UUID.randomUUID().toString()) else song
+    }
+    private val context = records.indices.filter { records[it].queueTier == QueueTier.CONTEXT }
+    private val canonicalIndex = context.withIndex().associate { (canonical, index) -> index to canonical }
+    val start = queueStartIndex(index, records.size, shuffled)
+    private val order = if (shuffled) {
+        val rest = records.indices.filter { it != selected }
+        val contextRemaining = rest.filter { records[it].queueTier == QueueTier.CONTEXT }
+        listOf(selected) + rest.filter { records[it].queueTier == QueueTier.USER_QUEUE } +
+            QueueShuffle.avoidIdentityShuffle(contextRemaining, contextRemaining.shuffled()) +
+            rest.filter { records[it].queueTier == QueueTier.AUTOPLAY }.shuffled()
+    } else records.indices.toList()
+    private val items = arrayOfNulls<MediaItem>(records.size)
+
+    val size get() = order.size
+
+    private fun materialize(index: Int): MediaItem = items[index] ?: records[index].toMediaItem().let { item ->
+        canonicalIndex[index]?.let { QueueShuffle.withQueueMetadata(item, newCanonicalIndex = it) } ?: item
+    }.also { items[index] = it }
+
+    fun items(from: Int, to: Int): List<MediaItem> = (from until to).map { materialize(order[it]) }
+
+    fun orderedSongs(): List<Song> = order.map(records::get)
+
+    class Order(val canonical: List<MediaItem>, val original: List<String>?)
+
+    fun prepareOrder() = Order(
+        context.map(::materialize),
+        if (shuffled) records.indices.map { QueueShuffle.run { materialize(it).key() } } else null,
+    )
+
+    class Remainder(val history: List<MediaItem>, val tail: List<MediaItem>, val order: Order)
+
+    fun remainder(windowEnd: Int) = Remainder(items(0, start), items(windowEnd, size), prepareOrder())
+
+    fun appendRemainder(player: Player, window: List<MediaItem>, remainder: Remainder) {
+        val windowIds = window.mapTo(HashSet()) { it.queueEntryId }
+        val anchors = (0 until player.mediaItemCount).filter { player.getMediaItemAt(it).queueEntryId in windowIds }
+        val keepHistory = (MAX_QUEUE_HISTORY - player.currentMediaItemIndex.coerceAtLeast(0)).coerceAtLeast(0)
+        val retained = remainder.history.takeLast(keepHistory)
+        val wrapped = if (player.repeatMode == Player.REPEAT_MODE_ALL) {
+            remainder.history.dropLast(retained.size)
+        } else {
+            emptyList()
+        }
+        val tail = remainder.tail + wrapped
+        if (tail.isNotEmpty()) {
+            val afterWindow = anchors.lastOrNull()?.plus(1) ?: player.mediaItemCount
+            player.addMediaItems(maxOf(afterWindow, player.currentMediaItemIndex + 1).coerceAtMost(player.mediaItemCount), tail)
+        }
+        if (retained.isNotEmpty()) player.addMediaItems(anchors.firstOrNull() ?: 0, retained)
+    }
+}
+
+internal class FullQueueShuffle {
+    private var initialOrder: List<String>? = null
+
+    fun install(order: FullQueuePlan.Order) {
+        QueueShuffle.canonicalContext = order.canonical
+        initialOrder = order.original
+    }
+
+    fun invalidate() {
+        initialOrder = null
+    }
+
+    suspend fun toggle(player: Player, inParty: Boolean, completeFill: suspend () -> Boolean) {
+        if (!completeFill()) return
+        if (inParty) QueueShuffle.clearCanonicalContext()
+        val original = initialOrder
+        initialOrder = null
+        if (original != null && QueueShuffle.enabled.value && !QueueShuffle.isCanonicalContextValid(player)) {
+            val current = player.currentMediaItemIndex
+            val from = current + if (QueueShuffle.isNextItemImminent(player)) 2 else 1
+            if (current >= 0 && from < player.mediaItemCount) {
+                val upcoming = (from until player.mediaItemCount).map(player::getMediaItemAt)
+                val anchorKey = QueueShuffle.run { player.getMediaItemAt(from - 1).key() }
+                val anchorIdx = original.indexOf(anchorKey)
+                val rotated = if (anchorIdx in original.indices) {
+                    original.subList(anchorIdx + 1, original.size) + original.subList(0, anchorIdx)
+                } else {
+                    original
+                }
+                val order = QueueShuffle.run { restoreOrder(upcoming.map { it.key() }, rotated) }
+                val byTier = order.sortedBy { upcoming[it].queueTier.ordinal }
+                QueueShuffle.reorder(player, from, byTier.toIntArray())
+            }
+            QueueShuffle.setEnabled(false)
+            AppSettings.setShuffleEnabled(false)
+        } else {
+            QueueShuffle.toggle(player)
+        }
+    }
 }
 
 /**

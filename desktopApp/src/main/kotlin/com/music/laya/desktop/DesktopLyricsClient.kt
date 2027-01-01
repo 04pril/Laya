@@ -4,6 +4,7 @@ import com.music.laya.data.lyrics.LrcLib
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsRepository
 import com.music.laya.data.lyrics.LyricsSource
+import com.music.laya.data.lyrics.TtmlLyrics
 import com.music.laya.data.lyrics.withBackgroundVocals
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.durationMillis
@@ -122,7 +123,8 @@ object DesktopLyricsClient {
             ?: song.localUri?.let { runCatching { java.nio.file.Paths.get(java.net.URI(it)) }.getOrNull() }
             ?: return null
         val raw = DesktopEmbeddedLyrics.read(path) ?: return null
+        val lines = if (TtmlLyrics.looksLike(raw)) TtmlLyrics.parse(raw) else LrcLib.parseLrc(raw)
         // The same last pass the network sources get, as on the phone.
-        return LrcLib.parseLrc(raw).takeIf { lines -> lines.any { it.text.isNotBlank() } }?.withBackgroundVocals()
+        return lines.takeIf { it.any { line -> line.text.isNotBlank() } }?.withBackgroundVocals()
     }
 }

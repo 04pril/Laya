@@ -8,8 +8,13 @@ import android.net.Uri
 import com.music.laya.data.DebugLog as Log
 import androidx.core.content.ContextCompat
 import com.music.laya.data.innertube.StreamResolver
+import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.isPrivatelyOwnedBrowseId
+import com.music.laya.data.model.personalUploadVideoType
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.lyrics.DownloadedLyricsStore
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.settings.DownloadQuality
 import com.music.laya.data.sources.SourceResolver
@@ -337,6 +342,26 @@ object Downloads {
 
     private fun forget(videoId: String) {
         record(saved = { it - videoId }, meta = { it - videoId })
+        DownloadedLyricsStore.delete(videoId)
+    }
+
+    /** An adopted file gets a snapshot only when it has none; its audio is never touched. */
+    private fun needsLyricsSnapshot(track: Song): Boolean =
+        AppSettings.syncedLyrics.value && DownloadedLyricsStore.load(track.videoId) == null
+
+    private fun saveLyricsSnapshot(track: Song, fetched: LyricsTag.Fetched?) {
+        fetched ?: return
+        DownloadedLyricsStore.save(
+            DownloadedLyricsStore.snapshotFor(
+                track.videoId,
+                track.isVideo,
+                fetched.result.source,
+                fetched.result.lines,
+                fetched.alsongId,
+            ),
+            allowWrite = { track.videoId in _saved.value },
+            overwrite = false,
+        )
     }
 
     /**
@@ -609,6 +634,9 @@ object Downloads {
             uri = uri.toString(),
             downloadFormat = downloadFormat,
             dateAddedSeconds = dateAddedSeconds,
+            isVideo = fetched.isVideo,
+            personalUpload = fetched.isPersonalUpload() || asked.isPersonalUpload() ||
+                _savedMetadata.value[fetched.videoId]?.personalUpload == true,
         )
         record(
             saved = { it + ids.associateWith { id -> uri.toString() } },
@@ -643,6 +671,23 @@ object Downloads {
 
     private val recordLock = Any()
 
+    /**
+     * Whether a download record, found by [song]'s id or by its file, says it is the listener's own YouTube Music
+     * upload: the answer whatever rebuilt [song] and whatever that dropped on the way.
+     */
+    fun isPersonalUpload(song: Song): Boolean {
+        val tracks = privateCollectionTracks()
+        if (song.videoId in tracks) return true
+        val records = _savedMetadata.value
+        if (records[song.videoId]?.isPersonalUpload(tracks) == true) return true
+        val file = song.localUri ?: _saved.value[song.videoId] ?: return false
+        return records.values.any { it.uri == file && it.isPersonalUpload(tracks) }
+    }
+
+    /** Tracks downloaded as part of one of the listener's own upload releases: what marks a record made before the flag. */
+    private fun privateCollectionTracks(): Set<String> =
+        _collections.value.values.filter { isPrivatelyOwnedBrowseId(it.id) }.flatMapTo(HashSet()) { it.videoIds }
+
     /** Returns all downloaded songs whose files still exist on disk. */
     suspend fun getDownloadedSongs(context: Context): List<Song> = withContext(Dispatchers.IO) {
         val metaMap = _savedMetadata.value
@@ -650,6 +695,8 @@ object Downloads {
         val seenUris = mutableSetOf<String>()
         val migratedAddedByUri = mutableMapOf<String, Long>()
         val migratedFormatByUri = mutableMapOf<String, String>()
+        val migratedUploadUris = mutableSetOf<String>()
+        val privateTracks = privateCollectionTracks()
 
         for ((_, meta) in metaMap) {
             // A downloaded music video and the catalogue track it resolved to
@@ -674,6 +721,8 @@ object Downloads {
                     ?: legacyYoutubeDownloadBadge(context, uri)?.also {
                         migratedFormatByUri[meta.uri] = it
                     }
+                val upload = meta.isPersonalUpload(privateTracks)
+                if (upload && !meta.personalUpload) migratedUploadUris += meta.uri
                 result.add(
                     Song(
                         videoId = meta.videoId,
@@ -686,6 +735,8 @@ object Downloads {
                         downloadFormat = downloadFormat,
                         localDateAddedSeconds = dateAddedSeconds,
                         localDateModifiedSeconds = dateModifiedSeconds,
+                        isVideo = meta.isVideo,
+                        videoType = personalUploadVideoType(upload),
                     )
                 )
             } else {
@@ -695,7 +746,7 @@ object Downloads {
                 metaMap.filterValues { it.uri == meta.uri }.keys.forEach(::forget)
             }
         }
-        if (migratedAddedByUri.isNotEmpty() || migratedFormatByUri.isNotEmpty()) {
+        if (migratedAddedByUri.isNotEmpty() || migratedFormatByUri.isNotEmpty() || migratedUploadUris.isNotEmpty()) {
             record(
                 saved = { it },
                 meta = { current ->
@@ -705,6 +756,7 @@ object Downloads {
                                 ?: migratedAddedByUri[saved.uri],
                             downloadFormat = saved.downloadFormat
                                 ?: migratedFormatByUri[saved.uri],
+                            personalUpload = saved.personalUpload || saved.uri in migratedUploadUris,
                         )
                     }
                 },
@@ -729,6 +781,7 @@ object Downloads {
             val record = _collections.value[collectionId] ?: return@withContext emptyList()
             val metadata = _savedMetadata.value
             val saved = _saved.value
+            val privateTracks = privateCollectionTracks()
             val metadataByUri = metadata.values.associateBy { it.uri }
             val seenUris = HashSet<String>()
 
@@ -765,6 +818,8 @@ object Downloads {
                     downloadFormat = meta.downloadFormat ?: legacyYoutubeDownloadBadge(context, uri),
                     localDateAddedSeconds = dateAddedSeconds,
                     localDateModifiedSeconds = dateModifiedSeconds,
+                    isVideo = meta.isVideo,
+                    videoType = personalUploadVideoType(meta.isPersonalUpload(privateTracks) || videoId in privateTracks),
                 )
             }
         }
@@ -981,6 +1036,7 @@ object Downloads {
         // rather than writing a second copy beside it.
         plan.alreadyAt?.let { uri ->
             remember(song, track, uri)
+            if (needsLyricsSnapshot(track)) saveLyricsSnapshot(track, LyricsTag.fetchForTrack(track))
             DownloadSession.done(id)
             clear(id)
             return
@@ -988,7 +1044,7 @@ object Downloads {
         val route = plan.route ?: error("Nothing to download")
 
         var pending: DownloadStore.Pending? = null
-        var lyrics: Deferred<LyricsTag.Embeddable?>? = null
+        var lyrics: Deferred<LyricsTag.Fetched?>? = null
         var artwork: Deferred<MediaTagger.Artwork?>? = null
         try {
             coroutineScope {
@@ -1007,8 +1063,14 @@ object Downloads {
                 // download it was only meant to decorate.
                 // HLS has no tag container, but its private offline package has
                 // sidecars for exactly the same lyrics and full-resolution cover.
-                if (route.taggable && (route.offlineHls != null || MediaTagger.carriesTags(route.extension))) {
-                    lyrics = async { LyricsTag.forTrack(track) }
+                // Lyrics are fetched for every container: the app-managed snapshot
+                // keeps them even where nothing can be embedded.
+                val tagged = route.taggable &&
+                    (route.offlineHls != null || MediaTagger.carriesTags(route.extension))
+                if (AppSettings.syncedLyrics.value) {
+                    lyrics = async { LyricsTag.fetchForTrack(track) }
+                }
+                if (tagged) {
                     artwork = async { MediaTagger.artworkFor(context, track) }
                 }
 
@@ -1017,6 +1079,7 @@ object Downloads {
                 if (alreadyThere != null) {
                     Log.d(TAG, "$name is already in Music; adopting it")
                     remember(song, track, alreadyThere)
+                    if (needsLyricsSnapshot(track)) saveLyricsSnapshot(track, lyrics?.await())
                     DownloadSession.done(id)
                     clear(id)
                     return@coroutineScope
@@ -1029,6 +1092,8 @@ object Downloads {
                         _active.update { it + (id to DownloadState.Running(fraction)) }
                         DownloadSession.running(id, fraction)
                     }
+                    val fetchedLyrics = lyrics?.await()
+                    val embedded = fetchedLyrics?.embeddable?.takeIf { tagged }
                     val savedUri = if (manifest.dash) {
                         OfflineDash.save(
                             context = context,
@@ -1036,7 +1101,7 @@ object Downloads {
                             url = manifest.url,
                             headers = manifest.headers,
                             onProgress = onSegment,
-                            lyrics = lyrics?.await(),
+                            lyrics = embedded,
                             artwork = artwork?.await(),
                         )
                     } else {
@@ -1046,11 +1111,12 @@ object Downloads {
                             url = manifest.url,
                             headers = manifest.headers,
                             onProgress = onSegment,
-                            lyrics = lyrics?.await(),
+                            lyrics = embedded,
                             artwork = artwork?.await(),
                         )
                     }
                     remember(song, track, savedUri, route.downloadFormat)
+                    saveLyricsSnapshot(track, fetchedLyrics)
                     DownloadSession.done(id)
                     clear(id)
                     Log.d(TAG, "saved offline ${if (manifest.dash) "DASH" else "HLS"} package for $name")
@@ -1066,7 +1132,8 @@ object Downloads {
                         DownloadSession.running(id, fraction)
                     }
                 }
-                val words = lyrics?.await()
+                val fetchedLyrics = lyrics?.await()
+                val words = fetchedLyrics?.embeddable?.takeIf { tagged }
                 val cover = artwork?.await()
                 // Publish only after metadata is part of the file. This keeps
                 // concurrent album workers from exposing untagged tracks.
@@ -1075,6 +1142,7 @@ object Downloads {
                 val savedUri = destination.commit()
                 pending = null
                 remember(song, track, savedUri, route.downloadFormat, artworkUri)
+                saveLyricsSnapshot(track, fetchedLyrics)
                 DownloadSession.done(id)
                 clear(id)
                 Log.d(TAG, "saved $name")
@@ -1408,7 +1476,19 @@ internal data class SavedSongMetadata(
     val downloadFormat: String? = null,
     /** Stable creation time for downloads that MediaStore does not index. */
     val dateAddedSeconds: Long? = null,
+    /** Whether the saved track is a music video, which keys its lyric offset; absent in older records. */
+    val isVideo: Boolean = false,
+    /** The listener's own YouTube Music upload; absent in older records, see [isPersonalUpload]. */
+    val personalUpload: Boolean = false,
 )
+
+/**
+ * Whether this record is the listener's own upload. A record from before [SavedSongMetadata.personalUpload] keeps
+ * no marker of its own, so it counts when the upload is still known this session or when it was downloaded as part
+ * of one of the listener's upload releases ([privateCollectionTracks]).
+ */
+internal fun SavedSongMetadata.isPersonalUpload(privateCollectionTracks: Set<String>): Boolean =
+    personalUpload || UploadedTracks.contains(videoId) || videoId in privateCollectionTracks
 
 /**
  * Dates for a downloaded file-backed row.

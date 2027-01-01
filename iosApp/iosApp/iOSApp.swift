@@ -18,6 +18,7 @@ struct iOSApp: App {
         IosKaraoke.shared.native = KaraokeNativeImpl()
         IosAutomix.shared.native = AutomixNativeImpl()
         IosLyricsVideo.shared.native = LyricsVideoNativeImpl()
+        IosConnectNative.shared.host = ConnectNativeImpl()
         _ = iOSApp.castNative // statics are lazy
         // Home-screen widgets: what they draw, and where their buttons' intents land. The engine goes along
         // so a widget tap that background-launched the app can play with no UI (iOS refuses to bring one up).
@@ -52,6 +53,9 @@ struct ComposeView: UIViewControllerRepresentable {
             registerTidalHls: { playlist, segments, headers in
                 TidalHlsServer.shared.register(playlist: playlist, segments: segments, headers: headers)
             },
+            reviveTidalHls: { url in
+                TidalHlsServer.shared.revive(url: url)
+            },
             onStatusBarLight: { light in host.light = light.boolValue }
         ))
         return host
@@ -73,8 +77,10 @@ final class StatusBarHost: UIViewController, UIGestureRecognizerDelegate {
         scrollToTopProbe.frame = view.bounds
         scrollToTopProbe.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(scrollToTopProbe)
-        scrollToTopProbe.addSubview(child.view)
-        scrollToTopProbe.layoutContent(child.view)
+        child.view.frame = view.bounds
+        child.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(child.view)
+        scrollToTopProbe.layoutProbe()
         child.didMove(toParent: self)
         content = child
         // UIKit sends the system tap to the native container. This also handles taps that the window
@@ -83,6 +89,19 @@ final class StatusBarHost: UIViewController, UIGestureRecognizerDelegate {
         tap.delegate = self
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
+        // Compose shows its first dialog or popup by un-hiding its layers window, sized to the whole screen.
+        NotificationCenter.default.addObserver(self, selector: #selector(fitComposeLayers),
+                                               name: UIWindow.didBecomeVisibleNotification, object: nil)
+    }
+
+    /// Compose 1.10 draws dialogs, popups and bottom sheets in its own UIWindow, made at the screen's bounds and never
+    /// resized with the scene, so a rotated iPad or a resized window left them at the old size. That window is known
+    /// only by its level. Compose 1.11 draws layers in the app window, and this can go.
+    @objc private func fitComposeLayers() {
+        guard let main = view.window, let scene = main.windowScene else { return }
+        for window in scene.windows where window !== main && window.windowLevel == .alert + 1 && window.frame != main.frame {
+            window.frame = main.frame
+        }
     }
 
     private let scrollToTopProbe = ScrollToTopProbe()
@@ -100,6 +119,7 @@ final class StatusBarHost: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        fitComposeLayers()
         guard let content else { return }
         // Keep the Compose viewport clear of Duo's system status column.
         // Use the current window's native safe rectangle on expanded phones;
@@ -118,7 +138,8 @@ final class StatusBarHost: UIViewController, UIGestureRecognizerDelegate {
         IosExpandedPhone.shared.update(left: Double(frame.minX - bounds.minX), top: Double(frame.minY - bounds.minY),
                                        right: Double(bounds.maxX - frame.maxX), bottom: Double(bounds.maxY - frame.maxY),
                                        unfolded: min(bounds.width, bounds.height) >= 600)
-        scrollToTopProbe.layoutContent(content.view)
+        if content.view.frame != bounds { content.view.frame = bounds }
+        scrollToTopProbe.layoutProbe()
     }
 
     override func viewSafeAreaInsetsDidChange() {
@@ -133,11 +154,13 @@ final class ScrollToTopProbe: UIScrollView, UIScrollViewDelegate {
     init() {
         super.init(frame: .zero)
         backgroundColor = .clear
+        isUserInteractionEnabled = false
         contentInsetAdjustmentBehavior = .never
         showsVerticalScrollIndicator = false
         showsHorizontalScrollIndicator = false
         delaysContentTouches = false
         canCancelContentTouches = false
+        bounces = false
         panGestureRecognizer.isEnabled = false
         pinchGestureRecognizer?.isEnabled = false
         keyboardDismissMode = .none
@@ -147,15 +170,25 @@ final class ScrollToTopProbe: UIScrollView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func layoutContent(_ child: UIView) {
-        // Give UIKit a scroll view just off the top and compensate for its offset so Compose
-        // keeps its full edge-to-edge viewport. Compose handles all user scrolling itself.
+    private static let restOffset = CGPoint(x: 0, y: 1)
+
+    func layoutProbe() {
+        // Keep a sibling UIScrollView just off the top so iOS offers it the status-bar tap without
+        // ever wrapping the Compose view inside a UIScrollView.
         let size = CGSize(width: bounds.width, height: bounds.height + 2)
         if contentSize != size { contentSize = size }
-        let offset = CGPoint(x: 0, y: 1)
+        let offset = Self.restOffset
         if contentOffset != offset { contentOffset = offset }
-        let childFrame = CGRect(origin: offset, size: bounds.size)
-        if child.frame != childFrame { child.frame = childFrame }
+    }
+
+    // This view carries the whole app: any offset change, a pan on a vertical drag Compose leaves unconsumed
+    // (the tab bar takes only horizontal ones) or UIKit scrolling it itself, slid the app over the black host.
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        gestureRecognizer === panGestureRecognizer ? false : super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if contentOffset != Self.restOffset { contentOffset = Self.restOffset }
     }
 
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {

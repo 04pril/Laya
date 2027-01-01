@@ -151,6 +151,11 @@ data class LyricLine(
     val alignment: LyricAlignment = LyricAlignment.Start,
     /** Display-only translation: drive its sweep and bloom from the original vocal. */
     val timingSource: LyricLine? = null,
+    /**
+     * Lines the source itself ships under this one on the same stamp — ALSong's
+     * pronunciation and Korean translation — drawn small beneath it, in order.
+     */
+    val annotations: List<String> = emptyList(),
 ) {
     val isGap: Boolean get() = text.isEmpty()
 

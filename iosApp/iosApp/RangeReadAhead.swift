@@ -13,15 +13,17 @@ final class RangeReadAhead {
     typealias Fetch = (_ start: Int64, _ end: Int64, _ done: @escaping (Data?) -> Void) -> (() -> Void)
 
     private struct Slot {
+        let id: UInt64
         let end: Int64
         var cancel: () -> Void = {}
         var data: Data?
-        var waiting: ((Data?) -> Void)?
+        var waiters: [(Data?) -> Void] = []
     }
 
     let depth: Int
     private let fetch: Fetch
     private var slots: [Int64: Slot] = [:]
+    private var nextSlotId: UInt64 = 0
 
     init(depth: Int, fetch: @escaping Fetch) {
         self.depth = depth
@@ -42,48 +44,68 @@ final class RangeReadAhead {
             window.append((offset, end))
             offset = end + 1
         }
-        let wanted = Set(window.map { $0.0 })
-        for (start, slot) in slots where !wanted.contains(start) && slot.waiting == nil {
-            slot.cancel()
+        let wanted = Dictionary(uniqueKeysWithValues: window)
+        for (start, slot) in slots where wanted[start] != slot.end && slot.waiters.isEmpty {
             slots[start] = nil
+            slot.cancel()
         }
         for (start, end) in window where slots[start] == nil {
-            slots[start] = Slot(end: end)
-            let cancel = fetch(start, end) { [weak self] data in self?.landed(start, end: end, data: data) }
-            slots[start]?.cancel = cancel
+            nextSlotId &+= 1
+            let slotId = nextSlotId
+            slots[start] = Slot(id: slotId, end: end)
+            let cancel = fetch(start, end) { [weak self] data in
+                self?.landed(start, end: end, slotId: slotId, data: data)
+            }
+            if slots[start]?.id == slotId {
+                slots[start]?.cancel = cancel
+            }
         }
     }
 
     /// Hands over [start, end] if it was fetched ahead: at once, or when it lands. nil means fetch it the usual way.
+    /// Reserve this range before rolling the window forward, and roll it before a synchronous delivery can reenter.
     /// Returns false when no read-ahead covers that range.
-    func take(_ start: Int64, end: Int64, _ deliver: @escaping (Data?) -> Void) -> Bool {
-        guard var slot = slots[start], slot.end == end else { return false }
-        if let data = slot.data {
-            slots[start] = nil
-            deliver(data)
-        } else {
-            slot.waiting = deliver
-            slots[start] = slot
+    func take(_ start: Int64, end: Int64, planNext: (limit: Int64, chunkBytes: Int64)? = nil,
+              _ deliver: @escaping (Data?) -> Void) -> Bool {
+        var taken = false
+        var ready: Data?
+        if var slot = slots[start], slot.end == end {
+            taken = true
+            if let data = slot.data {
+                slots[start] = nil
+                ready = data
+            } else {
+                slot.waiters.append(deliver)
+                slots[start] = slot
+            }
         }
-        return true
+        if let planNext { plan(after: end, limit: planNext.limit, chunkBytes: planNext.chunkBytes) }
+        if let ready { deliver(ready) }
+        return taken
     }
 
     func cancelAll() {
-        let all = slots.values
+        let all = Array(slots.values)
         slots.removeAll()
         for slot in all {
             slot.cancel()
-            slot.waiting?(nil)
+            for waiter in slot.waiters {
+                waiter(nil)
+            }
         }
     }
 
-    private func landed(_ start: Int64, end: Int64, data: Data?) {
-        guard var slot = slots[start], slot.end == end else { return }
+    private func landed(_ start: Int64, end: Int64, slotId: UInt64, data: Data?) {
+        guard var slot = slots[start], slot.id == slotId, slot.end == end else { return }
         // Only a complete range counts; a short one is fetched again the usual way.
         let complete = data.map { $0.count == Int(end - start + 1) } ?? false
-        if let waiting = slot.waiting {
+        if !slot.waiters.isEmpty {
+            let waiters = slot.waiters
             slots[start] = nil
-            waiting(complete ? data : nil)
+            let payload = complete ? data : nil
+            for waiter in waiters {
+                waiter(payload)
+            }
         } else if complete {
             slot.data = data
             slots[start] = slot

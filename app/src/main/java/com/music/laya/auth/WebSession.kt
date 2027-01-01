@@ -1,7 +1,23 @@
 package com.music.laya.auth
 
+import android.annotation.SuppressLint
+import android.content.Context
 import android.webkit.CookieManager
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.annotation.MainThread
+import androidx.webkit.WebStorageCompat
+import androidx.webkit.WebViewFeature
 import com.music.laya.data.DebugLog as Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 /** What the in-app browser is being opened for. */
 enum class WebSessionMode {
@@ -58,6 +74,107 @@ data class CapturedSession(
  * else, and shows barely a flicker while refusing to.
  */
 object BrowserSession {
+    private var discordDeletion: CompletableDeferred<Boolean>? = null
+
+    @MainThread
+    fun clearDiscordData(context: Context): Deferred<Boolean> {
+        discordDeletion?.let { return it }
+        val completion = CompletableDeferred<Boolean>()
+        discordDeletion = completion
+        fun finish(success: Boolean) {
+            discordDeletion = null
+            completion.complete(success)
+        }
+        val started = runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
+                WebStorageCompat.deleteBrowsingDataForSite(WebStorage.getInstance(), "discord.com") {
+                    finish(true)
+                }
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (!started) {
+            clearLegacyDiscordData()
+            CoroutineScope(Dispatchers.Main.immediate).launch {
+                finish(runCatching {
+                    withTimeoutOrNull(5_000) {
+                        clearLegacyDiscordLocalStorage(context.applicationContext)
+                    } == true
+                }.getOrDefault(false))
+            }
+        }
+        return completion
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun clearLegacyDiscordLocalStorage(context: Context): Boolean {
+        val view = WebView(context)
+        try {
+            view.settings.javaScriptEnabled = true
+            view.settings.domStorageEnabled = true
+            view.settings.blockNetworkLoads = true
+            // Legacy deleteOrigin does not remove localStorage. A synthetic page
+            // gives JavaScript the Discord origin without loading Discord's app.
+            for (domain in DISCORD_DOMAINS) {
+                for (host in listOf(domain, "www.$domain")) {
+                    val origin = "https://$host"
+                    val cleared = suspendCancellableCoroutine<Boolean> { continuation ->
+                        view.webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(view: WebView, url: String) {
+                                if (url != "$origin/" || !continuation.isActive) return
+                                view.evaluateJavascript(
+                                    """(function () {
+                                        if (location.origin !== '$origin') return false;
+                                        localStorage.clear();
+                                        return localStorage.length === 0;
+                                    })()""",
+                                ) { result ->
+                                    if (continuation.isActive) continuation.resume(result == "true")
+                                }
+                            }
+                        }
+                        view.loadDataWithBaseURL("$origin/", "<!doctype html>", "text/html", null, "$origin/")
+                    }
+                    if (!cleared) return false
+                }
+            }
+            return true
+        } finally {
+            view.destroy()
+        }
+    }
+
+    private fun clearLegacyDiscordData() {
+        val storage = runCatching { WebStorage.getInstance() }.getOrNull()
+        val manager = runCatching { CookieManager.getInstance() }.getOrNull()
+        for (domain in DISCORD_DOMAINS) {
+            for (host in listOf(domain, "www.$domain")) {
+                val origin = "https://$host"
+                runCatching { storage?.deleteOrigin(origin) }
+                if (manager == null) continue
+                for (path in DISCORD_PATHS) {
+                    runCatching {
+                        val url = "$origin$path"
+                        manager.getCookie(url)?.split(';')?.forEach { entry ->
+                            val name = entry.substringBefore('=').trim()
+                            if (name.isNotEmpty()) {
+                                val expired = "$name=; Max-Age=0; Path=$path; Secure"
+                                manager.setCookie(url, expired)
+                                manager.setCookie(url, "$expired; Domain=$host")
+                                if (host != domain) manager.setCookie(url, "$expired; Domain=$domain")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        runCatching { manager?.flush() }
+    }
+
+    private val DISCORD_DOMAINS = listOf("discord.com", "discordapp.com")
+    private val DISCORD_PATHS = listOf("/", "/login", "/register", "/app", "/channels", "/channels/@me")
 
     /**
      * Makes the in-app YouTube page use a saved account without asking Google

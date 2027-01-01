@@ -156,6 +156,24 @@ object QueueTimeline {
     }
 
     /**
+     * Finds the insertion index for appending tracks to the end of the current
+     * playing list: after [currentIndex], all upcoming [QueueTier.USER_QUEUE]
+     * items, and all upcoming [QueueTier.CONTEXT] items, ahead of
+     * [QueueTier.AUTOPLAY].
+     */
+    fun findContextEndInsertionIndex(
+        timeline: List<Song>,
+        currentIndex: Int,
+    ): Int {
+        if (timeline.isEmpty()) return 0
+        val start = (currentIndex + 1).coerceIn(0, timeline.size)
+        for (i in start until timeline.size) {
+            if (timeline[i].queueTier == QueueTier.AUTOPLAY) return i
+        }
+        return timeline.size
+    }
+
+    /**
      * Computes the jump plan and index permutation for tapping a track at [targetIndex].
      *
      * Invariants:

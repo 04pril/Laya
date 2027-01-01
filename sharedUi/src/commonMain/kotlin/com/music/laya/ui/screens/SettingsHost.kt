@@ -11,9 +11,37 @@ class PartyInfo(val code: String?, val memberCount: Int)
 /** One line describing the audio output ("sink · device · 48 kHz · PCM 16"), and the two facts rows branch on. */
 class AudioOutputInfo(val summary: String, val isUsb: Boolean, val isFloat: Boolean)
 
+/**
+ * What the bit-perfect output is doing, for Settings: the modes this phone can
+ * use, whether lossless tracks will go to it ([ready] fades the rows it
+ * bypasses), and the playing track's verdict.
+ */
+class BitPerfectUi(
+    val supported: Set<com.music.laya.data.settings.BitPerfectMode>,
+    val ready: Boolean = false,
+    val active: Boolean = false,
+    val deviceName: String? = null,
+    val sampleRateHz: Int = 0,
+    val outputBits: Int = 0,
+    val exact: Boolean = true,
+    val dacLimited: Boolean = false,
+    val fallbackReason: String? = null,
+    /** Volume control while direct USB output is active; null when unavailable. */
+    val dacVolume: DacVolumeUi? = null,
+)
+
+class DacVolumeUi(val minDb: Double, val maxDb: Double, val currentDb: Double, val software: Boolean = false)
+
 class RefreshRates(val supported: List<Int>, val selected: Int, val openBatterySettings: () -> Unit)
 
-class LocalMusicFolder(val label: String?, val pick: () -> Unit)
+class LocalMusicFolder(
+    val label: String?,
+    val pick: () -> Unit,
+    val unsetLabel: String? = null,
+    val clearTitle: String? = null,
+    val clearSubtitle: String? = null,
+    val clear: (() -> Unit)? = null,
+)
 
 class BackupActions(val export: () -> Unit, val import: () -> Unit)
 
@@ -49,10 +77,16 @@ interface SettingsHost {
     val hasExportDownloads: Boolean get() = true
     /** Whether this platform's player implements Direct Source Stream (Android only). */
     val hasDirectSourceStream: Boolean get() = false
+    /** null hides Bit-perfect output and its rows (iOS); see [BitPerfectUi]. */
+    val bitPerfect: StateFlow<BitPerfectUi>? get() = null
+    /** Sets the DAC's own attenuator while direct USB output holds it. */
+    fun setDacVolumeDb(db: Double) {}
     val hasSongCache: Boolean get() = false
     /** false hides "Show cache folder": only Android lists cached songs as a library folder. */
     val hasCacheFolder: Boolean get() = false
     val hasBackgroundService: Boolean get() = false
+    /** Whether song and collection menus offer the optional "Add to end of current list" action. */
+    val hasAppendToCurrentList: Boolean get() = false
     /**
      * false hides the rows that only drive Android's playback service: streaming quality ceilings,
      * prefer music only, loudness, crossfade / automix, don't repeat, hide status bar, version alignment.
@@ -69,6 +103,8 @@ interface SettingsHost {
     val appIconRow: (@Composable () -> Unit)? get() = null
     /** Android only: the lock-screen player's switch and the permissions it needs. */
     val lockScreenRow: (@Composable () -> Unit)? get() = null
+    val supportedLinksRow: (@Composable () -> Unit)? get() = null
+    val connectRow: (@Composable () -> Unit)? get() = null
 
     @Composable fun versionName(): String = ""
     @Composable fun appLanguageName(): String = ""

@@ -155,7 +155,9 @@ fun SourcesScreen(
     var verifying by remember { mutableStateOf<Pair<LosslessProvider, String>?>(null) }
     verifying?.let { (provider, configId) ->
         LosslessVerifyDialog(provider) {
-            if (!provider.session.verified.value) SourceRegistry.setEnabled(configId, false)
+            val verified = provider.session.verified.value
+            SourceRegistry.setEnabled(configId, verified)
+            LosslessSource.reverifyFinished(configId, verified)
             verifying = null
         }
     }
@@ -299,11 +301,15 @@ fun SourcesScreen(
                             ({ enabled ->
                                 if (config.kind == SourceKind.JIOSAAVN && enabled && !config.enabled) {
                                     onConfirmJioSaavn()
+                                } else if (config.kind.isLossless && enabled) {
+                                    // Drop any stale session before verification without flipping the switch on early;
+                                    // otherwise watchExpiry's verified=false collector can turn the row off and queue reverify.
+                                    LosslessSource.toggled(true, LosslessSource.providerFor(config.kind))
+                                        ?.let { verifying = it to config.id }
                                 } else {
                                     SourceRegistry.setEnabled(config.id, enabled)
                                     if (config.kind.isLossless) {
-                                        LosslessSource.toggled(enabled, LosslessSource.providerFor(config.kind))
-                                            ?.let { verifying = it to config.id }
+                                        LosslessSource.toggled(false, LosslessSource.providerFor(config.kind))
                                     }
                                 }
                             })
@@ -1001,6 +1007,8 @@ internal fun SourceEditorAlert(
     val isNew = SourceRegistry.config(config.id) == null
     var baseUrl by remember { mutableStateOf(config.baseUrl) }
     var userAgent by remember { mutableStateOf(config.userAgent) }
+    var apiKey by remember { mutableStateOf(config.apiKey) }
+    val muzo = SourceRegistry.isMuzo(baseUrl)
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     var statusIsGood by remember { mutableStateOf(false) }
@@ -1022,8 +1030,9 @@ internal fun SourceEditorAlert(
         status = null
         scope.launch {
             val identified = withContext(Dispatchers.IO) {
-                runCatching { SourceRegistry.identify(baseUrl.trim(), config.takeUnless { isNew }, userAgent) }
-                    .getOrElse { Result.failure(it) }
+                runCatching {
+                    SourceRegistry.identify(baseUrl.trim(), config.takeUnless { isNew }, userAgent, if (muzo) apiKey else "")
+                }.getOrElse { Result.failure(it) }
             }
             val found = identified.getOrNull()
             if (found == null) {
@@ -1095,7 +1104,7 @@ internal fun SourceEditorAlert(
         status = status,
         statusIsGood = statusIsGood,
         testing = busy,
-        canSubmit = baseUrl.isNotBlank(),
+        canSubmit = baseUrl.isNotBlank() && (!muzo || apiKey.isNotBlank()),
         onTest = { run(thenSave = false) },
         onSave = { run(thenSave = true) },
         onRemove = if (isNew) null else onDelete,
@@ -1103,6 +1112,8 @@ internal fun SourceEditorAlert(
         // A new agent is a new question, so the last answer no longer stands.
         onUserAgentChange = { userAgent = it; status = null },
         defaultUserAgent = AddonClient.DEFAULT_USER_AGENT,
+        apiKey = apiKey.takeIf { muzo },
+        onApiKeyChange = { apiKey = it; status = null },
         onDismiss = onDismiss,
     )
 }

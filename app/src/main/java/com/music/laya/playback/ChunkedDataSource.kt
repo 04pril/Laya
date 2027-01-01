@@ -1,7 +1,6 @@
 package com.music.laya.playback
 
 import android.net.Uri
-import android.util.Log
 import com.music.laya.data.TrackLog
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -11,7 +10,11 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import com.music.laya.data.innertube.PlayerClient
 import com.music.laya.data.innertube.StreamResolver
+import com.music.laya.data.sources.StreamMirrors
+import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.CancellationException
 
 /**
  * Fetches a stream as a run of bounded ranges instead of one open-ended read.
@@ -48,6 +51,7 @@ class ChunkedDataSource(
 ) : DataSource {
 
     private var baseSpec: DataSpec? = null
+    private var mirrorSpec: DataSpec? = null
     private var position = 0L
     private var bytesRemaining = 0L
     private var chunkRemaining = 0L
@@ -73,7 +77,6 @@ class ChunkedDataSource(
         val total = dataSpec.uri.getQueryParameter("clen")?.toLongOrNull()
         if (total == null) {
             passthrough = true
-            chunkOpen = true
             // Reported, not just thrown. Nothing but googlevideo carries `clen`,
             // so every module stream comes through this branch — and this was
             // the one open in the app whose refusal was neither logged nor
@@ -81,14 +84,11 @@ class ChunkedDataSource(
             // ExoPlaybackException with not one line naming the server that
             // produced it or the status it produced.
             try {
-                return upstream.open(dataSpec)
+                return openUpstream(dataSpec, opening = true)
             } catch (e: Exception) {
-                if (e !is InterruptedIOException) {
-                    // `host` is null exactly when the URL was too broken to
-                    // parse, which is the case most in need of naming — so fall
-                    // back to the string itself rather than logging "null".
-                    val who = dataSpec.uri.host ?: dataSpec.uri.toString().take(120)
-                    TrackLog.w(TAG, "$who refused the stream: ${e.message}")
+                if (!e.isCancellation()) {
+                    val who = dataSpec.uri.host ?: "unknown host"
+                    TrackLog.w(TAG, "$who refused the stream: ${e.refusalLabel()}")
                     report(dataSpec, e)
                 }
                 throw e
@@ -103,28 +103,28 @@ class ChunkedDataSource(
         }
         bytesRemaining = (end - position).coerceAtLeast(0L)
         rangeBytes = minOf(chunkBytes, PlayerClient.rangeBytesFor(dataSpec.uri.toString()))
-        if (bytesRemaining > 0) openChunk()
+        if (bytesRemaining > 0) openChunk(opening = true)
         return bytesRemaining
     }
 
-    private fun openChunk() {
+    private fun openChunk(opening: Boolean = false) {
         val length = minOf(rangeBytes, bytesRemaining)
-        val spec = requireNotNull(baseSpec).buildUpon()
+        val spec = (mirrorSpec ?: requireNotNull(baseSpec)).buildUpon()
             .setPosition(position)
             .setLength(length)
             .build()
         try {
-            upstream.open(spec)
+            openUpstream(spec, opening)
         } catch (e: Exception) {
             // Which client minted the URL is the first thing worth knowing when
             // a range is refused, and it isn't recoverable from anywhere else by
             // the time this surfaces as a playback error. A cancelled read-ahead
             // arrives here too and means nothing — see [AudioCache.prefetchQueue].
-            if (e !is InterruptedIOException) {
+            if (!e.isCancellation()) {
                 TrackLog.w(
                     TAG,
                     "range $position-${position + length - 1} refused for " +
-                        "${spec.uri.getQueryParameter("c")}: ${e.message}",
+                        "${spec.uri.getQueryParameter("c")}: ${e.refusalLabel()}",
                 )
                 // This is the only place a refusal of the *real* fetch is seen.
                 // Left here it is just a failed track; handed back, it is the
@@ -134,8 +134,56 @@ class ChunkedDataSource(
             throw e
         }
         chunkRemaining = length
-        chunkOpen = true
     }
+
+    private fun openUpstream(spec: DataSpec, opening: Boolean): Long {
+        chunkOpen = true
+        val original = try {
+            return upstream.open(spec)
+        } catch (e: IOException) {
+            if (!opening || e.isCancellation() || spec.httpMethod != DataSpec.HTTP_METHOD_GET) throw e
+            e
+        }
+        val mirrors = StreamMirrors.of(spec.uri.toString())
+        val tried = mutableSetOf(spec.uri.host?.lowercase())
+        for (url in mirrors) {
+            val uri = Uri.parse(url)
+            val host = uri.host?.lowercase() ?: continue
+            if ((uri.scheme != "http" && uri.scheme != "https") || !tried.add(host)) continue
+            if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+            try {
+                closeChunk()
+            } catch (e: IOException) {
+                if (e.isCancellation()) throw e
+                throw original
+            }
+            if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+            val mirror = spec.buildUpon()
+                .setUri(uri)
+                .setHttpRequestHeaders(spec.httpRequestHeaders.filterKeys { it.lowercase() in MIRROR_HEADERS })
+                .build()
+            chunkOpen = true
+            try {
+                val opened = upstream.open(mirror)
+                mirrorSpec = mirror
+                return opened
+            } catch (e: IOException) {
+                if (e.isCancellation()) throw e
+            }
+        }
+        throw original
+    }
+
+    private fun Exception.isCancellation(): Boolean =
+        Thread.currentThread().isInterrupted ||
+            generateSequence<Throwable>(this) { it.cause }
+                .any {
+                    it is InterruptedException || it is CancellationException ||
+                        (it is InterruptedIOException && it !is SocketTimeoutException)
+                }
+
+    private fun Exception.refusalLabel(): String =
+        if (this is HttpDataSource.InvalidResponseCodeException) "HTTP $responseCode" else javaClass.simpleName
 
     /**
      * Hands a refusal back to whoever minted the URL that was refused.
@@ -182,13 +230,15 @@ class ChunkedDataSource(
         }
     }
 
-    override fun getUri(): Uri? = upstream.uri ?: baseSpec?.uri
+    override fun getUri(): Uri? =
+        if (mirrorSpec != null) baseSpec?.uri else upstream.uri ?: baseSpec?.uri
 
     override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
 
     override fun close() {
         closeChunk()
         baseSpec = null
+        mirrorSpec = null
         bytesRemaining = 0L
         chunkRemaining = 0L
     }
@@ -198,6 +248,9 @@ class ChunkedDataSource(
 
         /** Enough to ride out a truncated range, not enough to hang on a dead one. */
         const val MAX_EMPTY_RANGES = 3
+
+        // Addon stream headers are shared across mirrors; credentials and custom headers are not.
+        val MIRROR_HEADERS = setOf("user-agent", "accept", "accept-encoding", "accept-language", "range")
     }
 
     /** Wraps [upstream]'s sources so everything opened through it is ranged. */

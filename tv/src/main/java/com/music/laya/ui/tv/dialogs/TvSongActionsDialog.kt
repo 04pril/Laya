@@ -52,7 +52,8 @@ import com.music.laya.R
 import com.music.laya.data.LikeState
 import com.music.laya.data.SongInfo
 import com.music.laya.data.SongInfoRepository
-import com.music.laya.data.compactCount
+import com.music.laya.data.rows
+import com.music.laya.ui.components.label
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.model.BrowseType
 import com.music.laya.data.model.LikeStatus
@@ -330,13 +331,7 @@ private fun TvSongInfoDialog(song: Song, onDismiss: () -> Unit) {
         value = SongInfoRepository.load(song)
     }
     val unavailable = stringResource(R.string.song_info_unavailable)
-    val rows = listOf(
-        R.string.song_info_album to (info?.album ?: song.albumName),
-        R.string.song_info_release_date to (info?.releaseDate ?: info?.releaseYear),
-        R.string.song_info_views to info?.views?.let(::compactCount),
-        R.string.song_info_likes to info?.likes,
-        R.string.song_info_comments to info?.comments,
-    )
+    val rows = info.rows(song)
     TvDialog(
         title = stringResource(R.string.song_info),
         message = listOf(song.title, song.artist).filter { it.isNotBlank() }.joinToString(" · "),
@@ -346,9 +341,9 @@ private fun TvSongInfoDialog(song: Song, onDismiss: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            rows.forEachIndexed { index, (label, value) ->
+            rows.forEachIndexed { index, (field, value) ->
                 TvListRow(
-                    title = stringResource(label),
+                    title = stringResource(field.label),
                     // "…" while the lookup is out; "Not available" once it has
                     // answered without this one.
                     value = value ?: if (info != null) unavailable else "…",
@@ -467,7 +462,7 @@ fun TvAddToPlaylistDialog(
                         title = playlist.title,
                         value = playlist.subtitle.takeIf { it.isNotBlank() },
                         onClick = {
-                            viewModel.addToPlaylists(listOf(playlist), song) { added, already, _ ->
+                            viewModel.addToPlaylists(listOf(playlist), song) { added, already, _, _ ->
                                 result = when {
                                     added > 0 -> context.getString(R.string.tv_added_to, playlist.title)
                                     already > 0 -> context.getString(R.string.tv_already_in, playlist.title)

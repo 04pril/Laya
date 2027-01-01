@@ -14,6 +14,7 @@ struct LayaWidgetBundle: WidgetBundle {
         LibraryWidget()
         if #available(iOS 18.0, *) {
             RecognizeControl()
+            PlaybackControl()
         }
         RecognitionLiveActivity()
     }
@@ -30,6 +31,27 @@ struct RecognizeControl: ControlWidget {
         }
         .displayName("Recognize Music")
         .description("Identify the song playing around you with Laya.")
+    }
+}
+
+@available(iOS 18.0, *)
+struct PlaybackControl: ControlWidget {
+    struct Provider: ControlValueProvider {
+        var previewValue: LayaWidgetSnapshot { LayaWidgetSnapshot() }
+        func currentValue() async throws -> LayaWidgetSnapshot { LayaWidgetStore.load() }
+    }
+
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: LayaWidgetStore.playbackControlKind, provider: Provider()) { snapshot in
+            let playing = snapshot.hasTrack && snapshot.isPlaying
+            ControlWidgetToggle(isOn: playing, action: LayaPlaybackToggleIntent()) {
+                Label(snapshot.title.isEmpty ? "Laya" : snapshot.title, systemImage: playing ? "pause.fill" : "play.fill")
+            } valueLabel: { isOn in
+                Text(isOn ? "Playing" : "Paused")
+            }
+        }
+        .displayName("Play or Pause")
+        .description("Resume or pause Laya without opening it.")
     }
 }
 

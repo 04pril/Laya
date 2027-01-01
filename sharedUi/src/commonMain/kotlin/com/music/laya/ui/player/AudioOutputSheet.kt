@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -47,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -94,6 +96,7 @@ internal fun AudioOutputSheet(
     val outputs = rememberAudioOutputs()
     val cast by PlayerPlatform.host.castState.collectAsStateWithLifecycle()
     val watch by PlayerPlatform.host.watchOutput.collectAsStateWithLifecycle()
+    val connect by PlayerPlatform.host.connectOutput.collectAsStateWithLifecycle()
     // A watch comes and goes; ask again each time the drawer opens.
     LaunchedEffect(Unit) { PlayerPlatform.host.refreshWatchOutput() }
 
@@ -134,6 +137,12 @@ internal fun AudioOutputSheet(
                 WatchRow(watch = watch, onClick = { PlayerPlatform.host.selectWatchOutput() })
             }
             if (cast.supported) CastRow(cast = cast, onClick = onOpenCast)
+            if (connect.available) {
+                ConnectRow(connect = connect, onClick = {
+                    onDismiss()
+                    PlayerPlatform.host.openConnectPicker()
+                })
+            }
         }
 
         Spacer(Modifier.height(10.dp))
@@ -264,6 +273,8 @@ private fun AudioPipelineRow(onClick: () -> Unit) {
 private fun ReverbRow() {
     val haptics = rememberHaptics()
     val enabled by PlayerSettings.reverbEnabled.collectAsStateWithLifecycle()
+    // A track going out bit-perfect skips every effect, so the switch would do nothing.
+    val locked by PlayerPlatform.host.bitPerfectReady.collectAsStateWithLifecycle()
     val toggle = { on: Boolean ->
         haptics.play(if (on) Haptic.ToggleOn else Haptic.ToggleOff)
         PlayerSettings.setReverbEnabled(on)
@@ -271,10 +282,12 @@ private fun ReverbRow() {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (locked) 0.38f else 1f)
             .clip(ROW_SHAPE)
             .background(Color.White.copy(alpha = if (enabled) 0.10f else 0.05f))
             .toggleable(
                 value = enabled,
+                enabled = !locked,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 role = Role.Switch,
@@ -310,10 +323,10 @@ private fun ReverbRow() {
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = stringResource(Res.string.reverb_subtitle),
+                text = stringResource(if (locked) Res.string.bit_perfect_effect_locked else Res.string.reverb_subtitle),
                 style = MaterialTheme.typography.labelMedium,
                 color = Color.White.copy(alpha = 0.55f),
-                maxLines = 1,
+                maxLines = if (locked) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
@@ -469,6 +482,70 @@ private fun WatchRow(watch: WatchOutputUi, onClick: () -> Unit) {
         if (active) {
             Icon(
                 imageVector = Icons.Rounded.Check,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConnectRow(connect: ConnectOutputUi, onClick: () -> Unit) {
+    val haptics = rememberHaptics()
+    val active = connect.active
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ROW_SHAPE)
+            .background(Color.White.copy(alpha = if (active) 0.10f else 0.05f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {
+                haptics.play(Haptic.Select)
+                onClick()
+            }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = if (active) 0.16f else 0.08f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Devices,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = if (active) 1f else 0.7f),
+                modifier = Modifier.size(21.dp),
+            )
+        }
+        Spacer(Modifier.width(13.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = connect.title,
+                style = MaterialTheme.typography.bodyLarge.copy(
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                ),
+                color = Color.White.copy(alpha = if (active) 1f else 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = connect.subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.55f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (!active) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = null,
                 tint = Color.White,
                 modifier = Modifier.size(20.dp),

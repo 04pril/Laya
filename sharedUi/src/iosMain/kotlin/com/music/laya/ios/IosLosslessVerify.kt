@@ -158,7 +158,7 @@ private fun IosLosslessVerificationAttempt(provider: LosslessProvider, onClose: 
     var ready by remember { mutableStateOf(false) }
     LaunchedEffect(provider) {
         // The app's URLSession proxy hooks do not configure WebKit.
-        if (IosNative.host?.configureBrowser(webView.configuration.websiteDataStore) == false) {
+        if (IosNative.host?.configureBrokerBrowser(webView.configuration.websiteDataStore) == false) {
             failure = proxyUnavailable
             return@LaunchedEffect
         }

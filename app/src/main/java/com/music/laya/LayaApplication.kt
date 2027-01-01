@@ -6,6 +6,7 @@ import android.content.Intent
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import com.music.laya.recognition.recognizeShortcutIntents
+import com.music.laya.widget.PlaybackShortcutActivity
 import androidx.core.graphics.drawable.IconCompat
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
@@ -37,6 +38,7 @@ import com.music.laya.playback.LastPlayed
 import com.music.laya.playback.MusicLink
 import com.music.laya.playback.BoundedContextPersistence
 import com.music.laya.playback.OriginalVersion
+import com.music.laya.playback.PlaybackStartupDiagnostics
 import com.music.laya.data.innertube.Innertube
 import com.music.laya.data.innertube.AndroidStreamHooks
 import com.music.laya.data.listentogether.ListenTogether
@@ -62,11 +64,15 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         if (com.music.laya.proxy.AppProxyRelaunchActivity.isRelaunchProcess(this)) return
+        com.music.laya.data.innertube.UploadedTracks.install(
+            com.russhwolf.settings.SharedPreferencesSettings(getSharedPreferences("laya_known_uploads", MODE_PRIVATE)),
+        )
         val selectedRoute = com.music.laya.proxy.AppProxyStore.read(this)
         val proxyScope = com.music.laya.proxy.AppProxyStore.scope(this)
         val route = com.music.laya.proxy.AppWireGuard.startAtProcessLaunch(this,
             if (proxyScope == com.music.laya.data.AppProxyScope.OFF) com.music.laya.data.AppProxyRoute.DIRECT else selectedRoute)
         com.music.laya.data.Http.configureAtStartup(route.route, route.proxyAuthorization, proxyScope)
+        com.music.laya.data.LocalSongInfo.install(this)
         com.music.laya.ui.theme.SFProDisplay = androidx.compose.ui.text.font.FontFamily(
             androidx.compose.ui.text.font.Font(R.font.sf_pro_display_regular, androidx.compose.ui.text.font.FontWeight.W400),
             androidx.compose.ui.text.font.Font(R.font.sf_pro_display_medium, androidx.compose.ui.text.font.FontWeight.W500),
@@ -77,6 +83,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         // The player is drawn by the shared UI module; this is what it reads
         // underneath — settings, the Canvas decoder, outputs, the party.
         AndroidStreamHooks.installEarly()
+        PlaybackStartupDiagnostics.init(this)
         // Karaoke's vocal model ships in the assets; ONNX Runtime wants a file,
         // so it is copied out the first time karaoke runs. Where builds that
         // downloaded it kept their copy goes.
@@ -122,6 +129,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         }
         registerShortcuts()
         LyricsTranslation.cacheDir = cacheDir.toOkioPath()
+        com.music.laya.data.lyrics.DownloadedLyricsStore.init(java.io.File(filesDir, "downloaded_lyrics").toOkioPath())
         com.music.laya.data.aifilter.AiSongs.warmUp()
         // PlaybackService shares this process, so seeding the cookie here means
         // stream resolution is authenticated from the first play onwards.
@@ -137,12 +145,15 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         val backgroundInit = thread(name = "startup-init") {
             // Tidal/Qobuz broker sessions are secrets, so the encrypted store; wired before the
             // registry builds those sources, which read it.
-            com.music.laya.auth.EncryptedPrefs.open(this, "laya_lossless", "laya_lossless_plain").let { prefs ->
+            com.music.laya.auth.EncryptedPrefs.open(this, "laya_lossless", "laya_lossless_plain", preferPlainOnRecovery = true).let { prefs ->
                 com.music.laya.data.sources.lossless.LosslessStore.read = { prefs.getString(it, null) }
                 com.music.laya.data.sources.lossless.LosslessStore.write = { key, value -> prefs.edit().putString(key, value).apply() }
             }
-            // A session that ran out while the app was closed is reported (and its source switched off) like any other.
-            com.music.laya.data.sources.lossless.LosslessProvider.all.forEach { it.session.reload() }
+            val losslessStoreDegraded = com.music.laya.auth.EncryptedPrefs.isTransientFallback("laya_lossless")
+            if (!losslessStoreDegraded) {
+                // A session that ran out while the app was closed is reported (and its source switched off) like any other.
+                com.music.laya.data.sources.lossless.LosslessProvider.all.forEach { it.session.reload() }
+            }
             // Tidal's DASH manifests, played by ExoPlayer from a file; segment URLs are absolute.
             java.io.File(cacheDir, "lossless-manifests").let { dir ->
                 dir.deleteRecursively()
@@ -152,20 +163,22 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
                 }
             }
             SourceRegistry.init(AndroidSourcesHost(this))
-            com.music.laya.data.sources.LosslessSource.watchExpiry(CoroutineScope(Dispatchers.Main)) { provider ->
-                val notice = if (provider.session.verificationLoss.value == VerificationLoss.Rejected) {
-                    R.string.lossless_verify_rejected_notice
-                } else {
-                    R.string.lossless_verify_expired_notice
+            if (!losslessStoreDegraded) {
+                com.music.laya.data.sources.LosslessSource.watchExpiry(CoroutineScope(Dispatchers.Main)) { provider ->
+                    val notice = if (provider.session.verificationLoss.value == VerificationLoss.Rejected) {
+                        R.string.lossless_verify_rejected_notice
+                    } else {
+                        R.string.lossless_verify_expired_notice
+                    }
+                    android.widget.Toast.makeText(
+                        this,
+                        getString(notice, provider.label),
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
                 }
-                android.widget.Toast.makeText(
-                    this,
-                    getString(notice, provider.label),
-                    android.widget.Toast.LENGTH_LONG,
-                ).show()
+                // Renews a session before it ends even with the app closed; a failure is a notification.
+                com.music.laya.data.sources.LosslessReminderAlarms.install(this, CoroutineScope(Dispatchers.Main))
             }
-            // Renews a session before it ends even with the app closed; a failure is a notification.
-            com.music.laya.data.sources.LosslessReminderAlarms.install(this, CoroutineScope(Dispatchers.Main))
             AndroidStreamHooks.initInnerTubeX(this)
             // Its own directory: canvas clips are looping video, not audio, and
             // belong in a cache AudioCache's own limit and eviction policy were
@@ -254,18 +267,24 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
         // The public "apps open right now" count; see Presence.
         com.music.laya.data.presence.AndroidPresence.install(this)
         backgroundInit.join()
-        // Each time the app comes to the front, a held Tidal / Qobuz session is renewed (at most every ten
-        // minutes a provider): it then lasts a full term from the last use, not from the last captcha (#72).
+        com.music.laya.connect.AndroidConnect.init(this)
+        // Each time the app comes to the front, a held Tidal / Qobuz session is renewed (at most once an
+        // hour a provider): it then lasts a full term from the last use, not from the last captcha (#72).
         val lastEarlyRenewal = mutableMapOf<String, Long>()
         androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : androidx.lifecycle.DefaultLifecycleObserver {
                 override fun onStart(owner: androidx.lifecycle.LifecycleOwner) {
                     val now = System.currentTimeMillis()
-                    com.music.laya.data.sources.lossless.LosslessProvider.all.forEach { provider ->
-                        if (provider.session.expiresAtMs.value == null) return@forEach
-                        if (lastEarlyRenewal[provider.id]?.let { now - it < 10 * 60_000L } == true) return@forEach
+                    val due = com.music.laya.data.sources.lossless.LosslessProvider.all.filter { provider ->
+                        if (provider.session.expiresAtMs.value == null) return@filter false
+                        if (lastEarlyRenewal[provider.id]?.let { now - it < 60 * 60_000L } == true) return@filter false
                         lastEarlyRenewal[provider.id] = now
-                        CoroutineScope(Dispatchers.Main).launch { runCatching { provider.session.renewEarly() } }
+                        true
+                    }
+                    if (due.isNotEmpty()) {
+                        CoroutineScope(Dispatchers.Main).launch {
+                            for (provider in due) runCatching { provider.session.renewEarly() }
+                        }
                     }
                 }
             },
@@ -354,29 +373,39 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
     }
 
     /**
-     * The launcher's long-press entries — Search, as Spotify has, and Recognize
-     * music, as Shazam has. Dynamic rather than a static shortcuts.xml because
+     * The launcher's long-press entries — Play/Pause, Search and Recognize.
+     * Dynamic rather than a static shortcuts.xml because
      * the dev and prod flavours are different packages, and a static shortcut
      * has to name its package outright. Re-published on every start, which also
      * re-labels them after a language change; a launcher that rate-limits or
      * refuses shortcuts just goes without.
      */
     private fun registerShortcuts() {
+        val playbackIntent = Intent(PlaybackShortcutActivity.ACTION, null, this, PlaybackShortcutActivity::class.java)
+        val playback = if (packageManager.resolveActivity(playbackIntent, 0) != null) {
+            ShortcutInfoCompat.Builder(this, SHORTCUT_PLAYBACK)
+                .setShortLabel(getString(R.string.tile_playback))
+                .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_playback))
+                .setIntent(playbackIntent)
+                .setRank(0)
+                .build()
+        } else {
+            null
+        }
         val search = ShortcutInfoCompat.Builder(this, SHORTCUT_SEARCH)
             .setShortLabel(getString(R.string.search))
             .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_search))
             .setIntent(Intent(MusicLink.ACTION_OPEN_SEARCH, null, this, MainActivity::class.java))
-            .setRank(0)
+            .setRank(1)
             .build()
         val recognize = ShortcutInfoCompat.Builder(this, SHORTCUT_RECOGNIZE)
             .setShortLabel(getString(R.string.recognize_title))
             .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_recognize))
             .setIntents(recognizeShortcutIntents(this))
-            .setRank(1)
+            .setRank(2)
             .build()
         runCatching {
-            ShortcutManagerCompat.pushDynamicShortcut(this, search)
-            ShortcutManagerCompat.pushDynamicShortcut(this, recognize)
+            ShortcutManagerCompat.addDynamicShortcuts(this, listOfNotNull(playback, search, recognize))
         }
     }
 
@@ -386,6 +415,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
 
         private const val SHORTCUT_SEARCH = "search"
         private const val SHORTCUT_RECOGNIZE = "recognize"
+        private const val SHORTCUT_PLAYBACK = "playback"
 
         /**
          * One-time move from region-less script tags to regional ones.

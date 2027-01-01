@@ -362,6 +362,11 @@ jobs:
             -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8 -Djava.net.preferIPv4Stack=true"
           ./gradlew --stop
 
+      - name: Build app-local WireGuard
+        run: |
+          export PATH="/opt/homebrew/bin:$PATH"
+          SDK_NAME=iphoneos bash WireGuard/build-ios.sh
+
       - name: Build app (unsigned)
         run: |
           xcodebuild \

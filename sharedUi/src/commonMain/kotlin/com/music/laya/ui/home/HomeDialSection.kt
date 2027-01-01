@@ -6,6 +6,8 @@ package com.music.laya.ui.home
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
@@ -18,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -68,6 +71,8 @@ fun LazyListScope.homeDialItems(
     maxGridHeight: Dp?,
     onScrollToFeed: () -> Unit,
     withArtists: Boolean,
+    /** [dialsSideBySide] for the list's width: the Artists page shares the Speed Dial's item, beside it. */
+    sideBySide: Boolean,
 ) {
     // The chips scroll away with the list, as Melo's do; the title above them stays.
     if (inputs.chips.isNotEmpty()) {
@@ -82,10 +87,24 @@ fun LazyListScope.homeDialItems(
         }
     }
     if (dials == null) return
+    val artists = showsArtistPage(inputs, dials, withArtists)
+    if (artists && sideBySide) {
+        item(key = SPEED_DIAL_KEY, contentType = SPEED_DIAL_KEY) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                Box(Modifier.weight(1f)) {
+                    DialPages(inputs, dials, loading, onOpen, onMore, maxGridHeight, onScrollToFeed)
+                }
+                Box(Modifier.weight(1f)) {
+                    ArtistPage(dials.artists, onOpen, onMore, maxGridHeight, onScrollToFeed)
+                }
+            }
+        }
+        return
+    }
     item(key = SPEED_DIAL_KEY, contentType = SPEED_DIAL_KEY) {
         DialPages(inputs, dials, loading, onOpen, onMore, maxGridHeight, onScrollToFeed)
     }
-    if (showsArtistPage(inputs, dials, withArtists)) {
+    if (artists) {
         item(key = ARTIST_DIAL_KEY, contentType = ARTIST_DIAL_KEY) {
             ArtistPage(dials.artists, onOpen, onMore, maxGridHeight, onScrollToFeed)
         }

@@ -85,8 +85,9 @@ object BoundedQueuePlanner {
         window: QueueWindow,
         materialized: List<QueueWindowEntry>,
         repeatAll: Boolean,
+        force: Boolean = false,
     ): List<QueueWindowEntry> {
-        if (materialized.size >= LOW_WATER) return emptyList()
+        if (!force && materialized.size >= LOW_WATER) return emptyList()
         val desired = physicalUpcoming(window, repeatAll)
         if (materialized.size > desired.size) return emptyList()
         if (materialized.indices.any { !sameEntry(materialized[it], desired[it]) }) {
@@ -95,14 +96,60 @@ object BoundedQueuePlanner {
         return desired.drop(materialized.size)
     }
 
+    /**
+     * Whether every remaining canonical track of the active cycle has already
+     * been materialized and continuation loading has terminated. Only then can
+     * user-appended tail tracks enter the physical player without jumping ahead
+     * of unmaterialized album/playlist tracks.
+     */
+    fun canMaterializePendingTail(
+        window: QueueWindow,
+        materialized: List<QueueWindowEntry>,
+        continuationState: ContinuationState,
+    ): Boolean {
+        if (!continuationState.isTerminal()) return false
+        val activeRemaining = window.upcoming(WINDOW_AHEAD, repeatAll = false)
+        if (activeRemaining.size >= WINDOW_AHEAD) return false
+        val posOf = window.posOf
+        val highestMaterializedPos = materialized
+            .asSequence()
+            .filter { it.cycleId == window.cycleId }
+            .mapNotNull { posOf.getOrNull(it.canonicalIndex) }
+            .maxOrNull()
+            ?: window.cursor
+        return activeRemaining.none { entry ->
+            val pos = posOf.getOrNull(entry.canonicalIndex) ?: -1
+            pos > highestMaterializedPos
+        }
+    }
+
+    /**
+     * Prefix of [pendingTail] that fits in the remaining physical look-ahead
+     * window once the active canonical cycle has reached its end.
+     */
+    fun tailToMaterialize(
+        window: QueueWindow,
+        materializedCanonical: List<QueueWindowEntry>,
+        materializedTailCount: Int,
+        pendingTail: List<Song>,
+        continuationState: ContinuationState,
+    ): List<Song> {
+        if (pendingTail.isEmpty()) return emptyList()
+        if (!canMaterializePendingTail(window, materializedCanonical, continuationState)) return emptyList()
+        val activeCanonicalCount = materializedCanonical.count { it.cycleId == window.cycleId }
+        val room = (WINDOW_AHEAD - activeCanonicalCount - materializedTailCount).coerceAtLeast(0)
+        return pendingTail.take(room)
+    }
+
     fun autoplayEligible(
         window: QueueWindow,
         continuationState: ContinuationState,
         repeatAll: Boolean,
+        hasPendingTail: Boolean = false,
     ): Boolean = !repeatAll &&
+        !hasPendingTail &&
         window.upcoming(1, repeatAll = false).isEmpty() &&
         continuationState.isTerminal()
-
     /** Repeat-all may cross a cycle boundary only after continuation is terminal. */
     fun canRepeat(continuationState: ContinuationState): Boolean = continuationState.isTerminal()
 

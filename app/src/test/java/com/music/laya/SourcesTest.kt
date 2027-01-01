@@ -1587,10 +1587,10 @@ class SourcesTest {
     fun `matches the plain Mayonaka row across the wave-dash spellings`() {
         // Mixed kanji+kana titles keep their two as-written queries: the
         // transliteration is partial (kanji has no reading) and is not asked.
-        // ("with me" is eaten as a feat. marker on both sides alike; the wave
-        // dash is a word break, so the query keeps "stay" a separate word.)
+        // The wave dash is a word break, so the query keeps "stay with me"
+        // as separate words.
         assertEquals(
-            listOf("真夜中のドア stay miki matsubara", "真夜中のドア stay"),
+            listOf("真夜中のドア stay with me miki matsubara", "真夜中のドア stay with me"),
             TrackMatcher.queries(
                 TrackMatcher.Target(
                     "真夜中のドア〜stay with me - Mayonaka no Door~stay with me",

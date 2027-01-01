@@ -35,7 +35,10 @@ actual fun ktorClient(config: HttpClientConfig<*>.() -> Unit): HttpClient = Http
  * (an associated object keyed by the `layaCatalogRoute` selector), which the
  * proxy reads when the session is created.
  */
-actual fun catalogKtorClient(config: HttpClientConfig<*>.() -> Unit): HttpClient = HttpClient(Darwin) {
+actual fun catalogKtorClient(
+    retryOnConnectionFailure: Boolean,
+    config: HttpClientConfig<*>.() -> Unit,
+): HttpClient = HttpClient(Darwin) {
     engine { configureSession { markCatalogRoute() } }
     config()
 }

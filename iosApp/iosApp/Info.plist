@@ -17,6 +17,7 @@
 		<string>id</string>
 		<string>it</string>
 		<string>ja</string>
+		<string>ko</string>
 		<string>pl</string>
 		<string>pt</string>
 		<string>ru</string>
@@ -46,6 +47,10 @@
 	<string>$(LAYA_DEFAULT_REGULAR_YOUTUBE_ONLY)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<!-- Self-hosted addons are often plain http on the home network. -->
@@ -53,6 +58,15 @@
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
+		<!-- ALSong's lyric web service only answers plain http. -->
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>lyrics.alsong.co.kr</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<!-- Replay and lyrics cards: "Save" adds the picture to the photo library (add-only, nothing is read). -->
 	<key>NSMicrophoneUsageDescription</key>
@@ -63,11 +77,12 @@
 	<string>Laya saves your Replay and lyrics cards to your photo library when you tap Save.</string>
 	<!-- Google Cast discovery: the default media receiver's id is CC1AD845 (CastOptionsProvider on Android). -->
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Laya finds Chromecasts and Google Cast speakers on your Wi-Fi so you can play music on them.</string>
+	<string>Laya finds Google Cast devices and other devices running Laya Connect on your Wi-Fi so you can cast music or move playback between devices.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_googlecast._tcp</string>
 		<string>_CC1AD845._googlecast._tcp</string>
+		<string>_laya-connect._tcp</string>
 	</array>
 	<!-- laya://party/<CODE> invites; the https invite links need an associated domain the party server would have to host. -->
 	<key>CFBundleURLTypes</key>

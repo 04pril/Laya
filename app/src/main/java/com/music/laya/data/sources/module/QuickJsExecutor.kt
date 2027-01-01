@@ -132,7 +132,8 @@ internal object QuickJsExecutor {
         }
         evicted.forEach { runCatching { it.close() } }
 
-        TrackLog.d(TAG, "QuickJsExecutor.loadModule($moduleId) fetchBase=$fetchBase jsCodeLength=${jsCode.length}")
+        val safeBase = if (fetchBase.isNotBlank()) redactModuleUrl(fetchBase) else "(none)"
+        TrackLog.d(TAG, "QuickJsExecutor.loadModule($moduleId) fetchBase=$safeBase jsCodeLength=${jsCode.length}")
         return withContext(Dispatchers.Default) {
             runCatching { newEngine(jsCode, fetchBase) }
                 .onSuccess { qjs ->

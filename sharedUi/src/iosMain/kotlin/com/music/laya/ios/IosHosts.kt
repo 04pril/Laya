@@ -7,6 +7,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.material.icons.rounded.Lock
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.all_cache_cleared
+import com.music.laya.sharedui.resources.connect_choose_device
+import com.music.laya.sharedui.resources.connect_moved_to
+import com.music.laya.sharedui.resources.connect_title
+import com.music.laya.sharedui.resources.connect_turn_on
+import com.music.laya.sharedui.resources.folder_unavailable
+import com.music.laya.sharedui.resources.laya_folder_only
+import com.music.laya.sharedui.resources.stop_using_folder
+import com.music.laya.sharedui.resources.stop_using_folder_subtitle
 import com.music.laya.sharedui.resources.image_cache_cleared
 import com.music.laya.sharedui.resources.song_cache_cleared
 import org.jetbrains.compose.resources.stringResource
@@ -18,13 +26,16 @@ import com.music.laya.data.canvas.CanvasRepository
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsTranslation
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.data.settings.LyricsDisplayMode
 import com.music.laya.data.settings.LastPlayerScreen
 import com.music.laya.data.settings.LibraryViewType
 import com.music.laya.ui.AppUiHost
 import com.music.laya.ui.player.AudioOutputDevice
 import com.music.laya.ui.player.CanvasVideoSpec
+import com.music.laya.ui.player.ConnectOutputUi
 import com.music.laya.ui.player.LyricsRomanizationResult
 import com.music.laya.ui.player.LyricsTranslationResult
 import com.music.laya.ui.player.OutputFormatUi
@@ -32,6 +43,7 @@ import com.music.laya.ui.player.PlayerHost
 import com.music.laya.ui.player.PlayerSettingsSource
 import com.music.laya.ui.player.SystemVolume
 import com.music.laya.ui.screens.SettingsHost
+import com.music.laya.ui.screens.LocalMusicFolder
 import dev.chrisbanes.haze.HazeState
 import platform.Foundation.NSBundle
 import platform.UIKit.UIDevice
@@ -39,7 +51,9 @@ import platform.UIKit.UIUserInterfaceIdiomPad
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
@@ -53,6 +67,7 @@ internal object IosSettingsHost : SettingsHost {
     override val hasAutomix = true
     override val hasLiquidGlassOption = false
     override val party = IosParty.info
+    override val connectRow: (@Composable () -> Unit) = { IosConnectSettingsRow() }
     override val hasDownloads = true
     override val carIntegrationName = "CarPlay"
 
@@ -67,6 +82,19 @@ internal object IosSettingsHost : SettingsHost {
     override val hasQualityOptions = true // the Wi-Fi / mobile-data ceilings decide whether addons are asked
     override val appIconRow: (@Composable () -> Unit)?
         get() = if (IosAppIcon.supported) ({ IosAppIconPicker() }) else null
+
+    @Composable
+    override fun rememberLocalFolder(uri: String): LocalMusicFolder {
+        val lost = stringResource(Res.string.folder_unavailable)
+        return LocalMusicFolder(
+            label = androidx.compose.runtime.remember(uri, lost) { IosLocalMusic.folderLabel(lost) },
+            pick = IosLocalMusic::pickFolder,
+            unsetLabel = stringResource(Res.string.laya_folder_only),
+            clearTitle = stringResource(Res.string.stop_using_folder),
+            clearSubtitle = stringResource(Res.string.stop_using_folder_subtitle),
+            clear = IosLocalMusic::clearFolder,
+        )
+    }
     @Composable
     override fun versionName() =
         NSBundle.mainBundle.objectForInfoDictionaryKey("CFBundleShortVersionString") as? String ?: "1.0"
@@ -138,8 +166,10 @@ internal object IosPlayerHost : PlayerHost {
     override fun QueueSelectionActions(queue: List<com.music.laya.data.model.Song>, currentIndex: Int, locked: Boolean) = IosQueueSelection(queue, currentIndex, locked)
 
 
-    override fun cachedCanvas(song: Song): CanvasArtwork? = CanvasRepository.cached(song)
-    override suspend fun canvasFor(song: Song): CanvasArtwork? = CanvasRepository.canvasFor(song)
+    override fun cachedCanvas(song: Song): CanvasArtwork? =
+        song.takeUnless { it.isLocalFile || IosDeviceAudio.isImported(it.videoId) || it.isPersonalUpload() }?.let(CanvasRepository::cached)
+    override suspend fun canvasFor(song: Song): CanvasArtwork? =
+        if (song.isLocalFile || IosDeviceAudio.isImported(song.videoId) || song.isPersonalUpload()) null else CanvasRepository.canvasFor(song)
 
     @Composable
     override fun CanvasVideo(spec: CanvasVideoSpec, modifier: Modifier) = IosCanvasVideo(spec, modifier)
@@ -185,6 +215,26 @@ internal object IosPlayerHost : PlayerHost {
     override val outputFormat = MutableStateFlow(OutputFormatUi())
     override val party = IosParty.ui
     override val castState = IosCast.ui
+    override val connectOutput: StateFlow<ConnectOutputUi> by lazy {
+        combine(IosConnect.enabled, IosConnect.state, IosCustomization.language) { enabled, state, _ ->
+            val remote = state.remotePlaying.takeIf { enabled }
+            ConnectOutputUi(
+                available = true,
+                title = getString(Res.string.connect_title),
+                subtitle = when {
+                    remote != null -> getString(Res.string.connect_moved_to, remote.name)
+                    !enabled -> getString(Res.string.connect_turn_on)
+                    else -> getString(Res.string.connect_choose_device)
+                },
+                active = remote != null,
+            )
+        }.stateIn(MainScope(), SharingStarted.Eagerly, ConnectOutputUi())
+    }
+
+    override fun openConnectPicker() {
+        IosConnect.retryStart()
+        IosConnect.pickerOpen.value = true
+    }
 
     @Composable
     override fun CastDialog(hazeState: HazeState, onDismiss: () -> Unit) = IosCastDialog(hazeState, onDismiss)
@@ -197,7 +247,7 @@ internal object IosPlayerHost : PlayerHost {
 
     override suspend fun translateLyrics(trackId: String, lines: List<LyricLine>, targetLanguageTag: String) =
         when (val result = LyricsTranslation.translate(trackId, lines, targetLanguageTag)) {
-            is LyricsTranslation.Result.Translated -> LyricsTranslationResult.Translated(result.lines)
+            is LyricsTranslation.Result.Translated -> LyricsTranslationResult.Translated(result.lines, result.engine)
             is LyricsTranslation.Result.SameLanguage -> LyricsTranslationResult.SameLanguage(result.language)
             LyricsTranslation.Result.Unavailable -> LyricsTranslationResult.Unavailable
         }
@@ -212,6 +262,10 @@ internal object IosPlayerHost : PlayerHost {
     /** The newest notice, shown by [LayaIosApp] as a snackbar. */
     val messages = MutableStateFlow<String?>(null)
     override fun showMessage(message: String) { messages.value = message }
+
+    override fun copyTrackLog(song: Song) {
+        MainScope().launch { showMessage("Copied ${com.music.laya.ios.copyTrackLog(song)} log lines") }
+    }
 
     /** [showMessage] for a catalogue string, resolved off the caller's thread of control. */
     fun showMessage(res: StringResource, vararg args: Any) {
@@ -246,6 +300,9 @@ private object IosPlayerSettings : PlayerSettingsSource {
     override val reduceDynamicBlur get() = AppSettings.reduceDynamicBlur
     override val reverbEnabled get() = AppSettings.reverbEnabled
     override val showNerdStats get() = AppSettings.showNerdStats
+    override val showAudioSource get() = AppSettings.showAudioSource
+    override val showLosslessReason get() = AppSettings.showLosslessReason
+    override val showTotalDuration get() = AppSettings.showTotalDuration
     override val showBestPart get() = AppSettings.showBestPart
     override val smartAnalysis get() = AppSettings.smartAnalysis
     override val smartFadeEnabled get() = AppSettings.smartFadeEnabled
@@ -262,4 +319,5 @@ private object IosPlayerSettings : PlayerSettingsSource {
     override fun setLastPlayerScreen(value: LastPlayerScreen) = AppSettings.setLastPlayerScreen(value)
     override fun setLyricsOffsetMs(value: Int) = AppSettings.setLyricsOffsetMs(value)
     override fun setReverbEnabled(value: Boolean) = AppSettings.setReverbEnabled(value)
+    override fun setShowTotalDuration(value: Boolean) = AppSettings.setShowTotalDuration(value)
 }

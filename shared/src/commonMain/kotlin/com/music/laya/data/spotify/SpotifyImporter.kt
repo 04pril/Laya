@@ -9,6 +9,7 @@ import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.NetHttp
 import com.music.laya.platform.ioDispatcher
+import com.music.laya.playback.PartySyncLogic
 import com.fleeksoft.ksoup.Ksoup
 import io.ktor.http.URLBuilder
 import io.ktor.http.Url
@@ -21,16 +22,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.concurrent.atomics.AtomicInt
+import kotlin.coroutines.cancellation.CancellationException
 
 /** Single track metadata extracted from a Spotify playlist. */
 data class SpotifyImportTrack(
     val title: String,
     val artist: String,
+    val id: String? = null,
     val durationMs: Int = 0,
 )
 
@@ -89,30 +93,7 @@ object SpotifyImporter {
 
     internal suspend fun fetchPublicPlaylist(playlistId: String, includeTracks: Boolean = false): PublicPlaylist =
         withContext(ioDispatcher) {
-            val url = "https://open.spotify.com/embed/playlist/$playlistId"
-            val html = NetHttp.execute(HttpRequest(url, headers = mapOf("User-Agent" to USER_AGENT))).let { response ->
-                val body = response.text()
-                if (!response.isSuccessful || body.isBlank()) {
-                    error("Failed to load Spotify playlist (HTTP ${response.code})")
-                }
-                body
-            }
-
-            // Extract <script id="__NEXT_DATA__" type="application/json">...</script>
-            val scriptRegex = Regex("""<script id="__NEXT_DATA__" type="application/json">(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
-            val match = scriptRegex.find(html)
-                ?: error("Could not parse Spotify playlist metadata. Make sure the playlist is public.")
-
-            val jsonString = match.groupValues[1]
-            val root = json.parseToJsonElement(jsonString).jsonObject
-
-            val props = root["props"]?.jsonObject
-                ?.get("pageProps")?.jsonObject
-            val stateData = props?.get("state")?.jsonObject
-                ?.get("data")?.jsonObject
-                ?.get("entity")?.jsonObject
-                ?: props?.get("entity")?.jsonObject
-                ?: error("Spotify playlist entity missing or private")
+            val (props, stateData, html) = embedEntity("playlist", playlistId)
 
             val playlistTitle = stateData["name"]?.jsonPrimitive?.content
                 ?: stateData["title"]?.jsonPrimitive?.content
@@ -143,7 +124,8 @@ object SpotifyImporter {
                     ?: ""
                 if (title.isNotBlank()) {
                     val durationMs = obj["duration"]?.jsonPrimitive?.intOrNull ?: 0
-                    tracks.add(SpotifyImportTrack(title.trim(), subtitle.trim(), durationMs))
+                    val id = spotifyTrackIdOfRow(obj["uri"]?.jsonPrimitive?.contentOrNull)
+                    tracks.add(SpotifyImportTrack(title.trim(), subtitle.trim(), id, durationMs))
                 }
             }
 
@@ -155,7 +137,7 @@ object SpotifyImporter {
             // own query, with the anonymous token the embed hands out, pages
             // through the rest; if it refuses, the 100 already read stand.
             if (tracks.size >= EMBED_TRACK_LIMIT) {
-                val token = props?.get("state")?.jsonObject
+                val token = props["state"]?.jsonObject
                     ?.get("settings")?.jsonObject
                     ?.get("session")?.jsonObject
                     ?.get("accessToken")?.jsonPrimitive?.content
@@ -169,18 +151,67 @@ object SpotifyImporter {
             PublicPlaylist(playlist, tracks)
         }
 
+    private data class EmbedPage(val props: JsonObject, val entity: JsonObject, val html: String)
+
+    private suspend fun embedEntity(kind: String, id: String): EmbedPage {
+        val url = "https://open.spotify.com/embed/$kind/$id"
+        val response = NetHttp.execute(HttpRequest(url, headers = mapOf("User-Agent" to USER_AGENT)))
+        val html = response.text()
+        if (!response.isSuccessful || html.isBlank()) error("Failed to load Spotify $kind (HTTP ${response.code})")
+        val match = Regex("""<script id="__NEXT_DATA__" type="application/json">(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
+            .find(html) ?: error("Could not parse Spotify $kind metadata. Make sure the $kind is public.")
+        val props = json.parseToJsonElement(match.groupValues[1]).jsonObject["props"]?.jsonObject
+            ?.get("pageProps")?.jsonObject ?: error("Spotify $kind entity missing or private")
+        val entity = props["state"]?.jsonObject?.get("data")?.jsonObject?.get("entity")?.jsonObject
+            ?: props["entity"]?.jsonObject ?: error("Spotify $kind entity missing or private")
+        return EmbedPage(props, entity, html)
+    }
+
+    suspend fun fetchTrack(trackId: String): SpotifyTrack = withContext(ioDispatcher) {
+        val (_, entity) = embedEntity("track", trackId)
+        val title = (entity["name"] ?: entity["title"])?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: error("Spotify track has no title")
+        val artist = (entity["artists"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull }
+            ?.joinToString(", ")
+            ?: entity["subtitle"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        SpotifyTrack(trackId, title, artist.trim(), null, entity["duration"]?.jsonPrimitive?.intOrNull ?: 0, null)
+    }
+
+    suspend fun oEmbed(kind: String, id: String): Pair<String?, String?> = withContext(ioDispatcher) {
+        try {
+            val url = URLBuilder("https://open.spotify.com/oembed").apply {
+                param("url", "https://open.spotify.com/$kind/$id")
+            }.buildString()
+            val response = NetHttp.execute(HttpRequest(url))
+            if (!response.isSuccessful) return@withContext null to null
+            val root = json.parseToJsonElement(response.text()).jsonObject
+            root["title"]?.jsonPrimitive?.contentOrNull to root["thumbnail_url"]?.jsonPrimitive?.contentOrNull
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null to null
+        }
+    }
+
     /**
      * The YouTube Music song that is [track], or null if there is none: the
      * best candidate by title, artist, length and album, and failing that the
      * search's first hit.
      */
-    suspend fun matchTrack(track: SpotifyTrack): Song? {
+    suspend fun matchTrack(track: SpotifyTrack): Song? =
+        matchTrack(track, YtMusicRepository::search)
+
+    internal suspend fun matchTrack(
+        track: SpotifyTrack,
+        search: suspend (String, SearchFilter) -> Result<List<SearchResult>>,
+    ): Song? {
         val query = listOf(track.title, track.artist).filter { it.isNotBlank() }.joinToString(" ")
-        val candidates = YtMusicRepository.search(query, SearchFilter.SONGS).getOrNull()
+        val candidates = search(query, SearchFilter.SONGS).getOrNull()
             ?.filterIsInstance<SearchResult.Track>()
             ?.map { it.song }
             .orEmpty()
-        return TrackMatcher.best(
+        val matchedSong = TrackMatcher.best(
             candidates,
             TrackMatcher.Target(
                 title = track.title,
@@ -189,6 +220,12 @@ object SpotifyImporter {
                 album = track.album,
             ),
         ) ?: candidates.firstOrNull()
+        return matchedSong?.withCatalogueEvidence()
+    }
+
+    private fun Song.withCatalogueEvidence(): Song {
+        val status = PartySyncLogic.catalogueStatusForStorage(this)
+        return if (status == partyCatalogueStatus) this else copy(partyCatalogueStatus = status)
     }
 
     /** Tracks the embed page lists before it cuts off. */
@@ -239,7 +276,8 @@ object SpotifyImporter {
                     ?.joinToString(", ")
                     .orEmpty()
                 val durationMs = (data["duration"] as? JsonObject)?.get("totalMilliseconds")?.jsonPrimitive?.intOrNull ?: 0
-                out.add(SpotifyImportTrack(title, artist, durationMs))
+                val id = spotifyTrackIdOfRow(data["uri"]?.jsonPrimitive?.contentOrNull)
+                out.add(SpotifyImportTrack(title, artist, id, durationMs))
             }
             val total = content["totalCount"]?.jsonPrimitive?.content?.toIntOrNull() ?: break
             offset += items.size
@@ -256,6 +294,14 @@ object SpotifyImporter {
     suspend fun resolveToSongs(
         tracks: List<SpotifyImportTrack>,
         language: String? = null,
+        onProgress: (completed: Int, total: Int) -> Unit,
+    ): Pair<List<Song>, List<SpotifyImportTrack>> =
+        resolveToSongs(tracks, language, YtMusicRepository::search, onProgress)
+
+    internal suspend fun resolveToSongs(
+        tracks: List<SpotifyImportTrack>,
+        language: String?,
+        search: suspend (String, SearchFilter) -> Result<List<SearchResult>>,
         onProgress: (completed: Int, total: Int) -> Unit,
     ): Pair<List<Song>, List<SpotifyImportTrack>> = coroutineScope {
         val total = tracks.size
@@ -282,7 +328,7 @@ object SpotifyImporter {
                         "${track.title} ${track.artist}".trim()
                     }
 
-                    val searchResult = YtMusicRepository.search(query, SearchFilter.SONGS).getOrNull()
+                    val searchResult = search(query, SearchFilter.SONGS).getOrNull()
                     val candidates = searchResult?.filterIsInstance<SearchResult.Track>()?.map { it.song }.orEmpty()
 
                     val target = TrackMatcher.Target(
@@ -308,14 +354,15 @@ object SpotifyImporter {
                         bestMatch
                     }
 
-                    val done = completedCount.addAndFetch(1)
-                    onProgress(done, total)
-
-                    if (matchedSong != null) {
-                        Pair(matchedSong, null)
+                    val result = if (matchedSong != null) {
+                        Pair(matchedSong.withCatalogueEvidence(), null)
                     } else {
                         Pair(null, track)
                     }
+
+                    val done = completedCount.addAndFetch(1)
+                    onProgress(done, total)
+                    result
                 }
             }
         }

@@ -109,6 +109,7 @@ kotlin {
             implementation("androidx.core:core-ktx:1.15.0")
             implementation("androidx.appcompat:appcompat:1.7.0")
             implementation("androidx.palette:palette-ktx:1.0.0")
+            implementation("androidx.window:window:1.5.0")
         }
         iosMain.dependencies {
             // The 1.7.3 pin above is the Android anchor. On iOS a klib built against

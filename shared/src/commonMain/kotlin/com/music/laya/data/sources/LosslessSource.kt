@@ -5,9 +5,11 @@ import com.music.laya.data.model.Song
 import com.music.laya.data.sources.lossless.LosslessProvider
 import com.music.laya.data.sources.lossless.LosslessStore
 import com.music.laya.data.sources.lossless.VerificationRequired
+import com.music.laya.data.sources.lossless.ZarzSession
 import kotlinx.coroutines.CoroutineScope
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.AudioQuality
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +17,16 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
+import kotlin.time.Duration
+
+internal interface BrokerCooldownSource {
+    fun brokerCooldownRemaining(foreground: Boolean): Duration?
+}
+
+internal fun logResolvedSourceStream(source: String, stream: SourceStream): SourceStream {
+    TrackLog.d("Laya", "  ✓ $source ${stream.format.summary}")
+    return stream
+}
 
 /**
  * The built-in Tidal or Qobuz source. Silent — no search, no stream — until the listener has
@@ -23,7 +35,7 @@ import kotlinx.coroutines.launch
  */
 class LosslessSource(
     override val config: SourceConfig,
-) : MusicSource, SourceRegistry.ConfigBacked {
+) : MusicSource, SourceRegistry.ConfigBacked, BrokerCooldownSource {
 
     val provider: LosslessProvider = providerFor(config.kind)
 
@@ -31,12 +43,23 @@ class LosslessSource(
     override val kind: SourceKind get() = config.kind
     override val displayName: String get() = config.label.ifBlank { kind.label }
 
+    override fun brokerCooldownRemaining(foreground: Boolean): Duration? =
+        provider.session.takeIf { it.verified.value }?.failFastCooldownRemaining(foreground)
+
     override suspend fun health(): SourceHealth =
         if (provider.session.verified.value) SourceHealth.Ok("Verified") else SourceHealth.Rejected("Verifies when turned on")
 
     override suspend fun search(query: String, limit: Int, waitForAll: Boolean, request: StreamRequest?): List<Song> {
-        if (!provider.session.verified.value) return emptyList()
-        return provider.search(query, limit).map { track ->
+        if (!provider.session.verified.value) {
+            currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+            return emptyList()
+        }
+        val tracks = if (request != null) {
+            provider.searchForResolution(query, limit)
+        } else {
+            provider.search(query, limit)
+        }
+        return tracks.map { track ->
             Song(
                 videoId = SourceRegistry.trackKey(config.id, track.id),
                 title = track.title,
@@ -51,16 +74,19 @@ class LosslessSource(
     }
 
     override suspend fun stream(trackId: String, request: StreamRequest): SourceStream? {
-        if (!provider.session.verified.value) return null
+        if (!provider.session.verified.value) {
+            currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+            return null
+        }
         val stream = try {
             provider.stream(trackId)
         } catch (e: VerificationRequired) {
             TrackLog.w(TAG, "${provider.label}: verification required; check the Sources screen")
+            currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
             return null
         } ?: return null
         if (stream.transport != null && !SourceRegistry.host.acceptTransport(stream.url, stream.transport)) return null
-        TrackLog.d(TAG, "  ✓ ${provider.label} ${stream.format.summary} ${stream.url.take(96)}")
-        return SourceStream(url = stream.url, format = stream.format)
+        return logResolvedSourceStream(provider.label, SourceStream(url = stream.url, format = stream.format))
     }
 
     companion object {
@@ -82,7 +108,10 @@ class LosslessSource(
 
         /** [provider]'s session losses, starting with one already standing when collection begins. */
         fun lossesOf(provider: LosslessProvider): Flow<Unit> =
-            provider.session.lost.onSubscription { if (provider.session.expired.value) emit(Unit) }
+            lossesOf(provider.session)
+
+        private fun lossesOf(session: ZarzSession): Flow<Unit> =
+            session.lost.onSubscription { if (session.expired.value) emit(Unit) }
 
         fun kindOf(provider: LosslessProvider): SourceKind =
             if (provider == LosslessProvider.Qobuz) SourceKind.QOBUZ else SourceKind.TIDAL
@@ -153,25 +182,28 @@ class LosslessSource(
             scope: CoroutineScope,
             inUse: Flow<Boolean> = losslessInUse,
             switchOff: (LosslessProvider) -> Boolean = ::switchOffInRegistry,
+            sessionFor: (LosslessProvider) -> ZarzSession = { it.session },
             notify: suspend (LosslessProvider) -> Unit,
         ) {
             LosslessProvider.all.forEach { provider ->
+                val session = sessionFor(provider)
                 val owed = MutableStateFlow(false)
-                scope.launch { lossesOf(provider).collect { if (switchOff(provider)) owed.value = true } }
+                scope.launch { lossesOf(session).collect { if (switchOff(provider)) owed.value = true } }
                 // Belt and braces for the report above, which fires once: a session already gone
                 // before this run (cleared in an earlier one, the switch left on) is never reported
                 // again, and the row sat "on" with nothing behind it. No session, no switch — at
-                // startup and whenever it drops. Silent: the notice stays with a real loss. Turning
+                // startup and whenever it drops. An expired session stays held during re-grant.
+                // Silent: the notice stays with a real loss. Turning
                 // the switch on by hand doesn't change [verified], so it doesn't fight the verify flow.
                 // Not for a loss happening now ([ZarzSession.expired]): that one is the collector above's to switch
                 // off, as it owes the notice only for a switch it turned off itself, and this one used to get there
                 // first — every session lost while the app ran went off without a word.
                 scope.launch {
-                    provider.session.verified.collect { if (!it && !provider.session.expired.value) switchOff(provider) }
+                    session.verified.collect { if (!it && !session.expired.value) switchOff(provider) }
                 }
                 scope.launch {
                     while (true) {
-                        provider.session.renewOrCheck()
+                        session.renewOrCheck()
                         delay(CHECK_EVERY_MS)
                     }
                 }
@@ -179,7 +211,7 @@ class LosslessSource(
                     combine(owed, inUse) { due, wanted -> due && wanted }.distinctUntilChanged().collect { due ->
                         if (!due) return@collect
                         owed.value = false
-                        if (provider.session.expired.value) notify(provider)
+                        if (session.expired.value) notify(provider)
                     }
                 }
             }

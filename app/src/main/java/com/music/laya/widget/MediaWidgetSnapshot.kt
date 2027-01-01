@@ -1,6 +1,8 @@
 package com.music.laya.widget
 
 import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Everything a home-screen widget needs to know about playback.
@@ -29,7 +31,8 @@ internal data class MediaWidgetSnapshot(
      * it, a widget would answer a tap by leaving the play glyph exactly where it
      * was — the one thing that makes a control feel broken. `playWhenReady`
      * flips the instant the command lands, which is also what the media
-     * notification shows.
+     * notification shows. A parked track is the exception: its play request
+     * still stands, but nothing happens until Play is pressed.
      */
     val isPlaying: Boolean,
     val hasPrevious: Boolean,
@@ -49,6 +52,9 @@ internal data class MediaWidgetSnapshot(
     val hasTrack: Boolean get() = mediaId != null
 
     companion object {
+
+        private val _live = MutableStateFlow<MediaWidgetSnapshot?>(null)
+        val live = _live.asStateFlow()
 
         val EMPTY = MediaWidgetSnapshot(
             mediaId = null,
@@ -73,6 +79,7 @@ internal data class MediaWidgetSnapshot(
                 .putBoolean(KEY_CAN_LIKE, snapshot.canLike)
                 .putBoolean(KEY_SHUFFLE, snapshot.shuffleEnabled)
                 .apply()
+            _live.value = snapshot
         }
 
         /** The last state published by the live playback service. */

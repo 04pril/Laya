@@ -1,12 +1,17 @@
 package com.music.laya.data.sources.lossless
 
+import com.music.laya.data.LosslessMissReason
 import com.music.laya.data.TrackLog
+import com.music.laya.data.innertube.ExtractionPriority
+import com.music.laya.data.sources.SourceResolver
 import com.music.laya.data.sources.StreamFormat
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.NetHttp
 import com.music.laya.platform.ioDispatcher
 import io.ktor.http.encodeURLParameter
 import kotlin.io.encoding.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -38,64 +43,74 @@ data class LosslessTrack(
 /** [transport] is `dash` when [url] is a manifest rather than the file itself. */
 data class LosslessStream(val url: String, val format: StreamFormat, val transport: String? = null)
 
+internal class TidalTokenCache {
+    class Token(val value: String, val expiresAt: Instant)
+
+    private val lock = Mutex()
+    private var token: Token? = null
+
+    suspend fun get(fetch: suspend () -> Token): Token = lock.withLock {
+        token?.takeIf { Clock.System.now() < it.expiresAt } ?: fetch().also { token = it }
+    }
+
+    suspend fun reject(used: Token) = lock.withLock {
+        if (token === used) token = null
+    }
+}
+
 /**
  * The built-in Tidal and Qobuz sources: catalogue search against each service's own public web
  * API, streams through the broker the SpotiFLAC extensions use — see [ZarzSession]. Logic ported
  * from SpotiFLAC-Extension `tidal-web` and `qobuz-web` (LGPL-3.0).
  */
 sealed class LosslessProvider(val id: String, val label: String, appVersion: String) {
-    val session = ZarzSession(appVersion) { userAgent }
+    val session = ZarzSession(appVersion) { "Mornye/$appVersion" }
 
     abstract suspend fun search(query: String, limit: Int): List<LosslessTrack>
+
+    /** Search used during automatic playback/download resolution; may skip pointless public fallback during broker cooldown. */
+    internal open suspend fun searchForResolution(query: String, limit: Int): List<LosslessTrack> =
+        search(query, limit)
 
     /** Null when the provider has no lossless copy; throws [VerificationRequired] when unverified. */
     abstract suspend fun stream(trackId: String): LosslessStream?
 
     /** One-use ticket the broker wants before a stream call, bound to the track being asked for. */
-    protected suspend fun ticket(provider: String, resource: String): String {
-        val payload = session.post(
-            "/tickets",
-            buildJsonObject {
-                put("capability", "download_ticket")
-                put("provider", provider)
-                put("resource_hash", ZarzSession.sha256Hex("$provider:track:${resource.lowercase()}"))
-            },
-        )
-        return (payload.str("ticket_id").ifBlank { payload.str("ticket") }).ifBlank {
-            throw ZarzException("Ticket response held no ticket")
-        }
+    protected fun ticket(provider: String, resource: String): JsonObject = buildJsonObject {
+        put("capability", "download_ticket")
+        put("provider", provider)
+        put("resource_hash", ZarzSession.sha256Hex("$provider:track:${resource.lowercase()}"))
     }
 
     data object Tidal : LosslessProvider("tidal", "Tidal", "tidal-web@1.2.5") {
         private const val API = "https://tidal.com/v1"
         private const val CLIENT_ID = "txNoH4kkV41MfH25"
         private const val CLIENT_KEY = "dQjy0MinCEvxi1O4UmxvxWnDjt4cgHBPw8ll6nYBk98="
-        private val tokenLock = Mutex()
-        private var token = ""
-        private var tokenExpires = Instant.DISTANT_PAST
+        private val tokens = TidalTokenCache()
 
         /** Tidal's signed-out web session: search answers nothing else since 2026-11-20. */
-        private suspend fun accessToken(): String = tokenLock.withLock {
-            if (token.isNotBlank() && Clock.System.now() < tokenExpires) return token
+        private suspend fun accessToken(): TidalTokenCache.Token = tokens.get {
             val response = http(
                 "https://auth.tidal.com/v1/oauth2/token",
                 method = "POST",
                 body = "client_id=$CLIENT_ID&client_secret=${CLIENT_KEY.encodeURLParameter()}&grant_type=client_credentials",
                 contentType = "application/x-www-form-urlencoded",
             )
-            val body = response.second?.jsonObject ?: throw ZarzException("Tidal token request failed (HTTP ${response.first})")
-            token = body.str("access_token").ifBlank { throw ZarzException("Tidal gave no access token") }
+            val body = response.second?.jsonObject
+                ?: throw ZarzException("Tidal token request failed (HTTP ${response.first})", brokerMissReason(response.first))
+            val token = body.str("access_token").ifBlank { throw ZarzException("Tidal gave no access token") }
             val lifetime = body["expires_in"]?.jsonPrimitive?.intOrNull ?: 3600
-            tokenExpires = Clock.System.now() + (lifetime - 60).coerceAtLeast(60).seconds
-            token
+            TidalTokenCache.Token(token, Clock.System.now() + (lifetime - 60).coerceAtLeast(60).seconds)
         }
 
         override suspend fun search(query: String, limit: Int): List<LosslessTrack> {
             val url = "$API/search/tracks?query=${query.encodeURLParameter()}&limit=$limit&offset=0" +
                 "&countryCode=US&locale=en_US&deviceType=BROWSER"
-            val (code, body) = http(url, headers = mapOf("Authorization" to "Bearer ${accessToken()}"))
-            if (code == 401) token = ""
-            val items = body?.jsonObject?.get("items")?.jsonArray ?: throw ZarzException("Tidal search failed (HTTP $code)")
+            val used = accessToken()
+            val (code, body) = http(url, headers = mapOf("Authorization" to "Bearer ${used.value}"))
+            if (code == 401) tokens.reject(used)
+            val items = body?.jsonObject?.get("items")?.jsonArray
+                ?: throw ZarzException("Tidal search failed (HTTP $code)", brokerMissReason(code))
             return items.mapNotNull { element ->
                 val track = element.jsonObject
                 if (track["streamReady"]?.jsonPrimitive?.contentOrNull == "false") return@mapNotNull null
@@ -116,19 +131,20 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
 
         // LOSSLESS (16/44.1). The broker answers with a plain FLAC URL or, more often now, a DASH
         // manifest of FLAC segments, which is saved where the player can open it.
-        override suspend fun stream(trackId: String): LosslessStream? {
+        override suspend fun stream(trackId: String): LosslessStream? = stream(trackId, session)
+
+        internal suspend fun stream(trackId: String, broker: ZarzSession): LosslessStream? {
             val startedAt = Clock.System.now()
-            val ticket = ticket("tid", trackId)
-            val ticketAt = Clock.System.now()
-            val payload = session.post(
+            var ticketAt: Instant? = null
+            val payload = broker.postWithTicket(
                 "/dl/tid",
                 buildJsonObject {
                     put("id", trackId)
                     put("quality", "LOSSLESS")
                 },
-                mapOf("X-Zarz-Ticket" to ticket),
-            )
-            slowBroker("Tidal", trackId, startedAt, ticketAt)
+                ticket("tid", trackId),
+            ) { if (ticketAt == null) ticketAt = Clock.System.now() }
+            slowBroker("Tidal", trackId, startedAt, checkNotNull(ticketAt))
             val data = payload["data"] as? JsonObject ?: return null
             if (data.str("assetPresentation").equals("PREVIEW", ignoreCase = true)) return null
             val manifest = Base64.decode(data.str("manifest").ifBlank { return null }).decodeToString()
@@ -170,15 +186,44 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
          * The broker's signed Qobuz catalogue first, as qobuz-web does; Qobuz's own public API, which
          * answers this app id with nothing for most queries, only when that fails.
          */
-        override suspend fun search(query: String, limit: Int): List<LosslessTrack> {
+        override suspend fun search(query: String, limit: Int): List<LosslessTrack> =
+            searchTracks(query, limit, skipPublicFallbackOnCooldown = false)
+
+        override suspend fun searchForResolution(query: String, limit: Int): List<LosslessTrack> =
+            searchTracks(query, limit, skipPublicFallbackOnCooldown = true)
+
+        internal suspend fun searchTracks(
+            query: String,
+            limit: Int,
+            skipPublicFallbackOnCooldown: Boolean,
+            signedSearch: suspend (String) -> JsonObject = { path -> session.get(path) },
+            publicSearch: suspend (String) -> JsonObject? = { params ->
+                http("https://www.qobuz.com/api.json/0.2/track/search?$params", headers = mapOf("X-App-Id" to WIDGET_APP_ID)).second?.jsonObject
+            },
+            cooldownRemaining: (Boolean) -> kotlin.time.Duration? = { foreground ->
+                session.failFastCooldownRemaining(foreground)
+            },
+        ): List<LosslessTrack> {
             val params = "query=${query.encodeURLParameter()}&limit=$limit&offset=0"
-            val body = runCatching { session.get("/qbz/track/search?$params&app_id=$APP_ID") }
-                .onFailure { if (it is VerificationRequired) throw it; TrackLog.w(TAG, "Qobuz: signed search failed: ${it.message}") }
+            var signedFailure: Throwable? = null
+            val body = runCatching { signedSearch("/qbz/track/search?$params&app_id=$APP_ID") }
+                .onFailure {
+                    if (it is CancellationException || it is VerificationRequired) throw it
+                    signedFailure = it
+                    TrackLog.w(TAG, "Qobuz: signed search failed: ${it.message}")
+                }
                 .getOrNull()
-                ?: http("https://www.qobuz.com/api.json/0.2/track/search?$params", headers = mapOf("X-App-Id" to WIDGET_APP_ID)).second?.jsonObject
+                ?: run {
+                    val foreground = currentCoroutineContext()[ExtractionPriority]?.isForeground != false
+                    if (skipPublicFallbackOnCooldown && cooldownRemaining(foreground) != null) {
+                        currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+                        throw signedFailure ?: ZarzException("Qobuz: broker cooldown active", LosslessMissReason.RATE_LIMITED)
+                    }
+                    publicSearch(params)
+                }
             val items = body?.get("tracks")?.jsonObject?.get("items")?.jsonArray
                 ?: throw ZarzException("Qobuz search returned no track list")
-            return items.mapNotNull { element ->
+            val tracks = items.mapNotNull { element ->
                 val track = element.jsonObject
                 if (track["streamable"]?.jsonPrimitive?.contentOrNull == "false") return@mapNotNull null
                 val version = track.str("version")
@@ -194,15 +239,20 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
                     explicit = track["parental_warning"]?.jsonPrimitive?.contentOrNull == "true",
                 )
             }
+            if (signedFailure != null) {
+                currentCoroutineContext()[SourceResolver.SourceFailures]?.any = true
+            }
+            return tracks
         }
 
-        override suspend fun stream(trackId: String): LosslessStream? {
+        override suspend fun stream(trackId: String): LosslessStream? = stream(trackId, session)
+
+        internal suspend fun stream(trackId: String, broker: ZarzSession): LosslessStream? {
             val trackUrl = "https://open.qobuz.com/track/$trackId"
             val startedAt = Clock.System.now()
+            var ticketAt: Instant? = null
             // The broker hashes the ticket on `url`, not the id — see qobuz-web's fetchProviderDownloadInfo.
-            val ticket = ticket("qbz", trackUrl)
-            val ticketAt = Clock.System.now()
-            val payload = session.post(
+            val payload = broker.postWithTicket(
                 "/dl/qbz",
                 buildJsonObject {
                     put("quality", "hi-res-max")
@@ -211,9 +261,9 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
                     put("type", "track")
                     put("url", trackUrl)
                 },
-                mapOf("X-Zarz-Ticket" to ticket),
-            )
-            slowBroker("Qobuz", trackId, startedAt, ticketAt)
+                ticket("qbz", trackUrl),
+            ) { if (ticketAt == null) ticketAt = Clock.System.now() }
+            slowBroker("Qobuz", trackId, startedAt, checkNotNull(ticketAt))
             val nested = payload["data"] as? JsonObject
             val url = listOf(payload, nested).firstNotNullOfOrNull { obj ->
                 obj?.let { o -> listOf("download_url", "url", "link").map { o.str(it) }.firstOrNull(String::isNotBlank) }
@@ -235,8 +285,8 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
         private val json = Json { ignoreUnknownKeys = true }
 
         /**
-         * Sent on every broker and catalogue call. Matches what Mornye sends to api.zarz.moe
-         * (`Mornye/{AppInfo.version}`, no `v`, no platform); bump with Mornye's releases.
+         * Sent on catalogue API calls (`tidal.com` / `qobuz.com`). Broker calls send
+         * `Mornye/$appVersion` via [ZarzSession] to match Mornye's signed-session coordinator.
          * Set at build time from LOSSLESS_USER_AGENT (local.properties or the environment).
          */
         const val userAgent: String = LOSSLESS_USER_AGENT
@@ -269,7 +319,7 @@ sealed class LosslessProvider(val id: String, val label: String, appVersion: Str
             body: String? = null,
             contentType: String? = null,
         ): Pair<Int, JsonElement?> = withContext(ioDispatcher) {
-            val response = NetHttp.execute(
+            val response = NetHttp.executeSuspend(
                 HttpRequest(
                     url = url,
                     method = method,

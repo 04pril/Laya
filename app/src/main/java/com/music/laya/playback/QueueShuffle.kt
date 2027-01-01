@@ -129,6 +129,7 @@ object QueueShuffle {
         newCanonicalIndex: Int? = item.canonicalIndex,
         newTier: QueueTier = item.queueTier,
         newContextCycleId: Long? = item.contextCycleId,
+        newAppendedTail: Boolean = item.isAppendedTail,
     ): MediaItem {
         val currentExtras = item.mediaMetadata.extras ?: Bundle()
         val newExtras = Bundle(currentExtras).apply {
@@ -136,6 +137,11 @@ object QueueShuffle {
             if (newCanonicalIndex != null) putInt(EXTRA_CANONICAL_INDEX, newCanonicalIndex)
             if (newContextCycleId != null) putLong(EXTRA_CONTEXT_CYCLE_ID, newContextCycleId)
             putString(EXTRA_QUEUE_TIER, newTier.name)
+            if (newAppendedTail && newTier == QueueTier.CONTEXT) {
+                putBoolean(EXTRA_APPENDED_TAIL, true)
+            } else {
+                remove(EXTRA_APPENDED_TAIL)
+            }
         }
         val newMetadata = item.mediaMetadata.buildUpon().setExtras(newExtras).build()
         val newItem = item.buildUpon().setMediaMetadata(newMetadata).build()
@@ -168,16 +174,15 @@ object QueueShuffle {
         if (_enabled.value) restore(player) else shuffle(player)
     }
 
-    /**
-     * Turns shuffle on without touching the current queue — for the Shuffle
-     * button on an album or playlist page, where the queue it applies to is the
-     * one about to replace this one. [playSongs] builds that one shuffled.
-     */
-    fun enableForNextQueue() {
+    /** Applies an explicit Play or Shuffle choice to the replacement queue, not the live queue. */
+    internal fun prepareNextQueue(shuffle: Boolean?, controlsLocked: Boolean): Boolean {
+        if (controlsLocked) return false
+        if (shuffle == null) return true
         original = emptyList()
         clearCanonicalContext()
-        _enabled.value = true
-        AppSettings.setShuffleEnabled(true)
+        _enabled.value = shuffle
+        AppSettings.setShuffleEnabled(shuffle)
+        return true
     }
 
     /**
@@ -507,12 +512,20 @@ object QueueShuffle {
      * common prefix and common suffix to avoid discarding preloaded buffers (e.g. for the next item)
      * and avoiding redundant timeline change events.
      *
+     * Items count as unchanged when their [identity] is equal.
+     *
      * Returns true if any items were replaced, false if the range was already identical.
      */
-    internal fun replaceChanged(player: Player, from: Int, to: Int, new: List<MediaItem>): Boolean {
+    internal fun replaceChanged(
+        player: Player,
+        from: Int,
+        to: Int,
+        new: List<MediaItem>,
+        identity: (MediaItem) -> Any = { it.key() },
+    ): Boolean {
         if (from < 0 || to < from || to > player.mediaItemCount) return false
-        val old = (from until to).map { player.getMediaItemAt(it).key() }
-        val n = new.map { it.key() }
+        val old = (from until to).map { identity(player.getMediaItemAt(it)) }
+        val n = new.map(identity)
         var p = 0
         while (p < old.size && p < n.size && old[p] == n[p]) p++
         var s = 0
@@ -522,6 +535,19 @@ object QueueShuffle {
         if (p == old.size && p == n.size) return false
         player.replaceMediaItems(from + p, to - s, new.subList(p, n.size - s))
         return true
+    }
+
+    /**
+     * Gives [copy] the rows [source] has now around the one it is playing, which stands at
+     * [copyIndex] in the copy and is left alone. The items are compared as well as their keys: a
+     * video turned into its audio release keeps its entry id and tier.
+     */
+    internal fun matchRowsAround(copy: Player, copyIndex: Int, source: Player) {
+        val rows = source.queueItems()
+        val at = source.currentMediaItemIndex
+        val identity = { item: MediaItem -> item.key() to item }
+        replaceChanged(copy, copyIndex + 1, copy.mediaItemCount, rows.drop(at + 1), identity)
+        replaceChanged(copy, 0, copyIndex, rows.take(at), identity)
     }
 
     internal fun MediaItem.key(): String = "${queueEntryId ?: mediaId}_${queueTier.name}"
@@ -550,3 +576,9 @@ val MediaItem.contextCycleId: Long?
     get() = mediaMetadata.extras
         ?.takeIf { it.containsKey(EXTRA_CONTEXT_CYCLE_ID) }
         ?.getLong(EXTRA_CONTEXT_CYCLE_ID)
+
+/** Marks a user-appended CONTEXT item placed after the active bounded collection. */
+const val EXTRA_APPENDED_TAIL = "laya.appendedTail"
+
+val MediaItem.isAppendedTail: Boolean
+    get() = mediaMetadata.extras?.getBoolean(EXTRA_APPENDED_TAIL) == true

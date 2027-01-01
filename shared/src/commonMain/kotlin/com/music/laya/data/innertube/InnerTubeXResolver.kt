@@ -29,10 +29,13 @@ import com.music.laya.platform.ktorClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -78,7 +81,8 @@ object InnerTubeXResolver {
     @Volatile private var uploadExtractor: InnerTubeExtractor? = null
     private var playerDir: Path? = null
     private val fs get() = FileSystem.SYSTEM
-    private var warmup: Job? = null
+    private val extractionGate = ExtractionGate()
+    @Volatile private var warmup: Job? = null
 
     /**
      * @param filesDir where the preprocessed EJS players are kept.
@@ -111,16 +115,20 @@ object InnerTubeXResolver {
      */
     private fun warm(delayMs: Long) {
         warmup?.cancel()
-        warmup = scope.launch {
+        warmup = scope.launch(ExtractionPriority(foreground = false)) {
             delay(delayMs)
-            val start = MonotonicClock.nowMs()
-            runCatching {
-                syncPlaybackSession()
-                extractor.prewarm()
-            }.onFailure { if (it is CancellationException) throw it }
-                .onFailure { TrackLog.w(TAG, "InnerTubeX warm-up failed: ${it.message}") }
-                .onSuccess { TrackLog.d(TAG, "InnerTubeX warmed in ${MonotonicClock.nowMs() - start}ms") }
+            prewarm()
         }
+    }
+
+    private suspend fun prewarm(): Unit = extractionGate.withPermit {
+        val start = MonotonicClock.nowMs()
+        runCatching {
+            syncPlaybackSession()
+            extractor.prewarm()
+        }.onFailure { if (it is CancellationException) throw it }
+            .onFailure { TrackLog.w(TAG, "InnerTubeX warm-up failed: ${it.message}") }
+            .onSuccess { TrackLog.d(TAG, "InnerTubeX warmed in ${MonotonicClock.nowMs() - start}ms") }
     }
 
     /**
@@ -228,7 +236,8 @@ object InnerTubeXResolver {
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     /** What each minted URL was, so its fetch can be dressed and its refusal attributed. */
-    private val minted = ConcurrentMap<String, Extracted>()
+    private val minted = LinkedHashMap<String, Extracted>()
+    private val mintedLock = SynchronizedObject()
 
     /** Clients refused a track mid-playback, by videoId, and until when. */
     private val excluded = ConcurrentMap<String, ConcurrentMap<String, Long>>()
@@ -261,7 +270,7 @@ object InnerTubeXResolver {
          * As BitChord's (25841a57).
          */
         premium: Boolean = false,
-    ): Extracted? {
+    ): Extracted? = extractionGate.withPermit {
         if (uploaded) Innertube.ensureSessionScope()
         syncPlaybackSession()
         // Premium's rung is ~256kbps; a ceiling under that couldn't keep it. iOS asks for M4A, so never.
@@ -280,7 +289,7 @@ object InnerTubeXResolver {
                 else -> AudioQuality.AUTO
             },
             clientPlaybackNonce = generateClientPlaybackNonce(),
-        ) ?: return null
+        ) ?: return@withPermit null
         check(stream.sabrBootstrap == null) { "SABR is not supported by this playback engine" }
         val mime = stream.mimeType.orEmpty()
         val extracted = Extracted(
@@ -293,9 +302,16 @@ object InnerTubeXResolver {
             profileId = stream.profileId,
             headers = stream.headers,
         )
-        if (minted.size >= MAX_REMEMBERED) minted.clear()
-        minted[extracted.url] = extracted
-        return extracted
+        val epoch = currentCoroutineContext()[PlaybackResolutionFlights.Epoch]
+        val remember = {
+            synchronized(mintedLock) {
+                minted.remove(extracted.url)
+                if (minted.size >= MAX_REMEMBERED) minted.remove(minted.keys.first())
+                minted[extracted.url] = extracted
+            }
+        }
+        if (epoch != null) epoch.commit(remember) else remember()
+        extracted
     }
 
     /** A music video's picture: a video-only stream, and the identity its fetch has to wear. */
@@ -321,10 +337,8 @@ object InnerTubeXResolver {
      *   catalogue track (a still image as its "video") is the normal answer.
      */
     suspend fun extractVideo(videoId: String, maxHeight: Int): VideoStream? {
-        // Asked early (a prefetch as the app opens), a video extraction raced the warm-up's
-        // player config and both failed, leaving every later one without it: wait it out.
         warmup?.join()
-        suspend fun extract() = run {
+        suspend fun extract() = extractionGate.withPermit {
             syncPlaybackSession()
             extractor.extract(
                 videoId = videoId,
@@ -344,8 +358,7 @@ object InnerTubeXResolver {
             // no player config, and only the clients that need none — none of which serve a
             // picture — answer until it is warmed again. So: warm again, and ask once more.
             TrackLog.w(TAG, "video: ${e.message}; warming InnerTubeX again and retrying", about = videoId)
-            warm(0)
-            warmup?.join()
+            prewarm()
             extract()
         } ?: return null
         val url = stream.videoUrl ?: return null
@@ -378,9 +391,11 @@ object InnerTubeXResolver {
      */
     suspend fun videoHlsManifest(videoId: String): String? {
         warmup?.join()
-        syncPlaybackSession()
-        val root = Json.parseToJsonElement(innerTube.player(YouTubeClient.VISIONOS_0_1, videoId).bodyAsText()).jsonObject
-        return root["streamingData"]?.jsonObject?.get("hlsManifestUrl")?.jsonPrimitive?.content
+        return extractionGate.withPermit {
+            syncPlaybackSession()
+            val root = Json.parseToJsonElement(innerTube.player(YouTubeClient.VISIONOS_0_1, videoId).bodyAsText()).jsonObject
+            root["streamingData"]?.jsonObject?.get("hlsManifestUrl")?.jsonPrimitive?.content
+        }
     }
 
     /** YouTube's answer to whether [videoId] plays: its status and, when refused, its own reason. */
@@ -394,18 +409,23 @@ object InnerTubeXResolver {
      * the walk only logged that each client had a failure. Null when the request itself fails.
      */
     suspend fun playability(videoId: String): Playability? = runCatching {
-        warmup?.join()
-        syncPlaybackSession()
-        val root = Json.parseToJsonElement(innerTube.player(YouTubeClient.VISIONOS_0_1, videoId).bodyAsText()).jsonObject
-        val status = root["playabilityStatus"]?.jsonObject ?: return@runCatching null
-        Playability(
-            status = status["status"]?.jsonPrimitive?.content ?: return@runCatching null,
-            reason = status["reason"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
-        )
+        extractionGate.withPermit {
+            syncPlaybackSession()
+            val root = Json.parseToJsonElement(innerTube.player(YouTubeClient.VISIONOS_0_1, videoId).bodyAsText()).jsonObject
+            val status = root["playabilityStatus"]?.jsonObject ?: return@withPermit null
+            Playability(
+                status = status["status"]?.jsonPrimitive?.content ?: return@withPermit null,
+                reason = status["reason"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
+            )
+        }
     }.onFailure { if (it is CancellationException) throw it }.getOrNull()
 
     /** Headers the media fetch for [url] must carry, when InnerTubeX minted it. */
-    fun headersFor(url: String): Map<String, String>? = minted[url]?.headers
+    fun headersFor(url: String): Map<String, String>? = synchronized(mintedLock) {
+        val entry = minted.remove(url) ?: return@synchronized null
+        minted[url] = entry
+        entry.headers
+    }
 
     /**
      * Records that googlevideo refused [url] mid-playback.
@@ -413,7 +433,7 @@ object InnerTubeXResolver {
      * @return the videoId it was minted for, or null when InnerTubeX did not mint it.
      */
     fun onRefused(url: String): String? {
-        val refused = minted.remove(url) ?: return null
+        val refused = synchronized(mintedLock) { minted.remove(url) } ?: return null
         exclude(refused.videoId, refused.profileId)
         // A refused ciphered URL is the signal the remote cipher config may be stale; it has its own cooldown.
         scope.launch { runCatching { cipherService.refreshAfterStreamRejection() } }
@@ -427,7 +447,7 @@ object InnerTubeXResolver {
 
     fun onSessionChanged() {
         excluded.clear()
-        minted.clear()
+        synchronized(mintedLock) { minted.clear() }
         // A new cookie or visitor means a new player config and PoToken binding.
         if (prefs != null) warm(0)
     }
@@ -446,7 +466,7 @@ object InnerTubeXResolver {
     /** Itag 774, Premium's Opus rung. */
     private const val PREMIUM_OPUS_KBPS = 256
     private const val EXCLUDE_MS = 10 * 60 * 1000L
-    private const val MAX_REMEMBERED = 64
+    private const val MAX_REMEMBERED = 128
     /** Off the cold-start path; the first tap on a track is rarely sooner. */
     private const val WARM_DELAY_MS = 2_000L
     private const val KEPT_PLAYERS = 3

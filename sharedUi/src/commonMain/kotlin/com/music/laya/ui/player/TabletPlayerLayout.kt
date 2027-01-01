@@ -29,19 +29,19 @@ internal enum class ExpandedPlayerShape { Phone, Tablet, TwoColumn }
  *
  * - The iPad's own proportions, 11" and 13", either way up (about 1.33-1.43 on its side, 0.70-0.75 upright, and the
  *   taller 16:10 of an Android tablet held upright, 0.625): the tablet player, which is drawn for them.
- * - Wider than an iPad on its side (16:10 and up), or near square like an open Duo or foldable: the Duo's two
+ * - An unfolded landscape window, even at iPad proportions, or a wide or near-square window: the Duo's two
  *   columns, sleeve on the left and controls on the right. A stack of sleeve over controls has no height to spare
  *   in either.
  * - Narrower than 0.6 (a tall split-screen half): the phone player.
  *
  * Null below the tablet player's size, where the phone rules apply.
  */
-internal fun expandedPlayerShape(width: Dp, height: Dp): ExpandedPlayerShape? {
+internal inline fun expandedPlayerShape(width: Dp, height: Dp, unfolded: () -> Boolean = { false }): ExpandedPlayerShape? {
     if (width < 700.dp || height < 600.dp) return null
     val ratio = width / height
     return when {
         ratio >= 1.5f -> ExpandedPlayerShape.TwoColumn
-        ratio >= 1.25f -> ExpandedPlayerShape.Tablet
+        ratio >= 1.25f && !unfolded() -> ExpandedPlayerShape.Tablet
         ratio >= 0.8f -> ExpandedPlayerShape.TwoColumn
         ratio >= 0.6f -> ExpandedPlayerShape.Tablet
         else -> ExpandedPlayerShape.Phone

@@ -7,25 +7,48 @@ import com.music.laya.data.model.artworkAt
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.innertube.PlayerClient
 import com.music.laya.data.innertube.StreamResolver
-import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.DetailPage
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.durationMillis
+import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.data.model.personalUploadVideoType
+import com.music.laya.data.lyrics.Alsong
+import com.music.laya.data.lyrics.DownloadedLyricsStore
+import com.music.laya.data.lyrics.LyricsPicks
+import com.music.laya.data.lyrics.LyricsRepository
+import com.music.laya.data.lyrics.LyricsSource
+import com.music.laya.data.lyrics.SavedTrackLyrics
 import com.music.laya.data.model.UiState
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.DownloadQuality
 import com.music.laya.data.sources.SourceResolver
 import com.music.laya.data.sources.TrackMatcher
 import com.music.laya.data.sources.lossless.DashAudio
+import com.music.laya.download.DownloadCutShort
+import com.music.laya.download.DownloadHttpFailure
+import com.music.laya.download.DownloadMismatch
+import com.music.laya.download.DownloadNetworkRefused
+import com.music.laya.download.DownloadResponse
+import com.music.laya.download.DownloadRetries
+import com.music.laya.download.downloadResuming
+import com.music.laya.download.hasHlsByteRanges
+import com.music.laya.download.matchesDownloadRange
+import com.music.laya.download.resumedDownloadEnd
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.platform.ktorClient
+import com.music.laya.playback.PartySyncLogic
 import com.music.laya.playback.youtubeSeedFor
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.get
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.HttpResponse
 import io.ktor.http.Url
-import io.ktor.http.contentLength
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +58,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,6 +72,25 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import platform.Foundation.CFBridgingRelease
+import platform.Foundation.CFBridgingRetain
+import platform.CoreFoundation.CFURLRef
+import platform.AudioToolbox.kAudioFilePropertyEstimatedDuration
+import platform.AudioToolbox.kAudioFileReadPermission
+import platform.AudioToolbox.AudioFileClose
+import platform.AudioToolbox.AudioFileGetProperty
+import platform.AudioToolbox.AudioFileOpenURL
+import platform.AudioToolbox.AudioFileIDVar
+import kotlinx.cinterop.UIntVar
+import kotlinx.cinterop.DoubleVar
+import kotlinx.cinterop.sizeOf
+import kotlinx.cinterop.value
+import kotlinx.cinterop.ptr
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.alloc
+import kotlin.math.roundToLong
+import platform.CoreMedia.CMTimeGetSeconds
+import platform.AVFoundation.AVURLAsset
 import com.music.laya.download.FlacFromMp4
 import okio.BufferedSink
 import okio.FileSystem
@@ -56,6 +100,7 @@ import okio.buffer
 import okio.use
 import platform.Foundation.NSApplicationSupportDirectory
 import platform.Foundation.NSDate
+import platform.Foundation.NSLock
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
 import platform.Foundation.NSURL
 import platform.Foundation.NSURLIsExcludedFromBackupKey
@@ -100,14 +145,20 @@ internal object IosDownloads {
     private const val SOURCE_LOOKUP_MS = 20_000L
     private const val CHUNK_BYTES = 2L * 1024 * 1024
     private const val DASH_PLAN_LIMIT = 64
+    private const val LYRICS_LOOKUP_MS = 30_000L
+
+    /** URLSession waits 60 s on a silent server; a retry waits this long, or a dead track would hold the queue for four minutes. */
+    private const val RETRY_IDLE_MS = 20_000L
 
     @Serializable
-    private class Entry(
+    private data class Entry(
         val id: String, val title: String, val artist: String, val file: String,
         val artwork: String? = null, val thumb: String? = null, val duration: String? = null,
         val album: String? = null, val albumId: String? = null, val artistId: String? = null,
         val explicit: Boolean? = null, val video: Boolean = false, val badge: String? = null, val added: Double = 0.0,
         val streamDurationMs: Long? = null,
+        val personalUpload: Boolean? = null,
+        val partyCatalogueStatus: PartyCatalogueStatus? = null,
     )
 
     private class Route(
@@ -119,7 +170,7 @@ internal object IosDownloads {
 
     private val fs = FileSystem.SYSTEM
     private val json = Json { ignoreUnknownKeys = true }
-    private val client by lazy { ktorClient { } }
+    private val client by lazy { ktorClient { install(HttpTimeout) } }
 
     /**
      * Tidal's FLAC on iOS is a DASH manifest the player reads as a loopback HLS playlist; the stream a download is
@@ -141,39 +192,69 @@ internal object IosDownloads {
         val base = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, true).first() as String
         (base.toPath() / "Downloads").also {
             fs.createDirectories(it)
-            // A transfer cut off by the app being killed leaves its .part behind.
-            fs.list(it).filter { f -> f.name.endsWith(".part") }.forEach { f -> fs.delete(f) }
-            // A file the index no longer names: a song saved again in another format (m4a, then flac) left
-            // the old one behind, kept for good. Skipped when the index can't be read, so nothing saved is lost.
-            val index = it / "index.json"
-            runCatching { json.decodeFromString(ListSerializer(Entry.serializer()), fs.read(index) { readUtf8() }) }.getOrNull()?.let { entries ->
-                val named = entries.flatMapTo(hashSetOf("index.json")) { e -> listOfNotNull(e.file, e.artwork) }
-                fs.list(it).filter { f -> f.name !in named && !f.name.startsWith("index.json") }.forEach { f -> fs.delete(f) }
-            }
             NSURL.fileURLWithPath(it.toString()).setResourceValue(true, NSURLIsExcludedFromBackupKey, null)
         }
     }
     private val indexFile get() = dir / "index.json"
+    private val indexLock = NSLock()
 
     private val _active = MutableStateFlow<Map<String, IosDownloadState>>(emptyMap())
     val active: StateFlow<Map<String, IosDownloadState>> = _active.asStateFlow()
 
     /** videoId to what was saved for it. Entries are checked against the disk before anything plays them. */
-    private val saved = MutableStateFlow(readIndex())
+    private val saved: MutableStateFlow<Map<String, Entry>>
+    private val indexReadable: Boolean
+
+    init {
+        val index = runCatching { readIndex() }
+        indexReadable = index.isSuccess
+        saved = MutableStateFlow(index.getOrDefault(emptyMap()))
+    }
+
     /** For the mark on rows and the menu row; a change here is also the cue to rebuild [page]. */
     val savedIds: StateFlow<Set<String>> get() = savedIdsFlow
     private val savedIdsFlow = MutableStateFlow(saved.value.keys)
 
-    private fun readIndex(): Map<String, Entry> = runCatching {
-        json.decodeFromString(ListSerializer(Entry.serializer()), fs.read(indexFile) { readUtf8() }).associateBy { it.id }
-    }.getOrDefault(emptyMap())
+    /** Bumped by every index write, including the length repairs that leave [savedIds] the same. */
+    val indexVersion: StateFlow<Int> get() = indexVersionFlow
+    private val indexVersionFlow = MutableStateFlow(0)
+
+    private fun readIndex(): Map<String, Entry> {
+        val files = fs.list(dir)
+        val entries = if (indexFile in files) {
+            json.decodeFromString(ListSerializer(Entry.serializer()), fs.read(indexFile) { readUtf8() })
+        } else {
+            null
+        }
+        // Without a decoded index, only abandoned transfers are safe to remove.
+        val named = entries?.flatMapTo(hashSetOf<String>()) { e -> listOfNotNull(e.file, e.artwork) }
+        files.filter { f ->
+            if (named == null) f.name.endsWith(".part") else f.name !in named && !f.name.startsWith("index.json")
+        }.forEach { f -> fs.delete(f) }
+        return entries.orEmpty().associateBy { it.id }
+    }
+
+    private inline fun <T> withIndexLock(block: () -> T): T {
+        indexLock.lock()
+        try {
+            return block()
+        } finally {
+            indexLock.unlock()
+        }
+    }
 
     private fun writeIndex(entries: Map<String, Entry>) {
+        val tmp = dir / "index.json.tmp"
+        try {
+            fs.write(tmp) { writeUtf8(json.encodeToString(ListSerializer(Entry.serializer()), entries.values.toList())) }
+            fs.atomicMove(tmp, indexFile)
+        } catch (error: Throwable) {
+            runCatching { fs.delete(tmp, mustExist = false) }
+            throw error
+        }
         saved.value = entries
         savedIdsFlow.value = entries.keys
-        val tmp = dir / "index.json.tmp"
-        fs.write(tmp) { writeUtf8(json.encodeToString(ListSerializer(Entry.serializer()), entries.values.toList())) }
-        fs.atomicMove(tmp, indexFile)
+        indexVersionFlow.update { it + 1 }
     }
 
     // ---- Reading ------------------------------------------------------------
@@ -183,10 +264,14 @@ internal object IosDownloads {
     private fun onDisk(e: Entry) = fs.metadataOrNull(fileOf(e))?.size?.let { it > 0 } == true
 
     /** file:// URL of the saved copy of [videoId], or null (and the stale record dropped) when it is gone. */
-    fun fileUrl(videoId: String): String? {
-        val e = saved.value[videoId] ?: return null
-        if (!onDisk(e)) { writeIndex(saved.value - videoId); return null }
-        return "file://${fileOf(e)}"
+    fun fileUrl(videoId: String): String? = withIndexLock {
+        val e = saved.value[videoId] ?: return@withIndexLock null
+        if (!onDisk(e)) {
+            writeIndex(saved.value - videoId)
+            DownloadedLyricsStore.delete(videoId)
+            return@withIndexLock null
+        }
+        NSURL.fileURLWithPath(fileOf(e).toString()).absoluteString
     }
 
     fun streamDurationMs(videoId: String): Long = saved.value[videoId]?.streamDurationMs ?: 0L
@@ -195,14 +280,96 @@ internal object IosDownloads {
         videoId = e.id, title = e.title, artist = e.artist,
         thumbnailUrl = e.artwork?.takeIf { fs.exists(dir / it) }?.let { "file://${dir / it}" } ?: e.thumb,
         durationText = e.duration, artistId = e.artistId, albumId = e.albumId, albumName = e.album,
-        isExplicit = e.explicit, isVideo = e.video,
-        localUri = "file://${fileOf(e)}", localPath = fileOf(e).toString(), downloadFormat = e.badge,
+        isExplicit = e.explicit, isVideo = e.video, videoType = personalUploadVideoType(e.personalUpload == true),
+        localUri = NSURL.fileURLWithPath(fileOf(e).toString()).absoluteString, localPath = fileOf(e).toString(), downloadFormat = e.badge,
+        partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(
+            e.id,
+            when (e.personalUpload) {
+                true -> PartyCatalogueStatus.PRIVATE
+                false -> e.partyCatalogueStatus ?: PartyCatalogueStatus.PUBLIC
+                null -> e.partyCatalogueStatus
+            },
+        ),
     )
 
-    /** The Downloads page, newest first. */
+    /** The Downloads page, newest first. Missing lengths are filled in the background and announced by [indexVersion]. */
     fun page(): DetailPage {
+        scope.launch(ioDispatcher) {
+            runCatching { fillDurations() }.onFailure {
+                TrackLog.w("Laya", "download duration repair failed: ${it.message}")
+            }
+        }
         val songs = saved.value.values.filter(::onDisk).sortedByDescending { it.added }.map(::localSong)
         return DetailPage(DOWNLOADS_BROWSE_ID, blocking { getString(Res.string.downloads) }, blocking { getPluralString(Res.plurals.song_count_plural, songs.size, songs.size) }, songs.firstOrNull()?.thumbnailUrl, UiState.Success(songs))
+    }
+
+    /** Ids whose length has been checked already this session, so each file is opened for it once. Guarded by [indexLock]. */
+    private val durationTried = mutableSetOf<String>()
+
+    /**
+     * A song saved from a row that carried no length (the player, the queue, some search rows) was stored
+     * without one: filled in from the stream's stated length or the file, and kept in the index. Also repairs
+     * what an earlier build stored for YouTube's AAC, AVFoundation's doubled reading (see [fileDuration]).
+     */
+    private fun fillDurations() {
+        val candidates = withIndexLock { saved.value.values.filter { e -> durationTried.add(e.id) } }
+        val filled = candidates
+            .filter { e ->
+                onDisk(e) && (e.duration == null || (e.file.endsWith(".m4a") && e.duration == format(avFoundationSeconds(fileOf(e)))))
+            }
+            .mapNotNull { e ->
+                val duration = e.streamDurationMs?.let { format(it / 1000.0) } ?: fileDuration(fileOf(e))
+                duration?.takeIf { it != e.duration }?.let { e.id to (e.duration to it) }
+            }
+        if (filled.isEmpty()) return
+        withIndexLock {
+            val current = saved.value
+            val merged = filled.mapNotNull { (id, change) ->
+                current[id]?.takeIf { it.duration == change.first }?.let { id to it.copy(duration = change.second) }
+            }
+            if (merged.isNotEmpty()) {
+                runCatching { writeIndex(current + merged) }.onFailure {
+                    TrackLog.w("Laya", "download duration repair write failed: ${it.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * The length of the audio file at [path] as "m:ss" (or "h:mm:ss"), or null when nothing can tell. Offline.
+     *
+     * AudioToolbox first, as the player does for a downloaded file: AVFoundation reads YouTube's fragmented MP4
+     * as about twice the track. AVFoundation only for what AudioToolbox can't open, a Dolby Atmos .m4a say.
+     */
+    internal fun fileDuration(path: Path): String? =
+        format(audioToolboxSeconds(path)) ?: format(avFoundationSeconds(path))
+
+    private fun avFoundationSeconds(path: Path): Double =
+        CMTimeGetSeconds(AVURLAsset.URLAssetWithURL(NSURL.fileURLWithPath(path.toString()), null).duration)
+
+    private fun audioToolboxSeconds(path: Path): Double = memScoped {
+        val url = CFBridgingRetain(NSURL.fileURLWithPath(path.toString())) as CFURLRef? ?: return 0.0
+        try {
+            val file = alloc<AudioFileIDVar>()
+            if (AudioFileOpenURL(url, kAudioFileReadPermission.toByte(), 0u, file.ptr) != 0) return 0.0
+            try {
+                val seconds = alloc<DoubleVar>()
+                val size = alloc<UIntVar>().apply { value = sizeOf<DoubleVar>().toUInt() }
+                if (AudioFileGetProperty(file.value, kAudioFilePropertyEstimatedDuration, size.ptr, seconds.ptr) != 0) 0.0
+                else seconds.value
+            } finally {
+                AudioFileClose(file.value)
+            }
+        } finally {
+            CFBridgingRelease(url)
+        }
+    }
+
+    private fun format(seconds: Double): String? {
+        if (!seconds.isFinite() || seconds <= 0.0) return null
+        val total = seconds.roundToLong()
+        fun two(n: Long) = n.toString().padStart(2, '0')
+        return if (total >= 3600) "${total / 3600}:${two(total % 3600 / 60)}:${two(total % 60)}" else "${total / 60}:${two(total % 60)}"
     }
 
     // ponytail: page() is called from composition and click handlers alike, so it reads its two labels synchronously.
@@ -211,17 +378,25 @@ internal object IosDownloads {
     // ---- Asking -------------------------------------------------------------
 
     fun enqueue(song: Song) {
+        if (song.isLocalFile) return
         val id = song.videoId
         if (id in jobs || fileUrl(id) != null) return
+        IosDownloadSession.ask(song)
         if (!AppSettings.downloadsAllowedNow) { scope.launch { fail(id, getString(Res.string.download_waiting_wifi)) }; return }
         set(id, IosDownloadState.Queued)
         jobs[id] = scope.launch {
             try {
-                gate.withLock { withContext(ioDispatcher) { run(song) } }
+                gate.withLock {
+                    // It may have waited here since the network was last asked about.
+                    if (!AppSettings.downloadsAllowedNow) throw DownloadNetworkRefused()
+                    withContext(ioDispatcher) { run(song) }
+                }
                 clear(id)
             } catch (e: CancellationException) {
                 clear(id)
                 throw e
+            } catch (_: DownloadNetworkRefused) {
+                fail(id, getString(Res.string.download_waiting_wifi))
             } catch (e: Throwable) {
                 TrackLog.w("Laya", "download of $id failed: ${e.message}", about = id)
                 fail(id, e.message?.takeIf { it.length < 80 } ?: getString(Res.string.download_failed_generic))
@@ -238,7 +413,7 @@ internal object IosDownloads {
             IosPlayerHost.showMessage(if (ko) "Wi-Fi 연결 후 다운로드할 수 있습니다 (설정 > 다운로드)" else "Waiting for Wi-Fi (see Settings, Downloads)")
             return
         }
-        val todo = songs.distinctBy { it.videoId }.filter { it.videoId !in jobs && fileUrl(it.videoId) == null }
+        val todo = songs.distinctBy { it.videoId }.filter { !it.isLocalFile && it.videoId !in jobs && fileUrl(it.videoId) == null }
         todo.forEach(::enqueue)
         IosPlayerHost.showMessage(
             when {
@@ -249,15 +424,19 @@ internal object IosDownloads {
         )
     }
 
-    fun cancel(videoId: String) { jobs[videoId]?.cancel() }
+    fun cancel(videoId: String) {
+        jobs[videoId]?.cancel()
+        IosDownloadSession.forget(videoId)
+    }
 
     fun dismissFailure(videoId: String) { if (_active.value[videoId] is IosDownloadState.Failed) clear(videoId) }
 
-    fun delete(videoId: String) {
-        val e = saved.value[videoId] ?: return
+    fun delete(videoId: String): Unit = withIndexLock {
+        val e = saved.value[videoId] ?: return@withIndexLock
         writeIndex(saved.value - videoId)
         fs.delete(fileOf(e), mustExist = false)
         e.artwork?.let { fs.delete(dir / it, mustExist = false) }
+        DownloadedLyricsStore.delete(videoId)
     }
 
     private fun set(id: String, state: IosDownloadState) = _active.update { it + (id to state) }
@@ -267,18 +446,34 @@ internal object IosDownloads {
     // ---- Doing --------------------------------------------------------------
 
     private suspend fun run(song: Song) {
+        check(indexReadable) { "Downloads index could not be read" }
         val id = song.videoId
         set(id, IosDownloadState.Running(0f))
         val quality = AppSettings.downloadQuality.value // pinned for this file
         // Under "Prefer music-only version" a music video is saved as its catalogue song, as it would
         // have played, under that song's own id — so playing it later offers the video again. With no
         // song to find, or the preference off, the video's own audio.
-        val track = if (song.isVideo && song.localUri == null && AppSettings.preferMusicOnly.value) {
+        val track = if (song.isVideo && song.localUri == null && AppSettings.preferMusicOnly.value && !song.isPersonalUpload()) {
             runCatching { YtMusicRepository.resolveAudio(song) }.getOrNull()?.takeIf { it.videoId != id } ?: song
         } else {
             song
         }
         val savedId = track.videoId
+        coroutineScope {
+            // Alongside the transfer; best effort, so a miss or failure never costs the audio.
+            val lyricsDeferred = async { fetchLyricsSnapshot(track) }
+            try {
+                transfer(id, song, track, savedId, quality, lyricsDeferred)
+            } finally {
+                lyricsDeferred.cancel()
+            }
+        }
+    }
+
+    private suspend fun transfer(
+        id: String, song: Song, track: Song, savedId: String, quality: DownloadQuality,
+        lyricsDeferred: kotlinx.coroutines.Deferred<SavedTrackLyrics?>,
+    ) {
         val route = routeFor(track, quality)
         val name = savedId.map { if (it.isLetterOrDigit() || it == '-' || it == '_') it else '_' }.joinToString("") + "-" + savedId.hashCode().toUInt().toString(16)
         val target = dir / "$name.${route.ext}"
@@ -297,14 +492,68 @@ internal object IosDownloads {
             fs.delete(tmp, mustExist = false)
         }
         val artwork = track.thumbnailUrl?.takeIf { it.startsWith("http") }?.let { saveArtwork(it, dir / "$name.jpg") }
-        writeIndex(
-            saved.value + (savedId to Entry(
-                savedId, track.title, track.artist, target.name, artwork?.name, track.thumbnailUrl, track.durationText,
-                track.albumName ?: song.albumName, track.albumId ?: song.albumId, track.artistId ?: song.artistId,
-                track.isExplicit, track.isVideo, route.badge, NSDate().timeIntervalSince1970, route.streamDurationMs,
-            )),
-        )
+        val duration = track.durationText ?: route.streamDurationMs?.let { format(it / 1000.0) } ?: fileDuration(target)
+        val lyricsSnapshot = lyricsDeferred.await()
+        withIndexLock {
+            writeIndex(
+                saved.value + (savedId to Entry(
+                    savedId, track.title, track.artist, target.name, artwork?.name, track.thumbnailUrl, duration,
+                    track.albumName ?: song.albumName, track.albumId ?: song.albumId, track.artistId ?: song.artistId,
+                    track.isExplicit, track.isVideo, route.badge, NSDate().timeIntervalSince1970, route.streamDurationMs,
+                    personalUpload = true.takeIf { track.isPersonalUpload() },
+                    partyCatalogueStatus = PartySyncLogic.catalogueStatusForStorage(track),
+                )),
+            )
+        }
+        // After the index names the track, so a delete that lands first leaves no orphaned snapshot.
+        lyricsSnapshot?.let { snapshot ->
+            if (!DownloadedLyricsStore.save(snapshot, allowWrite = { savedId in saved.value }, overwrite = false)) {
+                TrackLog.w("Laya", "lyrics snapshot for $savedId not saved", about = id)
+            }
+        }
+        IosDownloadSession.noteSaved(id, savedId)
         TrackLog.d("Laya", "downloaded $id as $savedId, ${target.name} (${route.badge ?: route.ext})", about = id)
+    }
+
+    /** The lyrics the player would show for [track], in its order of preference, or null on a miss, failure, or timeout. */
+    private suspend fun fetchLyricsSnapshot(track: Song): SavedTrackLyrics? {
+        if (!AppSettings.syncedLyrics.value || track.isPersonalUpload()) return null
+        val sources = AppSettings.lyricsSources.value.let { if (track.isRegularYouTube) it - LyricsSource.YOUTUBE_MUSIC else it }
+        if (sources.isEmpty()) return null
+        return try {
+            withTimeoutOrNull(LYRICS_LOOKUP_MS) {
+                val pinned = AppSettings.alsongPin(track.videoId)?.takeIf { LyricsSource.ALSONG in sources }
+                if (pinned != null) {
+                    Alsong.lyricsById(pinned)?.takeIf { lines -> lines.any { it.text.isNotBlank() } }?.let { lines ->
+                        return@withTimeoutOrNull DownloadedLyricsStore.snapshotFor(
+                            track.videoId, track.isVideo, LyricsSource.ALSONG, lines, alsongId = pinned,
+                        )
+                    }
+                }
+                val durationMs = track.durationMillis()
+                val full = suspend {
+                    LyricsRepository.lyrics(
+                        track.videoId, track.title, track.artist, durationMs, track.albumName, sources,
+                        AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+                    )
+                }
+                val pick = LyricsPicks[track.videoId]?.takeIf { it in sources }
+                val result = (if (pick != null) {
+                    LyricsRepository.lyrics(
+                        track.videoId, track.title, track.artist, durationMs, track.albumName, setOf(pick), listOf(pick), false,
+                    ) ?: full()
+                } else {
+                    full()
+                }) ?: return@withTimeoutOrNull null
+                if (result.lines.none { it.text.isNotBlank() }) return@withTimeoutOrNull null
+                DownloadedLyricsStore.snapshotFor(track.videoId, track.isVideo, result.source, result.lines)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            TrackLog.w("Laya", "lyrics lookup for download ${track.videoId} failed: ${e.message}", about = track.videoId)
+            null
+        }
     }
 
     private suspend fun saveArtwork(url: String, to: Path): Path? = runCatching {
@@ -323,11 +572,12 @@ internal object IosDownloads {
 
     /** The stream to keep: a source's file when one is storable, else YouTube's AAC under the quality's ceiling. */
     private suspend fun routeFor(song: Song, quality: DownloadQuality): Route {
-        fromSources(song, quality)?.let { return it }
+        val uploaded = song.isPersonalUpload()
+        if (!uploaded) fromSources(song, quality)?.let { return it }
         // A regular YouTube row (search, YouTube likes and playlists) is kept the way it plays: the guest
         // www.youtube.com player's AAC, which needs no YouTube Music access. The account's own uploads are not
         // public there, so they take the signed-in path below.
-        if (song.isRegularYouTube && !UploadedTracks.contains(song.videoId)) return regularRoute(song, quality)
+        if (song.isRegularYouTube && !uploaded) return regularRoute(song, quality)
         val ytId = youtubeSeedFor(song) ?: error(getString(Res.string.download_no_youtube_match))
         // m4a only: AVPlayer can't play the WebM/Opus rungs.
         val stream = StreamResolver.resolveForDownload(ytId, quality.maxKbps, requireM4a = true)
@@ -388,27 +638,83 @@ internal object IosDownloads {
 
     // ---- Fetching -----------------------------------------------------------
 
+    private fun newRetries() = DownloadRetries { AppSettings.downloadsAllowedNow }
+
+    /** Puts what the shared download code reports into the app's words. [DownloadNetworkRefused] is left to [enqueue]. */
+    private suspend fun <T> worded(fetch: suspend () -> T): T = try {
+        fetch()
+    } catch (e: DownloadHttpFailure) {
+        error(getString(Res.string.download_http_failed, e.status))
+    } catch (e: DownloadCutShort) {
+        error(getString(Res.string.download_stopped_of, e.written, e.total.toString()))
+    } catch (_: DownloadMismatch) {
+        error(getString(Res.string.download_failed_generic))
+    }
+
+    private suspend fun <T> open(
+        url: String, retries: DownloadRetries, configure: HttpRequestBuilder.() -> Unit, consume: suspend (HttpResponse) -> T,
+    ): T {
+        // Every range and segment is its own request, and the network can change between two of them.
+        if (!AppSettings.downloadsAllowedNow) throw DownloadNetworkRefused()
+        return client.prepareGet(url) {
+            configure()
+            if (retries.retrying) timeout { socketTimeoutMillis = RETRY_IDLE_MS }
+        }.execute { response ->
+            if (!response.status.isSuccess()) throw DownloadHttpFailure(response.status.value, response.headers["Retry-After"])
+            currentCoroutineContext().ensureActive()
+            consume(response)
+        }
+    }
+
+    /** One request, asked again while [retries] lasts: [consume] may only hold what it reads, never write it out. */
+    private suspend fun <T> fetchResponse(
+        url: String,
+        configure: HttpRequestBuilder.() -> Unit = {},
+        total: Long? = null,
+        retries: DownloadRetries = newRetries(),
+        consume: suspend (HttpResponse) -> T,
+    ): T = worded {
+        retries.attempt {
+            var range: String? = null
+            open(url, retries, { configure(); range = headers["Range"] }) { response ->
+                if (!matchesDownloadRange(range, response.status.value, response.headers["Content-Range"], total)) throw DownloadMismatch()
+                consume(response)
+            }
+        }
+    }
+
     /** googlevideo paces one long GET to playback speed but serves bounded ranges at line rate, hence ranges (as Android's Downloader.fetch). */
     private suspend fun fetchRanged(
         url: String, sink: BufferedSink, progress: (Long, Long) -> Unit,
         headers: Map<String, String> = StreamResolver.mediaHeadersFor(url), knownLength: Long = -1L,
     ) {
-        val total = knownLength.takeIf { it > 0 } ?: Url(url).parameters["clen"]?.toLongOrNull()?.takeIf { it > 0 } ?: client.get(url) {
+        val total = knownLength.takeIf { it > 0 } ?: Url(url).parameters["clen"]?.toLongOrNull()?.takeIf { it > 0 } ?: fetchResponse(url, {
             headers.forEach { (k, v) -> header(k, v) }
+            this.headers.remove("Range")
             header("Range", "bytes=0-0")
-        }.headers["Content-Range"]?.substringAfter('/', "")?.toLongOrNull() ?: error(getString(Res.string.download_no_length))
+        }) { it.headers["Content-Range"]?.substringAfter('/', "")?.toLongOrNull() }
+            ?: error(getString(Res.string.download_no_length))
+        val retries = newRetries()
         var pos = 0L
         while (pos < total) {
-            val len = minOf(CHUNK_BYTES, PlayerClient.rangeBytesFor(url), total - pos)
-            val r = client.get(url) {
+            val from = pos
+            val len = minOf(CHUNK_BYTES, PlayerClient.rangeBytesFor(url), total - from)
+            val bytes = fetchResponse(url, {
                 headers.forEach { (k, v) -> header(k, v) }
-                header("Range", "bytes=$pos-${pos + len - 1}")
+                this.headers.remove("Range")
+                header("Range", "bytes=$from-${from + len - 1}")
+            }, total, retries) { response ->
+                // Asked for again, a range has to prove it belongs to the file already begun.
+                if (from > 0 && retries.retrying &&
+                    resumedDownloadEnd(from, total, response.status.value, response.headers["Content-Range"]) == null
+                ) throw DownloadMismatch()
+                response.bodyAsBytes()
             }
-            if (r.status.value !in 200..299) error(getString(Res.string.download_http_failed, r.status.value))
-            val bytes = r.bodyAsBytes()
             if (bytes.isEmpty() || bytes.size > len) error(getString(Res.string.download_stalled, pos))
+            currentCoroutineContext().ensureActive()
             sink.write(bytes)
             pos += bytes.size
+            retries.rangeArrived()
             progress(pos, total)
         }
     }
@@ -429,6 +735,7 @@ internal object IosDownloads {
      */
     private suspend fun fetchSegments(playlist: String, sink: BufferedSink, progress: (Long, Long) -> Unit) {
         val text = fs.read(playlist.removePrefix("file://").toPath()) { readUtf8() }
+        if (hasHlsByteRanges(text)) error(getString(Res.string.download_failed_generic))
         // Without the init segment the media segments describe no track at all.
         val initial = INIT_SEGMENT.find(text)?.groupValues?.get(1) ?: error(getString(Res.string.download_failed_generic))
         val media = text.lineSequence().map { it.trim() }.filter { it.startsWith("http") }.toList()
@@ -444,57 +751,32 @@ internal object IosDownloads {
             fs.sink(spill).buffer().use { frames ->
                 media.chunked(SEGMENT_WINDOW).forEach { window ->
                     coroutineScope { window.map { async { fetchPart(it) } }.awaitAll() }.forEach { bytes ->
+                        currentCoroutineContext().ensureActive()
                         ticks += stream.frames(bytes, frames)
                         progress(++done, total)
                     }
                 }
             }
+            currentCoroutineContext().ensureActive()
             fs.source(spill).buffer().use { frames -> stream.finish(ticks, frames, sink) }
         } finally {
             fs.delete(spill, mustExist = false)
         }
     }
 
-    private suspend fun fetchPart(url: String): ByteArray {
-        val r = client.get(url)
-        if (r.status.value !in 200..299) error(getString(Res.string.download_http_failed, r.status.value))
-        return r.bodyAsBytes().also { if (it.isEmpty()) error(getString(Res.string.download_stopped, 0L)) }
+    private suspend fun fetchPart(url: String): ByteArray = fetchResponse(url) { response ->
+        response.bodyAsBytes().also { if (it.isEmpty()) error(getString(Res.string.download_stopped, 0L)) }
     }
 
-    /**
-     * One plain GET, for a source's file (nothing paces it). A connection dropped part way (a lossless
-     * file is tens of MB) resumes with Range up to [RESUMES] times, but only when the server answers 206.
-     */
+    /** One plain GET, for a source's file (nothing paces it), resumed when its connection drops. */
     private suspend fun fetchDirect(url: String, headers: Map<String, String>, sink: BufferedSink, progress: (Long, Long) -> Unit) {
-        var written = 0L
-        var total: Long? = null
-        var attempt = 0
-        while (true) {
-            try {
-                client.prepareGet(url) {
-                    headers.forEach { (k, v) -> header(k, v) }
-                    if (written > 0) header("Range", "bytes=$written-")
-                }.execute { r ->
-                    if (written > 0 && r.status.value != 206) error(getString(Res.string.download_stopped, written))
-                    if (r.status.value !in 200..299) error(getString(Res.string.download_http_failed, r.status.value))
-                    if (written == 0L) total = r.contentLength()?.takeIf { it > 0 }
-                    val channel = r.bodyAsChannel()
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = channel.readAvailable(buffer, 0, buffer.size)
-                        if (n < 0) break
-                        sink.write(buffer, 0, n)
-                        written += n
-                        total?.let { progress(written, it) }
-                    }
+        val retries = newRetries()
+        worded {
+            downloadResuming(headers, sink, retries, progress) { asked, consume ->
+                open(url, retries, { asked.forEach { (k, v) -> header(k, v) } }) { response ->
+                    val channel = response.bodyAsChannel()
+                    consume(DownloadResponse(response.status.value, { response.headers[it] }) { channel.readAvailable(it, 0, it.size) })
                 }
-                if (total != null && written < total!!) error(getString(Res.string.download_stopped_of, written, total.toString()))
-                return
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (written == 0L || ++attempt > RESUMES) throw e
-                TrackLog.w("Laya", "download dropped at ${written}B (${e.message}); resuming")
             }
         }
     }
@@ -503,32 +785,20 @@ internal object IosDownloads {
     private suspend fun fetchDash(plan: DashAudio.Plan, sink: BufferedSink, progress: (Long, Long) -> Unit) {
         val parts = listOf(plan.initialization) + plan.media
         parts.forEachIndexed { at, url ->
-            // Only retry the network read. The sink might already have written bytes if it throws.
-            sink.write(fetchDashSegment(url, at))
+            val bytes = try {
+                fetchPart(url)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DownloadNetworkRefused) {
+                throw e
+            } catch (_: Exception) {
+                error("Tidal download failed at segment $at")
+            }
+            currentCoroutineContext().ensureActive()
+            sink.write(bytes)
             progress(at + 1L, parts.size.toLong())
         }
     }
-
-    private suspend fun fetchDashSegment(url: String, index: Int): ByteArray {
-        var attempt = 0
-        while (true) {
-            try {
-                val response = client.get(url)
-                check(response.status.isSuccess()) { "HTTP ${response.status.value}" }
-                val bytes = response.bodyAsBytes()
-                check(bytes.isNotEmpty()) { "Empty segment" }
-                return bytes
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (++attempt > RESUMES) error("Tidal download failed at segment $index")
-                // Request exceptions may include the broker's signed segment URL.
-                TrackLog.w("Laya", "Tidal download segment $index failed (${e::class.simpleName}); retry $attempt/$RESUMES")
-            }
-        }
-    }
-
-    private const val RESUMES = 3
 
     /** Segments in the air at once while a playlist is assembled (see fetchSegments). */
     private const val SEGMENT_WINDOW = 8

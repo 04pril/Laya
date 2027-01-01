@@ -48,6 +48,9 @@ import com.music.laya.R
 import com.music.laya.data.lyrics.TRANSLATION_LANGUAGES
 import com.music.laya.data.lyrics.translationLanguageName
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.sharedui.resources.Res as SharedRes
+import com.music.laya.sharedui.resources.translation_engine_current
+import com.music.laya.ui.screens.TranslationEngineDialog
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import dev.chrisbanes.haze.materials.HazeMaterials
@@ -82,6 +85,8 @@ fun TranslationLanguageDialog(
     val shape = RoundedCornerShape(ALERT_CORNER)
     val appLocale = AppCompatDelegate.getApplicationLocales().get(0) ?: Locale.getDefault()
     var query by remember { mutableStateOf("") }
+    val translationProvider by AppSettings.translationProvider.collectAsStateWithLifecycle()
+    var showEngine by remember { mutableStateOf(false) }
 
     // Names are resolved once per locale rather than per row per frame: the
     // list is long, the platform lookup is not free, and the filter below reads
@@ -218,12 +223,22 @@ fun TranslationLanguageDialog(
             // list this long the way out has to stay where it was put.
             AlertRule()
             AlertAction(
+                label = org.jetbrains.compose.resources.stringResource(
+                    SharedRes.string.translation_engine_current,
+                    translationProvider.label,
+                ),
+                emphasised = false,
+                onClick = { showEngine = true },
+            )
+            AlertRule()
+            AlertAction(
                 label = stringResource(R.string.done),
                 emphasised = true,
                 onClick = onDismiss,
             )
         }
     }
+    if (showEngine) TranslationEngineDialog(onDismiss = { showEngine = false })
 }
 
 @Composable

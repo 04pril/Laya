@@ -1,22 +1,42 @@
 package com.music.laya.auth
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.music.laya.R
 import com.music.laya.data.TrackLog
+import com.music.laya.data.discord.DiscordRPC
+import com.music.laya.data.settings.AppSettings
+import com.my.kizzy.rpc.DiscordAuthenticationRefused
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Reads the token out of a completed login by dropping an iframe into the page
@@ -31,14 +51,24 @@ import com.music.laya.data.TrackLog
  *
  * Alerting `''` rather than throwing on a miss matters: the caller retries, and
  * a snippet that dies silently would leave the screen waiting forever.
+ * The iframe also observes replacements so a refused token needn't be polled.
  */
 private const val TOKEN_SNIPPET = """
     (function () {
       try {
-        var frame = document.createElement('iframe');
-        document.body.appendChild(frame);
+        var frame = document.getElementById('laya-discord-token-observer');
+        if (!frame) {
+          frame = document.createElement('iframe');
+          frame.id = 'laya-discord-token-observer';
+          frame.hidden = true;
+          document.body.appendChild(frame);
+          frame.contentWindow.addEventListener('storage', function (event) {
+            if (event.key === 'token' && event.newValue) {
+              alert(event.newValue.slice(1, -1));
+            }
+          });
+        }
         var token = frame.contentWindow.localStorage.token;
-        document.body.removeChild(frame);
         alert(token ? token.slice(1, -1) : '');
       } catch (e) {
         alert('');
@@ -54,6 +84,9 @@ private const val TOKEN_SNIPPET = """
  */
 private const val MAX_TOKEN_ATTEMPTS = 12
 private const val TOKEN_RETRY_MS = 500L
+private const val DISCORD_LOGIN_URL = "https://discord.com/login"
+
+private enum class SignInError { REFUSED, CHECK_FAILED, CLEAR_FAILED }
 
 private val WEBVIEW_VERSION_TOKEN = Regex("""Version/\d+(\.\d+)*\s*""")
 
@@ -121,10 +154,15 @@ fun DiscordLoginScreen(
 ) {
     var webView by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
+    var acceptingTokens by remember { mutableStateOf(false) }
+    var cleanupAttempt by remember { mutableStateOf(0) }
+    var error by remember { mutableStateOf<SignInError?>(null) }
+    var retryValidation by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val capturedCallback by rememberUpdatedState(onTokenCaptured)
+    val scope = rememberCoroutineScope()
 
-    AndroidView(
-        modifier = modifier.fillMaxSize(),
-        factory = { context ->
+    val createWebView = remember {
+        { context: Context ->
             WebView(context).apply {
                 // Not cosmetic, and not redundant with the modifier above.
                 // A WebView whose LayoutParams height is WRAP_CONTENT — which is
@@ -146,10 +184,14 @@ fun DiscordLoginScreen(
                 settings.userAgentString = browserUserAgent(settings.userAgentString)
 
                 var captured = false
+                var checking = false
                 var attempts = 0
+                val refusedTokens = mutableSetOf<String>()
 
                 fun harvestToken() {
-                    if (captured) return
+                    if (!acceptingTokens || webView !== this || captured || checking ||
+                        error == SignInError.CHECK_FAILED || !isSignedIn(url)
+                    ) return
                     if (attempts >= MAX_TOKEN_ATTEMPTS) {
                         TrackLog.w(
                             "Discord",
@@ -183,15 +225,22 @@ fun DiscordLoginScreen(
                         isReload: Boolean,
                     ) {
                         if (isSignedIn(url)) harvestToken()
+                        else {
+                            attempts = 0
+                            if (error == SignInError.CHECK_FAILED) error = null
+                        }
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         canGoBack = view?.canGoBack() == true
+                        attempts = 0
                         if (isSignedIn(url)) harvestToken()
                     }
                 }
 
                 webChromeClient = object : WebChromeClient() {
+                    override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean = true
+
                     override fun onJsAlert(
                         view: WebView,
                         url: String,
@@ -199,7 +248,9 @@ fun DiscordLoginScreen(
                         result: JsResult,
                     ): Boolean {
                         result.confirm()
-                        if (captured) return true
+                        if (!acceptingTokens || captured || checking || view !== webView ||
+                            error == SignInError.CHECK_FAILED || !isSignedIn(url) || !isSignedIn(view.url)
+                        ) return true
 
                         val token = message.takeUnless {
                             it.isBlank() || it == "null" || it == "undefined"
@@ -209,23 +260,86 @@ fun DiscordLoginScreen(
                             view.postDelayed({ harvestToken() }, TOKEN_RETRY_MS)
                             return true
                         }
+                        if (token in refusedTokens) return true
 
-                        captured = true
-                        TrackLog.d("Discord", "token captured after $attempts read(s)", about = null)
-                        // Hide before handing the token over, so the Discord
-                        // client we're sitting on doesn't flash up as the
-                        // overlay tears down.
-                        view.visibility = View.GONE
-                        onTokenCaptured(token)
+                        checking = true
+                        error = null
+                        scope.launch {
+                            val info = withContext(Dispatchers.IO) { DiscordRPC.getUserInfo(token) }
+                            if (webView !== view) return@launch
+                            checking = false
+                            val profile = info.getOrNull()
+                            if (profile != null) {
+                                captured = true
+                                AppSettings.setDiscordToken(token, profile)
+                                TrackLog.d("Discord", "sign-in verified after $attempts read(s)", about = null)
+                                view.visibility = View.GONE
+                                capturedCallback(token)
+                            } else if (info.exceptionOrNull() is DiscordAuthenticationRefused) {
+                                refusedTokens += token
+                                error = SignInError.REFUSED
+                                // A replacement may have arrived while the check was in flight.
+                                attempts = 0
+                                harvestToken()
+                            } else {
+                                error = SignInError.CHECK_FAILED
+                            }
+                        }
                         return true
                     }
                 }
 
+                retryValidation = {
+                    attempts = 0
+                    harvestToken()
+                }
+                canGoBack = false
                 webView = this
-                loadUrl("https://discord.com/login")
             }
-        },
-    )
+        }
+    }
+    Column(modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            onRelease = { view ->
+                if (webView === view) webView = null
+                view.destroy()
+            },
+            factory = createWebView,
+        )
+        error?.let { failure ->
+            Surface(Modifier.fillMaxWidth(), tonalElevation = 6.dp) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(
+                        stringResource(
+                            when (failure) {
+                                SignInError.REFUSED -> R.string.discord_sign_in_refused
+                                SignInError.CHECK_FAILED, SignInError.CLEAR_FAILED ->
+                                    R.string.discord_sign_in_check_failed
+                            },
+                        ),
+                    )
+                    if (failure != SignInError.REFUSED) {
+                        Button(onClick = {
+                            error = null
+                            if (failure == SignInError.CLEAR_FAILED) cleanupAttempt++
+                            else retryValidation?.invoke()
+                        }) { Text(stringResource(R.string.retry)) }
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(webView, cleanupAttempt) {
+        val view = webView ?: return@LaunchedEffect
+        if (BrowserSession.clearDiscordData(view.context).await()) {
+            acceptingTokens = true
+            view.loadUrl(DISCORD_LOGIN_URL)
+        } else {
+            error = SignInError.CLEAR_FAILED
+        }
+    }
 
     BackHandler(enabled = canGoBack) {
         webView?.goBack()

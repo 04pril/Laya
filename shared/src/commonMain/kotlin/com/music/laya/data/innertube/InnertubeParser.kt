@@ -20,6 +20,7 @@ import com.music.laya.data.model.Song
 import com.music.laya.data.model.SongMenu
 import com.music.laya.data.model.SubscriptionState
 import com.music.laya.data.model.UserPlaylist
+import com.music.laya.data.model.personalUploadVideoType
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -933,7 +934,14 @@ object InnertubeParser {
                 .o("watchEndpoint").s("videoId")
             ?: return null
 
-        if (renderer.isPrivateUpload()) UploadedTracks.mark(videoId)
+        val upload = renderer.isPrivateUpload()
+        val videoType = renderer.findString("musicVideoType")?.removePrefix("MUSIC_VIDEO_TYPE_")
+        if (upload) {
+            UploadedTracks.mark(videoId)
+            UploadedTracks.confirm(videoId)
+        } else {
+            noteCatalogueEvidence(renderer, videoId)
+        }
 
         val columns = renderer.a("flexColumns").orEmpty()
         val title = columns.getOrNull(0)
@@ -1006,7 +1014,7 @@ object InnertubeParser {
             // art where a catalogue track has square album cover art.
             isVideo = rowType == "video" || thumbnails.isNotSquare(),
             isExplicit = renderer.hasExplicitBadge(),
-            videoType = renderer.findString("musicVideoType")?.removePrefix("MUSIC_VIDEO_TYPE_"),
+            videoType = personalUploadVideoType(upload) ?: videoType,
         )
     }
 
@@ -1020,6 +1028,8 @@ object InnertubeParser {
         val videoId = renderer.o("onTap").o("watchEndpoint").s("videoId") ?: return null
         val title = renderer.o("title").runs()
         if (title.isBlank()) return null
+        if (renderer.isPrivateUpload()) UploadedTracks.confirm(videoId)
+        else noteCatalogueEvidence(renderer, videoId)
 
         val subtitleRuns = renderer.o("subtitle").a("runs").orEmpty()
         val subtitle = subtitleRuns.joinToString("") { it.s("text").orEmpty() }
@@ -1457,14 +1467,15 @@ object InnertubeParser {
             val videoId = renderer.s("videoId") ?: return@forEach
             val title = renderer.o("title").runs()
             if (title.isBlank()) return@forEach
-            // The byline packs artist, views and likes into one run list; only
-            // the leading runs before the first bullet are the credit.
             val bylineRuns = renderer.o("longBylineText").a("runs").orEmpty()
-            val byline = bylineRuns.map { it.s("text").orEmpty() }
-            val artist = byline.takeWhile { !it.contains("•") }.joinToString("").trim()
+            val byline = watchBylineParts(bylineRuns)
+            val artist = watchBylineArtist(byline)
             // Those same runs link out to the artist and album pages, which is
             // how a track started from the queue knows where it came from.
             val credits = creditsOf(bylineRuns)
+            val upload = renderer.isPrivateUpload()
+            if (upload) UploadedTracks.confirm(videoId)
+            else noteCatalogueEvidence(renderer, videoId)
             out[videoId] = Song(
                 videoId = videoId,
                 title = title,
@@ -1477,12 +1488,55 @@ object InnertubeParser {
                 albumName = credits.albumName,
                 // A catalogue track is credited "Artist • Album • Year"; the
                 // matching music video is "Artist • 417M views • 2.4M likes".
-                isVideo = byline.any { it.contains("views", ignoreCase = true) },
+                isVideo = byline.any { it.matches(VIEW_COUNT) },
                 isExplicit = renderer.hasExplicitBadge(),
+                videoType = personalUploadVideoType(upload),
             )
         }
         return out.values.toList()
     }
+
+    private fun noteCatalogueEvidence(renderer: JsonObject, videoId: String) {
+        if (collectRenderers(renderer, "watchEndpoint").any { endpoint ->
+                endpoint.s("videoId") == videoId &&
+                    endpoint.o("watchEndpointMusicSupportedConfigs").o("watchEndpointMusicConfig")
+                        .s("musicVideoType") in PUBLIC_MUSIC_VIDEO_TYPES
+            }
+        ) UploadedTracks.noteCatalogueEvidence(videoId)
+    }
+
+    private val PUBLIC_MUSIC_VIDEO_TYPES = setOf("MUSIC_VIDEO_TYPE_ATV", "MUSIC_VIDEO_TYPE_OMV", "MUSIC_VIDEO_TYPE_UGC")
+
+    data class TrackText(val title: String, val artist: String, val album: String? = null)
+
+    /**
+     * Reads [videoId]'s localized title and artist credit from a `next` response
+     * without mutating [ArtistNameIndex].
+     */
+    fun parseTrackText(root: JsonElement, videoId: String): TrackText? {
+        val renderer = collectRenderers(root, "playlistPanelVideoRenderer")
+            .firstOrNull { it.s("videoId") == videoId }
+            ?: return null
+        val title = renderer.o("title").runs().trim()
+        val bylineRuns = renderer.o("longBylineText").a("runs").orEmpty()
+            .ifEmpty { renderer.o("shortBylineText").a("runs").orEmpty() }
+        val artist = watchBylineArtist(watchBylineParts(bylineRuns))
+        if (title.isBlank() && artist.isBlank()) return null
+        val album = bylineRuns.firstNotNullOfOrNull { run ->
+            val browse = run.o("navigationEndpoint").o("browseEndpoint")
+            val pageType = browse.o("browseEndpointContextSupportedConfigs")
+                .o("browseEndpointContextMusicConfig").s("pageType").orEmpty()
+            if ("ALBUM" in pageType) run.s("text")?.trim()?.takeIf { it.isNotBlank() } else null
+        }
+        return TrackText(title = title, artist = artist, album = album)
+    }
+
+    private fun watchBylineParts(runs: List<JsonElement>): List<String> =
+        runs.joinToString("") { it.s("text").orEmpty() }.split('•').map(String::trim)
+
+    private fun watchBylineArtist(parts: List<String>): String =
+        parts.firstOrNull { it.isNotBlank() && it.lowercase() !in RELEASE_WORDS }
+            ?.takeUnless(TALLY::matches).orEmpty()
 
     /**
      * The account's own state for one track, read off the watch queue's row
@@ -1790,13 +1844,19 @@ object InnertubeParser {
      * and "50 Cent" alone, so a number only disqualifies a segment when it is
      * counting one of the words YouTube counts with.
      */
+    private const val KOREAN_VIEW_COUNT = """(?:조회수(?:\s*[\d.,][\d.,\s천만억회]*)?|[\d.,][\d.,\s천만억회]*\s*조회수)"""
+    private const val ENGLISH_VIEW_COUNT = """(?:[\d.,]+\s*[KMB]?\s+|no\s+)views\b.*"""
+    private val VIEW_COUNT = Regex(
+        "$ENGLISH_VIEW_COUNT|$KOREAN_VIEW_COUNT",
+        RegexOption.IGNORE_CASE,
+    )
     private val TALLY = Regex(
-        """[\d.,]+\s*[KMB]?\s+(plays|views|likes|songs|tracks|subscribers|""" +
-            """hours?|minutes?|seconds?)\b.*""",
+        """[\d.,]+\s*[KMB]?\s+(plays|likes|songs|tracks|subscribers|""" +
+            """hours?|minutes?|seconds?)\b.*|$ENGLISH_VIEW_COUNT|$KOREAN_VIEW_COUNT""",
         RegexOption.IGNORE_CASE,
     )
     /** Header words that mark a page as a release, whose rows share its credit. */
-    private val RELEASE_WORDS = setOf("album", "single", "ep")
+    private val RELEASE_WORDS = setOf("album", "앨범", "single", "ep")
     private val HEADER_RENDERERS = listOf(
         "musicResponsiveHeaderRenderer",
         "musicDetailHeaderRenderer",
@@ -1804,9 +1864,9 @@ object InnertubeParser {
     /** Header lines that name the artist, in either header shape. */
     private val HEADER_CREDIT_LINES = listOf("straplineTextOne", "subtitle")
     private val TYPE_WORDS = setOf(
-        "song", "video", "album", "single", "ep", "artist",
+        "song", "video", "artist",
         "playlist", "podcast", "episode",
-    )
+    ) + RELEASE_WORDS
     /**
      * Flags a browse card as video content: "50 videos" in a subtitle
      * (instead of "50 songs"), or the word right in a title like

@@ -25,4 +25,9 @@ object LyricsPicks {
         synchronized(lock) { picks[videoId] = source }
         version.update { it + 1 }
     }
+
+    /** Signals a change in persisted lyric pin state so out-of-player surfaces (lock screen) reload. */
+    fun notifyChanged() {
+        version.update { it + 1 }
+    }
 }

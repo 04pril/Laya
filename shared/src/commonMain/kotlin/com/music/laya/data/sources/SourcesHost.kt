@@ -40,6 +40,9 @@ interface SourcesHost {
 
     /** Whether the stored list has been put into the unified order once ([SourceRegistry.unifiedOrder]). */
     var sourceOrderUnified: Boolean
+
+    /** False on a transient storage fallback so initial seeding does not pollute fallback prefs. */
+    val persistInitialSeed: Boolean get() = true
 }
 
 /** [raw] as an http(s) URL with a host, or null — the check OkHttp's `toHttpUrlOrNull` made. */

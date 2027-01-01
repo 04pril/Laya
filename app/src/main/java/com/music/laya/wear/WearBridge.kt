@@ -48,6 +48,7 @@ import com.google.android.gms.wearable.ChannelClient
 import com.music.laya.data.settings.AudioQuality
 import com.music.laya.playback.AudioCache
 import com.music.laya.playback.AudioRouting
+import com.music.laya.playback.isParked
 import com.music.laya.playback.toMediaItem
 import com.music.laya.playback.toSong
 import android.os.SystemClock
@@ -152,7 +153,7 @@ object WearBridge {
         last = Playing(
             snapshot = snapshot,
             album = player.currentMediaItem?.mediaMetadata?.albumTitle?.toString(),
-            playing = playing ?: player.playWhenReady,
+            playing = (playing ?: player.playWhenReady) && !player.isParked(),
             // A service being torn down still reports isPlaying for a moment.
             advancing = playing != false && player.isPlaying,
             positionMs = player.currentPosition.coerceAtLeast(0L),
@@ -690,7 +691,7 @@ class WearCommandService : WearableListenerService() {
             return
         }
         when (command) {
-            P.CMD_TOGGLE -> if (controller.playWhenReady) {
+            P.CMD_TOGGLE -> if (controller.playWhenReady && !controller.isParked()) {
                 controller.pause()
             } else {
                 if (controller.playbackState == Player.STATE_ENDED) controller.seekTo(0L)
@@ -743,12 +744,16 @@ class WearCommandService : WearableListenerService() {
                 val from = (current - 1).coerceAtLeast(0)
                 val to = (current + WearBridge.queueAhead).coerceAtMost(controller.mediaItemCount - 1)
                 val rows = (from..to).map { i ->
-                    val metadata = controller.getMediaItemAt(i).mediaMetadata
+                    val item = controller.getMediaItemAt(i)
+                    val metadata = item.mediaMetadata
                     WearBridge.QueueRow(
                         index = i,
                         title = metadata.title?.toString().orEmpty(),
                         artist = metadata.artist?.toString().orEmpty(),
-                        artworkUrl = metadata.artworkUri?.toString(),
+                        artworkUrl = com.music.laya.playback.LocalMediaSources.localArtwork(
+                            item,
+                            metadata.artworkUri?.toString(),
+                        ),
                     )
                 }
                 val mediaId = controller.currentMediaItem?.mediaId

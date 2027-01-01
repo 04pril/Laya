@@ -14,7 +14,9 @@ import kotlinx.cinterop.value
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -41,6 +43,9 @@ import platform.Foundation.dataUsingEncoding
 import platform.Security.SecItemAdd
 import platform.Security.SecItemCopyMatching
 import platform.Security.SecItemDelete
+import platform.Security.SecItemUpdate
+import platform.Security.errSecDuplicateItem
+import platform.Security.errSecItemNotFound
 import platform.Security.errSecSuccess
 import platform.Security.kSecAttrAccessible
 import platform.Security.kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -52,6 +57,7 @@ import platform.Security.kSecMatchLimit
 import platform.Security.kSecMatchLimitOne
 import platform.Security.kSecReturnData
 import platform.Security.kSecValueData
+import platform.WebKit.WKHTTPCookieStore
 import platform.WebKit.WKWebsiteDataStore
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
@@ -81,7 +87,10 @@ internal object Keychain {
         }
     }
 
-    fun get(key: String): String? = memScoped {
+    fun get(key: String): String? = read(key).getOrNull()
+
+    /** success(null) only for errSecItemNotFound; any other error (a locked Keychain) is a failure. */
+    fun read(key: String): Result<String?> = memScoped {
         val result = alloc<CFTypeRefVar>()
         val status = withQuery(
             key,
@@ -91,19 +100,25 @@ internal object Keychain {
             },
             use = { dict -> SecItemCopyMatching(dict, result.ptr) },
         )
-        if (status != errSecSuccess) return@memScoped null
-        val data = CFBridgingRelease(result.value) as? NSData ?: return@memScoped null
+        if (status == errSecItemNotFound) return@memScoped Result.success(null)
+        if (status != errSecSuccess) return@memScoped Result.failure(IllegalStateException("Keychain read failed: $status"))
+        val data = CFBridgingRelease(result.value) as? NSData
+            ?: return@memScoped Result.failure(IllegalStateException("Keychain item has no data"))
         NSString.create(data = data, encoding = NSUTF8StringEncoding)?.toString()
+            ?.let { Result.success(it) }
+            ?: Result.failure(IllegalStateException("Keychain item is not UTF-8"))
     }
 
-    fun set(key: String, value: String?) {
-        withQuery(key, fill = {}, use = { dict -> SecItemDelete(dict) })
-        if (value == null) return
+    fun set(key: String, value: String?): Boolean {
+        if (value == null) {
+            val status = withQuery(key, fill = {}, use = { dict -> SecItemDelete(dict) })
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
         @Suppress("CAST_NEVER_SUCCEEDS")
-        val data = (value as NSString).dataUsingEncoding(NSUTF8StringEncoding) ?: return
+        val data = (value as NSString).dataUsingEncoding(NSUTF8StringEncoding) ?: return false
         val bridged: CFTypeRef? = CFBridgingRetain(data)
         try {
-            withQuery(
+            val addStatus = withQuery(
                 key,
                 fill = { dict ->
                     CFDictionaryAddValue(dict, kSecValueData, bridged)
@@ -111,6 +126,17 @@ internal object Keychain {
                 },
                 use = { dict -> SecItemAdd(dict, null) },
             )
+            if (addStatus == errSecSuccess) return true
+            if (addStatus != errSecDuplicateItem) return false
+            val updates = CFDictionaryCreateMutable(null, 0, kCFTypeDictionaryKeyCallBacks.ptr, kCFTypeDictionaryValueCallBacks.ptr)
+            try {
+                CFDictionaryAddValue(updates, kSecValueData, bridged)
+                CFDictionaryAddValue(updates, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+                val updateStatus = withQuery(key, fill = {}, use = { query -> SecItemUpdate(query, updates) })
+                return updateStatus == errSecSuccess
+            } finally {
+                CFRelease(updates)
+            }
         } finally {
             CFRelease(bridged)
         }
@@ -176,7 +202,20 @@ internal object IosAuth {
     private const val LEGACY_AUTH_USER = "channel_auth_user"
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val background = CoroutineScope(Dispatchers.Default)
+    private val background = CoroutineScope(Dispatchers.Main)
+    private enum class RefreshStage { ACCOUNT, PROFILES }
+
+    // Main-confined: returning from a request does not imply the same identity still owns it.
+    private class IdentityRevision(
+        val validating: Boolean = false,
+        var pendingRefresh: RefreshStage? = null,
+    )
+    private val validating = MutableStateFlow(false)
+    private var identityRevision = IdentityRevision()
+        set(value) {
+            field = value
+            validating.value = value.validating
+        }
 
     val signedIn = MutableStateFlow(false)
     val account = MutableStateFlow<Account?>(null)
@@ -216,10 +255,25 @@ internal object IosAuth {
         ?.let { runCatching { json.decodeFromString<IosAccountStore>(it) }.getOrNull() }
         ?: migrateLegacy()
 
-    private fun save(store: IosAccountStore) {
-        Keychain.set(STORE, json.encodeToString(store))
+    private fun persist(store: IosAccountStore) = Keychain.set(STORE, json.encodeToString(store))
+
+    private fun publish(store: IosAccountStore) {
         accounts.value = store.accounts
         activeAccountId.value = store.active?.id
+    }
+
+    private fun save(store: IosAccountStore) {
+        persist(store)
+        publish(store)
+    }
+
+    private fun activeAccount(): IosAccount? = accounts.value.firstOrNull { it.id == activeAccountId.value }
+
+    fun canExportPlaylist(): Boolean {
+        if (!signedIn.value || identityRevision.validating) return false
+        val login = activeAccount() ?: return false
+        val profile = login.activeProfile ?: return false
+        return Innertube.playlistWriteIdentityMatches(login.cookie, profile.pageId, profile.dataSyncId, profile.authUser)
     }
 
     private fun migrateLegacy(): IosAccountStore {
@@ -243,8 +297,11 @@ internal object IosAuth {
 
     /** Signs requests as [profile] of [login]; cookie first, since setting it wipes the channel. */
     private fun install(login: IosAccount?, profile: IosProfile?) {
+        // A candidate can replace the scope without changing the cookie.
+        if (identityRevision.validating && Innertube.cookie == login?.cookie) Innertube.cookie = null
         Innertube.cookie = login?.cookie
         Innertube.selectChannel(profile?.pageId, profile?.dataSyncId, profile?.authUser)
+        identityRevision = IdentityRevision()
     }
 
     /** Everything cached for the identity being left goes; pages keyed on [sessionVersion] refetch. */
@@ -256,69 +313,95 @@ internal object IosAuth {
         sessionVersion.value++
     }
 
+    /**
+     * What [read] answers the listener of [version], or null once they have left. Requests are signed as
+     * a sign-in while it is being validated, so this waits for that, and reads again if one was refused
+     * in the meantime.
+     */
+    suspend fun <T : Any> forListener(version: Int, read: suspend (LikeState.Session) -> T): T? {
+        while (true) {
+            validating.first { !it }
+            if (version != sessionVersion.value) return null
+            val session = LikeState.currentSession()
+            val answer = read(session)
+            if (LikeState.isCurrent(session)) return answer
+        }
+    }
+
     /** Before the first Innertube call. */
     fun restore() {
         val store = load()
-        accounts.value = store.accounts
-        activeAccountId.value = store.active?.id
+        publish(store)
         val active = store.active ?: return
         install(active, active.activeProfile)
         signedIn.value = true
         account.value = active.activeProfile?.asAccount()
-        background.launch {
-            Innertube.ensureSessionScope()
-            refreshActive()
-        }
+        refresh()
     }
 
     /**
      * Validates [s] against the account endpoint before persisting it, like MainViewModel.onWebSession.
      * The same Google login (by email) updates its entry; any other is added beside the rest.
      */
-    suspend fun adopt(s: WebSession): Boolean {
-        Innertube.cookie = s.cookie
-        Innertube.adoptSessionScope(s.pageId, s.dataSyncId, s.authUser, s.visitorData, s.clientVersion, loggedIn = true)
-        Innertube.selectChannel(s.pageId, s.dataSyncId, s.authUser)
-        val fetched = withTimeoutOrNull(20_000L) {
-            var r = YtMusicRepository.account()
-            if (r.isFailure) { delay(750L); r = YtMusicRepository.account() }
-            r.getOrNull()
+    suspend fun adopt(s: WebSession): Boolean = withContext(Dispatchers.Main.immediate) {
+        val attempt = IdentityRevision(validating = true, pendingRefresh = identityRevision.pendingRefresh)
+        identityRevision = attempt
+        try {
+            Innertube.cookie = s.cookie
+            Innertube.adoptSessionScope(s.pageId, s.dataSyncId, s.authUser, s.visitorData, s.clientVersion, loggedIn = true)
+            Innertube.selectChannel(s.pageId, s.dataSyncId, s.authUser)
+            val fetched = withTimeoutOrNull(20_000L) {
+                var r = YtMusicRepository.account()
+                if (r.isFailure) {
+                    delay(750L)
+                    if (identityRevision !== attempt) return@withTimeoutOrNull null
+                    r = YtMusicRepository.account()
+                }
+                r.getOrNull()
+            } ?: return@withContext false
+            if (identityRevision !== attempt) return@withContext false
+            val store = load()
+            val previous = store.accounts.firstOrNull {
+                fetched.email.isNotBlank() && it.email.equals(fetched.email, ignoreCase = true)
+            }
+            val profile = IosProfile(
+                id = profileId(s.pageId, s.dataSyncId, fetched.name),
+                name = fetched.name,
+                handle = fetched.email,
+                avatar = fetched.thumbnailUrl,
+                pageId = s.pageId,
+                dataSyncId = s.dataSyncId,
+                authUser = s.authUser,
+                brand = s.pageId != null,
+            )
+            val hasRealIdentity = profile.pageId != null || profile.dataSyncId != null
+            val login = IosAccount(
+                id = previous?.id ?: hex(s.cookie).take(24),
+                cookie = s.cookie,
+                name = fetched.name,
+                email = fetched.email,
+                profiles = previous?.profiles.orEmpty().filterNot {
+                    it.id == profile.id || (hasRealIdentity && it.id.startsWith("profile:"))
+                } + profile,
+                activeProfileId = profile.id,
+                youTubeCookie = s.youTubeCookie,
+            )
+            val others = store.accounts.filterNot { it.id == login.id }
+            val updated = IosAccountStore(if (previous != null) store.accounts.map { if (it.id == login.id) login else it } else others + login, login.id)
+            coroutineContext.ensureActive()
+            if (!persist(updated)) return@withContext false
+            publish(updated)
+            identityRevision = IdentityRevision()
+            identityChanged(fetched)
+            refresh(RefreshStage.PROFILES)
+            true
+        } finally {
+            if (identityRevision === attempt) {
+                val active = activeAccount()
+                install(active, active?.activeProfile)
+                if (active != null && signedIn.value) attempt.pendingRefresh?.let(::refresh)
+            }
         }
-        val store = load()
-        if (fetched == null) {
-            install(store.active, store.active?.activeProfile) // put the previous session (or none) back
-            return false
-        }
-        val previous = store.accounts.firstOrNull {
-            fetched.email.isNotBlank() && it.email.equals(fetched.email, ignoreCase = true)
-        }
-        val profile = IosProfile(
-            id = profileId(s.pageId, s.dataSyncId, fetched.name),
-            name = fetched.name,
-            handle = fetched.email,
-            avatar = fetched.thumbnailUrl,
-            pageId = s.pageId,
-            dataSyncId = s.dataSyncId,
-            authUser = s.authUser,
-            brand = s.pageId != null,
-        )
-        val hasRealIdentity = profile.pageId != null || profile.dataSyncId != null
-        val login = IosAccount(
-            id = previous?.id ?: hex(s.cookie).take(24),
-            cookie = s.cookie,
-            name = fetched.name,
-            email = fetched.email,
-            profiles = previous?.profiles.orEmpty().filterNot {
-                it.id == profile.id || (hasRealIdentity && it.id.startsWith("profile:"))
-            } + profile,
-            activeProfileId = profile.id,
-            youTubeCookie = s.youTubeCookie,
-        )
-        val others = store.accounts.filterNot { it.id == login.id }
-        save(IosAccountStore(if (previous != null) store.accounts.map { if (it.id == login.id) login else it } else others + login, login.id))
-        identityChanged(fetched)
-        background.launch { refreshProfiles() }
-        return true
     }
 
     /** Acts as [profileId] of [accountId] from here on. */
@@ -326,12 +409,15 @@ internal object IosAuth {
         val store = load()
         val login = store.accounts.firstOrNull { it.id == accountId } ?: return
         val profile = login.profiles.firstOrNull { it.id == profileId } ?: return
-        if (store.active?.id == accountId && login.activeProfile?.id == profileId) return
+        if (store.active?.id == accountId && login.activeProfile?.id == profileId) {
+            if (identityRevision.validating) install(login, profile)
+            return
+        }
         val updated = login.copy(activeProfileId = profileId)
         save(IosAccountStore(store.accounts.map { if (it.id == accountId) updated else it }, accountId))
         install(updated, profile)
         identityChanged(profile.asAccount())
-        background.launch { refreshActive() }
+        refresh()
     }
 
     /** Forgets one login; the next one takes over, or nobody is signed in. */
@@ -345,7 +431,7 @@ internal object IosAuth {
         if (!wasActive) return
         install(next, next.activeProfile)
         identityChanged(next.activeProfile?.asAccount())
-        background.launch { refreshActive() }
+        refresh()
     }
 
     /** Forgets every login. */
@@ -356,45 +442,61 @@ internal object IosAuth {
         clearGoogleCookies()
     }
 
-    private suspend fun refreshActive() {
-        YtMusicRepository.account().getOrNull()?.let { fetched ->
-            if (signedIn.value) account.value = fetched
+    private fun refresh(stage: RefreshStage = RefreshStage.ACCOUNT) {
+        val revision = identityRevision
+        revision.pendingRefresh = stage
+        background.launch {
+            try {
+                if (identityRevision !== revision) return@launch
+                if (stage == RefreshStage.ACCOUNT) {
+                    val fetched = YtMusicRepository.account().getOrNull()
+                    if (identityRevision !== revision) return@launch
+                    if (fetched != null && signedIn.value) account.value = fetched
+                }
+                revision.pendingRefresh = RefreshStage.PROFILES
+                refreshProfiles(revision)
+            } finally {
+                revision.pendingRefresh = null
+            }
         }
-        refreshProfiles()
     }
 
     /**
      * The brand channels the active login can act as, merged into its profiles (Android's
      * persistDetectedProfiles). An empty answer never drops a known profile.
      */
-    private suspend fun refreshProfiles() {
-        val accountId = activeAccountId.value ?: return
+    private suspend fun refreshProfiles(revision: IdentityRevision) {
+        if (activeAccountId.value == null) return
         val channels = YtMusicRepository.accountChannels().getOrNull().orEmpty()
-        if (channels.isEmpty()) return
-        val store = load()
-        val login = store.accounts.firstOrNull { it.id == accountId } ?: return
-        val authUser = login.activeProfile?.authUser
+        if (identityRevision !== revision || channels.isEmpty()) return
+        val login = activeAccount() ?: return
+        val active = login.activeProfile
         val detected = channels.map { c ->
-            IosProfile(profileId(c.pageId, c.dataSyncId, c.name), c.name, c.subtitle, c.thumbnailUrl, c.pageId, c.dataSyncId, authUser, c.pageId != null)
+            val id = profileId(c.pageId, c.dataSyncId, c.name)
+            if (active != null && active.id == id) {
+                active.copy(name = c.name, handle = c.subtitle, avatar = c.thumbnailUrl)
+            } else {
+                IosProfile(id, c.name, c.subtitle, c.thumbnailUrl, c.pageId, c.dataSyncId, active?.authUser, c.pageId != null)
+            }
         }
-        val kept = login.profiles.filter { known -> !known.id.startsWith("profile:") && detected.none { it.id == known.id } }
+        val kept = login.profiles.filter { known ->
+            (known.id == active?.id || !known.id.startsWith("profile:")) && detected.none { it.id == known.id }
+        }
         val profiles = kept + detected
-        val active = login.activeProfileId?.takeIf { id -> profiles.any { it.id == id } }
-            ?: detected.firstOrNull { it.dataSyncId != null && it.dataSyncId == login.activeProfile?.dataSyncId }?.id
-            ?: profiles.first().id
-        save(store.copy(accounts = store.accounts.map { if (it.id == accountId) login.copy(profiles = profiles, activeProfileId = active) else it }))
+        val updated = login.copy(profiles = profiles, activeProfileId = active?.id ?: profiles.first().id)
+        save(IosAccountStore(accounts.value.map { if (it.id == login.id) updated else it }, login.id))
     }
 
     // ---- the WKWebView's own cookie jar (separate from the app's, as on Android) ----
 
     private val store get() = WKWebsiteDataStore.defaultDataStore().httpCookieStore
 
-    private suspend fun allCookies(): List<NSHTTPCookie> = withContext(Dispatchers.Main) {
-        suspendCoroutine { c -> store.getAllCookies { c.resume(it.orEmpty().filterIsInstance<NSHTTPCookie>()) } }
+    private suspend fun allCookies(cookieStore: WKHTTPCookieStore = store): List<NSHTTPCookie> = withContext(Dispatchers.Main) {
+        suspendCoroutine { c -> cookieStore.getAllCookies { c.resume(it.orEmpty().filterIsInstance<NSHTTPCookie>()) } }
     }
 
     /** Cookie header the page would send to [host], null if none. */
-    suspend fun cookieHeader(host: String): String? = allCookies().filter {
+    suspend fun cookieHeader(host: String, cookieStore: WKHTTPCookieStore = store): String? = allCookies(cookieStore).filter {
         val domain = it.domain
         if (domain.startsWith('.')) host == domain.drop(1) || host.endsWith(domain) else host == domain
     }.takeIf { it.isNotEmpty() }?.joinToString("; ") { "${it.name}=${it.value}" }

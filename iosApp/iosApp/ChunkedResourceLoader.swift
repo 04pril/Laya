@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import LayaKit
 
 /// Serves AVPlayer's byte-range requests from googlevideo in bounded chunks,
 /// sending the minting client's headers on each.
@@ -8,6 +9,7 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     let queue = DispatchQueue(label: "laya.resource-loader")
     let proxyURL: URL
+    let byteTiming = PlaybackByteTiming()
     private var onTerminalFailure: ((Int) -> Void)?
     private var terminalFailure: Int?
     /// The stream's size once a response has stated it (or the caller knew it).
@@ -28,13 +30,15 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                         bitDepth: Int((b[20] & 1) << 4 | b[21] >> 4) + 1, totalSamples: samples)
     }
 
-    private let source: URL
+    private var source: URL
+    /// Other hosts serving the same file (StreamMirrors), tried in turn when this one refuses it.
+    private var mirrors: [URL]
     private let headers: [String: String]
     let mimeType: String
     private(set) var knownLength: Int64?
     private let chunkBytes: Int64
     private let fastProxyOpening: Bool
-    private var session: URLSession!
+    private var http: PlaybackHTTP { .shared(for: .current) }
     private lazy var handlesGoogleAACHeader: Bool = {
         guard let host = source.host, host == "googlevideo.com" || host.hasSuffix(".googlevideo.com"),
               mimeType.split(separator: ";").first == "audio/mp4"
@@ -44,13 +48,156 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     }()
     private var didLogGoogleAACHeader = false
     private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
+    private var activeFetches: [ChunkFetch] = []
+    private var rangeCache = RangeMemoryCache(limitBytes: 10 * 1024 * 1024)
     private var cancelled: Set<ObjectIdentifier> = []
-    /// Set once the session is invalidated; creating a task after that throws.
     private var invalidated = false
+
+    struct RangeMemoryCache {
+        private struct Segment {
+            var start: Int64
+            var data: Data
+            var lastUsed: UInt64
+        }
+
+        let limitBytes: Int
+        private var segments: [Segment] = []
+        private var totalBytes = 0
+        private var clock: UInt64 = 0
+
+        init(limitBytes: Int) { self.limitBytes = limitBytes }
+
+        mutating func clear() {
+            segments.removeAll()
+            totalBytes = 0
+        }
+
+        mutating func read(from start: Int64, maxEnd end: Int64) -> Data? {
+            guard start <= end else { return nil }
+            for i in segments.indices {
+                let seg = segments[i]
+                let segEnd = seg.start + Int64(seg.data.count)
+                if start >= seg.start && start < segEnd {
+                    clock &+= 1
+                    segments[i].lastUsed = clock
+                    let lower = Int(start - seg.start)
+                    let upper = Int(min(end + 1, segEnd) - seg.start)
+                    return Data(seg.data[lower..<upper])
+                }
+            }
+            return nil
+        }
+
+        mutating func store(offset: Int64, data: Data) {
+            guard !data.isEmpty, data.count <= limitBytes else { return }
+            clock &+= 1
+            let tick = clock
+            let newStart = offset
+            let newEnd = offset + Int64(data.count)
+
+            var firstMatch: Int?
+            var lastMatch: Int?
+            for i in segments.indices {
+                let seg = segments[i]
+                let segEnd = seg.start + Int64(seg.data.count)
+                if segEnd >= newStart && seg.start <= newEnd {
+                    if firstMatch == nil { firstMatch = i }
+                    lastMatch = i
+                }
+            }
+
+            let insertedIndex: Int
+            if let first = firstMatch, let last = lastMatch, first == last,
+               newStart == segments[first].start + Int64(segments[first].data.count),
+               segments[first].data.count <= limitBytes - data.count {
+                segments[first].data.append(data)
+                segments[first].lastUsed = tick
+                totalBytes += data.count
+                insertedIndex = first
+            } else if let first = firstMatch, let last = lastMatch {
+                let mergedStart = min(newStart, segments[first].start)
+                let mergedEnd = max(newEnd, segments[last].start + Int64(segments[last].data.count))
+                let mergedLen = Int(mergedEnd - mergedStart)
+                let removedBytes = segments[first...last].reduce(0) { $0 + $1.data.count }
+                if mergedLen <= limitBytes {
+                    var merged = Data(count: mergedLen)
+                    for i in first...last {
+                        let seg = segments[i]
+                        let pos = Int(seg.start - mergedStart)
+                        merged.replaceSubrange(pos..<(pos + seg.data.count), with: seg.data)
+                    }
+                    let pos = Int(newStart - mergedStart)
+                    merged.replaceSubrange(pos..<(pos + data.count), with: data)
+                    segments.replaceSubrange(first...last, with: [Segment(start: mergedStart, data: merged, lastUsed: tick)])
+                    totalBytes += merged.count - removedBytes
+                    insertedIndex = first
+                } else {
+                    segments.replaceSubrange(first...last, with: [Segment(start: newStart, data: data, lastUsed: tick)])
+                    totalBytes += data.count - removedBytes
+                    insertedIndex = first
+                }
+            } else {
+                let index = segments.firstIndex(where: { $0.start > newStart }) ?? segments.count
+                segments.insert(Segment(start: newStart, data: data, lastUsed: tick), at: index)
+                totalBytes += data.count
+                insertedIndex = index
+            }
+
+            let protectedStart = segments[insertedIndex].start
+            while totalBytes > limitBytes, segments.count > 1 {
+                guard let victim = segments.indices
+                    .filter({ segments[$0].start != protectedStart })
+                    .min(by: { segments[$0].lastUsed < segments[$1].lastUsed }) else { break }
+                totalBytes -= segments[victim].data.count
+                segments.remove(at: victim)
+            }
+        }
+    }
+
+    private final class ChunkWaiter {
+        let loadingRequest: AVAssetResourceLoadingRequest
+        let key: ObjectIdentifier
+        var next: Int64
+        let end: Int64
+        let chunkEnd: Int64
+        let attempt: Int
+        let probe: Bool
+        let began: TimeInterval
+
+        init(_ loadingRequest: AVAssetResourceLoadingRequest, start: Int64, end: Int64, chunkEnd: Int64, attempt: Int, began: TimeInterval) {
+            self.loadingRequest = loadingRequest
+            self.key = ObjectIdentifier(loadingRequest)
+            self.next = start
+            self.end = end
+            self.chunkEnd = chunkEnd
+            self.attempt = attempt
+            self.probe = start == 0 && end == 1
+            self.began = began
+        }
+    }
+
+    private final class ChunkFetch {
+        let requestStart: Int64
+        var limit: Int64
+        var received: Int64
+        var deliveredLimit: Int64
+        var task: URLSessionDataTask?
+        var waiters: [ChunkWaiter] = []
+        var detachedAt: TimeInterval?
+        var completed = false
+
+        init(requestStart: Int64, limit: Int64) {
+            self.requestStart = requestStart
+            self.limit = limit
+            self.received = requestStart
+            self.deliveredLimit = requestStart
+        }
+    }
 
     init(source: URL, headers: [String: String], mimeType: String, knownLength: Int64?, chunkBytes: Int64,
          fastProxyOpening: Bool = false) {
         self.source = source
+        self.mirrors = StreamMirrors.shared.of(url: source.absoluteString).compactMap(URL.init(string:))
         self.headers = headers
         self.mimeType = mimeType
         self.knownLength = knownLength
@@ -60,16 +207,6 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         components.scheme = ChunkedResourceLoader.scheme
         self.proxyURL = components.url!
         super.init()
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 20
-        // The range being delivered and RangeReadAhead's, with one to spare for AVPlayer's own probe.
-        config.httpMaximumConnectionsPerHost = 4
-        let host = source.host ?? ""
-        if host == "googlevideo.com" || host.hasSuffix(".googlevideo.com") {
-            self.session = URLSession(configuration: config, delegate: YouTubeAudioRouteObserver(), delegateQueue: nil)
-        } else {
-        self.session = URLSession(configuration: config)
-    }
     }
 
     /// The file's last byte has been handed to AVPlayer: whatever it still waits for after this does not exist.
@@ -102,7 +239,9 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             self.readAhead.cancelAll()
             self.tasks.values.forEach { $0.cancel() }
             self.tasks.removeAll()
-            self.session.invalidateAndCancel()
+            self.activeFetches.forEach { $0.task?.cancel() }
+            self.activeFetches.removeAll()
+            self.rangeCache.clear()
             self.releaseStreaming()
         }
     }
@@ -166,7 +305,35 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         cancelled.insert(key)
         startupTrace?.cancelled += 1
         tasks.removeValue(forKey: key)?.cancel()
-        if let s = serves.removeValue(forKey: key), let t = s.token { entry?.cancelWait(t) }
+        detachWaiter(key: key)
+        if let s = serves.removeValue(forKey: key) {
+            if let t = s.token { entry?.cancelWait(t) }
+            if rangeServe === s { rangeServe = nil; wakeRangeWaiter() }
+        }
+    }
+
+    private func detachWaiter(key: ObjectIdentifier) {
+        let now = ProcessInfo.processInfo.systemUptime
+        for fetch in activeFetches {
+            let before = fetch.waiters.count
+            fetch.waiters.removeAll { $0.key == key }
+            if before > 0 && fetch.waiters.isEmpty && fetch.detachedAt == nil {
+                fetch.detachedAt = now
+            }
+        }
+        trimDetachedFetches()
+    }
+
+    private func trimDetachedFetches(maxDetached: Int = 1) {
+        let detached = activeFetches
+            .filter { !$0.completed && $0.waiters.isEmpty }
+            .sorted { ($0.detachedAt ?? 0) < ($1.detachedAt ?? 0) }
+        guard detached.count > maxDetached else { return }
+        for victim in detached.prefix(detached.count - maxDetached) {
+            victim.completed = true
+            victim.task?.cancel()
+            activeFetches.removeAll { $0 === victim }
+        }
     }
 
     /// Fetches [from, end] one chunk at a time, handing each to AVPlayer as it lands.
@@ -255,7 +422,8 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     /// Logs when the player first had real audio to work with (past AVFoundation's few-byte type probe), which is how
     /// long the start waited on the network, and any slow range after. Queue only.
-    private func noteDelivered(start: Int64, bytes: Int, tookSec: Double) {
+    private func noteDelivered(start: Int64, bytes: Int, tookSec: Double, rangeSeek: Bool = false) {
+        if bytes > 0 { byteTiming.delivered(range: rangeSeek) }
         let host = source.host ?? "?"
         deliveredTotal += bytes
         if !firstBytesLogged {
@@ -264,8 +432,6 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             nativeLog(String(format: "Loader: first 64 KB to the player after %.0f ms (last range %ld KB at %lld in %.0f ms, %@%@)",
                              (ProcessInfo.processInfo.systemUptime - createdAt) * 1000, bytes / 1024, start, tookSec * 1000,
                              host, streaming ? ", stream cache" : ""))
-        } else if tookSec >= Self.slowRangeSec {
-            nativeLog(String(format: "Loader: slow range, %ld KB at %lld took %.1f s (%@)", bytes / 1024, start, tookSec, host), warn: true)
         }
     }
 
@@ -286,150 +452,283 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         if streaming { return stream(loadingRequest, from: start, end: end, attempt: attempt) }
         if start > end {
             loadingRequest.finishLoading()
-            tasks.removeValue(forKey: key)
             return
         }
         let chunkEnd = min(end, start + chunkBytes - 1)
         let headerEnd = Int64(GoogleAACPriming.headerBytes - 1)
-        // If a range can see the edited moov, fetch enough of the prefix to normalize it as a unit.
-        // The first two-byte type probe cannot see the edit and doesn't need to wait for more bytes.
-        let readsHeader = handlesGoogleAACHeader && start <= headerEnd && chunkEnd >= 8
+        let isOpeningProbe = start == 0 && end == 1
+        let readsHeader = handlesGoogleAACHeader && (isOpeningProbe || (start <= headerEnd && chunkEnd >= 8))
+        let began = ProcessInfo.processInfo.systemUptime
+
+        // Serve directly from memory when bytes (and content length, if requested) are already cached.
+        if loadingRequest.contentInformationRequest == nil || knownLength != nil,
+           let cached = rangeCache.read(from: start, maxEnd: chunkEnd) {
+            if let length = knownLength { loadingRequest.contentInformationRequest?.contentLength = length }
+            if loadingRequest.dataRequest == nil {
+                loadingRequest.finishLoading()
+            } else {
+                deliver(cached, request: loadingRequest, start: start, began: began, probe: isOpeningProbe)
+                advance(loadingRequest, next: start + Int64(cached.count), end: end)
+            }
+            return
+        }
+
         // On a slow connection the ranges after this one are already on their way (RangeReadAhead): this one may have
         // landed, or be about to. The header range is always asked for itself, it is normalized as a unit.
-        if slowConnection, !readsHeader, loadingRequest.dataRequest != nil {
-            readAhead.plan(after: chunkEnd, limit: min(end, (knownLength ?? Int64.max) - 1), chunkBytes: chunkBytes)
-        }
-        let began = ProcessInfo.processInfo.systemUptime
-        if !readsHeader, readAhead.take(start, end: chunkEnd, { [weak self] data in
+        let lookahead = slowConnection ? (min(end, (knownLength ?? Int64.max) - 1), chunkBytes) : nil
+        if !readsHeader, loadingRequest.dataRequest != nil,
+           loadingRequest.contentInformationRequest == nil || knownLength != nil,
+           readAhead.take(start, end: chunkEnd, planNext: lookahead, { [weak self] data in
             guard let self else { return }
             guard let data else { return self.request(loadingRequest, from: start, end: end, attempt: attempt) } // the usual way
-            self.complete(loadingRequest, start: start, end: end, chunkEnd: chunkEnd, requestStart: start, readsHeader: false,
-                          attempt: attempt, began: began, networkSeconds: ProcessInfo.processInfo.systemUptime - began,
-                          data: data, response: nil, error: nil, injected: nil, aheadOfTime: true)
+            self.rangeCache.store(offset: start, data: data)
+            guard self.isActive(loadingRequest) else { return }
+            if let length = self.knownLength { loadingRequest.contentInformationRequest?.contentLength = length }
+            self.deliver(data, request: loadingRequest, start: start, began: began, probe: isOpeningProbe)
+            self.advance(loadingRequest, next: start + Int64(data.count), end: end)
         }) { return }
+
+        // Join an in-flight chunk fetch that already covers [start] instead of opening a duplicate HTTP request.
+        if let existing = activeFetches.first(where: { fetch in
+            !fetch.completed &&
+                fetch.requestStart <= start &&
+                start >= fetch.deliveredLimit &&
+                start <= fetch.limit &&
+                (loadingRequest.contentInformationRequest == nil || knownLength != nil || fetch.requestStart == 0)
+        }) {
+            existing.detachedAt = nil
+            existing.waiters.append(ChunkWaiter(loadingRequest, start: start, end: end, chunkEnd: chunkEnd, attempt: attempt, began: began))
+            return
+        }
+
         request(loadingRequest, from: start, end: end, attempt: attempt)
     }
 
-    /// One range, [start] to the chunk's end, asked for and handed to [complete].
+    private func isActive(_ request: AVAssetResourceLoadingRequest) -> Bool {
+        !invalidated && !cancelled.contains(ObjectIdentifier(request)) && !request.isCancelled
+    }
+
+    private func rangeRequest(from start: Int64, to end: Int64) -> URLRequest {
+        var request = URLRequest(url: source)
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+        return request
+    }
+
     private func request(_ loadingRequest: AVAssetResourceLoadingRequest, from start: Int64, end: Int64, attempt: Int) {
-        let key = ObjectIdentifier(loadingRequest)
-        if invalidated || cancelled.contains(key) || loadingRequest.isCancelled { return }
+        guard isActive(loadingRequest) else { return }
         let chunkEnd = min(end, start + chunkBytes - 1)
         let headerEnd = Int64(GoogleAACPriming.headerBytes - 1)
-        let readsHeader = handlesGoogleAACHeader && start <= headerEnd && chunkEnd >= 8
+        let isOpeningProbe = start == 0 && end == 1
+        let readsHeader = handlesGoogleAACHeader && (isOpeningProbe || (start <= headerEnd && chunkEnd >= 8))
         let requestStart = readsHeader ? 0 : start
-        let requestEnd = readsHeader
-            ? min(max(headerEnd, min(chunkEnd, chunkBytes - 1)), (knownLength ?? Int64.max) - 1)
-            : chunkEnd
+        let requestEnd: Int64
+        if readsHeader {
+            requestEnd = min(max(headerEnd, chunkBytes - 1), (knownLength ?? Int64.max) - 1)
+        } else {
+            requestEnd = min(start + chunkBytes - 1, (knownLength ?? Int64.max) - 1)
+        }
 
-        var request = URLRequest(url: source)
-        request.setValue("bytes=\(requestStart)-\(requestEnd)", forHTTPHeaderField: "Range")
-        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        var request = rangeRequest(from: requestStart, to: requestEnd)
         let host = source.host ?? ""
-        let openingThroughProxy = start == 0 && !firstBytesLogged && fastProxyOpening
+        let openingThroughProxy = (loadingRequest.dataRequest?.requestedOffset ?? 0) == 0 && !firstBytesLogged && fastProxyOpening
             && (host == "googlevideo.com" || host.hasSuffix(".googlevideo.com"))
         let openingTimeout = openingThroughProxy && attempt < Self.proxyOpeningTimeouts.count
             ? Self.proxyOpeningTimeouts[attempt] : nil
         if let openingTimeout { request.timeoutInterval = openingTimeout }
 
+        trimDetachedFetches(maxDetached: 1)
         let began = ProcessInfo.processInfo.systemUptime
         startupTrace?.httpStarted += 1
-        let task = session.dataTask(with: request) { [weak self] data, response, error in
-            guard let self else { return }
-            let networkSeconds = ProcessInfo.processInfo.systemUptime - began
-            var error = error
-            var injected: Int?
+        let chunkFetch = ChunkFetch(requestStart: requestStart, limit: requestEnd)
+        chunkFetch.waiters.append(ChunkWaiter(loadingRequest, start: start, end: end, chunkEnd: chunkEnd, attempt: attempt, began: began))
+        var header = Data()
+        var normalize = readsHeader
+        var refusal: Int?
+        var injectedError: NSError?
+        var accepted = false
+        var stopAfterWindow = false
+        var openEnded200 = false
+
+        let task = http.task(request, on: queue, response: { [weak self, weak chunkFetch] response in
+            guard let self, let chunkFetch, !self.invalidated, !chunkFetch.completed else { return false }
             if start > 2_000_000, Self.injectedFailures > 0 {
                 Self.injectedFailures -= 1
-                injected = Self.injectedStatus
-                if injected == nil { error = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost) }
+                refusal = Self.injectedStatus
+                if refusal == nil { injectedError = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost) }
                 print("Loader: injected failure at \(start) (attempt \(attempt))")
+                return false
             }
-            self.queue.async {
-                self.complete(loadingRequest, start: start, end: end, chunkEnd: chunkEnd, requestStart: requestStart,
-                              readsHeader: readsHeader, attempt: attempt, began: began, networkSeconds: networkSeconds,
-                              data: data, response: response as? HTTPURLResponse, error: error, injected: injected,
-                              aheadOfTime: false, openingTimeout: openingTimeout)
+            let status = response?.statusCode ?? 0
+            let range = PlaybackContentRange(response?.value(forHTTPHeaderField: "Content-Range"))
+            let encoding = response?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+            guard encoding == nil || encoding == "identity" else { refusal = status; return false }
+            if status == 206, let range, range.start == requestStart, range.end <= requestEnd {
+                chunkFetch.limit = range.end
+            } else if status != 200 || requestStart != 0 {
+                refusal = status
+                return false
+            } else {
+                let length = response?.expectedContentLength ?? -1
+                openEnded200 = length < 0
+                stopAfterWindow = length < 0 || length > requestEnd + 1
             }
-        }
-        tasks[key] = task
+            if self.knownLength == nil {
+                self.knownLength = range?.total ?? (status == 200 ? response.flatMap { $0.expectedContentLength > 0 ? $0.expectedContentLength : nil } : nil)
+            }
+            if let length = self.knownLength {
+                chunkFetch.limit = min(chunkFetch.limit, length - 1)
+                for waiter in chunkFetch.waiters where self.isActive(waiter.loadingRequest) {
+                    waiter.loadingRequest.contentInformationRequest?.contentLength = length
+                }
+                let infoOnly = chunkFetch.waiters.filter { self.isActive($0.loadingRequest) && $0.loadingRequest.dataRequest == nil }
+                if !infoOnly.isEmpty {
+                    chunkFetch.waiters.removeAll { $0.loadingRequest.dataRequest == nil }
+                    for waiter in infoOnly { waiter.loadingRequest.finishLoading() }
+                }
+            }
+            accepted = true
+            return true
+        }, data: { [weak self, weak chunkFetch] bytes in
+            guard let self, let chunkFetch, !self.invalidated, !chunkFetch.completed, chunkFetch.received <= chunkFetch.limit else { return }
+            let bounded = bytes.prefix(Int(min(Int64(bytes.count), chunkFetch.limit - chunkFetch.received + 1)))
+            var output = bounded
+            var offset = chunkFetch.received
+            chunkFetch.received += Int64(bounded.count)
+            if normalize {
+                let need = Int(min(Int64(GoogleAACPriming.headerBytes), chunkFetch.limit + 1))
+                let take = min(need - header.count, output.count)
+                header.append(output.prefix(take))
+                guard header.count == need else { return }
+                if GoogleAACPriming.normalize(&header), !self.didLogGoogleAACHeader {
+                    self.didLogGoogleAACHeader = true
+                    nativeLog("Loader: explicit YouTube AAC priming")
+                }
+                header.append(output.dropFirst(take))
+                output = header
+                header = Data()
+                offset = 0
+                normalize = false
+            }
+            if offset == 0, self.chunkFlac == nil { self.chunkFlac = Self.parseFlac(output) }
+            self.rangeCache.store(offset: offset, data: output)
+            let outputEnd = offset + Int64(output.count)
+            chunkFetch.deliveredLimit = max(chunkFetch.deliveredLimit, outputEnd)
+
+            var remaining: [ChunkWaiter] = []
+            var finished: [ChunkWaiter] = []
+            for waiter in chunkFetch.waiters {
+                guard self.isActive(waiter.loadingRequest) else { continue }
+                if waiter.loadingRequest.dataRequest != nil, outputEnd > waiter.next, waiter.next <= waiter.chunkEnd {
+                    let skip = Int(max(0, waiter.next - offset))
+                    let take = Int(min(Int64(output.count - skip), waiter.chunkEnd - waiter.next + 1))
+                    if take > 0 {
+                        let supplied = output.dropFirst(skip).prefix(take)
+                        self.deliver(supplied, request: waiter.loadingRequest, start: waiter.next, began: waiter.began, probe: waiter.probe)
+                        waiter.next += Int64(supplied.count)
+                    }
+                }
+                if waiter.next > waiter.chunkEnd {
+                    finished.append(waiter)
+                } else {
+                    remaining.append(waiter)
+                }
+            }
+            chunkFetch.waiters = remaining
+            for waiter in finished {
+                self.advance(waiter.loadingRequest, next: waiter.next, end: waiter.end)
+            }
+            if chunkFetch.waiters.isEmpty && chunkFetch.detachedAt == nil {
+                chunkFetch.detachedAt = ProcessInfo.processInfo.systemUptime
+                self.trimDetachedFetches(maxDetached: 1)
+            }
+            if stopAfterWindow, chunkFetch.received > chunkFetch.limit { chunkFetch.task?.cancel() }
+        }, complete: { [weak self, weak chunkFetch] error in
+            guard let self, let chunkFetch, !self.invalidated else { return }
+            let wasCancelledLocally = chunkFetch.completed
+            chunkFetch.completed = true
+            self.activeFetches.removeAll { $0 === chunkFetch }
+            let seconds = ProcessInfo.processInfo.systemUptime - began
+            if !wasCancelledLocally { self.startupTrace?.completeHTTP(after: seconds) }
+            let waiters = chunkFetch.waiters.filter { self.isActive($0.loadingRequest) }
+            chunkFetch.waiters.removeAll()
+
+            if let refusal {
+                for waiter in waiters {
+                    self.rangeFailure(waiter.loadingRequest, start: waiter.next, end: waiter.end, attempt: waiter.attempt, status: refusal)
+                }
+            } else if accepted, (chunkFetch.received > chunkFetch.limit || (openEnded200 && error == nil && chunkFetch.received > requestStart)) {
+                if openEnded200 && chunkFetch.received <= chunkFetch.limit {
+                    self.knownLength = chunkFetch.received
+                    self.deliveredEnd = true
+                }
+                let fetchedBytes = chunkFetch.received - requestStart
+                if seconds >= Self.slowRangeSec {
+                    nativeLog(String(format: "Loader: slow range, %lld KB at %lld took %.1f s", fetchedBytes / 1024, requestStart, seconds), warn: true)
+                }
+                if !self.slowConnection, seconds >= Self.readAheadAfterSec, fetchedBytes >= Self.readAheadMinBytes {
+                    self.slowConnection = true
+                    nativeLog("Loader: slow connection; fetching \(self.readAhead.depth) more ranges at once")
+                }
+                for waiter in waiters {
+                    if waiter.loadingRequest.dataRequest == nil || (openEnded200 && chunkFetch.received <= chunkFetch.limit) {
+                        waiter.loadingRequest.finishLoading()
+                    } else {
+                        self.advance(waiter.loadingRequest, next: waiter.next, end: waiter.end)
+                    }
+                }
+            } else if !wasCancelledLocally {
+                let transport = injectedError ?? (error as NSError?) ?? NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)
+                for waiter in waiters {
+                    self.rangeFailure(waiter.loadingRequest, start: waiter.next, end: waiter.end, attempt: waiter.attempt,
+                                      error: transport, openingTimeout: openingTimeout)
+                }
+            }
+        }, metrics: { [weak self] metrics in self?.recordRoute(metrics) })
+        chunkFetch.task = task
+        activeFetches.append(chunkFetch)
         task.resume()
     }
 
-    /// A range's bytes, asked for now or fetched ahead ([aheadOfTime]: its HTTP was counted and checked already), handed
-    /// to AVPlayer; then the next range, or a retry, or the request's end. Queue only.
-    private func complete(_ loadingRequest: AVAssetResourceLoadingRequest, start: Int64, end: Int64, chunkEnd: Int64,
-                          requestStart: Int64, readsHeader: Bool, attempt: Int, began: TimeInterval, networkSeconds: Double,
-                          data: Data?, response: HTTPURLResponse?, error: Error?, injected: Int?, aheadOfTime: Bool,
-                          openingTimeout: TimeInterval? = nil) {
-        let key = ObjectIdentifier(loadingRequest)
-        if !aheadOfTime { startupTrace?.completeHTTP(after: networkSeconds) }
-        if invalidated || cancelled.contains(key) || loadingRequest.isCancelled { return }
+    private func rangeFailure(_ loadingRequest: AVAssetResourceLoadingRequest, start: Int64, end: Int64, attempt: Int,
+                              status: Int = 0, error: NSError? = nil, openingTimeout: TimeInterval? = nil) {
         if let error {
-            let ns = error as NSError
-            if ns.code == NSURLErrorCancelled { return }
-            noteFailure("\(ns.domain) \(ns.code) at \(start)")
-            // The opening YouTube range through the app proxy gets short limits ([proxyOpeningTimeouts]); past the last,
-            // the existing transport-failure recovery drops the cached URL and resolves a fresh one.
-            if let openingTimeout, ns.domain == NSURLErrorDomain, ns.code == NSURLErrorTimedOut, !firstBytesLogged {
+            noteFailure("\(error.domain) \(error.code) at \(start)")
+            if let openingTimeout, error.domain == NSURLErrorDomain, error.code == NSURLErrorTimedOut, !firstBytesLogged {
                 nativeLog("Loader: opening YouTube range through proxy timed out after \(openingTimeout) s (attempt \(attempt + 1))", warn: true)
                 if attempt == Self.proxyOpeningTimeouts.count - 1 {
                     loadingRequest.finishLoading(with: error)
-                    tasks.removeValue(forKey: key)
-                    reportTerminalFailure(ns.code)
+                    reportTerminalFailure(error.code)
                     return
                 }
             }
             if retry(loadingRequest, from: start, end: end, attempt: attempt) { return }
             loadingRequest.finishLoading(with: error)
-            tasks.removeValue(forKey: key)
             return
         }
-        let status = injected ?? response?.statusCode ?? (aheadOfTime ? 206 : 0)
-        guard injected == nil, (200...299).contains(status), let data else {
-            noteFailure("HTTP \(status) at \(start)")
-            if status == 429 || status >= 500 || status == 0,
-               retry(loadingRequest, from: start, end: end, attempt: attempt) { return }
-            if [403, 404, 410].contains(status) { reportTerminalFailure(status) }
-            loadingRequest.finishLoading(with: NSError(
-                domain: "Laya", code: status,
-                userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"]
-            ))
-            tasks.removeValue(forKey: key)
+        noteFailure("HTTP \(status) at \(start)")
+        if status == 429 || status >= 500 || status == 0,
+           retry(loadingRequest, from: start, end: end, attempt: attempt) { return }
+        if [403, 404, 410].contains(status), nextMirror() {
+            fetch(loadingRequest, from: start, end: end, attempt: 0)
             return
         }
-        if start == 0, chunkFlac == nil { chunkFlac = Self.parseFlac(data) }
-        if knownLength == nil, let total = Self.totalLength(response) {
-            knownLength = total
-            loadingRequest.contentInformationRequest?.contentLength = total
-        }
-        if loadingRequest.contentInformationRequest != nil && loadingRequest.dataRequest == nil {
-            loadingRequest.finishLoading()
-            tasks.removeValue(forKey: key)
-            return
-        }
-        var supplied = data
-        if readsHeader {
-            if GoogleAACPriming.normalize(&supplied), !didLogGoogleAACHeader {
-                didLogGoogleAACHeader = true
-                nativeLog("Loader: explicit YouTube AAC priming")
-            }
-            supplied = supplied.dropFirst(Int(start - requestStart)).prefix(Int(chunkEnd - start + 1))
-        }
-        loadingRequest.dataRequest?.respond(with: supplied)
-        noteDelivered(start: start, bytes: supplied.count, tookSec: ProcessInfo.processInfo.systemUptime - began)
-        // A full range that took this long: the rest of the file is fetched several ranges at a time from here on.
-        if !slowConnection, !aheadOfTime, networkSeconds >= Self.readAheadAfterSec, supplied.count >= Self.readAheadMinBytes {
-            slowConnection = true
-            nativeLog(String(format: "Loader: slow connection (%ld KB in %.1f s); fetching %ld more ranges at once",
-                             supplied.count / 1024, networkSeconds, readAhead.depth))
-        }
-        let next = start + Int64(supplied.count)
+        if [403, 404, 410].contains(status) { reportTerminalFailure(status) }
+        loadingRequest.finishLoading(with: NSError(domain: "Laya", code: status,
+                                                    userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"]))
+    }
+
+    private func deliver(_ bytes: Data, request: AVAssetResourceLoadingRequest, start: Int64, began: TimeInterval, probe: Bool = false) {
+        request.dataRequest?.respond(with: bytes)
+        if !probe { noteDelivered(start: start, bytes: bytes.count, tookSec: ProcessInfo.processInfo.systemUptime - began) }
+    }
+
+    private func advance(_ loadingRequest: AVAssetResourceLoadingRequest, next: Int64, end: Int64) {
         let finalEnd = min(end, (knownLength ?? Int64.max) - 1)
         if let length = knownLength, next >= length { deliveredEnd = true }
-        if supplied.isEmpty || next > finalEnd {
+        if next > finalEnd {
             loadingRequest.finishLoading()
-            tasks.removeValue(forKey: key)
         } else {
             fetch(loadingRequest, from: next, end: finalEnd)
         }
@@ -442,23 +741,37 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private static let readAheadMinBytes = 256 * 1024
     /// Set once a full range took [readAheadAfterSec]: see [RangeReadAhead]. Queue only.
     private var slowConnection = false
+    private var routeLogged = false
+
+    private func recordRoute(_ metrics: URLSessionTaskMetrics) {
+        guard !routeLogged else { return }
+        let connections = metrics.transactionMetrics.filter { $0.resourceFetchType == .networkLoad && $0.response != nil }
+        guard !connections.isEmpty else { return }
+        routeLogged = true
+        let proxied = connections.filter(\.isProxyConnection).count
+        let route = proxied == 0 ? "direct" : proxied == connections.count ? "proxy" : "mixed"
+        nativeLog("Loader route: YouTube audio network=\(route)")
+    }
 
     private lazy var readAhead = RangeReadAhead(depth: Self.readAheadDepth) { [weak self] start, end, done in
         guard let self, !self.invalidated else { done(nil); return {} }
-        var request = URLRequest(url: self.source)
-        request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
-        for (name, value) in self.headers { request.setValue(value, forHTTPHeaderField: name) }
+        let request = self.rangeRequest(from: start, to: end)
         let began = ProcessInfo.processInfo.systemUptime
         self.startupTrace?.httpStarted += 1
-        let task = self.session.dataTask(with: request) { [weak self] data, response, error in
-            let seconds = ProcessInfo.processInfo.systemUptime - began
-            self?.queue.async {
-                guard let self, !self.invalidated else { return }
-                self.startupTrace?.completeHTTP(after: seconds)
-                let ok = error == nil && ((response as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false)
-                done(ok ? data : nil)
-            }
-        }
+        var data = Data()
+        let count = Int(end - start + 1)
+        let task = self.http.task(request, on: self.queue, response: { response in
+            let range = PlaybackContentRange(response?.value(forHTTPHeaderField: "Content-Range"))
+            let encoding = response?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+            return response?.statusCode == 206 && range?.start == start && range?.end == end &&
+                (encoding == nil || encoding == "identity")
+        }, data: { bytes in
+            if data.count <= count { data.append(bytes.prefix(count + 1 - data.count)) }
+        }, complete: { [weak self] error in
+            guard let self, !self.invalidated else { return }
+            self.startupTrace?.completeHTTP(after: ProcessInfo.processInfo.systemUptime - began)
+            done(error == nil && data.count == count ? data : nil)
+        })
         task.resume()
         return { task.cancel() }
     }
@@ -467,8 +780,7 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     /// PlayerClient.rangeBytesFor gives no bound for hosts other than googlevideo. Those are served from StreamCache's
     /// one sequential download per URL (shared with the Automix / karaoke / alignment readers): bytes already on disk
-    /// are answered at once, later ones as they arrive. A seek far ahead waits for the download to reach it.
-    /// ponytail: no second ranged request for a far seek (FLAC is 30-100 MB, seconds on Wi-Fi); add one if that wait proves too long.
+    /// are answered at once, later ones as they arrive.
     private var streaming: Bool { chunkBytes >= Int64.max / 2 }
 
     private final class Serve {
@@ -476,12 +788,67 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         var next: Int64
         var end: Int64 // inclusive; Int64.max - 1 = to the end of the file
         var token: Int?
+        var rangeAllowed = true
+        var waitingForRange = false
         init(_ request: AVAssetResourceLoadingRequest, from: Int64, end: Int64) { self.request = request; next = from; self.end = end }
     }
 
     private var serves: [ObjectIdentifier: Serve] = [:]
     private var entry: StreamCache.Entry?
     private var released = false
+    private var rangeServe: Serve?
+    private var rangeRefused = false
+    private let seekWindow: Int64 = 1024 * 1024
+    private var flacHeadToken: Int?
+    private var flacHeadCompletion: ((FlacHeadResult) -> Void)?
+    private var flacHeadDeadline: FlacHeadDeadline?
+
+    enum FlacHeadResult { case ready, slow, failed(Int) }
+
+    var needsFlacHead: Bool {
+        streaming &&
+            mimeType.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() == "audio/flac"
+    }
+
+    func waitForFlacHead(patient: Bool, completion: @escaping (FlacHeadResult) -> Void) {
+        queue.async { [self] in
+            guard !self.invalidated else { return }
+            let deadline = FlacHeadDeadline(patient: patient)
+            self.flacHeadCompletion = completion
+            self.flacHeadDeadline = deadline
+            if self.entry == nil { self.entry = StreamCache.shared.acquire(self.source, headers: self.headers) }
+            self.queue.asyncAfter(deadline: deadline.time) { [weak self] in self?.checkFlacHead() }
+            self.checkFlacHead()
+        }
+    }
+
+    private func checkFlacHead() {
+        guard let entry, let completion = flacHeadCompletion, let deadline = flacHeadDeadline else { return }
+        if let token = flacHeadToken { entry.cancelWait(token); flacHeadToken = nil }
+        let state = entry.state
+        let result: FlacHeadResult
+        if StreamCache.Entry.hasFlacHead(written: state.written, length: state.length, complete: state.complete) {
+            result = .ready
+        } else if state.status != 0 || state.complete {
+            if switchedMirror(written: state.written) { return checkFlacHead() }
+            result = .failed(state.status == 0 ? NSURLErrorZeroByteResource : state.status)
+        } else {
+            switch deadline.outcome(cooldown: entry.cooldownDeadline) {
+            case .slow: result = .slow
+            case let .failed(status):
+                if status == 429, switchedMirror(written: state.written) { return checkFlacHead() }
+                result = .failed(status)
+            case .wait:
+                flacHeadToken = entry.waitForFlacHead(until: deadline.time, on: queue) { [weak self, weak entry] in
+                    guard let self, self.entry === entry else { return }
+                    self.checkFlacHead()
+                }
+                return
+            }
+        }
+        flacHeadCompletion = nil
+        completion(result)
+    }
 
     private func stream(_ lr: AVAssetResourceLoadingRequest, from start: Int64, end: Int64, attempt: Int) {
         if entry == nil { entry = StreamCache.shared.acquire(source, headers: headers) }
@@ -499,7 +866,9 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private func pump(_ s: Serve) {
         let key = ObjectIdentifier(s.request)
         guard !invalidated, serves[key] === s, !cancelled.contains(key), !s.request.isCancelled, let entry else { serves[key] = nil; return }
+        guard rangeServe !== s else { return }
         s.token = nil
+        s.waitingForRange = false
         let st = entry.state
         if knownLength == nil { knownLength = st.length }
         if let length = knownLength {
@@ -507,10 +876,14 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             s.end = min(s.end, length - 1)
         }
         if s.request.contentInformationRequest != nil, knownLength == nil, !st.complete {
-            if st.status != 0 { return fail(s, st.status) }
+            if st.status != 0 {
+                if switchedMirror(written: st.written) { return }
+                return fail(s, st.status)
+            }
             return waitFor(s, entry, need: nil)
         }
         let refused = st.status != 0 && st.written <= s.next
+        if refused, switchedMirror(written: st.written) { return }
         if refused { return fail(s, st.status) }
         guard let data = s.request.dataRequest else { return finish(s) } // only the type-and-length ask
         let from = s.next
@@ -522,15 +895,107 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             if let length = knownLength, s.next >= length { deliveredEnd = true }
         }
         // From disk: no range timing here (StreamCache logs its own connections), only the first-bytes line.
-        if s.next > from { noteDelivered(start: from, bytes: Int(s.next - from), tookSec: 0) }
+        if s.next > from, !(from == 0 && s.end == 1) { noteDelivered(start: from, bytes: Int(s.next - from), tookSec: 0) }
         let now = entry.state
         if s.next > s.end || (now.complete && s.next >= now.written) { return finish(s) }
         if now.status != 0 && now.written <= s.next { return fail(s, now.status) }
+        if s.rangeAllowed, !rangeRefused, !precise, !now.complete, s.next - now.written >= seekWindow {
+            if !now.receivedHeaders { return waitFor(s, entry, need: nil, headers: true) }
+            if now.acceptsRanges {
+                if rangeServe == nil {
+                    if let deadline = entry.cooldownDeadline {
+                        return waitFor(s, entry, need: s.next + 1, retryAt: deadline)
+                    }
+                    return seekRange(s)
+                }
+                s.waitingForRange = true
+            }
+        }
         waitFor(s, entry, need: s.next + 1)
     }
 
-    private func waitFor(_ s: Serve, _ entry: StreamCache.Entry, need: Int64?) {
-        s.token = entry.wait(for: need, on: queue) { [weak self, weak s] in if let self, let s { self.pump(s) } }
+    private func nextMirror() -> Bool {
+        guard !mirrors.isEmpty else { return false }
+        let from = source.host ?? ""
+        source = mirrors.removeFirst()
+        nativeLog("Loader: \(from) refused; trying \(source.host ?? "")", warn: true)
+        return true
+    }
+
+    /// Moves every waiting serve onto the next mirror, when this host refused the file before sending any of it.
+    private func switchedMirror(written: Int64) -> Bool {
+        guard written == 0, let entry, nextMirror() else { return false }
+        let waiting = Array(serves.values)
+        waiting.forEach { o in o.token.map { entry.cancelWait($0) }; o.token = nil }
+        entry.release()
+        self.entry = StreamCache.shared.acquire(source, headers: headers)
+        waiting.forEach { pump($0) }
+        return true
+    }
+
+    private func seekRange(_ s: Serve) {
+        let key = ObjectIdentifier(s.request)
+        let start = s.next
+        let end = start + min(seekWindow - 1, s.end - start)
+        let began = ProcessInfo.processInfo.systemUptime
+        var accepted = false
+        var last = end
+        rangeServe = s
+        let task = http.task(rangeRequest(from: start, to: end), on: queue, response: { [weak self, weak s] response in
+            guard let self, let s, self.isActive(s.request), self.rangeServe === s else { return false }
+            let status = response?.statusCode
+            let encoding = response?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+            guard status == 206, encoding == nil || encoding == "identity",
+                  let range = PlaybackContentRange(response?.value(forHTTPHeaderField: "Content-Range")),
+                  range.start == start, range.end <= min(end, (range.total ?? Int64.max) - 1),
+                  range.total == nil || self.knownLength == nil || self.knownLength == range.total else {
+                if status == 200 || status == 416 || status == 206 { self.rangeRefused = true }
+                return false
+            }
+            last = range.end
+            if self.knownLength == nil { self.knownLength = range.total }
+            accepted = true
+            return true
+        }, data: { [weak self, weak s] bytes in
+            guard let self, let s, self.isActive(s.request), self.rangeServe === s, s.next <= last else { return }
+            let chunk = bytes.prefix(Int(min(Int64(bytes.count), last - s.next + 1)))
+            s.request.dataRequest?.respond(with: chunk)
+            self.noteDelivered(start: s.next, bytes: chunk.count, tookSec: ProcessInfo.processInfo.systemUptime - began, rangeSeek: true)
+            s.next += Int64(chunk.count)
+            if let length = self.knownLength, s.next >= length { self.deliveredEnd = true }
+        }, complete: { [weak self, weak s] error in
+            guard let self, let s, self.rangeServe === s else { return }
+            self.rangeServe = nil
+            self.tasks[key] = nil
+            if !accepted || error != nil || s.next <= last { s.rangeAllowed = false }
+            self.wakeRangeWaiter()
+            self.pump(s)
+        })
+        tasks[key] = task
+        task.resume()
+    }
+
+    private func waitFor(_ s: Serve, _ entry: StreamCache.Entry, need: Int64?, headers: Bool = false,
+                         retryAt: DispatchTime? = nil) {
+        var token: Int?
+        token = entry.wait(for: need, headers: headers, on: queue) { [weak self, weak s] in
+            if let self, let s, s.token == token { self.pump(s) }
+        }
+        s.token = token
+        if let retryAt, let token {
+            queue.asyncAfter(deadline: retryAt) { [weak self, weak s] in
+                guard let self, let s, s.token == token, self.isActive(s.request),
+                      self.serves[ObjectIdentifier(s.request)] === s else { return }
+                self.entry?.cancelWait(token)
+                self.pump(s)
+            }
+        }
+    }
+
+    private func wakeRangeWaiter() {
+        guard let s = serves.values.first(where: \.waitingForRange) else { return }
+        if let token = s.token { entry?.cancelWait(token) }
+        pump(s)
     }
 
     private func fail(_ s: Serve, _ status: Int) {
@@ -547,16 +1012,13 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     private func releaseStreaming() {
+        if let token = flacHeadToken { entry?.cancelWait(token) }
+        flacHeadToken = nil
+        flacHeadCompletion = nil
         serves.values.forEach { s in s.token.map { entry?.cancelWait($0) } }
         serves.removeAll()
+        rangeServe = nil
         if !released { released = true; entry?.release() }
-    }
-
-    /// "bytes 0-1023/4567890" → 4567890
-    private static func totalLength(_ response: HTTPURLResponse?) -> Int64? {
-        guard let range = response?.value(forHTTPHeaderField: "Content-Range"),
-              let slash = range.lastIndex(of: "/") else { return nil }
-        return Int64(range[range.index(after: slash)...])
     }
 
     private func uti(for mime: String) -> String {
@@ -774,20 +1236,5 @@ final class SegmentedResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Pl
         }
         tasks[ObjectIdentifier(request)] = task
         task.resume()
-    }
-}
-
-/// A loader can read many ranges. Log the first completed network route once per session.
-private final class YouTubeAudioRouteObserver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private var logged = false
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        guard !logged else { return }
-        let connections = metrics.transactionMetrics.filter { $0.resourceFetchType == .networkLoad && $0.response != nil }
-        guard !connections.isEmpty else { return }
-        logged = true
-        let proxyCount = connections.filter(\.isProxyConnection).count
-        let route = proxyCount == 0 ? "direct" : proxyCount == connections.count ? "proxy" : "mixed"
-        nativeLog("Loader route: YouTube audio network=\(route)")
     }
 }

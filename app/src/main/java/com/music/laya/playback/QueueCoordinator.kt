@@ -62,6 +62,12 @@ object QueueCoordinator {
         isNext: Boolean,
     ): Int = QueueTimeline.findUserQueueInsertionIndex(timeline, currentIndex, isNext)
 
+    /** @see QueueTimeline.findContextEndInsertionIndex */
+    fun findContextEndInsertionIndex(
+        timeline: List<Song>,
+        currentIndex: Int,
+    ): Int = QueueTimeline.findContextEndInsertionIndex(timeline, currentIndex)
+
     /**
      * Clears only the upcoming USER_QUEUE items from the player's timeline.
      *

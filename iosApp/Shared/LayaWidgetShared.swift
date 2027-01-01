@@ -34,6 +34,7 @@ struct LayaWidgetSnapshot: Codable, Equatable {
 enum LayaWidgetStore {
     static var defaultGroup: String { LayaAppIdentity.appGroup }
     static let kinds = ["LayaNowPlaying", "LayaNowPlayingPill", "LayaNowPlayingLibrary", "LayaColorMedium", "LayaColorSmall"]
+    static let playbackControlKind = "com.music.laya.playback"
 
     static var directory: URL? {
         if let container = SharedAppGroup.containerURL {
@@ -54,6 +55,9 @@ enum LayaWidgetStore {
         guard let url = directory?.appendingPathComponent("snapshot.json"), let data = try? JSONEncoder().encode(snapshot) else { return }
         try? data.write(to: url, options: .atomic)
         WidgetCenter.shared.reloadAllTimelines()
+        if #available(iOS 18.0, *) {
+            ControlCenter.shared.reloadControls(ofKind: playbackControlKind)
+        }
     }
 
     static func fileURL(_ name: String?) -> URL? { name.flatMap { directory?.appendingPathComponent($0) } }
@@ -64,7 +68,6 @@ enum LayaWidgetStore {
         var s = load()
         guard s.hasTrack else { return }
         switch command {
-        case "toggle": s.isPlaying.toggle()
         case "like" where s.canLike: s.isLiked.toggle()
         case "shuffle": s.shuffleEnabled.toggle()
         default: return
@@ -98,6 +101,10 @@ struct LayaWidgetIntent: AudioPlaybackIntent {
 
     func perform() async throws -> some IntentResult {
         #if !LAYA_WIDGET_EXTENSION
+        if command == "toggle" {
+            await MainActor.run { _ = LayaWidgetCommands.handler?("toggle") }
+            return .result()
+        }
         if LayaWidgetCommands.handler?(command) == true {
             // Running now (the player is up, the app possibly in the background): answer the tap at once.
             LayaWidgetStore.applyOptimistically(command)
@@ -132,6 +139,26 @@ struct LayaRecognizeIntent: AppIntent {
         #if !LAYA_WIDGET_EXTENSION
         // Queued until the UI is up when the intent cold-starts the app.
         _ = LayaWidgetCommands.handler?("recognize")
+        #endif
+        return .result()
+    }
+}
+
+@available(iOS 18.0, *)
+struct LayaPlaybackToggleIntent: SetValueIntent, AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Play or Pause"
+    static var isDiscoverable = false
+    static var openAppWhenRun = false
+
+    @Parameter(title: "Playing") var value: Bool
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        #if !LAYA_WIDGET_EXTENSION
+        await MainActor.run {
+            _ = LayaWidgetCommands.handler?(value ? "transport_play" : "transport_pause")
+        }
         #endif
         return .result()
     }

@@ -309,16 +309,15 @@ internal actual object StreamPlatform {
      *
      * So they are queued rather than raced. Serialised, three cost about two
      * seconds each in turn instead of thirty seconds each at once, and the one
-     * a listener is actually waiting on is behind at most one other — see
-     * `QUEUE_LOOKAHEAD`, kept at one for exactly this reason. The bound on how
-     * long a single holder can keep the gate is [EXTRACTOR_TIMEOUT_SECONDS].
+     * a listener is actually waiting on goes ahead of queued read-ahead.
+     * The bound on how long a holder can keep the gate is [EXTRACTOR_TIMEOUT_SECONDS].
      */
-    private val extractionGate = Mutex()
+    private val extractionGate = ExtractionGate()
 
     actual suspend fun extractStream(
         videoId: String,
         select: (List<Pair<Int, NewPipeAudio>>) -> NewPipeAudio?,
-    ): StreamResolver.Stream = extractionGate.withLock {
+    ): StreamResolver.Stream = extractionGate.withPermit {
         withContext(Dispatchers.IO) {
             val waited = MonotonicClock.nowMs()
             val extractor = ServiceList.YouTube.getStreamExtractor(

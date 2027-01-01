@@ -2,50 +2,36 @@ package com.music.laya.data.innertube
 
 import kotlin.test.AfterTest
 import kotlin.test.Test
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 class UploadStreamRecoveryTest {
     private val videoId = "privateUpload"
-    private val rejected = "https://rr4---sn-test.c.youtube.com/videoplayback?example=old"
-    private val fresh = "https://rr4---sn-test.c.youtube.com/videoplayback?example=new"
+    private val rejected = "https://rr4---sn-test.c.youtube.com/videoplayback?clen=1048576"
+    private val fresh = "https://rr4---sn-test.c.youtube.com/videoplayback?clen=2097152"
 
     @AfterTest
     fun clear() = StreamResolver.forgetResolved()
 
     @Test
     fun cdnRefusalEvictsTheCachedUploadStream() {
-        cache(rejected)
+        StreamResolver.remember(videoId, rejected)
         StreamResolver.onPlaybackRefused(rejected, 403)
-        assertFalse(isCached())
+        assertNull(StreamResolver.cachedContentLength(videoId))
     }
 
     @Test
     fun failureOfAnOldAddressKeepsTheFreshOne() {
-        cache(rejected)
-        cache(fresh)
+        StreamResolver.remember(videoId, rejected)
+        StreamResolver.remember(videoId, fresh)
         StreamResolver.onPlaybackRefused(rejected, 403)
-        assertTrue(isCached())
+        assertEquals(2_097_152L, StreamResolver.cachedContentLength(videoId))
     }
 
     @Test
     fun aTransientResponseKeepsTheCachedUploadStream() {
-        cache(fresh)
+        StreamResolver.remember(videoId, fresh)
         StreamResolver.onPlaybackRefused(fresh, 503)
-        assertTrue(isCached())
-    }
-
-    private fun cache(url: String) {
-        // Seed the resolver's cache without making a signed-in network request.
-        StreamResolver::class.java.getDeclaredMethod("remember", String::class.java, String::class.java)
-            .apply { isAccessible = true }
-            .invoke(StreamResolver, videoId, url)
-    }
-
-    private fun isCached(): Boolean {
-        val cache = StreamResolver::class.java.getDeclaredField("recent")
-            .apply { isAccessible = true }
-            .get(StreamResolver) as Map<*, *>
-        return cache.containsKey(videoId)
+        assertEquals(2_097_152L, StreamResolver.cachedContentLength(videoId))
     }
 }

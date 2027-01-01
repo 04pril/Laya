@@ -31,34 +31,79 @@ internal object EncryptedPrefs {
 
     /** One store per file per process; every failed open was a Keystore round trip. */
     private val opened = HashMap<String, SharedPreferences>()
+    private val transientFallbacks = HashSet<String>()
 
     @Synchronized
-    fun open(context: Context, name: String, plainName: String? = null): SharedPreferences =
-        opened.getOrPut(name) { resolve(context.applicationContext, name, plainName) }
+    fun open(
+        context: Context,
+        name: String,
+        plainName: String? = null,
+        preferPlainOnRecovery: Boolean = false,
+        overwriteKey: (String) -> Boolean = { preferPlainOnRecovery },
+    ): SharedPreferences =
+        opened.getOrPut(name) {
+            resolve(context.applicationContext, name, plainName, preferPlainOnRecovery, overwriteKey)
+        }
 
-    private fun resolve(context: Context, name: String, plainName: String?): SharedPreferences {
+    /**
+     * True when the plain fallback cannot represent the complete encrypted store this launch.
+     */
+    @Synchronized
+    fun isTransientFallback(name: String): Boolean = name in transientFallbacks
+
+    /** Synchronously flushes any queued [SharedPreferences.Editor.apply] writes for [name]. */
+    fun flush(name: String) {
+        val prefs = synchronized(this) { opened[name] } ?: return
+        prefs.edit().commit()
+    }
+
+    private fun resolve(
+        context: Context,
+        name: String,
+        plainName: String?,
+        preferPlainOnRecovery: Boolean,
+        overwriteKey: (String) -> Boolean,
+    ): SharedPreferences {
+        var recreated = false
         val encrypted = try {
             create(context, name)
         } catch (e: Throwable) {
-            val staleKeyset = isUnverifiable(e) &&
+            val hasEncryptedKeyset =
                 context.getSharedPreferences(name, Context.MODE_PRIVATE).contains(KEYSET_ENTRY)
+            val staleKeyset = isUnverifiable(e) && hasEncryptedKeyset
             if (!staleKeyset) {
                 if (plainName == null) throw e
+                if (hasEncryptedKeyset) transientFallbacks += name
                 Log.w(TAG, "EncryptedSharedPreferences unavailable for $name, falling back: ${describe(e)}")
                 return context.getSharedPreferences(plainName, Context.MODE_PRIVATE)
             }
             Log.w(TAG, "$name's keyset no longer matches this device's Keystore (${describe(e)}); recreating it")
             context.deleteSharedPreferences(name)
             try {
-                create(context, name)
+                create(context, name).also { recreated = true }
             } catch (retry: Throwable) {
                 if (plainName == null) throw retry
                 Log.w(TAG, "$name could not be recreated, falling back: ${describe(retry)}")
                 return context.getSharedPreferences(plainName, Context.MODE_PRIVATE)
             }
         }
-        if (plainName != null) moveIn(context, plainName, encrypted, name)
-        return encrypted
+        transientFallbacks.remove(name)
+        if (plainName == null) return encrypted
+        val plain = context.getSharedPreferences(plainName, Context.MODE_PRIVATE)
+        val overwriteAll = recreated || preferPlainOnRecovery
+        return recover(
+            plain,
+            encrypted,
+            overwriteExisting = overwriteAll,
+            overwriteKey = if (overwriteAll) { _ -> true } else overwriteKey,
+        ) {
+            context.deleteSharedPreferences(plainName)
+        }.also {
+            if (it === plain) {
+                transientFallbacks += name
+                Log.w(TAG, "could not migrate $plainName into $name; continuing to use the plain copy")
+            }
+        }
     }
 
     private fun create(context: Context, name: String): SharedPreferences =
@@ -70,41 +115,62 @@ internal object EncryptedPrefs {
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
 
-    /**
-     * Moves what an earlier fallback wrote into the encrypted store, then
-     * deletes the plain file.
-     *
-     * Plain values win over encrypted ones: while the fallback was in use it
-     * was the only store being written. The plain file is deleted only after
-     * every value reads back from the encrypted store, so a failure part-way
-     * leaves it as the source of truth and the next launch tries again.
-     */
-    private fun moveIn(context: Context, plainName: String, encrypted: SharedPreferences, name: String) {
-        val entries = context.getSharedPreferences(plainName, Context.MODE_PRIVATE).all
-        if (entries.isEmpty()) return
-        val edit = encrypted.edit()
-        for ((key, value) in entries) {
-            when (value) {
-                is String -> edit.putString(key, value)
-                is Boolean -> edit.putBoolean(key, value)
-                is Int -> edit.putInt(key, value)
-                is Long -> edit.putLong(key, value)
-                is Float -> edit.putFloat(key, value)
-                is Set<*> -> edit.putStringSet(key, value.filterIsInstance<String>().toSet())
+    internal fun recover(
+        plain: SharedPreferences,
+        encrypted: SharedPreferences,
+        overwriteExisting: Boolean,
+        overwriteKey: (String) -> Boolean = { overwriteExisting },
+        retirePlain: () -> Boolean,
+    ): SharedPreferences = if (moveIn(plain, encrypted, overwriteExisting, overwriteKey, retirePlain)) encrypted else plain
+
+    private fun moveIn(
+        plain: SharedPreferences,
+        encrypted: SharedPreferences,
+        overwriteExisting: Boolean,
+        overwriteKey: (String) -> Boolean,
+        retirePlain: () -> Boolean,
+    ): Boolean {
+        return try {
+            val entries = plain.all
+            if (entries.isEmpty()) return true
+            val toCopy = LinkedHashMap<String, Any?>()
+            val edit = encrypted.edit()
+            for ((key, value) in entries) {
+                if (!overwriteExisting && !overwriteKey(key) && encrypted.contains(key)) continue
+                when (value) {
+                    is String -> edit.putString(key, value)
+                    is Boolean -> edit.putBoolean(key, value)
+                    is Int -> edit.putInt(key, value)
+                    is Long -> edit.putLong(key, value)
+                    is Float -> edit.putFloat(key, value)
+                    is Set<*> -> {
+                        val strings = value.filterIsInstance<String>().toSet()
+                        if (strings.size != value.size) return false
+                        edit.putStringSet(key, strings)
+                    }
+                    else -> return false
+                }
+                toCopy[key] = value
             }
+            if (toCopy.isNotEmpty()) {
+                if (!edit.commit()) return false
+                if (toCopy.any { (key, value) -> !readBackMatches(encrypted, key, value) }) return false
+            }
+            retirePlain()
+        } catch (e: Throwable) {
+            Log.w(TAG, "failed migrating fallback prefs: ${describe(e)}")
+            false
         }
-        if (!edit.commit()) {
-            Log.w(TAG, "could not write $plainName into $name; keeping the plain copy")
-            return
-        }
-        val stored = encrypted.all
-        val unmatched = entries.keys.filter { stored[it] != entries[it] }
-        if (unmatched.isNotEmpty()) {
-            Log.w(TAG, "${unmatched.size} of ${entries.size} entries from $plainName did not read back; keeping the plain copy")
-            return
-        }
-        context.deleteSharedPreferences(plainName)
-        Log.d(TAG, "moved ${entries.size} entries from $plainName into $name")
+    }
+
+    private fun readBackMatches(encrypted: SharedPreferences, key: String, expected: Any?): Boolean = when (expected) {
+        is String -> encrypted.getString(key, null) == expected
+        is Boolean -> encrypted.contains(key) && encrypted.getBoolean(key, !expected) == expected
+        is Int -> encrypted.contains(key) && encrypted.getInt(key, expected xor 1) == expected
+        is Long -> encrypted.contains(key) && encrypted.getLong(key, expected xor 1L) == expected
+        is Float -> encrypted.contains(key) && encrypted.getFloat(key, 0f).toBits() == expected.toBits()
+        is Set<*> -> encrypted.getStringSet(key, null) == expected
+        else -> false
     }
 
     /**

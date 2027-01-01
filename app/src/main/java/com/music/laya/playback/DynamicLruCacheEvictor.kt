@@ -107,8 +107,14 @@ class DynamicLruCacheEvictor(
      * Reclaims space right away when [maxBytes] drops, rather than waiting for
      * the next write to notice — otherwise a lowered limit only takes effect
      * whenever the listener next happens to play something.
+     *
+     * Under the cache's own lock: every other call into this evictor comes
+     * from inside a synchronized SimpleCache method, so its span sets are only
+     * ever touched with that lock held. Run from a coroutine without it, this
+     * walked [leastRecentlyUsed] while the playback thread was adding spans to
+     * it, which can corrupt the TreeSet or spin forever.
      */
-    fun applyNow(cache: Cache) = evictCache(cache, 0)
+    fun applyNow(cache: Cache) = synchronized(cache) { evictCache(cache, 0) }
 
     private fun evictCache(cache: Cache, requiredSpace: Long) {
         while (currentSize + requiredSpace > maxBytes) {

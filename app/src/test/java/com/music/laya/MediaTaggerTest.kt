@@ -358,6 +358,18 @@ class MediaTaggerTest {
         assertEquals(-1, tagged.indexOfBytes("stale".toByteArray(Charsets.UTF_8)))
     }
 
+    @Test
+    fun `flac streaming rewrite keeps embedded art when replacement is unavailable`() {
+        val bare = flacMagic + flacBlock(TYPE_STREAMINFO, ByteArray(34), last = true)
+        val original = FlacTagger.tag(bare, "Old", "Artist", null, null, byteArrayOf(9, 8, 7), "image/jpeg")
+        val oldPicture = flacChain(original).first.single { it.first == TYPE_PICTURE }.second
+
+        val rewrite = requireNotNull(FlacTagger.header(original, "New", "Artist", null, null, null, "image/jpeg"))
+
+        assertArrayEquals(oldPicture, flacChain(rewrite.metadata).first.single { it.first == TYPE_PICTURE }.second)
+        assertTrue(rewrite.metadata.indexOfBytes("TITLE=New".toByteArray(Charsets.UTF_8)) >= 0)
+    }
+
     /**
      * The streaming rewrite has to produce the same file as the in-memory one.
      *

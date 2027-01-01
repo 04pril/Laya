@@ -1,5 +1,6 @@
 package com.music.laya.proxy
 
+import com.music.laya.data.AppProxyScope
 import java.net.InetAddress
 import java.net.UnknownHostException
 import org.junit.Assert.assertEquals
@@ -9,6 +10,11 @@ import org.junit.Test
 
 class WireGuardEndpointTest {
     private val domain = "[Peer]\r\nEndpoint = vpn.example.com:51820 # home\r\n"
+
+    @Test
+    fun explicitEverythingWinsOverSavedListsOnlyWhenActivatingProxy() {
+        assertEquals(AppProxyScope.ALL, activeProxyScope(AppProxyScope.ALL, AppProxyScope.LISTS_ONLY))
+    }
 
     @Test
     fun domainRequiresConsentAfterNativeValidation() {

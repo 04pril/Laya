@@ -293,6 +293,33 @@ class QueueCoordinatorTest {
     }
 
     @Test
+    fun `findContextEndInsertionIndex inserts after user queue and context ahead of autoplay`() {
+        val timeline = listOf(
+            testSong("song0"),
+            testSong("u1", tier = QueueTier.USER_QUEUE),
+            testSong("c1", tier = QueueTier.CONTEXT),
+            testSong("c2", tier = QueueTier.CONTEXT),
+            testSong("a1", tier = QueueTier.AUTOPLAY),
+            testSong("a2", tier = QueueTier.AUTOPLAY),
+        )
+
+        val index = QueueCoordinator.findContextEndInsertionIndex(timeline, currentIndex = 0)
+        assertEquals(4, index) // Right after c2, ahead of a1
+    }
+
+    @Test
+    fun `findContextEndInsertionIndex appends to timeline end when no autoplay exists`() {
+        val timeline = listOf(
+            testSong("song0"),
+            testSong("c1", tier = QueueTier.CONTEXT),
+            testSong("c2", tier = QueueTier.CONTEXT),
+        )
+
+        val index = QueueCoordinator.findContextEndInsertionIndex(timeline, currentIndex = 0)
+        assertEquals(3, index)
+        assertEquals(0, QueueCoordinator.findContextEndInsertionIndex(emptyList(), currentIndex = 0))
+    }
+    @Test
     fun `clearUserQueue removes only USER_QUEUE items after currentIndex`() {
         val songs = listOf(
             testSong("playing", tier = QueueTier.CONTEXT),

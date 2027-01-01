@@ -2,6 +2,8 @@ package com.music.laya.ui.player
 
 import com.music.laya.data.settings.VideoScale
 import com.music.laya.wear.WearBridge
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.database.ContentObserver
 import android.media.AudioFormat
@@ -19,6 +21,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.laya.R
+import com.music.laya.connect.AndroidConnect
+import com.music.laya.data.NerdStats
+import com.music.laya.data.TrackLog
 import com.music.laya.data.canvas.CanvasArtwork
 import com.music.laya.data.canvas.CanvasRepository
 import com.music.laya.data.listentogether.ListenTogether
@@ -30,6 +35,8 @@ import com.music.laya.data.settings.LyricsDisplayMode
 import com.music.laya.data.settings.LastPlayerScreen
 import com.music.laya.playback.AudioOutputStatus
 import com.music.laya.playback.AudioRouting
+import com.music.laya.playback.audio.bitperfect.BitPerfectOutput
+import com.music.laya.playback.audio.bitperfect.DacVolume
 import com.music.laya.playback.cast.CastController
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +50,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -79,6 +88,9 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override val reduceDynamicBlur get() = AppSettings.reduceDynamicBlur
         override val reverbEnabled get() = AppSettings.reverbEnabled
         override val showNerdStats get() = AppSettings.showNerdStats
+        override val showAudioSource get() = AppSettings.showAudioSource
+        override val showLosslessReason get() = AppSettings.showLosslessReason
+        override val showTotalDuration get() = AppSettings.showTotalDuration
         override val showBestPart get() = AppSettings.showBestPart
         override val smartAnalysis get() = AppSettings.smartAnalysis
         override val smartFadeEnabled get() = AppSettings.smartFadeEnabled
@@ -95,6 +107,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         override fun setLastPlayerScreen(value: LastPlayerScreen) = AppSettings.setLastPlayerScreen(value)
         override fun setLyricsOffsetMs(value: Int) = AppSettings.setLyricsOffsetMs(value)
         override fun setReverbEnabled(value: Boolean) = AppSettings.setReverbEnabled(value)
+        override fun setShowTotalDuration(value: Boolean) = AppSettings.setShowTotalDuration(value)
     }
 
     override fun cachedCanvas(song: Song): CanvasArtwork? = CanvasRepository.cached(song)
@@ -196,10 +209,21 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         WearBridge.selectWatchOutput()
     }
 
+    // Only while a track is actually going out bit-perfect: a lossy one on the
+    // same DAC plays through the ordinary path, effects and all.
+    override val bitPerfectReady: StateFlow<Boolean> by lazy {
+        BitPerfectOutput.status
+            .map { it.active }
+            .stateIn(scope, SharingStarted.Eagerly, BitPerfectOutput.status.value.active)
+    }
+
     override val outputFormat: StateFlow<OutputFormatUi> by lazy {
-        AudioOutputStatus.current
-            .map { it.toOutputFormat() }
-            .stateIn(scope, SharingStarted.Eagerly, AudioOutputStatus.current.value.toOutputFormat())
+        combine(AudioOutputStatus.current, BitPerfectOutput.status) { status, bitPerfect -> status.toOutputFormat(bitPerfect) }
+            .stateIn(
+                scope,
+                SharingStarted.Eagerly,
+                AudioOutputStatus.current.value.toOutputFormat(BitPerfectOutput.status.value),
+            )
     }
 
     override val party: StateFlow<PartyUi> by lazy {
@@ -214,7 +238,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         targetLanguageTag: String,
     ): LyricsTranslationResult =
         when (val result = LyricsTranslation.translate(trackId, lines, targetLanguageTag)) {
-            is LyricsTranslation.Result.Translated -> LyricsTranslationResult.Translated(result.lines)
+            is LyricsTranslation.Result.Translated -> LyricsTranslationResult.Translated(result.lines, result.engine)
             is LyricsTranslation.Result.SameLanguage -> LyricsTranslationResult.SameLanguage(result.language)
             LyricsTranslation.Result.Unavailable -> LyricsTranslationResult.Unavailable
         }
@@ -234,11 +258,36 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         main.post { Toast.makeText(app, message, Toast.LENGTH_SHORT).show() }
     }
 
+    override fun copyTrackLog(song: Song) {
+        scope.launch { copyTrackLogToClipboard(app, song) }
+    }
+
     override val castState: StateFlow<CastUi> by lazy {
         CastController.ensureStarted(app)
         CastController.state
             .map { CastUi(supported = it.supported, connectedName = it.connectedName, connecting = it.connecting) }
             .stateIn(scope, SharingStarted.Eagerly, CastUi())
+    }
+
+    override val connectOutput: StateFlow<ConnectOutputUi> by lazy {
+        combine(AndroidConnect.enabled, AndroidConnect.state) { enabled, state ->
+            val remote = state.remotePlaying.takeIf { enabled }
+            ConnectOutputUi(
+                available = true,
+                title = app.getString(R.string.connect_title),
+                subtitle = when {
+                    remote != null -> app.getString(R.string.connect_moved_to, remote.name)
+                    enabled -> app.getString(R.string.connect_choose_device)
+                    else -> app.getString(R.string.connect_turn_on)
+                },
+                active = remote != null,
+            )
+        }.stateIn(scope, SharingStarted.Eagerly, ConnectOutputUi())
+    }
+
+    override fun openConnectPicker() {
+        AndroidConnect.retryStart()
+        AndroidConnect.pickerOpen.value = true
     }
 
     @Composable
@@ -280,7 +329,17 @@ private fun outputGlyphFor(deviceName: String): Int {
     }
 }
 
-private fun AudioOutputStatus.Snapshot.toOutputFormat(): OutputFormatUi {
+private fun AudioOutputStatus.Snapshot.toOutputFormat(bitPerfect: BitPerfectOutput.Status): OutputFormatUi {
+    // The exclusive output never reaches the AudioTrack this snapshot reads,
+    // so its own format is the one the DAC is actually fed.
+    if (bitPerfect.active) {
+        val rate = bitPerfect.sampleRateHz
+        val format = "${bitPerfect.outputBits}-bit PCM · ${"%.1f".format(Locale.ROOT, rate / 1000f).removeSuffix(".0")} kHz"
+        return OutputFormatUi(
+            summary = if (bitPerfect.dacLimited) "$format · DAC max" else format,
+            carriesHiRes = bitPerfect.outputBits > 16 || rate > 48_000,
+        )
+    }
     val encoding = AudioOutputStatus.encodingLabel(this)
     val rate = actualSampleRateHz?.takeIf { it > 0 }
     val summary = if (rate == null) {
@@ -308,8 +367,8 @@ private fun ListenTogether.State.toPartyUi() = PartyUi(
 )
 
 /**
- * The volume bar's level: the receiver's while the music is on one, the music
- * stream's otherwise. The two are different numbers on different devices, and
+ * The volume bar's level: the receiver's while the music is on one, the DAC's
+ * own while direct USB output drives it, the music stream's otherwise. The two are different numbers on different devices, and
  * the bar must never show one while moving the other.
  */
 private class CastAwareVolume(
@@ -321,10 +380,14 @@ private class CastAwareVolume(
         CastController.volume,
         CastController.state.map { it.casting },
         WearBridge.watchOutput,
-    ) { phone, receiver, casting, watch ->
+        DacVolume.level,
+    ) { phone, receiver, casting, watch, dac ->
         when {
             casting -> receiver
             watch.active -> watch.volume
+            // Direct USB: the music stream no longer reaches the DAC, so its
+            // own hardware volume is the only one that means anything.
+            dac != null -> dac
             else -> phone
         }
     }
@@ -334,6 +397,7 @@ private class CastAwareVolume(
         when {
             CastController.state.value.casting -> CastController.setVolume(level)
             WearBridge.watchOutput.value.active -> WearBridge.setWatchVolume(level)
+            DacVolume.level.value != null -> DacVolume.set(level)
             else -> system.set(level)
         }
     }
@@ -393,5 +457,22 @@ private class MusicStreamVolume(private val context: Context) : SystemVolume {
 
     override fun refresh() {
         _level.value = read()
+    }
+}
+
+/** "Copy log" from the player: [song]'s track log on the clipboard, and a notice with its line count. */
+suspend fun copyTrackLogToClipboard(context: Context, song: Song) {
+    val text = TrackLog.forTrack(song, NerdStats.current.value)
+    // The line count, not just "copied": it is the one thing the system's own
+    // paste confirmation doesn't say, and an empty log is a real outcome worth
+    // seeing rather than a silent one.
+    val lines = text.lineSequence().count()
+    withContext(Dispatchers.Main) {
+        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(null, text))
+        Toast.makeText(
+            context,
+            context.resources.getQuantityString(R.plurals.log_copied_line_count, lines, lines),
+            Toast.LENGTH_SHORT,
+        ).show()
     }
 }

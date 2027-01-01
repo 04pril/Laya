@@ -15,7 +15,7 @@ import kotlinx.coroutines.CompletableDeferred
 abstract class AndroidSourcesBehaviour : SourcesHost {
     override val appVersion: String get() = BuildConfig.VERSION_NAME
 
-    override val playsDolbyAtmos: Boolean get() = DeviceCodecs.playsDolbyAtmos
+    override val playsDolbyAtmos: Boolean get() = DeviceCodecs.atmosPlayable
 
     override fun supports(kind: SourceKind) = true
 
@@ -34,7 +34,10 @@ abstract class AndroidSourcesBehaviour : SourcesHost {
 class AndroidSourcesHost(context: Context) : AndroidSourcesBehaviour() {
     // Same repair and degradation as AuthStore; see EncryptedPrefs.
     private val prefs: SharedPreferences =
-        EncryptedPrefs.open(context, "laya_sources", "laya_sources_plain")
+        EncryptedPrefs.open(context, "laya_sources", "laya_sources_plain", preferPlainOnRecovery = false)
+
+    override val persistInitialSeed: Boolean
+        get() = !EncryptedPrefs.isTransientFallback("laya_sources")
 
     override var storedSources: String?
         get() = prefs.getString("sources", null)
@@ -95,4 +98,5 @@ fun SourceResolver.targetIn(uri: Uri) = TrackMatcher.Target(
     album = uri.getQueryParameter("l"),
     isExplicit = uri.getQueryParameter("e")?.let { it == "1" },
     isVideo = uri.getQueryParameter("m") == "1",
+    videoId = uri.takeIf { it.authority == "watch" }?.getQueryParameter("v")?.takeIf { it.isNotBlank() },
 )

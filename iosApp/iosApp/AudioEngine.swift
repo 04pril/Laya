@@ -24,8 +24,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Scopes Now Playing to the two audio decks. Without a session, every AVPlayer in the process pushes
     /// its own automatic updates to the system's now-playing state — the canvas loop and a music video's
     /// silent picture included — so a canvas looping over paused music kept the lock screen / Dynamic
-    /// Island on the playing state no matter what the app published. A session follows only its players,
-    /// and the decks are the same two objects for the app's life (swapDecks only renames them).
+    /// Island on the playing state no matter what the app published. A session follows only its players.
     private lazy var nowPlayingSession: MPNowPlayingSession = {
         let session = MPNowPlayingSession(players: [player, idle])
         session.automaticallyPublishesNowPlayingInfo = false
@@ -34,10 +33,12 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private weak var listener: AudioEngineListener?
 
     private var timeObservers: [(AVQueuePlayer, Any)] = []
-    private var deckObservations: [NSKeyValueObservation] = []
+    private var deckObservations: [ObjectIdentifier: [NSKeyValueObservation]] = [:]
 
     /// Loader per queued item; an item's loader must live as long as the item.
     private var loaders: [ObjectIdentifier: ChunkedResourceLoader] = [:]
+    private let byteTimings = NSMapTable<AVAsset, PlaybackByteTiming>(keyOptions: [.weakMemory, .objectPointerPersonality],
+                                                                    valueOptions: .strongMemory)
     /// The same asset can move between decks and get a new AVPlayerItem. Keep its file timing with the asset.
     private let fileDurations = NSMapTable<AVAsset, FileDuration>(keyOptions: [.weakMemory, .objectPointerPersonality],
                                                                 valueOptions: .strongMemory)
@@ -53,7 +54,17 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var speed: Float = 1
     /// Racing through a silent stretch (see EqualizerTap.listen).
     private var skipping = false
-    private var currentItem: AVPlayerItem?
+    private var currentItem: AVPlayerItem? {
+        didSet {
+            guard oldValue !== currentItem else { return }
+            let key = currentItem.map { UInt(bitPattern: Unmanaged.passUnretained($0).toOpaque()) }
+            EqualizerTuning.silence.withLock {
+                $0.item = key
+                $0.reset()
+            }
+            setSkipping(false)
+        }
+    }
     private var nextItem: AVPlayerItem?
     /// Items already reported as failed, so the status, the notification and the loader don't report one failure three times.
     private var failedItems = Set<ObjectIdentifier>()
@@ -74,6 +85,9 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var pausedByInterruption = false
     /// Last reported playing state; by the time an interruption is announced iOS has already paused.
     private var wasPlaying = false
+    private var wantsPlayback = false
+    /// Whether the track is meant to sound now: paused neither by the listener nor by an interruption.
+    private var shouldSound: Bool { wantsPlayback && !pausedByInterruption }
 
     private var nowPlaying: [String: Any] = [:]
     private var artworkTask: URLSessionDataTask?
@@ -83,10 +97,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     override init() {
         super.init()
-        // AirPlay as audio from this iPhone, never as a URL the receiver fetches itself (#26). With external playback
-        // on, an Apple TV or a Mac is handed the item to load on its own, and ours come through a resource loader or
-        // this phone's proxy that it cannot reach, so it sat loading; a HomePod only ever takes the audio, and played.
-        for deck in [player, idle] { deck.allowsExternalPlayback = false }
         configureSession()
         observeDeck(player)
         observeDeck(idle)
@@ -148,15 +158,20 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     private func observeDeck(_ deck: AVQueuePlayer) {
+        // AirPlay as audio: the receiver cannot fetch URLs from this phone's loader or local proxy.
+        deck.allowsExternalPlayback = false
         deck.automaticallyWaitsToMinimizeStalling = true
         deck.actionAtItemEnd = .advance
+        deck.volume = appGain
 
         let observer = deck.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 4),
             queue: .main
         ) { [weak self, weak deck] _ in
             guard let self, let deck, deck === self.player else { return }
+            self.logTiming(deck)
             self.reportProgress()
+            self.abortSwapIfTooCloseToEnd()
             // The lock screen extrapolates between updates; re-anchor it every few
             // seconds so buffering stalls don't leave it running ahead.
             self.progressTicks += 1
@@ -165,22 +180,66 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         timeObservers.append((deck, observer))
 
         // The queue player moved on to the item queued with setNext.
-        deckObservations.append(deck.observe(\.currentItem, options: [.old, .new]) { [weak self] deck, change in
+        let current = deck.observe(\.currentItem, options: [.old, .new]) { [weak self] deck, change in
             DispatchQueue.main.async {
                 guard let self else { return }
                 if deck === self.player {
                     self.currentItemChanged(from: change.oldValue ?? nil)
                 }
             }
-        })
-        deckObservations.append(deck.observe(\.timeControlStatus, options: [.new]) { [weak self] deck, _ in
+        }
+        let timing = deck.observe(\.timeControlStatus, options: [.new]) { [weak self] deck, _ in
             DispatchQueue.main.async {
                 guard let self, deck === self.player else { return }
                 self.logTiming(deck)
                 self.reportProgress()
                 self.updateNowPlayingTiming()
             }
-        })
+        }
+        let status = deck.observe(\.status, options: [.new]) { [weak self] deck, _ in
+            DispatchQueue.main.async {
+                guard let self, deck.status == .failed else { return }
+                if deck === self.player, let item = self.currentItem {
+                    self.fail(item, message: "Playback deck failed", httpStatus: 0)
+                } else if deck === self.idle {
+                    self.replaceFailedIdleDeck()
+                }
+            }
+        }
+        deckObservations[ObjectIdentifier(deck)] = [current, timing, status]
+    }
+
+    private func freshDeck(replacing dead: AVQueuePlayer) -> AVQueuePlayer {
+        deckObservations.removeValue(forKey: ObjectIdentifier(dead))?.forEach { $0.invalidate() }
+        if let index = timeObservers.firstIndex(where: { $0.0 === dead }) {
+            dead.removeTimeObserver(timeObservers.remove(at: index).1)
+        }
+        dead.cancelPendingPrerolls()
+        dead.pause()
+        dead.removeAllItems()
+        let deck = AVQueuePlayer()
+        observeDeck(deck)
+        nowPlayingSession.addPlayer(deck)
+        nowPlayingSession.removePlayer(dead)
+        return deck
+    }
+
+    private func replaceFailedIdleDeck() {
+        let canceledSwap = cancelSwap(resume: false)
+        cancelFade()
+        finishRetiringSwapDeck(placePendingNext: false)
+        let old = parked ? nextItem : nil
+        idle = freshDeck(replacing: idle)
+        if let old {
+            let fresh = rehomed(old)
+            nextItem = fresh
+            place(fresh)
+            placeNext()
+        } else if let nextItem, !player.items().contains(nextItem) {
+            place(nextItem)
+            placeNext()
+        }
+        if canceledSwap { swapRefused("idle deck failed"); materializeNextIfDue() }
     }
 
     // MARK: - Timing log
@@ -192,9 +251,25 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var queuedStart: (item: ObjectIdentifier, at: CFTimeInterval)?
     /// When the playing deck ran dry mid-track, until it plays again.
     private var stalledAt: CFTimeInterval?
+    private struct PlaybackTiming {
+        let request: IosPlaybackRequest
+        let path: String
+    }
+    private var playbackTiming: PlaybackTiming?
+    private var seekTiming: IosPlaybackRequest?
+    private var settledSeek: PlaybackTiming?
+    private var seekGeneration = 0
+
+    private func timing(_ event: String, for trace: PlaybackTiming, extra: String = "") {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - trace.request.uptime) * 1000)
+        let route = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portType.rawValue ?? "unknown"
+        let network = PlaybackNetworkRoute.current == .direct ? "direct" : "proxy"
+        nativeLog("iosPlayback id=\(trace.request.id) event=\(event) path=\(trace.path) route=\(route) network=\(network) elapsedMs=\(elapsed)\(extra)")
+    }
 
     /// One line per start and per stall, from the playing deck's state changes (never per tick).
     private func logTiming(_ deck: AVQueuePlayer) {
+        guard let item = currentItem, deck.currentItem === item else { return }
         let now = CACurrentMediaTime()
         switch deck.timeControlStatus {
         case .playing:
@@ -202,14 +277,23 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 queuedStart = nil
                 nativeLog(String(format: "AudioEngine: queued item reported playing after %.0f ms", (now - queued.at) * 1000))
             }
-            if let asked = startAskedAt {
+            if let seek = settledSeek {
+                settledSeek = nil
+                timing("seekPlaying", for: seek)
+            }
+            if let asked = startAskedAt, pendingSeekMs == nil, seekingToMs == nil {
                 startAskedAt = nil
-                nativeLog(String(format: "AudioEngine: first sound %.0f ms after play", (now - asked) * 1000))
+                if let trace = playbackTiming {
+                    let byte = byteTimings.object(forKey: item.asset)?.firstByte
+                    let first = byte.map { String(Int(($0 - trace.request.uptime) * 1000)) } ?? "na"
+                    timing("playing", for: trace, extra: " firstByteMs=\(first)")
+                }
+                nativeLog(String(format: "AudioEngine: first sound %.0f ms after insertion", (now - asked) * 1000))
                 currentItem.flatMap { loaders[ObjectIdentifier($0)] }?
                     .logStartupRequests(phase: "playing", elapsedMs: Int((now - asked) * 1000),
                                         waitingReason: startupWaitingReason ?? "none reported", final: true)
             } else if let since = stalledAt {
-                stalledAt = nil
+                endRebuffer("playing")
                 nativeLog(String(format: "AudioEngine: playing again after a %.1f s stall", now - since), warn: true)
             }
         case .waitingToPlayAtSpecifiedRate:
@@ -219,11 +303,21 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             }
             guard stalledAt == nil, seekingToMs == nil, deck.reasonForWaitingToPlay == .toMinimizeStalls else { return }
             stalledAt = now
+            if let trace = playbackTiming { timing("rebufferStart", for: trace) }
             let at = deck.currentTime().seconds
             nativeLog("AudioEngine: stalled at \(at.isFinite ? String(format: "%.1f", at) : "?")s, waiting for data", warn: true)
         default:
-            stalledAt = nil // paused: a stall that ends in a pause is not timed
+            endRebuffer("paused")
             queuedStart = nil
+        }
+    }
+
+    private func endRebuffer(_ outcome: String) {
+        guard let since = stalledAt else { return }
+        stalledAt = nil
+        if let trace = playbackTiming {
+            let ms = Int((CACurrentMediaTime() - since) * 1000)
+            timing("rebufferEnd", for: trace, extra: " durationMs=\(ms) outcome=\(outcome)")
         }
     }
 
@@ -249,10 +343,13 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     /// Kotlin calls from its IO threads as well as main, and a deck's queue and the fade state below are main-only.
     /// Every call goes through main's FIFO, so their order is kept.
-    private func onMain(_ body: @escaping () -> Void) {
+    private func onMain(playIntent: Bool? = nil, _ body: @escaping () -> Void) {
         let run: () -> Void = { [self] in
             // While the playing track's item is built off main, later calls wait for it, so their order still holds.
-            if heldCalls != nil { heldCalls?.append(body) } else { body() }
+            if heldCalls != nil {
+                if let playIntent { heldPlaybackPaused = !playIntent }
+                heldCalls?.append(body)
+            } else { body() }
         }
         if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
     }
@@ -261,6 +358,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var heldCalls: [() -> Void]?
     /// Bumped by every play and stop: a build that finishes under another generation is dropped.
     private var playGeneration = 0
+    private var preparingPlayAsset: Built?
+    private var heldPlaybackPaused = false
 
     /// Runs [calls] in order, holding again any that follow a play they contain.
     private func release(_ calls: [() -> Void]) {
@@ -273,14 +372,19 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         self.listener = listener
     }
 
-    func play(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64, fileDurationMs: Int64) {
+    func play(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64,
+              fileDurationMs: Int64, request: IosPlaybackRequest, path: String, allowSlowStart: Bool) {
         let asked = CACurrentMediaTime()
-        onMain { self.playOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength,
-                                 chunkBytes: chunkBytes, fileDurationMs: fileDurationMs, asked: asked) }
+        let run: () -> Void = {
+            self.playOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength,
+                            chunkBytes: chunkBytes, fileDurationMs: fileDurationMs, asked: asked,
+                            trace: PlaybackTiming(request: request, path: path), allowSlowStart: allowSlowStart)
+        }
+        if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
     }
 
     private func playOnMain(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64,
-                            fileDurationMs: Int64, asked: CFTimeInterval) {
+                            fileDurationMs: Int64, asked: CFTimeInterval, trace: PlaybackTiming, allowSlowStart: Bool = false) {
         // Where a start spends its time before AVPlayer has the item: a Tidal fallback once took 6.9 s between Kotlin
         // handing the track over and the engine starting it, with nothing logged in between.
         var stages: [(String, CFTimeInterval)] = []
@@ -290,7 +394,6 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         stop()
         lap("stop")
         IosDsp.shared.reset()
-        setSkipping(false)
         // Built off main, as the next track already is (materializeNextIfDue): creating the item took 11.8 s on a slow
         // connection with main blocked the whole time, the app frozen. Calls meanwhile are held (onMain), and a stop
         // meanwhile drops the result.
@@ -298,34 +401,69 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         let generation = playGeneration
         heldCalls = heldCalls ?? []
         // The opening range through the app proxy gets short time limits (ChunkedResourceLoader.proxyOpeningTimeouts).
-        let fastProxyOpening = YTMUWGActiveThisLaunch()
-        Self.assetQueue.async { [weak self] in
+        let fastProxyOpening = PlaybackNetworkRoute.current != .direct
+        Self.foregroundAssetQueue.async { [weak self] in
+            let began = ProcessInfo.processInfo.systemUptime
+            let warm = trace.path == "cold" && URL(string: url).map(StreamCache.shared.hasCompleteStream) == true
+            let trace = warm ? PlaybackTiming(request: trace.request, path: "warm") : trace
             let built = Self.build(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength,
                                    chunkBytes: chunkBytes, fastProxyOpening: fastProxyOpening)
+            let buildMs = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
             DispatchQueue.main.async {
-                guard let self else { return }
-                let held = self.heldCalls ?? []
-                self.heldCalls = nil
-                if self.playGeneration == generation {
-                    lap("make item (off main)")
-                    self.startBuilt(built, fileDurationMs: fileDurationMs, asked: asked, stages: stages, mark: mark)
-                } else {
-                    built?.loader?.cancelAll() // stopped, or another track asked for, while it was built
+                guard let self, self.playGeneration == generation else {
+                    built?.loader?.cancelAll()
+                    return
                 }
-                self.release(held)
+                lap("make item (off main)")
+                self.timing("built", for: trace, extra: " buildMs=\(buildMs)")
+                self.preparingPlayAsset = built
+                self.gateFlac(built, patient: allowSlowStart) { [weak self] result in
+                    guard let self, self.playGeneration == generation else { return }
+                    self.preparingPlayAsset = nil
+                    let held = self.heldCalls ?? []
+                    let paused = self.heldPlaybackPaused
+                    self.heldCalls = nil
+                    switch result {
+                    case .ready:
+                        if let built {
+                            self.startBuilt(built, fileDurationMs: fileDurationMs, asked: asked, stages: stages, mark: mark,
+                                            trace: trace, play: !paused)
+                            self.release(held)
+                            return
+                        }
+                    case .slow, .failed:
+                        built?.loader?.cancelAll()
+                    }
+                    self.release(held)
+                    guard self.playGeneration == generation else { return }
+                    if paused {
+                        self.listener?.onPlaybackNeedsReload(positionMs: self.pendingSeekMs ?? -1, resume: false)
+                        return
+                    }
+                    switch result {
+                    case .ready: self.listener?.onError(message: "Bad stream URL", httpStatus: 0)
+                    case .slow: self.listener?.onSlowPlaybackStart(request: trace.request)
+                    case let .failed(status):
+                        self.listener?.onError(message: "Stream opening failed (\(status))", httpStatus: status > 0 ? Int32(status) : 0)
+                    }
+                }
             }
         }
     }
 
-    private func startBuilt(_ built: Built?, fileDurationMs: Int64, asked: CFTimeInterval,
-                            stages: [(String, CFTimeInterval)], mark: CFTimeInterval) {
+    private func gateFlac(_ built: Built?, patient: Bool,
+                          completion: @escaping (ChunkedResourceLoader.FlacHeadResult) -> Void) {
+        guard let loader = built?.loader, loader.needsFlacHead else { return completion(.ready) }
+        loader.waitForFlacHead(patient: patient) { result in
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func startBuilt(_ built: Built, fileDurationMs: Int64, asked: CFTimeInterval,
+                            stages: [(String, CFTimeInterval)], mark: CFTimeInterval, trace: PlaybackTiming, play: Bool) {
         var stages = stages
         var mark = mark
         func lap(_ name: String) { let now = CACurrentMediaTime(); stages.append((name, now - mark)); mark = now }
-        guard let built else {
-            listener?.onError(message: "Bad stream URL", httpStatus: 0)
-            return
-        }
         let item = adopt(built)
         readFileDuration(for: item, savedMs: fileDurationMs)
         lap("adopt")
@@ -340,24 +478,31 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             nativeLog(String(format: "AudioEngine: starting the track took %.0f ms before AVPlayer had it (%@)", total * 1000,
                              parts.joined(separator: ", ")), warn: true)
         }
+        beginPlaybackTiming(trace)
+        if play { go() }
+    }
+
+    private func beginPlaybackTiming(_ trace: PlaybackTiming) {
+        playbackTiming = trace
         startAskedAt = CACurrentMediaTime()
         startupWaitingReason = nil
         startupCheckpointLogged = false
         stalledAt = nil
-        go()
     }
 
-    func setNext(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64, fileDurationMs: Int64) {
+    func setNext(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64,
+                 fileDurationMs: Int64, preparation: Int64) {
         onMain { self.setNextOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength,
-                                    chunkBytes: chunkBytes, fileDurationMs: fileDurationMs) }
+                                    chunkBytes: chunkBytes, fileDurationMs: fileDurationMs, preparation: preparation) }
     }
 
-    private func setNextOnMain(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64, fileDurationMs: Int64) {
+    private func setNextOnMain(url: String, headers: [String: String], mimeType: String, contentLength: Int64,
+                               chunkBytes: Int64, fileDurationMs: Int64, preparation: Int64) {
         if let f = fade, !f.swapped { return } // ponytail: a queue edit mid-fade keeps the track already fading in
         clearNextOnMain()
         guard currentItem != nil else { return }
         pendingNext = PendingNext(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength,
-                                  chunkBytes: chunkBytes, fileDurationMs: fileDurationMs)
+                                  chunkBytes: chunkBytes, fileDurationMs: fileDurationMs, preparation: preparation)
         materializeNextIfDue()
     }
 
@@ -368,6 +513,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         let contentLength: Int64
         let chunkBytes: Int64
         let fileDurationMs: Int64
+        let preparation: Int64
     }
 
     /// The next track, held until the current one nears its end. AVQueuePlayer starts loading a queued item at once,
@@ -380,16 +526,21 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private var preparingNext: Int?
     /// The asset being inspected before insertion, so a queue change can cancel its pending reads.
     private var preparingNextAsset: Built?
+    /// Resolved metadata for the track currently building in [preparingNext], so manual Next can promote it too.
+    private var preparingNextPending: PendingNext?
     private var nextGeneration = 0
+    private var nextPreparation: Int64?
     /// How long the next track's length may take to read before it is queued without the end correction.
     private static let nextDurationWait: TimeInterval = 3
     /// Where the next track's asset is built. Creating an AVURLAsset asks mediaserverd synchronously; done on main,
     /// a slow answer froze the UI until the scene-update watchdog killed the app (0x8BADF00D, build 56). Serial, so
     /// one build waits for the one before it rather than piling up.
     private static let assetQueue = DispatchQueue(label: "laya.next-asset", qos: .userInitiated)
+    private static let foregroundAssetQueue = DispatchQueue(label: "laya.current-asset", qos: .userInitiated)
 
     private func materializeNextIfDue() {
-        guard let p = pendingNext, preparingNext == nil, let current = currentItem, swapItem == nil else { return }
+        guard let p = pendingNext, preparingNext == nil, let current = currentItem,
+              swapItem == nil, !preparingSwap, retiringSwapDeck == nil else { return }
         let duration = streamDuration(of: current)
         let position = current.currentTime().seconds
         guard current.status == .readyToPlay, duration.isFinite, duration > 0, position.isFinite else { return }
@@ -400,6 +551,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         nextGeneration &+= 1
         let generation = nextGeneration
         preparingNext = generation
+        preparingNextPending = p
         let asked = CACurrentMediaTime()
         Self.assetQueue.async { [weak self] in
             let built = Self.build(url: p.url, headers: p.headers, mimeType: p.mimeType,
@@ -414,47 +566,127 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 if took > 1 {
                     nativeLog(String(format: "AudioEngine: the next track's asset took %.1f s to create (off main)", took), warn: true)
                 }
-                guard let built else { self.preparingNext = nil; return }
+                guard let built else {
+                    self.preparingNext = nil
+                    self.preparingNextPending = nil
+                    return
+                }
                 self.preparingNextAsset = built
-                if file != nil || built.loader?.durationHint != nil || p.mimeType.hasPrefix("audio/flac") {
-                    // A boundary change on an already enqueued item can interrupt the outgoing audio.
-                    let asset = built.item.asset
-                    Task { @MainActor [weak self] in
-                        guard self?.preparingNext == generation else { return }
-                        let duration = (try? await asset.load(.duration))?.seconds ?? .nan
-                        self?.insertPreparedNext(generation: generation, file: file, nativeDuration: duration)
+                let durationDeadline = DispatchTime.now() + Self.nextDurationWait
+                self.gateFlac(built, patient: true) { [weak self] result in
+                    guard let self, self.preparingNext == generation else { return }
+                    guard case .ready = result else { return self.cancelNextPreparation() }
+                    if DispatchTime.now() < durationDeadline,
+                       file != nil || built.loader?.durationHint != nil || p.mimeType.hasPrefix("audio/flac") {
+                        // A boundary change on an already enqueued item can interrupt the outgoing audio.
+                        let asset = built.item.asset
+                        Task { @MainActor [weak self] in
+                            guard self?.preparingNext == generation else { return }
+                            let duration = (try? await asset.load(.duration))?.seconds ?? .nan
+                            self?.insertPreparedNext(generation: generation, preparation: p.preparation, file: file, nativeDuration: duration)
+                        }
+                        // Don't sacrifice a gapless join waiting for the end correction.
+                        DispatchQueue.main.asyncAfter(deadline: durationDeadline) { [weak self] in
+                            guard let self, self.preparingNext == generation else { return }
+                            nativeLog(String(format: "AudioEngine: the next track's length took over %.0f s; queued without the end correction",
+                                             Self.nextDurationWait), warn: true)
+                            self.insertPreparedNext(generation: generation, preparation: p.preparation, file: file, nativeDuration: .nan)
+                        }
+                    } else {
+                        self.insertPreparedNext(generation: generation, preparation: p.preparation, file: file, nativeDuration: .nan)
                     }
-                    // A slow network must not hold the next track out of the queue: that turns a gapless join into
-                    // a stop and a fresh start. Past this, it goes in without the boundary (whichever comes first wins;
-                    // insertPreparedNext takes a generation once).
-                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.nextDurationWait) { [weak self] in
-                        guard let self, self.preparingNext == generation else { return }
-                        nativeLog(String(format: "AudioEngine: the next track's length took over %.0f s; queued without the end correction",
-                                         Self.nextDurationWait), warn: true)
-                        self.insertPreparedNext(generation: generation, file: file, nativeDuration: .nan)
-                    }
-                } else {
-                    self.insertPreparedNext(generation: generation, file: nil, nativeDuration: .nan)
                 }
             }
         }
     }
 
-    private func insertPreparedNext(generation: Int, file: FileDuration?, nativeDuration: Double) {
+    private func insertPreparedNext(generation: Int, preparation: Int64, file: FileDuration?, nativeDuration: Double) {
         guard preparingNext == generation, currentItem != nil, let built = preparingNextAsset else { return }
         preparingNext = nil
         preparingNextAsset = nil
+        preparingNextPending = nil
         let item = adopt(built)
         if let file { fileDurations.setObject(file, forKey: item.asset) }
         configurePlaybackEnd(for: item, nativeDuration: nativeDuration, beforeInsertion: true)
         nextItem = item
+        nextPreparation = preparation
         fadeSkipped = false
         place(item)
         updateFadeTimer()
     }
 
+    func promoteNext(preparation: Int64, request: IosPlaybackRequest) -> Bool {
+        guard Thread.isMainThread, heldCalls == nil, fade == nil, joinScheduled == nil,
+              reopening == nil, retiringSwapDeck == nil, player.status != .failed else {
+            return false
+        }
+        if nextPreparation == preparation, swapItem == nil,
+           let old = currentItem, player.currentItem === old,
+           let next = nextItem, next.status != .failed, !hasFailed(next) {
+            if parked {
+                guard idle.status != .failed, idle.currentItem === next, idle.rate == 0, parkedCueMs <= 0, next.currentTime() == .zero else { return false }
+            } else {
+                let items = player.items()
+                guard items.count == 2, items[1] === next else { return false }
+            }
+
+            cancelSwap(resume: false)
+            endRebuffer("skipped")
+            nextItem = nil
+            nextPreparation = nil
+            player.pause()
+            if parked {
+                idle.cancelPendingPrerolls()
+                next.cancelPendingSeeks()
+                swap(&player, &idle)
+                idle.removeAllItems()
+            } else {
+                player.advanceToNextItem()
+            }
+            parked = false
+            parkedCueMs = -1
+            fadeSkipped = false
+            easing = false
+            rampedSpeed = nil
+            transition = Transition()
+            IosTransition.shared.end()
+            EqualizerTuning.fades = false
+            pendingSeekMs = nil
+            seekTiming = nil
+            settledSeek = nil
+            queuedStart = nil
+            dropItem(old)
+            IosDsp.shared.reset()
+            becomeCurrent(next)
+            updateFadeTimer()
+            activateSession()
+            beginPlaybackTiming(PlaybackTiming(request: request, path: "promoted-next"))
+            pausedByInterruption = false
+            go()
+            updateNowPlayingTiming()
+            return true
+        }
+        let held = (pendingNext?.preparation == preparation ? pendingNext : nil)
+            ?? (preparingNextPending?.preparation == preparation ? preparingNextPending : nil)
+        guard let pending = held else { return false }
+        pendingNext = nil
+        preparingNextPending = nil
+        playOnMain(
+            url: pending.url,
+            headers: pending.headers,
+            mimeType: pending.mimeType,
+            contentLength: pending.contentLength,
+            chunkBytes: pending.chunkBytes,
+            fileDurationMs: pending.fileDurationMs,
+            asked: CACurrentMediaTime(),
+            trace: PlaybackTiming(request: request, path: "promoted-pending")
+        )
+        return true
+    }
+
     private func cancelNextPreparation() {
         preparingNext = nil
+        preparingNextPending = nil
         guard let built = preparingNextAsset else { return }
         preparingNextAsset = nil
         built.loader?.cancelAll()
@@ -473,10 +705,14 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         if let f = fade, !f.swapped { return }
         pendingNext = nil
         cancelNextPreparation()
+        nextPreparation = nil
         guard let item = nextItem else { return }
         nextItem = nil
+        let pendingRetire = pendingRetireNext === item
+        if pendingRetire { pendingRetireNext = nil }
         if joinScheduled != nil { joinScheduled = nil; idle.pause(); idle.automaticallyWaitsToMinimizeStalling = true }
-        if parked { idle.removeAllItems(); parked = false } else { player.remove(item) }
+        if parked { idle.removeAllItems(); parked = false }
+        else if !pendingRetire { player.remove(item) }
         dropItem(item)
         updateFadeTimer()
     }
@@ -485,9 +721,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         loaders.removeValue(forKey: ObjectIdentifier(item))?.cancelAll()
     }
 
-    func pause() { onMain { self.pauseOnMain() } }
+    func pause() { onMain(playIntent: false) { self.pauseOnMain() } }
 
     private func pauseOnMain() {
+        wantsPlayback = false
         if cancelSwap() { swapRefused("canceled by pause") }
         cancelJoin()
         pausedByInterruption = false
@@ -500,15 +737,32 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     func resume() {
-        activateSession()
-        go()
-        reportProgress()
+        TidalHlsServer.shared.ensureListeningAsync()
+        onMain(playIntent: true) {
+            self.activateSession()
+            // iOS may never announce an interruption's end: from here on the listener wants it playing.
+            self.pausedByInterruption = false
+            if self.reopening != nil || self.resumeAfterSeek {
+                self.wantsPlayback = true
+                self.resumeAfterSeek = true
+            } else { self.go() }
+            self.reportProgress()
+        }
     }
 
-    func seekTo(positionMs: Int64) { onMain { self.seekOnMain(positionMs: positionMs) } }
+    func seekTo(positionMs: Int64, request: IosPlaybackRequest? = nil) {
+        onMain {
+            self.settledSeek = nil
+            if let request {
+                self.seekTiming = request
+            }
+            self.seekOnMain(positionMs: positionMs)
+        }
+    }
 
-    private func seekOnMain(positionMs: Int64) {
-        if cancelSwap() { swapRefused("canceled by seek") }
+    private func seekOnMain(positionMs: Int64, cancelActiveSwap: Bool = true) {
+        endRebuffer("seek")
+        if cancelActiveSwap && cancelSwap() { swapRefused("canceled by seek") }
         cancelFade()
         guard let item = player.currentItem, item.status == .readyToPlay else {
             pendingSeekMs = positionMs
@@ -527,22 +781,54 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         lastWatchedPosition = -1 // a seek back is not the tail replaying
         IosDsp.shared.reset()
         reportProgress()
+        let request = seekTiming
+        if let request { byteTimings.object(forKey: item.asset)?.beginSeek(at: request.uptime) }
+        let resumeAtEnd = player.timeControlStatus != .paused || resumeAfterSeek
+        seekGeneration &+= 1
+        let generation = seekGeneration
         player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self, weak item] finished in
-            guard let self else { return }
-            if self.seekingToMs == positionMs { self.seekingToMs = nil }
-            if self.resumeAfterSeek { self.resumeAfterSeek = false; self.go() }
-            nativeLog("AudioEngine: seek landed requested=\(Double(positionMs) / 1000)s currentTime=\(self.player.currentTime().seconds)s")
-            if LayaAppIdentity.scheme == "layatest", let item, item === self.currentItem {
-                self.listener?.onPlaybackDiagnostic(message:
-                    "seek completed=\(finished) requestedMs=\(positionMs) actualSeconds=\(item.currentTime().seconds)")
+            DispatchQueue.main.async {
+                guard let self, let item, item === self.currentItem, generation == self.seekGeneration else { return }
+                self.seekingToMs = nil
+                if let request, self.seekTiming === request {
+                    let byte = self.byteTimings.object(forKey: item.asset)?.endSeek()
+                    let first = byte.map { String(Int(($0.at - request.uptime) * 1000)) } ?? "na"
+                    let trace = PlaybackTiming(request: request, path: byte?.range == true ? "range-seek" : self.playbackTiming?.path ?? "seek")
+                    self.timing(finished ? "seekLanded" : "seekCancelled", for: trace, extra: " firstByteMs=\(first)")
+                    self.seekTiming = nil
+                    if finished && resumeAtEnd { self.settledSeek = trace }
+                }
+                if self.resumeAfterSeek { self.resumeAfterSeek = false; self.go() }
+                self.logTiming(self.player)
+                nativeLog("AudioEngine: seek landed requested=\(Double(positionMs) / 1000)s currentTime=\(self.player.currentTime().seconds)s")
+                if LayaAppIdentity.scheme == "layatest" {
+                    self.listener?.onPlaybackDiagnostic(message:
+                        "seek completed=\(finished) requestedMs=\(positionMs) actualSeconds=\(item.currentTime().seconds)")
+                }
+                self.reportProgress()
+                self.updateNowPlayingTiming()
             }
-            self.reportProgress()
-            self.updateNowPlayingTiming()
         }
     }
 
     func stop() {
+        if !Thread.isMainThread { DispatchQueue.main.async { self.stop() }; return }
+        stopOnMain()
+    }
+
+    func cancelPendingStart() {
+        if !Thread.isMainThread { DispatchQueue.main.async { self.cancelPendingStart() }; return }
+        if heldCalls != nil { stopOnMain() }
+    }
+
+    private func stopOnMain(replaceDecks: Bool = false) {
+        endRebuffer("stopped")
         playGeneration &+= 1 // a track still being built is not started
+        heldCalls = nil
+        heldPlaybackPaused = false
+        preparingPlayAsset?.loader?.cancelAll()
+        preparingPlayAsset = nil
+        finishRetiringSwapDeck(placePendingNext: false)
         cancelSwap(resume: false)
         pendingNext = nil
         cancelNextPreparation()
@@ -551,7 +837,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         easing = false
         IosTransition.shared.end()
         parked = false
+        joinScheduled = nil
+        nextPreparation = nil
+        for deck in [player, idle] { deck.automaticallyWaitsToMinimizeStalling = true }
         fadeSkipped = false
+        rampedSpeed = nil
         transition = Transition()
         EqualizerTuning.fades = false
         updateFadeTimer()
@@ -561,6 +851,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         loaders.values.forEach { $0.cancelAll() }
         loaders.removeAll()
         fileDurations.removeAllObjects()
+        byteTimings.removeAllObjects()
         pendingSeekMs = nil
         seekingToMs = nil
         reopening = nil
@@ -568,8 +859,15 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         pausedByInterruption = false
         failedItems.removeAll()
         startAskedAt = nil
+        playbackTiming = nil
+        seekTiming = nil
+        settledSeek = nil
         queuedStart = nil
         stalledAt = nil
+        wasPlaying = false
+        wantsPlayback = false
+        if replaceDecks || player.status == .failed { player = freshDeck(replacing: player) }
+        if replaceDecks || idle.status == .failed { idle = freshDeck(replacing: idle) }
     }
 
     func dismissNowPlaying() {
@@ -587,6 +885,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     /// Play at the chosen speed (play() alone would reset the rate to 1).
     private func go() {
+        wantsPlayback = true
         player.play()
         player.rate = deckRate(player)
         if fade != nil { idle.play(); idle.rate = deckRate(idle) }
@@ -602,6 +901,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     func setSpeed(speed: Float) {
+        if !Thread.isMainThread { DispatchQueue.main.async { self.setSpeed(speed: speed) }; return }
         self.speed = speed
         applyRate()
         updateNowPlayingTiming()
@@ -612,16 +912,23 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     }
 
     private func setSkipping(_ on: Bool) {
-        EqualizerTuning.skipping = on
         guard on != skipping else { return }
         skipping = on
         applyRate()
     }
 
     func setEffects(dsp: Bool, skipSilence: Bool) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.setEffects(dsp: dsp, skipSilence: skipSilence) }
+            return
+        }
         EqualizerTuning.dsp = dsp
-        EqualizerTuning.skipSilence = skipSilence
-        EqualizerTuning.onSkipping = { [weak self] on in DispatchQueue.main.async { self?.setSkipping(on) } }
+        EqualizerTuning.onSkipping = { [weak self] on in self?.setSkipping(on) }
+        EqualizerTuning.silence.withLock {
+            guard $0.enabled != skipSilence else { return }
+            $0.enabled = skipSilence
+            $0.reset()
+        }
         if !skipSilence { setSkipping(false) }
         if EqualizerTuning.wanted { [currentItem, nextItem].forEach { $0.map(EqualizerTap.attach) } }
     }
@@ -819,16 +1126,22 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// on disk. Measured on a no-SEEKTABLE FLAC through a resource loader: -2 s to +4 s off without, under 30 ms with.
     private static let precise: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
 
-    private struct Built { let item: AVPlayerItem; let loader: ChunkedResourceLoader? }
+    private struct Built {
+        let item: AVPlayerItem
+        let loader: ChunkedResourceLoader?
+        var bytes: PlaybackByteTiming? = nil
+    }
 
     /// An item for [url] and the loader serving it, touching no engine state: safe on any thread.
     private static func build(url: String, headers: [String: String], mimeType: String,
                               contentLength: Int64, chunkBytes: Int64, fastProxyOpening: Bool = false) -> Built? {
         guard let source = URL(string: url) else { return nil }
-        if TidalHlsServer.shared.owns(source) {
-            let item = AVPlayerItem(url: source)
+        if let resolved = TidalHlsServer.shared.reviveIfOwned(source) {
+            let bytes = PlaybackByteTiming()
+            TidalHlsServer.shared.observeFirstByte(for: resolved, timing: bytes)
+            let item = AVPlayerItem(url: resolved)
             item.preferredForwardBufferDuration = 30
-            return Built(item: item, loader: nil)
+            return Built(item: item, loader: nil, bytes: bytes)
         }
         // A downloaded or imported file: AVFoundation reads it directly.
         if source.isFileURL {
@@ -852,12 +1165,13 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         asset.resourceLoader.setDelegate(loader, queue: loader.queue)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 30
-        return Built(item: item, loader: loader)
+        return Built(item: item, loader: loader, bytes: loader.byteTiming)
     }
 
     /// The engine taking on a built item: its taps and its loader. Main thread.
     private func adopt(_ built: Built) -> AVPlayerItem {
         prepare(built.item)
+        if let bytes = built.bytes { byteTimings.setObject(bytes, forKey: built.item.asset) }
         if let loader = built.loader { adopt(loader, for: built.item) }
         return built.item
     }
@@ -877,9 +1191,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         new.preferredForwardBufferDuration = item.preferredForwardBufferDuration
         prepare(new)
         adopt(fresh, for: new)
+        byteTimings.setObject(fresh.byteTiming, forKey: asset)
         nativeLog("AudioEngine: reopening the FLAC with precise timing at \(Double(ms) / 1000)s")
         reopening = new
-        resumeAfterSeek = player.timeControlStatus != .paused
+        resumeAfterSeek = wantsPlayback && !pausedByInterruption
         player.pause() // nothing plays from 0 before the seek below lands
         player.insert(new, after: item)
         player.advanceToNextItem() // currentItemChanged hands it the seek
@@ -905,10 +1220,15 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         guard item === currentItem else { return }
         // AVFoundation reads some fragmented MP4s as twice their length (see ChunkedResourceLoader.durationHint), so
         // the real end arrives as a failure. That is the track ending, not breaking: move on rather than retry it.
+        // Nothing is retried or moved on from while paused: either would start playing. Kotlin keeps the place for Play.
+        if !shouldSound || (player.status == .failed && !atStatedEnd(item)) {
+            return reloadDecks(replaceBoth: false)
+        }
         if atStatedEnd(item) { return endByHint(item, reason: "failure near end") }
         guard failedItems.insert(ObjectIdentifier(item)).inserted else { return }
         if let asked = startAskedAt {
             startAskedAt = nil
+            if let trace = playbackTiming { timing("failed", for: trace, extra: " httpStatus=\(httpStatus)") }
             loaders[ObjectIdentifier(item)]?.logStartupRequests(phase: "failed", elapsedMs: Int((CACurrentMediaTime() - asked) * 1000),
                                                                 waitingReason: startupWaitingReason ?? "none reported", final: true)
         }
@@ -920,6 +1240,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 "native playback error code=\(ns?.code ?? 0) underlyingCode=\(under?.code ?? 0) httpStatus=\(httpStatus)")
         }
         nativeLog("AudioEngine: item failed: \(message) \(detail) mime=\(loaders[ObjectIdentifier(item)]?.mimeType ?? "?") log=\(item.errorLog()?.events.last.map { "\($0.errorStatusCode) \($0.errorDomain)" } ?? "-")", warn: true)
+        cancelSwap()
         cancelFade()
         clearNextOnMain()
         player.pause()
@@ -946,12 +1267,16 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         !atStatedEnd(item) && (item.status == .failed || item.error != nil || failedItems.contains(ObjectIdentifier(item)))
     }
 
-    /// Within the last seconds of the length the stream states (only googlevideo URLs state one), or, for any source,
-    /// with the whole file already delivered: a failure or stall then can only be the end of the audio.
+    /// Within the last seconds of a confirmed length (the stream's stated length, or a finite native length after the
+    /// whole file has been delivered). If the position cannot be confirmed near the end, treat the error as a failure.
     private func atStatedEnd(_ item: AVPlayerItem) -> Bool {
-        guard let loader = loaders[ObjectIdentifier(item)] else { return false }
-        if let hint = loader.durationHint, hint > 0 { return item.currentTime().seconds >= hint - 3 }
-        return loader.deliveredEnd && item.currentTime().seconds > 0
+        if item === currentItem, pendingSeekMs != nil || seekingToMs != nil { return false }
+        return PlaybackDuration.isFailureNearEnd(
+            position: item.currentTime().seconds,
+            exactDuration: confirmedDuration(of: item),
+            nativeDuration: item.duration.seconds,
+            deliveredEnd: loaders[ObjectIdentifier(item)]?.deliveredEnd ?? false
+        )
     }
 
     /// Twice a second, independent of the periodic observer (which goes quiet when playback stalls): a track whose
@@ -966,12 +1291,12 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
            let loader = loaders[ObjectIdentifier(item)], loader.estimatedSeek, loader.flacOnDisk {
             return reopenPrecise(item, loader, at: Int64(item.currentTime().seconds * 1000))
         }
-        guard let item = player.currentItem, item === currentItem, seekingToMs == nil, fade == nil,
+        guard let item = player.currentItem, item === currentItem, pendingSeekMs == nil, seekingToMs == nil, fade == nil,
               player.timeControlStatus != .paused else { stuckAt = -1; lastWatchedPosition = -1; return }
         let position = player.currentTime().seconds
         let duration = streamDuration(of: item)
         guard position.isFinite, duration.isFinite, duration > 0 else { return }
-        let delivered = loaders[ObjectIdentifier(item)]?.deliveredEnd ?? item.asset is AVURLAsset
+        let delivered = loaders[ObjectIdentifier(item)]?.deliveredEnd ?? (item.asset is AVURLAsset)
         // The tail replaying: the clock jumping back near the end with nobody seeking.
         let replaying = delivered && lastWatchedPosition >= duration - 10 && position < lastWatchedPosition - 0.5
         lastWatchedPosition = position
@@ -994,6 +1319,12 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             return endByHint(item, reason: overrun ? "endpoint overrun" : "clock stopped near end")
         }
         if abs(position - stuckAt) > 0.05 { stuckAt = position; stuckSince = CACurrentMediaTime() }
+    }
+
+    private func confirmedDuration(of item: AVPlayerItem) -> Double? {
+        let local = (item.asset as? AVURLAsset)?.url.isFileURL == true
+        return PlaybackDuration.confirmedDuration(exact: exactDuration(of: item), native: item.duration.seconds,
+                                                  isPlaylistOrLocal: isHls(item) || local)
     }
 
     /// The track's length as its source states it, when one does: googlevideo's dur=, or a FLAC's STREAMINFO.
@@ -1054,12 +1385,19 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     /// [item] has played the whole of its stated length: on to the queued track as a natural end would.
     private func endByHint(_ item: AVPlayerItem, reason: String) {
-        guard item === currentItem, fade == nil else { return }
+        guard item === currentItem else { return }
+        if let f = fade, !f.swapped, player.status != .failed, idle.status != .failed { return finishFade(f) }
+        cancelFade()
         nativeLog("AudioEngine: track over at \(item.currentTime().seconds)s (reason=\(reason), parked=\(parked), next=\(nextItem != nil), held=\(pendingNext != nil))")
         // No forced build of a next track not yet placed: that would put an asset creation back on main. Kotlin
         // starts the next track from onEnded below instead (a short gap rather than a gapless join, in this rare case).
-        if parked { return handOverNow() }
-        if let next = nextItem, player.items().contains(next) { return player.advanceToNextItem() }
+        if parked, idle.status != .failed { return handOverNow(oldItem: item) }
+        if let next = nextItem, player.status != .failed, player.currentItem === item, player.items().contains(next) {
+            player.advanceToNextItem()
+            if player.currentItem !== item { currentItemChanged(from: item) }
+            return
+        }
+        if nextItem != nil { clearNextOnMain() }
         player.pause()
         currentItem = nil
         dropItem(item)
@@ -1076,11 +1414,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Point the status observation and the end/fail notifications at [item].
     private func becomeCurrent(_ item: AVPlayerItem) {
         currentItem = item
+        currentItemSounded = false
         // The loader dispatches back to main, after the caller reports the queue advance to Kotlin.
         loaders[ObjectIdentifier(item)]?.replayTerminalFailure()
         lastWatchedPosition = -1
         stuckAt = -1
-        EqualizerTuning.dspKey = UnsafeRawPointer(Unmanaged.passUnretained(item).toOpaque())
         IosDsp.shared.setCurrent(key: Self.key(of: item))
         seekingToMs = nil
         // .initial: a queued item is usually ready before it becomes current.
@@ -1097,7 +1435,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                     self.configurePlaybackEnd(for: item)
                     if let ms = self.pendingSeekMs {
                         self.pendingSeekMs = nil
-                        self.seekTo(positionMs: ms)
+                        self.seekOnMain(positionMs: ms, cancelActiveSwap: false)
                     }
                     self.updateNowPlayingTiming()
                     self.reportAudioFormat(item)
@@ -1144,9 +1482,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     private func currentItemChanged(from old: AVPlayerItem?) {
         let now = player.currentItem
+        if let old, old !== currentItem { return }
         if old !== now {
             let error = old?.error as NSError?
-            nativeLog("AudioEngine: item changed (old at \(old?.currentTime().seconds ?? -1)s status=\(old?.status.rawValue ?? -1) error=\(error?.domain ?? "-") \(error?.code ?? 0), next=\(now === nextItem), parked=\(parked))")
+            nativeLog("AudioEngine: item changed (old at \(old?.currentTime().seconds ?? -1)s status=\(old?.status.rawValue ?? -1) error=\(error?.domain ?? "-") \(error?.code ?? 0), next=\(now != nil && now === nextItem), parked=\(parked))")
         }
         if let fresh = reopening, now === fresh {
             // The same track reopened precisely (reopenPrecise), not the next one.
@@ -1155,6 +1494,9 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             becomeCurrent(fresh) // its status observer makes the pending seek once it is ready
             seekingToMs = pendingSeekMs
             return
+        }
+        if let old, old !== now, old === currentItem, player.status == .failed || (hasFailed(old) && !shouldSound) {
+            return fail(old, message: "Playback deck failed", httpStatus: 0)
         }
         if let old, old !== now, old === currentItem, hasFailed(old) {
             // The queue moved past a track that broke rather than ended. Undo that and let Kotlin recover it.
@@ -1192,10 +1534,17 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                              position, buffered, now.isPlaybackLikelyToKeepUp ? "true" : "false",
                              playing ? "true" : "false", player.reasonForWaitingToPlay?.rawValue ?? "none"))
             IosDsp.shared.reset()
-            setSkipping(false)
+            let prep = nextPreparation ?? 0
             nextItem = nil
+            nextPreparation = nil
+            endRebuffer("advanced")
+            beginAutomaticTiming(now)
+            seekTiming = nil
+            settledSeek = nil
             becomeCurrent(now)
-            listener?.onAdvancedToNext()
+            currentItemSounded = playing
+            listener?.onAdvancedToNext(preparation: prep)
+            reportProgress()
         }
     }
 
@@ -1205,12 +1554,18 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         exactDuration(of: item) ?? item.duration.seconds
     }
 
+    private func beginAutomaticTiming(_ item: AVPlayerItem) {
+        let request = IosPlaybackRequest(id: UUID().uuidString, uptime: ProcessInfo.processInfo.systemUptime)
+        beginPlaybackTiming(PlaybackTiming(request: request, path: isHls(item) ? "hls" : "gapless"))
+    }
+
     private func reportProgress() {
         guard let item = player.currentItem else { return }
-        let position = seekingToMs.map { Double($0) / 1000 } ?? player.currentTime().seconds
+        let position = (seekingToMs ?? pendingSeekMs).map { Double($0) / 1000 } ?? player.currentTime().seconds
         let duration = streamDuration(of: item)
         let isPlaying = player.timeControlStatus == .playing
         let isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        if isPlaying { currentItemSounded = true }
         wasPlaying = isPlaying || isBuffering
         listener?.onProgress(
             positionMs: position.isFinite ? Int64(position * 1000) : 0,
@@ -1226,43 +1581,72 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// The other copy of the playing track (a better source landing mid-song), loading and cued on the idle deck.
     private var swapItem: AVPlayerItem?
     private var swapObservation: NSKeyValueObservation?
-    /** A swap asked for while the playing copy was still opening, waiting on that copy's status (see swapOnMain). */
-    private var deferredSwap: NSKeyValueObservation?
     private var preparingSwap = false
+    private var preparingSwapAsset: Built?
+    private var swapRetireTimer: Timer?
+    private var retiringSwapDeck: AVQueuePlayer?
+    private var pendingRetireNext: AVPlayerItem?
     private var swapGen = 0
+    private var swapMinRemainingSec: Double = 0
+    private var currentItemSounded = false
     private static let swapAssetQueue = DispatchQueue(label: "laya.swap-asset", qos: .userInitiated)
     private static let swapBuildTimeout: TimeInterval = 4
     private static let swapReadyTimeout: TimeInterval = 8
+    private static let swapGuardedReadyTimeout: TimeInterval = 15
 
     /// Replaces the playing track with another copy of it, at the same position, without stopping the audio: the copy
     /// loads and seeks on the idle deck while the old one keeps playing, starts on the clock at the moment the old one
     /// reaches the same point, and takes over with a short crossfade (Android's smoothSwapCurrentTrackVersion).
     /// Gives up quietly (the old copy plays on) if anything gets in the way: a seek, a pause, a blend, a stop.
-    func swapCurrent(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64) {
-        onMain { self.swapOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes) }
+    func swapCurrent(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64, minRemainingMs: Int64) {
+        onMain { self.swapOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes, minRemainingMs: minRemainingMs) }
     }
 
-    private func swapOnMain(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64) {
-        cancelSwap()
-        // The playing copy still opening: the better copy usually arrives before it (Tidal's FLAC found 0.4 s after a
-        // YouTube start that sounded at 1.2 s), and was skipped, leaving the whole track on AAC. It waits instead and
-        // swaps in the moment the playing copy is ready; a stop, a new track or another swap drops the wait.
-        if fade == nil, !parked, let old = currentItem, player.currentItem === old, old.status == .unknown {
-            let generation = swapGen
-            deferredSwap = old.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-                DispatchQueue.main.async {
-                    guard let self, generation == self.swapGen, item.status != .unknown, self.deferredSwap != nil else { return }
-                    self.deferredSwap = nil
-                    guard item === self.currentItem, item.status == .readyToPlay else {
-                        return self.swapRefused("dropped; the playing copy did not open")
-                    }
-                    self.swapOnMain(url: url, headers: headers, mimeType: mimeType, contentLength: contentLength, chunkBytes: chunkBytes)
-                }
+    func cancelPendingSwap() {
+        onMain {
+            if self.cancelSwap(resume: true) {
+                self.swapRefused("canceled by caller")
             }
-            return nativeLog("AudioEngine: source swap waits for the playing copy to open")
         }
-        guard fade == nil, !parked, let old = currentItem, player.currentItem === old, old.status == .readyToPlay
+    }
+
+    private func isCurrentItemUnheard(_ item: AVPlayerItem) -> Bool {
+        !currentItemSounded && player.timeControlStatus != .playing &&
+            (item.status == .unknown || (item.currentTime().seconds.isFinite && item.currentTime().seconds <= 0.05))
+    }
+
+    private func hasRemainingForSwap(_ referenceItem: AVPlayerItem, atPositionSec overridePos: Double? = nil) -> Bool {
+        guard swapMinRemainingSec > 0 else { return true }
+        let duration = streamDuration(of: referenceItem)
+        let position = overridePos ?? (seekingToMs ?? pendingSeekMs).map { Double($0) / 1000 } ?? player.currentTime().seconds
+        guard duration.isFinite, duration > 0, position.isFinite else { return false }
+        return duration - position >= swapMinRemainingSec
+    }
+
+    private func abortSwapIfTooCloseToEnd() {
+        guard swapMinRemainingSec > 0, swapItem != nil || preparingSwap,
+              let old = currentItem, player.currentItem === old,
+              !isCurrentItemUnheard(old) else { return }
+        let duration = streamDuration(of: old)
+        let position = (seekingToMs ?? pendingSeekMs).map { Double($0) / 1000 } ?? player.currentTime().seconds
+        guard duration.isFinite, duration > 0, position.isFinite,
+              duration - position < swapMinRemainingSec else { return }
+        if cancelSwap() {
+            swapRefusedAtEnd()
+        }
+    }
+
+    private func swapOnMain(url: String, headers: [String: String], mimeType: String, contentLength: Int64, chunkBytes: Int64, minRemainingMs: Int64) {
+        cancelSwap()
+        swapMinRemainingSec = Double(max(0, minRemainingMs)) / 1000
+        // Allow preparation while the opening copy is still unheard: if the better source opens first, it takes over
+        // immediately at 0 s (or pendingSeekMs) instead of waiting on a stalled YouTube proxy fetch; if the opening
+        // copy starts sounding first, swapAlign crossfades at the live playhead as usual.
+        guard fade == nil, joinScheduled == nil, let old = currentItem, player.currentItem === old, old.status != .failed
         else { return swapRefused("skipped") }
+        if !isCurrentItemUnheard(old) && !hasRemainingForSwap(old) {
+            return swapRefusedAtEnd()
+        }
         let gen = swapGen
         preparingSwap = true
         Self.swapAssetQueue.async { [weak self, weak old] in
@@ -1275,18 +1659,42 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                     built?.loader?.cancelAll()
                     return
                 }
-                self.preparingSwap = false
                 nativeLog("AudioEngine: source swap asset built in \(elapsedMs) ms off main")
                 guard let built, let old, self.currentItem === old, self.player.currentItem === old,
-                      old.status == .readyToPlay, self.fade == nil, !self.parked else {
+                      old.status != .failed, self.fade == nil, self.joinScheduled == nil else {
                     built?.loader?.cancelAll()
+                    self.preparingSwap = false
+                    self.materializeNextIfDue()
                     return self.swapRefused("dropped during preparation; staying on the playing copy")
                 }
-                self.insertSwap(built, generation: gen)
+                self.preparingSwapAsset = built
+                let readyTimeout = self.swapMinRemainingSec > 0 ? Self.swapGuardedReadyTimeout : Self.swapReadyTimeout
+                DispatchQueue.main.asyncAfter(deadline: .now() + readyTimeout) { [weak self] in
+                    guard let self, self.swapGen == gen, self.preparingSwapAsset != nil || self.swapItem != nil else { return }
+                    self.cancelSwap()
+                    self.swapRefused("did not become ready to switch in time; staying on the playing copy", warn: true)
+                }
+                self.gateFlac(built, patient: true) { [weak self, weak old] result in
+                    guard let self, self.swapGen == gen else { return }
+                    self.preparingSwap = false
+                    self.preparingSwapAsset = nil
+                    guard case .ready = result, let old, self.currentItem === old, self.player.currentItem === old,
+                          old.status != .failed, self.fade == nil, self.joinScheduled == nil else {
+                        built.loader?.cancelAll()
+                        self.materializeNextIfDue()
+                        return self.swapRefused("opening copy unavailable; staying on the playing copy")
+                    }
+                    if !self.isCurrentItemUnheard(old) && !self.hasRemainingForSwap(old) {
+                        built.loader?.cancelAll()
+                        self.materializeNextIfDue()
+                        return self.swapRefusedAtEnd()
+                    }
+                    self.insertSwap(built, generation: gen)
+                }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.swapBuildTimeout) { [weak self] in
-            guard let self, self.swapGen == gen, self.preparingSwap else { return }
+            guard let self, self.swapGen == gen, self.preparingSwap, self.preparingSwapAsset == nil else { return }
             self.cancelSwap()
             self.swapRefused("asset preparation timed out; staying on the playing copy", warn: true)
         }
@@ -1294,8 +1702,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     private func insertSwap(_ built: Built, generation gen: Int) {
         let began = CACurrentMediaTime()
+        if idle.status == .failed { idle = freshDeck(replacing: idle) }
         let item = adopt(built)
         let adoptedAt = CACurrentMediaTime()
+        finishRetiringSwapDeck(placePendingNext: false)
         clearNextOnMain() // Kotlin queues it again once the swap is in
         swapItem = item
         let deck = idle
@@ -1308,17 +1718,19 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         let adoptMs = Int((adoptedAt - began) * 1000)
         let clearMs = Int((clearedAt - adoptedAt) * 1000)
         nativeLog("AudioEngine: source swap attached to idle deck in \(elapsedMs) ms (adopt \(adoptMs) ms, clear \(clearMs) ms)", warn: elapsedMs >= 500)
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.swapReadyTimeout) { [weak self, weak item] in
-            guard let self, let item, gen == self.swapGen, item === self.swapItem else { return }
-            self.cancelSwap()
-            self.swapRefused("did not become ready to switch in time; staying on the playing copy", warn: true)
-        }
         swapObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             DispatchQueue.main.async {
                 guard let self, gen == self.swapGen else { return }
                 if item.status == .readyToPlay {
                     self.swapObservation = nil
-                    self.swapAlign(item, deck, gen, attempt: 0)
+                    if let old = self.currentItem, self.player.currentItem === old, self.isCurrentItemUnheard(old) {
+                        self.swapTakeOverUnopened(deck, item, gen)
+                    } else if let old = self.currentItem, self.player.currentItem === old, !self.hasRemainingForSwap(old) {
+                        self.cancelSwap()
+                        self.swapRefusedAtEnd()
+                    } else {
+                        self.swapAlign(item, deck, gen, attempt: 0)
+                    }
                 } else if item.status == .failed {
                     self.cancelSwap()
                     self.swapRefused("failed to load; staying on the playing copy", warn: true)
@@ -1327,11 +1739,93 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
     }
 
+    /// Takes over immediately when the better source became ready while the opening copy has still never sounded.
+    private func swapTakeOverUnopened(_ deck: AVQueuePlayer, _ item: AVPlayerItem, _ gen: Int) {
+        guard gen == swapGen, swapItem === item, let old = currentItem, player.currentItem === old else { return }
+        if !isCurrentItemUnheard(old) {
+            if !hasRemainingForSwap(old) {
+                cancelSwap()
+                return swapRefusedAtEnd()
+            }
+            return swapAlign(item, deck, gen, attempt: 0)
+        }
+        let targetSeekMs = pendingSeekMs ?? seekingToMs
+        if let seekMs = targetSeekMs, seekMs > 0, !hasRemainingForSwap(item, atPositionSec: Double(seekMs) / 1000) {
+            cancelSwap()
+            return swapRefusedAtEnd()
+        }
+        if let seekMs = targetSeekMs {
+            // Keep pendingSeekMs intact until takeover commits, so if the opening item becomes ready first it still seeks.
+            deck.seek(to: CMTime(seconds: Double(seekMs) / 1000, preferredTimescale: 1000),
+                      toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, gen == self.swapGen, self.swapItem === item else { return }
+                    self.finishUnopenedSwap(deck, item, gen, soughtMs: seekMs)
+                }
+            }
+            return
+        }
+        finishUnopenedSwap(deck, item, gen, soughtMs: nil)
+    }
+
+    private func finishUnopenedSwap(_ deck: AVQueuePlayer, _ item: AVPlayerItem, _ gen: Int, soughtMs: Int64?) {
+        guard gen == swapGen, swapItem === item, let oldItem = currentItem, player.currentItem === oldItem else { return }
+        if !isCurrentItemUnheard(oldItem) {
+            if !hasRemainingForSwap(oldItem) {
+                cancelSwap()
+                return swapRefusedAtEnd()
+            }
+            return swapAlign(item, deck, gen, attempt: 0)
+        }
+        if let seekMs = soughtMs ?? pendingSeekMs ?? seekingToMs, seekMs > 0,
+           !hasRemainingForSwap(item, atPositionSec: Double(seekMs) / 1000) {
+            cancelSwap()
+            return swapRefusedAtEnd()
+        }
+        if listener?.canCommitSourceSwap() == false {
+            cancelSwap()
+            return swapRefused("no longer eligible; staying on the playing copy")
+        }
+        if soughtMs != nil, pendingSeekMs == soughtMs {
+            pendingSeekMs = nil
+        }
+        swapItem = nil
+        swapObservation = nil
+        let out = player
+        let wasPausedForReopen = resumeAfterSeek
+        resumeAfterSeek = false
+        let paused = out.timeControlStatus == .paused && !wasPausedForReopen
+        player = deck
+        idle = out
+        deck.volume = appGain
+        IosDsp.shared.reset()
+        becomeCurrent(item)
+        dropItem(oldItem)
+        out.pause()
+        out.removeAllItems()
+        out.volume = appGain
+        if paused {
+            deck.pause()
+        } else {
+            activateSession()
+            go()
+        }
+        materializeNextIfDue()
+        reportProgress()
+        updateNowPlayingTiming()
+        nativeLog("AudioEngine: source swapped directly before opening copy sounded")
+        listener?.onSourceSwap(applied: true, windowMissed: false)
+    }
+
     /// Cues the copy a moment ahead of the playing one and starts it at the host time the old one gets there.
     private func swapAlign(_ item: AVPlayerItem, _ deck: AVQueuePlayer, _ gen: Int, attempt: Int) {
-        guard gen == swapGen, player.currentItem === currentItem else { return }
+        guard gen == swapGen, let old = currentItem, player.currentItem === old else { return }
+        if !hasRemainingForSwap(old) {
+            cancelSwap()
+            return swapRefusedAtEnd()
+        }
         let rate = max(speed, 0.1)
-        let running = player.timeControlStatus != .paused
+        let running = player.timeControlStatus == .playing
         // A FLAC cue is far more data than an Opus one; the lead grows each time the copy can't get there in time.
         let target = player.currentTime().seconds + (running ? (1.5 + 1.5 * Double(attempt)) * Double(rate) : 0)
         func retry() {
@@ -1342,7 +1836,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             DispatchQueue.main.async {
                 guard let self, gen == self.swapGen else { return }
                 guard done else { return retry() }
-                guard running else { return self.swapCommit(deck, item, gen) }
+                if !running {
+                    if self.player.timeControlStatus == .playing { return retry() }
+                    return self.swapCommit(deck, item, gen)
+                }
                 // Buffered at the cue before it is asked to sound. Started cold, a streaming FLAC stalls at once, and a deck
                 // started with automaticallyWaitsToMinimizeStalling off stays stopped after a stall (Play had to be pressed).
                 // preroll throws unless the deck is ready and stopped.
@@ -1366,6 +1863,15 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// The copy is sounding in step with the old one: it becomes the current track, and the old one fades out under it.
     private func swapCommit(_ deck: AVQueuePlayer, _ item: AVPlayerItem, _ gen: Int) {
         guard gen == swapGen, swapItem === item else { return }
+        if let oldItem = currentItem, !hasRemainingForSwap(oldItem) {
+            cancelSwap()
+            return swapRefusedAtEnd()
+        }
+        if listener?.canCommitSourceSwap() == false {
+            cancelSwap()
+            return swapRefused("no longer eligible; staying on the playing copy")
+        }
+        finishRetiringSwapDeck(placePendingNext: false)
         swapItem = nil
         swapObservation = nil
         let out = player
@@ -1384,42 +1890,63 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             moving = rehomed(queued)
             nextItem = moving
         }
-        func retire() {
-            out.pause()
-            out.removeAllItems()
-            if let moving, self.nextItem === moving, self.fade == nil {
-                self.place(moving)
-                self.updateFadeTimer()
-            }
-            out.volume = self.appGain
-            deck.volume = self.appGain
-        }
-        if out.timeControlStatus == .paused { // paused (or interrupted) while the copy was lining up
+        retiringSwapDeck = out
+        pendingRetireNext = moving
+        let wasPausedForReopen = resumeAfterSeek
+        resumeAfterSeek = false
+        if out.timeControlStatus == .paused && !wasPausedForReopen { // paused (or interrupted) while the copy was lining up
             deck.pause()
-            retire()
+            finishRetiringSwapDeck()
+            materializeNextIfDue()
         } else {
             go() // a deck that stalled since its start sits at rate 0; this puts it back to playing (waiting for bytes if it must)
             let began = CACurrentMediaTime()
-            let timer = Timer(timeInterval: 0.02, repeats: true) { t in
+            let timer = Timer(timeInterval: 0.02, repeats: true) { [weak self] t in
+                guard let self, self.retiringSwapDeck === out else { t.invalidate(); return }
                 let f = min(1, (CACurrentMediaTime() - began) / 0.16)
                 deck.volume = Float(f) * self.appGain
                 out.volume = Float(1 - f) * self.appGain
-                if f >= 1 { t.invalidate(); retire() }
+                if f >= 1 {
+                    t.invalidate()
+                    self.finishRetiringSwapDeck()
+                    self.materializeNextIfDue()
+                }
             }
+            swapRetireTimer = timer
             RunLoop.main.add(timer, forMode: .common)
         }
-        materializeNextIfDue()
         reportProgress()
         updateNowPlayingTiming()
         nativeLog("AudioEngine: source swapped at \(player.currentTime().seconds)s")
-        listener?.onSourceSwap(applied: true)
+        listener?.onSourceSwap(applied: true, windowMissed: false)
+    }
+
+    private func finishRetiringSwapDeck(placePendingNext: Bool = true) {
+        swapRetireTimer?.invalidate()
+        swapRetireTimer = nil
+        guard let out = retiringSwapDeck else { return }
+        retiringSwapDeck = nil
+        let moving = pendingRetireNext
+        pendingRetireNext = nil
+        out.pause()
+        out.removeAllItems()
+        out.volume = appGain
+        player.volume = appGain
+        if placePendingNext, let moving, nextItem === moving, fade == nil {
+            place(moving)
+            placeNext()
+        }
     }
 
     /// The asked-for copy will not play: Kotlin puts its record of the playing source back (what the player shows,
     /// the failure memory), which it had already moved to the copy when it asked.
-    private func swapRefused(_ why: String, warn: Bool = false) {
+    private func swapRefusedAtEnd() {
+        swapRefused("too close to track end; staying on the playing copy", windowMissed: true)
+    }
+
+    private func swapRefused(_ why: String, warn: Bool = false, windowMissed: Bool = false) {
         nativeLog("AudioEngine: source swap \(why)", warn: warn)
-        listener?.onSourceSwap(applied: false)
+        listener?.onSourceSwap(applied: false, windowMissed: windowMissed)
         if let item = currentItem, item === player.currentItem, item.status == .readyToPlay {
             reportAudioFormat(item)
         }
@@ -1428,10 +1955,14 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     @discardableResult
     private func cancelSwap(resume: Bool = true) -> Bool {
         swapGen += 1
-        let wasPreparing = deferredSwap != nil || preparingSwap
-        deferredSwap = nil
+        let wasPreparing = preparingSwap
         preparingSwap = false
-        guard let item = swapItem else { return wasPreparing }
+        preparingSwapAsset?.loader?.cancelAll()
+        preparingSwapAsset = nil
+        guard let item = swapItem else {
+            if wasPreparing && resume { materializeNextIfDue() }
+            return wasPreparing
+        }
         swapItem = nil
         swapObservation = nil
         idle.pause()
@@ -1452,11 +1983,12 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private final class Fade {
         let out: AVQueuePlayer, inn: AVQueuePlayer, item: AVPlayerItem, oldItem: AVPlayerItem?
         let start: Double, length: Double
+        let preparation: Int64
         var swapped = false
         /// The incoming deck's speed now (the listener's, times the beatmatch stretch, times any phase-lock nudge).
         var inSpeed: Float
-        init(out: AVQueuePlayer, inn: AVQueuePlayer, item: AVPlayerItem, oldItem: AVPlayerItem?, start: Double, length: Double, inSpeed: Float) {
-            self.out = out; self.inn = inn; self.item = item; self.oldItem = oldItem; self.start = start; self.length = length; self.inSpeed = inSpeed
+        init(out: AVQueuePlayer, inn: AVQueuePlayer, item: AVPlayerItem, oldItem: AVPlayerItem?, start: Double, length: Double, inSpeed: Float, preparation: Int64) {
+            self.out = out; self.inn = inn; self.item = item; self.oldItem = oldItem; self.start = start; self.length = length; self.inSpeed = inSpeed; self.preparation = preparation
         }
     }
 
@@ -1490,17 +2022,16 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
     }
 
-    /// Puts [item], which sits on no deck, where the plan needs it: parked on the idle deck for a fade, behind the current item otherwise.
-    /// Whether the next item waits on the idle deck: for a fade, or for an exact join after an HLS track. AVQueuePlayer
-    /// does not buffer the item queued behind an HLS one (Tidal's loopback playlists, long YouTube): measured, the
-    /// next Qobuz FLAC sat at 0 s buffered and sounded 815 ms after the Tidal track ended, where a FLAC-to-FLAC join
-    /// had 140 s ready. Parked and prerolled on the other deck, it is started at the outgoing track's end instead.
-    private func wantsPark() -> Bool {
-        fade == nil && ((transition.fadeMs > 0 && !fadeSkipped) || currentIsHls())
+    /// Whether the next item waits on the idle deck: for a fade, or for an exact join when either side is HLS.
+    /// AVQueuePlayer does not prebuffer across an HLS boundary (Tidal's loopback playlists, long YouTube), whether
+    /// HLS is outgoing or incoming: both sat at 0 s buffered and sounded 0.8–1.25 s late. Parked and prerolled on
+    /// the other deck, it is started at the outgoing track's end instead.
+    private func wantsPark(for item: AVPlayerItem? = nil) -> Bool {
+        fade == nil && ((transition.fadeMs > 0 && !fadeSkipped) || isHls(currentItem) || isHls(item ?? nextItem))
     }
 
-    private func currentIsHls() -> Bool {
-        guard let url = (currentItem?.asset as? AVURLAsset)?.url else { return false }
+    private func isHls(_ item: AVPlayerItem?) -> Bool {
+        guard let url = (item?.asset as? AVURLAsset)?.url else { return false }
         return url.pathExtension.lowercased() == "m3u8"
     }
 
@@ -1523,13 +2054,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         guard let item = nextItem, let current = currentItem, joinScheduled == nil,
               player.timeControlStatus == .playing else { return }
         if parkedCueMs != transition.cueMs { return placeNext() } // cue and preroll the parked deck first
-        let end: Double = {
-            let boundary = current.forwardPlaybackEndTime
-            if boundary.isValid, !boundary.isIndefinite, boundary.seconds > 0 { return boundary.seconds }
-            return streamDuration(of: current)
-        }()
         let position = player.currentTime().seconds
-        guard end.isFinite, end > 0, position.isFinite else { return }
+        let boundary = current.forwardPlaybackEndTime
+        let end = boundary.isValid && !boundary.isIndefinite ? boundary.seconds : confirmedDuration(of: current)
+        guard let end, position.isFinite else { return }
         let rate = Double(player.rate > 0 ? player.rate : speed)
         let remaining = (end - position) / rate
         guard remaining <= 0.3 else { return }
@@ -1542,17 +2070,20 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         deck.setRate(speed, time: .invalid, atHostTime: CMTime(seconds: CACurrentMediaTime() + remaining, preferredTimescale: 1_000_000))
         nativeLog(String(format: "AudioEngine: exact join scheduled %.0f ms ahead of the end", remaining * 1000))
         DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
-            guard let self, self.joinScheduled === item, self.fade == nil, self.parked, self.nextItem === item else { return }
+            guard let self, self.joinScheduled === item, self.fade == nil, self.parked, self.nextItem === item,
+                  deck === self.idle, deck.status != .failed, self.player.status != .failed else { return }
             self.joinScheduled = nil
             deck.automaticallyWaitsToMinimizeStalling = true
-            let f = Fade(out: self.player, inn: deck, item: item, oldItem: self.currentItem, start: 0, length: 0, inSpeed: self.speed)
+            let f = Fade(out: self.player, inn: deck, item: item, oldItem: self.currentItem, start: 0, length: 0, inSpeed: self.speed, preparation: self.nextPreparation ?? 0)
             self.fade = f
             self.finishFade(f)
         }
     }
 
     private func place(_ item: AVPlayerItem) {
-        if wantsPark() {
+        if wantsPark(for: item) {
+            if retiringSwapDeck != nil { finishRetiringSwapDeck(placePendingNext: false) }
+            if idle.status == .failed { idle = freshDeck(replacing: idle) }
             idle.removeAllItems()
             idle.insert(item, after: nil)
             idle.pause()
@@ -1577,8 +2108,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Moves the queued next item to wherever the plan now wants it. A removed item cannot join another deck at once
     /// (AVFoundation throws), so it goes as a fresh item over the same asset.
     private func placeNext() {
-        guard fade == nil, let old = nextItem else { return updateFadeTimer() }
-        if wantsPark() != parked {
+        guard fade == nil, retiringSwapDeck == nil, let old = nextItem else { return updateFadeTimer() }
+        if wantsPark(for: old) != parked {
             if parked { idle.removeAllItems() } else { player.remove(old) }
             let item = rehomed(old)
             nextItem = item
@@ -1586,14 +2117,16 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
         if parked && parkedCueMs != transition.cueMs {
             parkedCueMs = transition.cueMs
-            idle.seek(to: CMTime(value: transition.cueMs, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] done in
+            let deck = idle
+            let item = nextItem
+            deck.seek(to: CMTime(value: transition.cueMs, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak deck] done in
                 // Ready to sound the moment the blend asks: starting a cold deck costs a couple of hundred ms of phase.
                 DispatchQueue.main.async {
                     // preroll throws (and the app aborts) unless the player is ready and stopped; by now the blend
                     // may have started, the decks swapped, or the item still be loading.
-                    guard done, let self, self.parked, self.fade == nil else { return }
-                    let deck = self.idle
-                    guard deck.status == .readyToPlay, deck.currentItem?.status == .readyToPlay, deck.rate == 0 else { return }
+                    guard done, let self, let deck, deck === self.idle, self.parked, self.fade == nil,
+                          let item, item === self.nextItem, deck.currentItem === item,
+                          deck.status == .readyToPlay, item.status == .readyToPlay, deck.rate == 0 else { return }
                     deck.preroll(atRate: self.speed * self.transition.rate) { _ in }
                 }
             }
@@ -1669,7 +2202,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
         if transition.outRate != 1 { player.rate = outSpeed }
         rampedSpeed = nil
-        fade = Fade(out: player, inn: deck, item: item, oldItem: current, start: position, length: length, inSpeed: inSpeed)
+        fade = Fade(out: player, inn: deck, item: item, oldItem: current, start: position, length: length, inSpeed: inSpeed, preparation: nextPreparation ?? 0)
         nativeLog("Crossfade: begin out=\(position)s len=\(length)s cue=\(transition.cueMs)ms rate=\(transition.rate)/\(transition.outRate)")
     }
 
@@ -1687,8 +2220,27 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             f.inn.rate = nudge
         }
         // Verdict bits: 1 = the session moves to the incoming track (Android's HANDOFF_AT), 2 = the blend has run its course.
-        if verdict & 1 != 0 && !f.swapped { swapDecks(f) }
+        if verdict & 1 != 0 && !f.swapped {
+            swapDecks(f)
+            guard fade === f else { return }
+            let stalled = incomingStalled(f)
+            nativeLog("Crossfade: handoff \(incomingState(f))\(stalled ? "; restarting the stalled deck" : "")", warn: stalled)
+            if stalled { f.inn.rate = deckRate(f.inn) }
+        }
         if verdict & 2 != 0 || outEnded { finishFade(f) }
+    }
+
+    private func incomingStalled(_ f: Fade) -> Bool {
+        f.inn.currentItem === f.item && DeckHandoff.incomingStalled(
+            wantsPlayback: wantsPlayback,
+            interrupted: pausedByInterruption,
+            incomingPaused: f.inn.timeControlStatus == .paused,
+            outgoingPlaying: f.out.currentItem != nil && f.out.timeControlStatus == .playing
+        )
+    }
+
+    private func incomingState(_ f: Fade) -> String {
+        "status=\(f.inn.timeControlStatus.rawValue) rate=\(f.inn.rate) at=\(f.inn.currentTime().seconds)s volume=\(f.inn.volume)"
     }
 
     /// Halfway, where the two are equally loud: the incoming track becomes the current one for everything else (Android's HANDOFF_AT).
@@ -1697,37 +2249,55 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         player = f.inn
         idle = f.out
         nextItem = nil
+        nextPreparation = nil
+        endRebuffer("advanced")
+        beginAutomaticTiming(f.item)
+        seekTiming = nil
+        settledSeek = nil
         parked = false
         fadeSkipped = false
         IosDsp.shared.reset()
-        setSkipping(false)
         becomeCurrent(f.item)
-        listener?.onAdvancedToNext()
+        listener?.onAdvancedToNext(preparation: f.preparation)
     }
 
     private func finishFade(_ f: Fade) {
-        if !f.swapped { swapDecks(f) }
+        if !f.swapped {
+            swapDecks(f)
+            guard fade === f else { return }
+        }
+        let state = incomingState(f)
+        let stalled = incomingStalled(f)
         IosTransition.shared.end()
         f.out.pause()
         f.out.removeAllItems()
         if let old = f.oldItem { dropItem(old) }
         fade = nil
         // The blend's tempo match ends with it, as Android's finish() puts the incoming player back on the listener's speed.
-        player.rate = skipping ? speed * 4 : speed
+        if stalled || player.timeControlStatus != .paused {
+            player.rate = skipping ? speed * 4 : speed
+        }
         placeNext()
         reportProgress()
         updateNowPlayingTiming()
-        nativeLog("Crossfade: done")
+        nativeLog("Crossfade: done \(state)\(stalled ? "; restarting the stalled deck" : "")", warn: stalled)
     }
 
     /// Nothing faded: the parked track starts now, the old one having run out.
-    private func handOverNow() {
+    private func handOverNow(oldItem: AVPlayerItem? = nil) {
         guard let item = nextItem else { return }
+        if idle.status == .failed {
+            clearNextOnMain()
+            currentItem = nil
+            if let oldItem { dropItem(oldItem) }
+            listener?.onEnded()
+            return
+        }
         joinScheduled = nil
         let deck = idle
         deck.automaticallyWaitsToMinimizeStalling = true
         if deck.rate == 0 { deck.rate = speed }
-        let f = Fade(out: player, inn: deck, item: item, oldItem: nil, start: 0, length: 0, inSpeed: speed)
+        let f = Fade(out: player, inn: deck, item: item, oldItem: oldItem, start: 0, length: 0, inSpeed: speed, preparation: nextPreparation ?? 0)
         fade = f
         finishFade(f)
     }
@@ -1779,6 +2349,17 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     // MARK: - Now Playing timing
 
+    private var castPlaying: Bool?
+
+    func setCastPlayback(active: Bool, playing: Bool) {
+        onMain {
+            let next = active ? playing : nil
+            guard self.castPlaying != next else { return }
+            self.castPlaying = next
+            self.updateNowPlayingTiming()
+        }
+    }
+
     /// The lock screen extrapolates the position from elapsed time + rate, so
     /// it only needs telling on play/pause/seek/track change, not every tick.
     private func publishNowPlayingInfo() {
@@ -1788,13 +2369,13 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     private func updateNowPlayingTiming() {
         guard !nowPlaying.isEmpty else { return }
-        let position = seekingToMs.map { Double($0) / 1000 } ?? player.currentTime().seconds
+        let position = (seekingToMs ?? pendingSeekMs).map { Double($0) / 1000 } ?? player.currentTime().seconds
         if let item = player.currentItem, case let duration = streamDuration(of: item), duration.isFinite {
             nowPlaying[MPMediaItemPropertyPlaybackDuration] = duration
         }
         nowPlaying[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position.isFinite ? position : 0
-        let playing = player.timeControlStatus != .paused
-        nowPlaying[MPNowPlayingInfoPropertyPlaybackRate] = player.timeControlStatus == .playing ? Double(speed) : 0.0
+        let playing = castPlaying ?? (player.timeControlStatus != .paused)
+        nowPlaying[MPNowPlayingInfoPropertyPlaybackRate] = castPlaying == nil && player.timeControlStatus == .playing ? Double(speed) : 0.0
         let center = nowPlayingSession.nowPlayingInfoCenter
         publishNowPlayingInfo()
         // The lock screen's button reads this, not the rate: a pause the app made itself (another device in a
@@ -1823,6 +2404,11 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     private func observeSystemEvents() {
         let center = NotificationCenter.default
         notificationTokens.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { _ in
+            TidalHlsServer.shared.ensureListeningAsync()
+        })
+        notificationTokens.append(center.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             if self?.nowPlaying.isEmpty == false { LayaBindNowPlayingApplication() }
@@ -1835,10 +2421,12 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
         ) { [weak self] note in self?.handleRouteChange(note) })
 
-        // Media services reset (rare, but kills every player): rebuild the session.
         notificationTokens.append(center.addObserver(
             forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.configureSession() })
+        ) { [weak self] _ in
+            self?.configureSession()
+            self?.reloadDecks(replaceBoth: true)
+        })
 
         notificationTokens.append(center.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main
@@ -1857,20 +2445,43 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
     }
 
+    private func reloadDecks(replaceBoth: Bool) {
+        let item = currentItem
+        let seconds = item?.currentTime().seconds ?? .nan
+        let position = pendingSeekMs ?? seekingToMs ?? (seconds.isFinite ? Int64(seconds * 1000) : -1)
+        let resume = shouldSound
+        if item != nil {
+            stopOnMain(replaceDecks: replaceBoth)
+        } else {
+            player = freshDeck(replacing: player)
+            idle = freshDeck(replacing: idle)
+        }
+        updateNowPlayingTiming()
+        if item != nil { listener?.onPlaybackNeedsReload(positionMs: position, resume: resume) }
+    }
+
     private func handleInterruption(_ note: Notification) {
         guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch type {
         case .began:
             // iOS has already paused the player; remember it wasn't the user.
-            pausedByInterruption = wasPlaying
+            let shouldResume = wasPlaying || wantsPlayback || heldCalls != nil
             reportProgress()
-            if pausedByInterruption { listener?.onSystemPause() }
+            if shouldResume { listener?.onSystemPause() }
+            pausedByInterruption = shouldResume
         case .ended:
             let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
-            if pausedByInterruption && options.contains(.shouldResume) {
-                requestPlaying(true)
+            // Play pressed during the interruption (see resume) may not have sounded: it is due now as well.
+            if pausedByInterruption || (wantsPlayback && !wasPlaying) {
+                if options.contains(.shouldResume) {
+                    requestPlaying(true)
+                } else if !wasPlaying {
+                    // Not ours to restart: a reopened FLAC or rebuilt deck must stay paused until Play.
+                    wantsPlayback = false
+                    resumeAfterSeek = false
+                }
             }
             pausedByInterruption = false
         @unknown default:
@@ -1896,7 +2507,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         // Through Kotlin, like the app's own button: a Listen Together party has to hear these, or its next
         // reconcile puts the music straight back on.
         center.playCommand.addTarget { [weak self] _ in
-            guard let self, self.player.currentItem != nil else { return .noActionableNowPlayingItem }
+            guard let self, self.remotePlayActionable else { return .noActionableNowPlayingItem }
             self.requestPlaying(true)
             return .success
         }
@@ -1905,8 +2516,12 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            guard let self, self.player.currentItem != nil else { return .noActionableNowPlayingItem }
-            self.requestPlaying(self.player.timeControlStatus == .paused)
+            guard let self, self.remotePlayActionable else { return .noActionableNowPlayingItem }
+            if let listener = self.listener {
+                listener.onRemoteTogglePlayPause()
+            } else {
+                self.requestPlaying(self.player.timeControlStatus == .paused)
+            }
             return .success
         }
         center.nextTrackCommand.addTarget { [weak self] _ in
@@ -1939,6 +2554,15 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         center.skipForwardCommand.isEnabled = false
         center.skipBackwardCommand.isEnabled = false
         UIApplication.shared.beginReceivingRemoteControlEvents()
+    }
+
+    /// Whether a lock-screen or headphone Play has something to start. Not only a loaded item: a queue restored at
+    /// launch, a track that ran out, a cast session and a start still resolving show a song on the lock screen with
+    /// no `currentItem` here, and only Kotlin knows whether it can start (or pause) them. An item still being built
+    /// off main (`heldCalls`) counts too: a Pause then has to reach Kotlin, which stops the build.
+    private var remotePlayActionable: Bool {
+        if player.currentItem != nil || heldCalls != nil { return true }
+        return listener?.canResumePlayback() == true
     }
 
     private func requestPlaying(_ play: Bool) {

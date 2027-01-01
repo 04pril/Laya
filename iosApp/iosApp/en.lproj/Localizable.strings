@@ -37,6 +37,9 @@
 "WG_IMPORT_FILE" = "Import .conf file";
 "WG_IMPORT_HINT" = "Choose a standard WireGuard .conf (including NordVPN; 64 KB or smaller). OpenVPN profiles are not supported.";
 "WG_IMPORT_PASTEBOARD" = "Import from clipboard";
+"WG_IMPORT_LINK" = "Import from link";
+"WG_IMPORT_LINK_MESSAGE" = "Paste a proxy link such as socks5h://user:password@host:1080. It is saved as the proxy server; the password goes to the Keychain.";
+"WG_SAVE" = "Save";
 "WG_LATER" = "Later";
 "WG_NO" = "no";
 "WG_NOT_ACTIVE" = "Turn it on, then fully close and reopen the app. Turn off any system VPN before checking.";
@@ -91,4 +94,6 @@
 "INTENT_QUERY_PROMPT" = "What should Laya play?";
 "INTENT_NOTHING_PLAYED" = "Nothing to play";
 "Recognize Music" = "Recognize Music";
+"Play or Pause" = "Play or Pause";
+"Playing" = "Playing";
 "Identify the song playing around you with Laya." = "Identify the song playing around you with Laya.";

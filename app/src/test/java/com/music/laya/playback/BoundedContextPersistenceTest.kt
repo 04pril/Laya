@@ -2,16 +2,25 @@ package com.music.laya.playback
 
 import android.content.SharedPreferences
 import com.music.laya.data.model.ArtistRef
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.canvas.LockScreenCanvas
+import com.music.laya.data.innertube.UploadedTracks
+import com.music.laya.data.model.isPersonalUpload
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.Executor
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class BoundedContextPersistenceTest {
 
@@ -287,14 +296,108 @@ class BoundedContextPersistenceTest {
             sourceSnapshot = context(canonical, source),
         )
 
-        BoundedContextPersistence.saveImmediately(state)
+        BoundedContextPersistence.save(state)
         BoundedContextPersistence.savePlaybackState("stale", 99_000L)
         assertEquals(1_000L, requireNotNull(BoundedContextPersistence.load()).positionMs)
         BoundedContextPersistence.savePlaybackState("current", 2_000L)
         assertEquals(2_000L, requireNotNull(BoundedContextPersistence.load()).positionMs)
-        BoundedContextPersistence.clearImmediately()
+        BoundedContextPersistence.clear()
         assertTrue(prefs.getAll().isEmpty())
         assertNull(BoundedContextPersistence.load())
+    }
+
+    @Test
+    fun `synchronous clear removes the stored album and a queued save cannot bring it back`() {
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val canonical = listOf(song("track-0"))
+        val initial = state(
+            canonical, source, QueueWindow(1).startAt(0).snapshot(),
+            entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+            currentIndex = 0, positionMs = 1_000L, sourceSnapshot = context(canonical, source),
+        )
+        BoundedContextPersistence.save(initial)
+        val operations = ArrayDeque<Runnable>()
+        BoundedContextPersistence.initForTesting(prefs, Executor { operations.addLast(it) })
+        BoundedContextPersistence.save(initial.copy(positionMs = 5_000L))
+        BoundedContextPersistence.savePlaybackState("current", 7_000L)
+
+        BoundedContextPersistence.clear(sync = true)
+
+        assertNull(BoundedContextPersistence.load())
+        operations.removeFirst().run()
+        BoundedContextPersistence.initForTesting(prefs.reopened())
+        assertNull(BoundedContextPersistence.load())
+    }
+
+    @Test
+    fun `load restores the newest queued snapshot and playhead before the writer runs`() {
+        val operations = ArrayDeque<Runnable>()
+        BoundedContextPersistence.initForTesting(prefs, Executor { operations.addLast(it) })
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val canonical = listOf(song("track-0"))
+        val initial = state(
+            canonical, source, QueueWindow(1).startAt(0).snapshot(),
+            entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+            currentIndex = 0, positionMs = 1_000L, sourceSnapshot = context(canonical, source),
+        )
+        BoundedContextPersistence.save(initial)
+        BoundedContextPersistence.clear()
+        val newest = initial.copy(positionMs = 5_000L)
+        BoundedContextPersistence.save(newest)
+        assertSame(newest, BoundedContextPersistence.load())
+        BoundedContextPersistence.savePlaybackState("current", 7_000L)
+
+        assertEquals(7_000L, BoundedContextPersistence.load()?.positionMs)
+        assertTrue(prefs.getAll().isEmpty())
+        while (operations.isNotEmpty()) operations.removeFirst().run()
+        BoundedContextPersistence.initForTesting(prefs.reopened())
+        assertEquals(7_000L, BoundedContextPersistence.load()?.positionMs)
+    }
+
+    @Test
+    fun `in-flight disk write does not block saves and cannot undo a durable clear`() {
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val canonical = listOf(song("track-0"))
+        val initial = state(
+            canonical, source, QueueWindow(1).startAt(0).snapshot(),
+            entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+            currentIndex = 0, sourceSnapshot = context(canonical, source),
+        )
+        val queued = ArrayDeque<Runnable>()
+        BoundedContextPersistence.initForTesting(prefs, Executor { queued.addLast(it) })
+        val committing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val clearing = CountDownLatch(1)
+        val threads = Executors.newFixedThreadPool(2)
+        try {
+            prefs.beforeCommit = {
+                committing.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+            }
+            BoundedContextPersistence.save(initial)
+            val inFlight = threads.submit(queued.removeFirst())
+            assertTrue(committing.await(5, TimeUnit.SECONDS))
+            val newest = initial.copy(positionMs = 7_000L)
+            threads.submit {
+                BoundedContextPersistence.save(newest)
+                assertSame(newest, BoundedContextPersistence.load())
+            }.get(5, TimeUnit.SECONDS)
+            val clear = threads.submit {
+                clearing.countDown()
+                BoundedContextPersistence.clear(sync = true)
+            }
+            assertTrue(clearing.await(5, TimeUnit.SECONDS))
+            release.countDown()
+            clear.get(5, TimeUnit.SECONDS)
+            inFlight.get(5, TimeUnit.SECONDS)
+            queued.removeFirst().run()
+            BoundedContextPersistence.initForTesting(prefs.reopened())
+            assertNull(BoundedContextPersistence.load())
+        } finally {
+            release.countDown()
+            threads.shutdownNow()
+            assertTrue(threads.awaitTermination(5, TimeUnit.SECONDS))
+        }
     }
 
     @Test
@@ -323,6 +426,184 @@ class BoundedContextPersistenceTest {
             assertEquals("current", projected.entries.first().song.queueEntryId)
             assertEquals(size / 2, projected.entries.first().canonicalIndex)
             assertEquals(logical.map { it.canonicalIndex }, projected.entries.drop(2).take(25).map { it.canonicalIndex })
+        }
+    }
+
+    @Test
+    fun `appended tail and pending tail round trip without contaminating canonical album songs`() {
+        val source = QueueSource("Album A", PlaybackSourceType.BROWSE, "VL-owned-playlist")
+        val canonical = List(3) { i ->
+            song("track-$i").copy(
+                playbackSource = source.title,
+                playbackSourceType = source.type,
+                playbackSourceId = source.id,
+            )
+        }
+        val window = QueueWindow(canonical.size).startAt(2)
+        val materializedTailSong = Song(
+            videoId = "foreign-1",
+            title = "Foreign 1",
+            artist = "Other Artist",
+            thumbnailUrl = null,
+            queueTier = QueueTier.CONTEXT,
+            queueEntryId = "tail-entry-1",
+            playbackSource = "Queue",
+            playbackSourceType = PlaybackSourceType.QUEUE,
+            playbackSourceId = null,
+            setVideoId = null,
+        )
+        val pendingTailSong = Song(
+            videoId = "foreign-2",
+            title = "Foreign 2",
+            artist = "Other Artist",
+            thumbnailUrl = null,
+            queueTier = QueueTier.CONTEXT,
+            queueEntryId = "tail-entry-2",
+            playbackSource = "Queue",
+            playbackSourceType = PlaybackSourceType.QUEUE,
+            playbackSourceId = null,
+            setVideoId = null,
+        )
+        val initial = state(
+            canonical = canonical,
+            source = source,
+            window = window.snapshot(),
+            entries = listOf(
+                entry("current", QueueTier.CONTEXT, 2, 0L),
+                BoundedContextPersistence.Entry(materializedTailSong, appendedTail = true),
+                entry("auto-1", QueueTier.AUTOPLAY),
+            ),
+            currentIndex = 0,
+            sourceSnapshot = context(canonical, source),
+        ).copy(pendingTail = listOf(pendingTailSong))
+
+        val encoded = requireNotNull(BoundedContextPersistence.encode(initial))
+        val decoded = requireNotNull(BoundedContextPersistence.decode(encoded))
+        val projected = requireNotNull(BoundedContextPersistence.restoreProjection(decoded, repeatAll = true))
+
+        // Canonical context stays strictly the album/playlist tracks, never foreign appended songs.
+        assertEquals(listOf("track-0", "track-1", "track-2"), projected.context.songs.map(Song::videoId))
+        // Materialized appended tail stays after active cycle (track-2), before cycle 1 and AutoPlay.
+        assertEquals(
+            listOf("track-2", "foreign-1", "track-0", "track-1", "track-2", "auto-1-song"),
+            projected.entries.map { it.song.videoId },
+        )
+        assertTrue(projected.entries[1].appendedTail)
+        assertNull(projected.entries[1].song.playbackSourceId)
+        assertNull(projected.entries[1].song.setVideoId)
+        assertEquals(listOf("foreign-2"), projected.pendingTail.map(Song::videoId))
+
+        // Non-tail unanchored CONTEXT at or after currentIndex is still rejected.
+        val illegalUnanchored = initial.copy(
+            entries = listOf(
+                entry("current", QueueTier.CONTEXT, 2, 0L),
+                BoundedContextPersistence.Entry(materializedTailSong, appendedTail = false),
+            ),
+        )
+        assertNull(BoundedContextPersistence.encode(illegalUnanchored))
+    }
+
+    @Test
+    fun `a personal upload is still one after its queue is restored in a new process`() {
+        val source = QueueSource("Uploads", PlaybackSourceType.BROWSE, "FEmusic_library_privately_owned_tracks")
+        val canonical = List(2) { song("track-$it") }
+        UploadedTracks.mark("track-0")
+        val raw = try {
+            requireNotNull(
+                BoundedContextPersistence.encode(
+                    state(
+                        canonical,
+                        source,
+                        QueueWindow(2).startAt(0).snapshot(),
+                        entries = listOf(entry("current", QueueTier.CONTEXT, 0, 0L)),
+                        currentIndex = 0,
+                        sourceSnapshot = context(canonical, source),
+                    ),
+                ),
+            )
+        } finally {
+            // A restart: the in-memory upload list starts empty.
+            UploadedTracks.forget("track-0")
+        }
+        val restored = requireNotNull(BoundedContextPersistence.decode(raw))
+
+        try {
+            val current = restored.entries.single().song
+            assertTrue(current.isPersonalUpload())
+            assertFalse(LockScreenCanvas.searchable(current))
+            assertTrue(restored.context.songs[0].isPersonalUpload())
+            assertFalse(restored.context.songs[1].isPersonalUpload())
+            assertTrue(LockScreenCanvas.searchable(restored.context.songs[1]))
+        } finally {
+            UploadedTracks.forget("track-0")
+        }
+        assertEquals(2, Regex("\"personalUpload\"").findAll(raw).count()) // the upload's entry and context row only
+    }
+
+    @Test
+    fun `reopened queue retains catalogue status in context entries and pending tail`() {
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val canonical = listOf(
+            song("bc-unknown1").copy(partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED),
+            song("src:bc-ordinary"),
+        )
+        val current = BoundedContextPersistence.Entry(canonical[0].copy(queueEntryId = "current"), 0, 0L)
+        val queued = BoundedContextPersistence.Entry(
+            song("bc-private1").copy(
+                queueTier = QueueTier.USER_QUEUE,
+                queueEntryId = "queued",
+                partyCatalogueStatus = PartyCatalogueStatus.PRIVATE,
+            ),
+        )
+        val pending = song("bc-public01").copy(queueEntryId = "pending", partyCatalogueStatus = PartyCatalogueStatus.PUBLIC)
+        try {
+            BoundedContextPersistence.save(
+                state(
+                    canonical, source, QueueWindow(canonical.size).startAt(0).snapshot(),
+                    entries = listOf(current, queued), currentIndex = 0, sourceSnapshot = context(canonical, source),
+                ).copy(pendingTail = listOf(pending)),
+            )
+        } finally {
+            UploadedTracks.forget(queued.song.videoId)
+        }
+        BoundedContextPersistence.initForTesting(prefs.reopened())
+
+        val restored = requireNotNull(BoundedContextPersistence.load())
+        assertEquals(listOf(PartyCatalogueStatus.UNVERIFIED, null), restored.context.songs.map(Song::partyCatalogueStatus))
+        assertEquals(
+            listOf(PartyCatalogueStatus.UNVERIFIED, PartyCatalogueStatus.PRIVATE),
+            restored.entries.map { it.song.partyCatalogueStatus },
+        )
+        assertEquals(PartyCatalogueStatus.PUBLIC, restored.pendingTail.single().partyCatalogueStatus)
+        assertTrue(PartySyncLogic.isShareable(restored.pendingTail.single()))
+    }
+
+    @Test
+    fun `legacy cached YouTube row is unverified without gaining stored fields`() {
+        val source = QueueSource("Release", PlaybackSourceType.BROWSE, "release-1")
+        val cached = song("bc-legacy01")
+        val canonical = listOf(cached)
+        val current = BoundedContextPersistence.Entry(cached.copy(queueEntryId = "current"), 0, 0L)
+        val raw = requireNotNull(
+            BoundedContextPersistence.encode(
+                state(
+                    canonical,
+                    source,
+                    QueueWindow(1).startAt(0).snapshot(),
+                    entries = listOf(current),
+                    currentIndex = 0,
+                    sourceSnapshot = context(canonical, source),
+                ),
+            ),
+        )
+
+        assertFalse(raw.contains("personalUpload"))
+        assertFalse(raw.contains("partyCatalogueStatus"))
+        val restored = requireNotNull(BoundedContextPersistence.decode(raw))
+        for (row in listOf(restored.context.songs.single(), restored.entries.single().song)) {
+            assertEquals(PartyCatalogueStatus.UNVERIFIED, row.partyCatalogueStatus)
+            assertNull(row.videoType)
+            assertFalse(PartySyncLogic.isShareable(row))
         }
     }
 
@@ -385,6 +666,13 @@ class BoundedContextPersistenceTest {
 
     private class FakeSharedPreferences : SharedPreferences {
         private val data = mutableMapOf<String, Any?>()
+        private var committed: Map<String, Any?> = emptyMap()
+        var beforeCommit: () -> Unit = {}
+
+        fun reopened() = FakeSharedPreferences().also {
+            it.data.putAll(committed)
+            it.committed = committed
+        }
 
         override fun getAll(): Map<String, *> = HashMap(data)
         override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
@@ -418,7 +706,12 @@ class BoundedContextPersistenceTest {
             override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor { if (key != null) pending[key] = value; return this }
             override fun remove(key: String?): SharedPreferences.Editor { if (key != null) removed += key; return this }
             override fun clear(): SharedPreferences.Editor { clearAll = true; return this }
-            override fun commit(): Boolean { apply(); return true }
+            override fun commit(): Boolean {
+                prefs.beforeCommit()
+                apply()
+                prefs.committed = prefs.data.toMap()
+                return true
+            }
             override fun apply() {
                 if (clearAll) prefs.data.clear()
                 removed.forEach(prefs.data::remove)

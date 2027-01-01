@@ -1,15 +1,15 @@
 package com.music.laya.platform
 
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.darwin.Darwin
+import io.ktor.client.HttpClientConfig
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
-import io.ktor.client.request.request
+import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.HttpResponse as KtorResponse
 import io.ktor.http.ContentType
 import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
@@ -19,33 +19,55 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
 actual object NetHttp {
-    private val client by lazy {
-        HttpClient(Darwin) {
-            expectSuccess = false
-            followRedirects = true
-            install(HttpTimeout)
-        }
+    private fun HttpClientConfig<*>.configureNetHttp() {
+        expectSuccess = false
+        followRedirects = true
+        install(HttpTimeout)
     }
 
-    actual fun execute(request: HttpRequest): HttpResponse = try {
-        runBlocking {
-            val r = client.request(request.url) {
-                method = HttpMethod.parse(request.method)
-                request.headers.forEach { (k, v) -> header(k, v) }
-                request.contentType?.let { contentType(ContentType.parse(it)) }
-                request.body?.let { setBody(it) }
-                    ?: if (request.method in setOf("POST", "PUT", "PATCH")) setBody(ByteArray(0)) else Unit
-                timeout {
-                    request.callTimeoutMs?.let { requestTimeoutMillis = it }
-                    request.connectTimeoutMs?.let { connectTimeoutMillis = it }
-                }
+    private val client by lazy { ktorClient { configureNetHttp() } }
+    private val proxiedClient by lazy { catalogKtorClient { configureNetHttp() } }
+
+    actual suspend fun executeSuspend(request: HttpRequest): HttpResponse = try {
+        val statement = (if (request.useAppProxyWhenEnabled) proxiedClient else client).prepareRequest(request.url) {
+            method = HttpMethod.parse(request.method)
+            request.headers.forEach { (k, v) -> header(k, v) }
+            request.contentType?.let { contentType(ContentType.parse(it)) }
+            request.body?.let { setBody(it) }
+                ?: if (request.method in setOf("POST", "PUT", "PATCH")) setBody(ByteArray(0)) else Unit
+            timeout {
+                request.callTimeoutMs?.let { requestTimeoutMillis = it }
+                request.connectTimeoutMs?.let { connectTimeoutMillis = it }
             }
-            HttpResponse(r.status.value, r.headers.entries().associate { it.key to it.value }, r.bodyAsBytes(), r.call.request.url.toString())
+        }
+        val limit = request.maxResponseBytes
+        if (limit == null) {
+            val r = statement.execute()
+            r.toHttpResponse(r.bodyAsBytes())
+        } else {
+            statement.execute { r -> r.toHttpResponse(r.readPrefix(limit.toLong())) }
         }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         throw HttpException(e.message ?: "http failure", e)
+    }
+
+    actual fun execute(request: HttpRequest): HttpResponse = runBlocking { executeSuspend(request) }
+
+    private fun KtorResponse.toHttpResponse(bytes: ByteArray) =
+        HttpResponse(status.value, headers.entries().associate { it.key to it.value }, bytes, call.request.url.toString())
+
+    private suspend fun KtorResponse.readPrefix(maxBytes: Long): ByteArray {
+        val channel = bodyAsChannel()
+        val out = okio.Buffer()
+        val buffer = ByteArray(minOf(32 * 1024L, maxBytes).toInt())
+        while (out.size < maxBytes) {
+            val n = channel.readAvailable(buffer, 0, minOf(buffer.size.toLong(), maxBytes - out.size).toInt())
+            if (n < 0) break
+            out.write(buffer, 0, n)
+        }
+        return out.readByteArray()
     }
 
     /**
@@ -57,15 +79,7 @@ actual object NetHttp {
             client.prepareGet(url) {
                 headers.forEach { (k, v) -> header(k, v) }
             }.execute { r ->
-                val channel = r.bodyAsChannel()
-                val out = okio.Buffer()
-                val buffer = ByteArray(32 * 1024)
-                while (out.size < maxBytes) {
-                    val n = channel.readAvailable(buffer, 0, minOf(buffer.size.toLong(), maxBytes - out.size).toInt())
-                    if (n < 0) break
-                    out.write(buffer, 0, n)
-                }
-                r.status.value to out.readByteArray()
+                r.status.value to r.readPrefix(maxBytes)
             }
         } ?: throw HttpException("read timed out after ${timeoutMs}ms", null)
     } catch (e: HttpException) {

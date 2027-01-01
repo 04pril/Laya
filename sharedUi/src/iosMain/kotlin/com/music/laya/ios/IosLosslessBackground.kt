@@ -60,16 +60,21 @@ object IosLosslessBackground {
         ) { _ -> renewEarly() }
     }
 
-    private const val EARLY_GAP_MS = 10 * 60_000L
+    private const val EARLY_GAP_MS = 60 * 60_000L
     private val lastEarly = mutableMapOf<String, Long>()
 
     private fun renewEarly() {
         val now = currentTimeMillis()
-        LosslessProvider.all.forEach { provider ->
-            if (provider.session.expiresAtMs.value == null) return@forEach
-            if (lastEarly[provider.id]?.let { now - it < EARLY_GAP_MS } == true) return@forEach
+        val due = LosslessProvider.all.filter { provider ->
+            if (provider.session.expiresAtMs.value == null) return@filter false
+            if (lastEarly[provider.id]?.let { now - it < EARLY_GAP_MS } == true) return@filter false
             lastEarly[provider.id] = now
-            MainScope().launch { runCatching { provider.session.renewEarly() } }
+            true
+        }
+        if (due.isNotEmpty()) {
+            MainScope().launch {
+                for (provider in due) runCatching { provider.session.renewEarly() }
+            }
         }
     }
 

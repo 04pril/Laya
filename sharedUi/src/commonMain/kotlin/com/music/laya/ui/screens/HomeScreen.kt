@@ -99,6 +99,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.launch
 import com.music.laya.ui.home.homeDialItems
+import com.music.laya.ui.home.dialsSideBySide
 import com.music.laya.ui.home.rememberHomeDials
 import com.music.laya.data.home.HomeDialRounds
 import com.music.laya.data.settings.AppSettings
@@ -173,6 +174,7 @@ fun HomeScreen(
     playlistProfile: String? = null,
 ) {
     val layout = if (customizeSections) HomeLayoutPreferences.layout.collectAsStateWithLifecycle().value else null
+    val recentsLoading = recentlyPlayedLoading && layout?.isVisible(HomeSection.RECENTS.id, playlistProfile) != false
     val recentsViewType by AppUi.host.homeRecentsViewType.collectAsStateWithLifecycle()
     // The listener's choice of a large or ordinary first shelf, on top of the layout's own (desktop never leads large).
     val leadLarge by AppSettings.homeLeadHero.collectAsStateWithLifecycle()
@@ -208,15 +210,6 @@ fun HomeScreen(
     }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val pageKeys = buildList { if (dealt != null) add(SPEED_DIAL_KEY); if (showArtists) add(ARTIST_DIAL_KEY) }
-    val dialFling = rememberDialFling(
-        listState = listState,
-        pageKeys = pageKeys,
-        restOffsetPx = { key -> listState.layoutInfo.mainAxisItemSpacing + if (key == SPEED_DIAL_KEY) chipsPx() else 0 },
-        nextOffsetPx = { with(density) { 8.dp.roundToPx() } },
-    )
-    // The feed's first item: what follows the banner, the chips and the dial pages.
-    val feedIndex = listOf(!signedIn && onSignIn != null, hasChips, dealt != null, showArtists).count { it }
 
     PullToRefresh(
         refreshing = refreshing,
@@ -228,6 +221,18 @@ fun HomeScreen(
         modifier = modifier,
     ) {
       BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Side by side, the Artists page shares the Speed Dial's item.
+        val sideBySide = showArtists && dialsSideBySide(maxWidth)
+        val artistItem = showArtists && !sideBySide
+        val pageKeys = buildList { if (dealt != null) add(SPEED_DIAL_KEY); if (artistItem) add(ARTIST_DIAL_KEY) }
+        val dialFling = rememberDialFling(
+            listState = listState,
+            pageKeys = pageKeys,
+            restOffsetPx = { key -> listState.layoutInfo.mainAxisItemSpacing + if (key == SPEED_DIAL_KEY) chipsPx() else 0 },
+            nextOffsetPx = { with(density) { 8.dp.roundToPx() } },
+        )
+        // The feed's first item: what follows the banner, the chips and the dial pages.
+        val feedIndex = listOf(!signedIn && onSignIn != null, hasChips, dealt != null, artistItem).count { it }
         // Pinned, the title sits in the top bar's own row (level with the profile picture), as
         // Melo's does: the content padding is the bar's inset + height + gap, so the row starts at the inset.
         val titleTop = if (pinnedTitle) {
@@ -281,11 +286,12 @@ fun HomeScreen(
                     maxGridHeight = null,
                     onScrollToFeed = { scope.launch { listState.animateScrollToItem(feedIndex) } },
                     withArtists = withArtists,
+                    sideBySide = sideBySide,
                 )
             }
             when (val state = feed) {
                 is UiState.Loading -> {
-                    if (recentlyPlayedLoading) {
+                    if (recentsLoading) {
                         recentlyPlayedSkeleton(listLayout = recentsViewType == LibraryViewType.LIST)
                         // Recents owns the leading layout while its request is
                         // pending, so the feed behind it starts with ordinary
@@ -303,7 +309,7 @@ fun HomeScreen(
                     }
                 }
                 is UiState.Success -> {
-                    if (recentlyPlayedLoading) {
+                    if (recentsLoading) {
                         recentlyPlayedSkeleton(listLayout = recentsViewType == LibraryViewType.LIST)
                     }
                     // The loading skeleton already owns the hero slot. Until
@@ -315,7 +321,7 @@ fun HomeScreen(
                         onItemLongPress = onItemLongPress,
                         currentSong = currentSong,
                         isPlaying = isPlaying,
-                        firstIsHero = leadHero && leadLarge && !recentlyPlayedLoading,
+                        firstIsHero = leadHero && leadLarge && !recentsLoading,
                         recentsViewType = recentsViewType,
                         onRecentsViewTypeToggle = {
                             AppUi.host.setHomeRecentsViewType(
@@ -1173,6 +1179,7 @@ internal fun ShelfCard(
     isPinned: Boolean = false,
     isCurrent: Boolean = false,
     isPlaying: Boolean = false,
+    source: org.jetbrains.compose.resources.DrawableResource? = null,
 ) {
     Column(
         modifier = modifier
@@ -1264,6 +1271,10 @@ internal fun ShelfCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
+            source?.let {
+                Spacer(Modifier.width(6.dp))
+                com.music.laya.ui.components.SourceBadge(it)
+            }
         }
         val displaySubtitle = localizeCardSubtitle(item.subtitle)
         Text(

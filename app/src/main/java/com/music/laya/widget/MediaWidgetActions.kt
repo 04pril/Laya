@@ -15,7 +15,10 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.music.laya.playback.ACTION_TOGGLE_FAVORITE
 import com.music.laya.playback.ACTION_TOGGLE_SHUFFLE
+import com.music.laya.playback.ParkedPlayback
 import com.music.laya.playback.PlaybackService
+import com.music.laya.playback.isParked
+import com.music.laya.playback.parkedPlayback
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -73,18 +76,10 @@ class MediaWidgetActions : BroadcastReceiver() {
     }
 
     private fun MediaController.execute(action: String) {
+        if (action == ACTION_TOGGLE) return toggleWidgetPlayback()
         // No live or restored queue means the buttons have nothing to control.
         if (mediaItemCount == 0) return
         when (action) {
-            ACTION_TOGGLE -> if (playWhenReady) {
-                pause()
-            } else {
-                // Sitting at the end of the queue, play() alone would set
-                // playWhenReady on a player with nowhere left to go.
-                if (playbackState == Player.STATE_ENDED) seekTo(0L)
-                prepareIfIdle()
-                play()
-            }
             // Skipping does not start anything that wasn't already started —
             // skipping while paused leaves you paused, here as everywhere else.
             // The prepare is so the new track actually loads, and so the session
@@ -112,11 +107,6 @@ class MediaWidgetActions : BroadcastReceiver() {
         }
     }
 
-    /** An idle player ignores transport commands until it is prepared. */
-    private fun MediaController.prepareIfIdle() {
-        if (playbackState == Player.STATE_IDLE) prepare()
-    }
-
     companion object {
 
         const val ACTION_TOGGLE = "com.music.laya.widget.TOGGLE"
@@ -124,6 +114,10 @@ class MediaWidgetActions : BroadcastReceiver() {
         const val ACTION_PREVIOUS = "com.music.laya.widget.PREVIOUS"
         const val ACTION_LIKE = "com.music.laya.widget.LIKE"
         const val ACTION_SHUFFLE = "com.music.laya.widget.SHUFFLE"
+
+        fun togglePlayback(context: Context) {
+            context.sendBroadcast(Intent(context, MediaWidgetActions::class.java).setAction(ACTION_TOGGLE))
+        }
 
         fun pendingIntent(context: Context, action: String): PendingIntent =
             PendingIntent.getBroadcast(
@@ -147,4 +141,28 @@ class MediaWidgetActions : BroadcastReceiver() {
         /** Backstop for a session that never connects. Inside the broadcast window. */
         private const val GIVE_UP_MS = 7_000L
     }
+}
+
+/** An error leaves the play request standing, so a parked track has to be told apart from one still being retried. */
+internal fun Player.widgetPlaybackRequested(
+    playing: Boolean? = null,
+    parked: ParkedPlayback? = parkedPlayback.value,
+): Boolean =
+    playbackState != Player.STATE_ENDED && (playing ?: playWhenReady) && !isParked(parked)
+
+internal fun Player.toggleWidgetPlayback(parked: ParkedPlayback? = parkedPlayback.value) {
+    if (mediaItemCount == 0) return
+    if (widgetPlaybackRequested(parked = parked)) {
+        pause()
+    } else {
+        // At the end of the queue, play() alone has nowhere to go.
+        if (playbackState == Player.STATE_ENDED) seekTo(0L)
+        prepareIfIdle()
+        play()
+    }
+}
+
+/** An idle player ignores transport commands until it is prepared. */
+private fun Player.prepareIfIdle() {
+    if (playbackState == Player.STATE_IDLE) prepare()
 }

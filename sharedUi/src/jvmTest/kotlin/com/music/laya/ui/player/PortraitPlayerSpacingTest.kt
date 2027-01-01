@@ -63,6 +63,7 @@ class PortraitPlayerSpacingTest {
             when (method.name) {
                 "getSmartMixBlend" -> MutableStateFlow<MixBlend?>(null)
                 "getReduceAnimation" -> MutableStateFlow(true)
+                "getShowTotalDuration" -> MutableStateFlow(false)
                 else -> error("Unexpected player setting ${method.name}")
             }
         } as PlayerSettingsSource

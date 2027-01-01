@@ -1,5 +1,6 @@
 package com.music.laya.ui.screens
 
+import androidx.compose.material.icons.rounded.Favorite
 import com.music.laya.auth.clearSpotifyWebSession
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.HorizontalDivider
@@ -64,10 +65,11 @@ fun AccountAndScrobblingScreen(
     val listenBrainzEnabled by AppSettings.listenBrainzEnabled.collectAsStateWithLifecycle()
     val listenBrainzToken by AppSettings.listenBrainzToken.collectAsStateWithLifecycle()
     val listenBrainzPrimaryArtistOnly by AppSettings.listenBrainzPrimaryArtistOnly.collectAsStateWithLifecycle()
-    val discordToken by AppSettings.discordToken.collectAsStateWithLifecycle()
+    val discordSignIn by AppSettings.discordSignIn.collectAsStateWithLifecycle()
     val discordUsername by AppSettings.discordUsername.collectAsStateWithLifecycle()
     val discordRpcEnabled by AppSettings.discordRpcEnabled.collectAsStateWithLifecycle()
     val spotifyConnected by AppSettings.spotifySpdcToken.collectAsStateWithLifecycle()
+    val spotifyProfile by com.music.laya.data.spotify.SpotifyAccount.profile.collectAsStateWithLifecycle()
 
     Column(
         modifier = modifier
@@ -114,19 +116,40 @@ fun AccountAndScrobblingScreen(
         ) {
             SettingsRow(
                 iconPainter = painterResource(Res.drawable.spotify_logo),
+                // The account's photo once signed in (Melo's), the logo when it has none.
+                imageUrl = spotifyProfile?.imageUrl.takeIf { spotifyConnected.isNotBlank() },
                 title = stringResource(R.string.spotify),
-                subtitle = stringResource(
+                subtitle = spotifyProfile?.displayName?.takeIf { spotifyConnected.isNotBlank() } ?: stringResource(
                     if (spotifyConnected.isNotBlank()) R.string.connected else R.string.tap_to_connect,
                 ),
                 onClick = onOpenSpotify,
             )
             if (spotifyConnected.isNotBlank()) {
+                RowDivider()
+                val likeSync by AppSettings.spotifyLikeSync.collectAsStateWithLifecycle()
+                SettingsRow(
+                    icon = Icons.Rounded.Favorite,
+                    title = stringResource(R.string.spotify_like_sync),
+                    subtitle = stringResource(R.string.spotify_like_sync_summary),
+                    trailing = {
+                        Switch(
+                            checked = likeSync,
+                            onCheckedChange = AppSettings::setSpotifyLikeSync,
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedBorderColor = MaterialTheme.colorScheme.primary,
+                            ),
+                        )
+                    },
+                    onClick = { AppSettings.setSpotifyLikeSync(!likeSync) },
+                )
                 FullWidthDivider()
                 DestructiveRow(
                     label = stringResource(R.string.spotify_disconnect),
                     onClick = {
-                        clearSpotifyWebSession()
+                        // Stops a running token harvest, which could sign the cleared browser back in.
                         AppSettings.setSpotifySpdcToken("")
+                        clearSpotifyWebSession()
                     },
                 )
             }
@@ -140,7 +163,8 @@ fun AccountAndScrobblingScreen(
                 icon = ImageVector.vectorResource(R.drawable.ic_discord),
                 title = "Discord",
                 subtitle = when {
-                    discordToken.isEmpty() -> stringResource(R.string.tap_to_connect)
+                    discordSignIn.refused -> stringResource(R.string.discord_sign_in_refused)
+                    discordSignIn.token.isEmpty() -> stringResource(R.string.tap_to_connect)
                     !discordRpcEnabled -> stringResource(R.string.connected_presence_off)
                     discordUsername.isNotEmpty() -> stringResource(R.string.sharing_as, discordUsername)
                     else -> stringResource(R.string.sharing_listens)

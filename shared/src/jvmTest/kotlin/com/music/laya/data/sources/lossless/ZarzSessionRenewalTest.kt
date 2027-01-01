@@ -3,7 +3,12 @@ package com.music.laya.data.sources.lossless
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.HttpResponse
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -139,6 +144,66 @@ class ZarzSessionRenewalTest {
             }
             assertFailsWith<CancellationException> { session.renewOrCheck() }
             assertTrue(session.verified.value)
+        } finally {
+            LosslessStore.read = beforeRead
+            LosslessStore.write = beforeWrite
+        }
+    }
+
+    @Test fun callerCancellationDuringSlowRefreshReturnsPromptlyWhilePersistingRotation() = runBlocking {
+        val beforeRead = LosslessStore.read
+        val beforeWrite = LosslessStore.write
+        val expires = Clock.System.now() + 30.minutes
+        val renewed = Clock.System.now() + 24.hours
+        val store = mutableMapOf<String, String?>(
+            "zarz_session_rotate-cancel-test" to
+                """{"install_id":"fixture","session_id":"old-id","session_secret":"old-secret","expires_at":"$expires"}""",
+        )
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val saved = CompletableDeferred<Unit>()
+        val seenSessions = mutableListOf<String>()
+        try {
+            LosslessStore.read = { store[it] }
+            LosslessStore.write = { key, value ->
+                store[key] = value
+                if (value != null && value.contains("rotated-id")) saved.complete(Unit)
+            }
+            val session = ZarzSession("rotate-cancel-test@1", { "test" }) { request ->
+                seenSessions += request.headers["X-Zarz-Session"].orEmpty()
+                if (request.url.endsWith("/session/refresh")) {
+                    started.complete(Unit)
+                    release.await()
+                    HttpResponse(
+                        200,
+                        emptyMap(),
+                        """{"session_id":"rotated-id","session_secret":"rotated-secret","expires_at":"$renewed"}"""
+                            .encodeToByteArray(),
+                        request.url,
+                    )
+                } else {
+                    HttpResponse(200, emptyMap(), "{}".encodeToByteArray(), request.url)
+                }
+            }
+
+            val caller = launch { session.get("/qbz/track/search") }
+            started.await()
+            // Cancelling the caller must return right away even while the broker refresh is still blocked.
+            withTimeout(1_000L) { caller.cancelAndJoin() }
+            assertTrue(caller.isCancelled)
+            assertFalse(saved.isCompleted, "refresh should still be blocked in flight")
+
+            release.complete(Unit)
+            withTimeout(2_000L) {
+                saved.await()
+                session.expiresAtMs.first { it == renewed.toEpochMilliseconds() }
+            }
+            assertEquals(renewed.toEpochMilliseconds(), session.expiresAtMs.value)
+            assertTrue(store.getValue("zarz_session_rotate-cancel-test")!!.contains("rotated-id"))
+            assertTrue(store.getValue("zarz_session_rotate-cancel-test")!!.contains("rotated-secret"))
+
+            session.get("/qbz/track/search")
+            assertEquals(listOf("old-id", "rotated-id"), seenSessions)
         } finally {
             LosslessStore.read = beforeRead
             LosslessStore.write = beforeWrite

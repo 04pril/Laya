@@ -16,6 +16,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import io.ktor.http.URLBuilder
 import io.ktor.http.appendPathSegments
 
@@ -35,13 +38,16 @@ import io.ktor.http.appendPathSegments
  * request abandoned after it has already reached somebody's server is work
  * their server did for nobody.
  */
-class AddonClient(rawBaseUrl: String, userAgent: String = "") {
+class AddonClient(rawBaseUrl: String, userAgent: String = "", apiKey: String = "") {
 
     /** Where this addon lives, with `/manifest.json` and trailing slashes off. */
     val baseUrl: String = normalizeBase(rawBaseUrl)
 
     /** What every request to this addon says it is — see [SourceConfig.userAgent]. */
     val userAgent: String = userAgent.trim().ifBlank { DEFAULT_USER_AGENT }
+
+    /** When set, stream uses `?id=` and sends X-API-Key / Bearer headers. */
+    val apiKey: String = apiKey.trim()
 
     /** Whether [url] is on this addon's own server rather than somewhere it hands off to. */
     fun ownsHost(url: String): Boolean {
@@ -157,6 +163,72 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
         }.map { it.tracks }
     }
 
+    // ── Keyed ─────────────────────────────────────────────────────────────
+
+    /**
+     * Whether the key is accepted, asked of the account endpoint: Muzo bills every resolver call, a bare
+     * one without an id included, while `/api/v1/user/me` is quota-exempt.
+     */
+    suspend fun probeBase(): Result<Unit> = runCatching {
+        // The account endpoint answers even with the quota spent; lookups stay paused until the reset regardless.
+        if (apiKey.isNotBlank() && quietUntilMs > currentTimeMillis()) throw AddonUnavailable(QUOTA_SPENT, 429)
+        val base = parseHttpUrl(baseUrl) ?: throw AddonException("That is not a usable address")
+        val response = NetHttp.executeSuspend(
+            HttpRequest(
+                url = "${base.protocol.name}://${base.host}" +
+                    (if (base.port == base.protocol.defaultPort) "" else ":${base.port}") + "/api/v1/user/me",
+                headers = buildMap {
+                    put("User-Agent", userAgent)
+                    if (apiKey.isNotBlank()) {
+                        put("X-API-Key", apiKey)
+                        put("Authorization", "Bearer $apiKey")
+                    }
+                },
+                callTimeoutMs = CALL_TIMEOUT_MS,
+            ),
+        )
+        when {
+            response.code == 401 || response.code == 403 ->
+                throw AddonException("The addon refused its key (HTTP ${response.code}${serverSaid(response.text())})")
+            response.code == 404 -> throw AddonException("This server has no account endpoint to check the key against")
+            response.code == 429 -> {
+                quietUntilMs = quotaResetMs(response.header("Retry-After"))
+                throw AddonUnavailable(QUOTA_SPENT, 429)
+            }
+            response.code >= 500 -> throw AddonUnavailable("HTTP ${response.code}", response.code)
+        }
+    }
+
+    /**
+     * Seconds of audio in the FLAC at [url], from its STREAMINFO block, and the file's total size
+     * from `Content-Range` (null if unstated). Null when it isn't a FLAC or can't be reached.
+     */
+    suspend fun flacInfo(url: String, headers: Map<String, String> = emptyMap()): Pair<Int, Long?>? =
+        withContext(ioDispatcher) {
+            runCatching {
+                val response = NetHttp.executeSuspend(
+                    HttpRequest(
+                        url = url,
+                        headers = headers + ("Range" to "bytes=0-41"),
+                        callTimeoutMs = PROBE_TIMEOUT_MS,
+                        maxResponseBytes = 42,
+                    ),
+                )
+                val head = response.body
+                if (head.size < 42 || head.decodeToString(0, 4) != "fLaC") return@runCatching null
+                val b = { i: Int -> head[8 + i].toLong() and 0xFF } // STREAMINFO payload starts at byte 8
+                val rate = (b(10) shl 12) or (b(11) shl 4) or (b(12) shr 4)
+                val samples = ((b(13) and 0xF) shl 32) or (b(14) shl 24) or (b(15) shl 16) or (b(16) shl 8) or b(17)
+                val total = response.header("Content-Range")?.substringAfterLast('/')?.trim()?.toLongOrNull()
+                if (rate <= 0 || samples <= 0) null else (samples / rate).toInt().takeIf { it > 0 }?.let { it to total }
+            }.getOrElse { if (it is CancellationException) throw it else null }
+        }
+
+    suspend fun firstFlac(urls: List<String>, headers: Map<String, String> = emptyMap()): Pair<String, Pair<Int, Long?>>? {
+        for (url in urls) flacInfo(url, headers)?.let { return url to it }
+        return null
+    }
+
     // ── Stream ────────────────────────────────────────────────────────────
 
     /**
@@ -173,6 +245,14 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
      * Atmos sibling of the very row that was chosen over it.
      */
     suspend fun stream(trackId: String, tier: String, stereoOnly: Boolean = false): Result<AddonStream> {
+        if (apiKey.isNotBlank()) {
+            return streams.get(
+                key = keyOf(trackId),
+                describe = { "▶ keyed(${redact(baseUrl)}) id=$trackId" },
+            ) {
+                fetch<AddonStream>(endpoint(emptyList(), mapOf("id" to trackId)))
+            }
+        }
         val params = settingsFor(tier, stereoOnly)
         return streams.get(
             key = keyOf(trackId, params.toString()),
@@ -344,15 +424,23 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
         var attempt = 0
         while (true) {
             (quietUntilMs - currentTimeMillis()).takeIf { it > 0 }?.let {
+                if (apiKey.isNotBlank()) throw AddonUnavailable(QUOTA_SPENT, 429)
                 TrackLog.d(TAG, "  ⏳ addon cooling down after a 429; ${redact(url)} waits ${it}ms")
                 delay(it)
             }
             val sentAt = currentTimeMillis()
 
-            val response = NetHttp.execute(
+            val response = NetHttp.executeSuspend(
                 HttpRequest(
                     url = url,
-                    headers = mapOf("Accept" to "application/json", "User-Agent" to userAgent),
+                    headers = buildMap {
+                        put("Accept", "application/json")
+                        put("User-Agent", userAgent)
+                        if (apiKey.isNotBlank()) {
+                            put("X-API-Key", apiKey)
+                            put("Authorization", "Bearer $apiKey")
+                        }
+                    },
                     callTimeoutMs = CALL_TIMEOUT_MS,
                 ),
             )
@@ -372,9 +460,16 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
                     // The sources screen renders the two differently, and
                     // painting a transient outage as a configuration error
                     // sends people to re-paste a URL that was always correct.
-                    response.code >= 500 -> throw AddonUnavailable("HTTP ${response.code}")
-                    response.code != 429 -> throw AddonException("HTTP ${response.code}")
-                    attempt >= MAX_RETRIES -> throw AddonUnavailable("This addon is rate limiting Laya")
+                    response.code >= 500 -> throw AddonUnavailable("HTTP ${response.code}", response.code)
+                    response.code != 429 -> throw AddonException(
+                        "HTTP ${response.code}" + if (apiKey.isNotBlank()) serverSaid(response.text()) else "",
+                    )
+                    apiKey.isNotBlank() -> {
+                        quietUntilMs = quotaResetMs(response.header("Retry-After"))
+                        TrackLog.w(TAG, "  ⏳ keyed addon's daily quota is spent; quiet for ${quietUntilMs - currentTimeMillis()}ms")
+                        throw AddonUnavailable(QUOTA_SPENT, 429)
+                    }
+                    attempt >= MAX_RETRIES -> throw AddonUnavailable("This addon is rate limiting Laya", response.code)
                     else -> retryAfterMs(response.header("Retry-After"), attempt)
                 }
             }
@@ -385,6 +480,19 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
         // Unreachable: every path out of the loop returns or throws.
         @Suppress("UNREACHABLE_CODE")
         throw AddonException("unreachable")
+    }
+
+    /** The `error` line of a JSON refusal, as ": …", so a 401 says whether the key was missing or refused. */
+    private fun serverSaid(body: String): String =
+        runCatching { json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.contentOrNull }
+            .getOrNull()?.let { if (apiKey.isBlank()) it else it.replace(apiKey, "***") }
+            ?.trim()?.take(120)?.ifBlank { null }?.let { ": $it" }.orEmpty()
+
+    /** A keyed addon's 429 is its daily quota (Muzo's resets at 00:00 UTC): quiet until the stated time or then. */
+    private fun quotaResetMs(header: String?): Long {
+        val now = currentTimeMillis()
+        header?.trim()?.toDoubleOrNull()?.takeIf { it > 0 }?.let { return now + (it * 1000).toLong() }
+        return (now / DAY_MS + 1) * DAY_MS
     }
 
     /** How long to wait after a 429, from the header when it sent one. */
@@ -421,6 +529,14 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
     fun clearCompletedTrackCalls() {
         searches.clearCompleted()
         streams.clearCompleted()
+    }
+
+    internal fun forgetStream(trackId: String, url: String) {
+        val trackKey = keyOf(trackId)
+        streams.clearCompleted { key, _ -> key == trackKey || key.startsWith("$trackKey|") }
+        searches.clearCompleted { _, answer ->
+            answer.tracks.any { it.id == trackId && it.streamURL == url }
+        }
     }
 
     /** Parts joined length-prefixed, so no byte a part may contain can act as a delimiter. */
@@ -516,6 +632,8 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
         private const val MAX_RETRIES = 2
         private const val BACKOFF_BASE_MS = 500L
         private const val BACKOFF_CAP_MS = 8_000L
+        private const val DAY_MS = 86_400_000L
+        private const val QUOTA_SPENT = "Daily quota used up"
 
         /** What an addon is asked with when its config names no agent of its own. */
         val DEFAULT_USER_AGENT: String get() = "Laya/v${SourceRegistry.host.appVersion}"
@@ -535,6 +653,7 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "") {
          * five seconds and streams in under three.
          */
         private const val CALL_TIMEOUT_MS = 20_000L
+        private const val PROBE_TIMEOUT_MS = 5_000L
         /** An answer slower than this is named in the track log. */
         private const val SLOW_CALL_MS = 3_000L
     }
@@ -555,7 +674,7 @@ class AddonException(message: String) : Exception(message)
  * the whole distinction
  * [SourceHealth][com.music.laya.data.sources.SourceHealth] draws.
  */
-class AddonUnavailable(message: String) : Exception(message)
+class AddonUnavailable(message: String, val status: Int? = null) : Exception(message)
 
 /** The addon answered, and does not have what was asked for. A miss, not a fault. */
 class AddonNotFound : Exception("Not held by this addon")

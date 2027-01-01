@@ -11,4 +11,7 @@ expect fun ktorClient(config: HttpClientConfig<*>.() -> Unit): HttpClient
  * search). On iOS the in-app proxy's "lists only" mode sends these through the
  * proxy and leaves playback-address requests and audio direct.
  */
-expect fun catalogKtorClient(config: HttpClientConfig<*>.() -> Unit): HttpClient
+expect fun catalogKtorClient(
+    retryOnConnectionFailure: Boolean = true,
+    config: HttpClientConfig<*>.() -> Unit,
+): HttpClient

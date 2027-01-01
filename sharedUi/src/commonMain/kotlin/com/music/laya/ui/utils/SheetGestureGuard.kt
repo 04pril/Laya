@@ -100,3 +100,167 @@ private object SwallowNestedScroll : NestedScrollConnection {
     override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource) = available
     override suspend fun onPostFling(consumed: Velocity, available: Velocity) = available
 }
+
+/**
+ * Coordinates nested scrolling and opening-animation dismiss suppression for a
+ * scrollable Material3 1.3.1 / CMP 1.7.3 [androidx.compose.material3.ModalBottomSheet].
+ *
+ * While a sheet is still animating from Hidden to Expanded (~300 ms), `isVisible`
+ * stays false and `offset > minAnchor`. An upward fling inside the list trips
+ * Material3's `onPreFling` (`settleToDismiss(velocity)`), immediately followed by
+ * `onPostFling` (`settleToDismiss(0f)`), which cancels the first settle coroutine
+ * whose `invokeOnCompletion` calls `onDismissRequest()` because `!isVisible`.
+ * After opening, upward leftover scroll and bottom bounce (`canScrollBackward`)
+ * are also kept inside the list while a downward pull at the top still dismisses.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+class ScrollableSheetGuard {
+    enum class DismissAction { ALLOW, RECOVER_EXPAND, IGNORE_RECOVERY_CANCEL }
+
+    var suppressOpeningDismiss: Boolean = false
+        private set
+
+    private var pendingRecoveryDismiss: Boolean = false
+    private var suppressionToken: Long = 0L
+
+    fun beginOpeningUpwardSuppression(sheetVisible: Boolean, renew: Boolean = true): Long? {
+        if (sheetVisible) return null
+        if (!suppressOpeningDismiss || renew) {
+            suppressOpeningDismiss = true
+            suppressionToken += 1L
+        }
+        return suppressionToken
+    }
+
+    fun endOpeningUpwardSuppression(token: Long) {
+        if (suppressionToken == token) {
+            suppressOpeningDismiss = false
+            pendingRecoveryDismiss = false
+        }
+    }
+
+    fun onOpeningDownwardGesture() {
+        suppressionToken += 1L
+        suppressOpeningDismiss = false
+        pendingRecoveryDismiss = false
+    }
+
+    fun onSheetExpanded() {
+        suppressionToken += 1L
+        suppressOpeningDismiss = false
+        pendingRecoveryDismiss = false
+    }
+
+    fun shouldConfirmValueChange(target: SheetValue, sheetVisible: Boolean): Boolean {
+        if (target == SheetValue.Hidden && !sheetVisible && suppressOpeningDismiss) {
+            return false
+        }
+        if (target == SheetValue.Hidden) {
+            suppressionToken += 1L
+            suppressOpeningDismiss = false
+            pendingRecoveryDismiss = false
+        }
+        return true
+    }
+
+    /**
+     * Handles `ModalBottomSheet.onDismissRequest` during opening.
+     *
+     * First spurious callback (Material3 cancelling `onPreFling`'s settle in
+     * `onPostFling`): returns [DismissAction.RECOVER_EXPAND], immediately clearing
+     * [suppressOpeningDismiss] so a later scrim tap's `confirmValueChange(Hidden)`
+     * succeeds, while arming a one-shot [pendingRecoveryDismiss] for the secondary
+     * cancellation that `expand()` itself can cause on the still-running
+     * `onPostFling` settle coroutine.
+     */
+    fun onDismissRequest(sheetVisible: Boolean): Pair<DismissAction, Long?> {
+        if (sheetVisible) return DismissAction.ALLOW to null
+        if (suppressOpeningDismiss) {
+            suppressOpeningDismiss = false
+            pendingRecoveryDismiss = true
+            suppressionToken += 1L
+            return DismissAction.RECOVER_EXPAND to suppressionToken
+        }
+        if (pendingRecoveryDismiss) {
+            pendingRecoveryDismiss = false
+            return DismissAction.IGNORE_RECOVERY_CANCEL to null
+        }
+        return DismissAction.ALLOW to null
+    }
+
+    fun nestedScrollConnection(
+        canScrollBackward: () -> Boolean,
+        sheetVisible: () -> Boolean,
+        onScheduleSuppressionClear: (Long) -> Unit = {},
+    ): NestedScrollConnection = object : NestedScrollConnection {
+        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+            if (available.y < 0f && !suppressOpeningDismiss) {
+                beginOpeningUpwardSuppression(sheetVisible(), renew = false)
+            }
+            return Offset.Zero
+        }
+
+        override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+            if (available.y < 0f || (available.y > 0f && canScrollBackward())) available else Offset.Zero
+
+        override suspend fun onPreFling(available: Velocity): Velocity {
+            if (available.y < 0f && !suppressOpeningDismiss) {
+                beginOpeningUpwardSuppression(sheetVisible(), renew = false)
+            }
+            return Velocity.Zero
+        }
+
+        override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+            if (!sheetVisible() && (consumed.y < 0f || available.y < 0f)) {
+                beginOpeningUpwardSuppression(sheetVisible = false, renew = false)
+                    ?.let(onScheduleSuppressionClear)
+            }
+            return if (available.y < 0f || (available.y > 0f && canScrollBackward())) available else Velocity.Zero
+        }
+    }
+}
+
+/**
+ * Passively tracks raw pointer direction during a sheet's opening animation.
+ *
+ * Material3's parent [NestedScrollConnection] runs `onPreScroll`/`onPreFling`
+ * before any child connection and consumes upward movement while `offset > minAnchor`,
+ * so a child [NestedScrollConnection] alone may receive `Zero`. Observing the
+ * Initial pass without consuming events still sees the user's swipe direction,
+ * and releasing the pointer schedules clearing suppression after the immediate
+ * settle dispatch so a subsequent scrim tap is never ignored.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+fun Modifier.observeOpeningUpwardGesture(
+    guard: ScrollableSheetGuard,
+    sheetVisible: () -> Boolean,
+    onScheduleSuppressionClear: (Long) -> Unit,
+): Modifier = pointerInput(guard) {
+    val upwardThreshold = viewConfiguration.touchSlop * 0.5f
+    val downwardThreshold = viewConfiguration.touchSlop
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        if (sheetVisible()) return@awaitEachGesture
+        var cumulativeY = 0f
+        var activeToken: Long? = null
+        try {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) break
+                if (sheetVisible()) break
+                cumulativeY += change.positionChange().y
+                if (cumulativeY <= -upwardThreshold) {
+                    if (activeToken == null) {
+                        activeToken = guard.beginOpeningUpwardSuppression(sheetVisible = false)
+                    }
+                } else if (cumulativeY >= downwardThreshold) {
+                    activeToken = null
+                    guard.onOpeningDownwardGesture()
+                }
+            }
+        } finally {
+            activeToken?.let(onScheduleSuppressionClear)
+        }
+    }
+}

@@ -45,8 +45,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -181,9 +179,12 @@ internal object RegularYouTube {
         val reusableUntil: Long,
     )
 
-    // Queue preloads and manual starts use the same cache. Update atomically so a failure on an
-    // older URL does not invalidate a replacement already prepared for the same song.
-    private val prepared = MutableStateFlow<Map<String, Prepared>>(emptyMap())
+    private val prepared = LinkedHashMap<String, Prepared>()
+    private val audioFlights = PlaybackResolutionFlights<Pair<String, Boolean>, RegularYouTubeParser.Audio>(
+        onReset = { prepared.clear(); played.clear() },
+    )
+
+    private fun preparedAudio(songId: String): Prepared? = audioFlights.read { prepared[songId] }
 
     // Song ID → the ID that actually played it (a blocked release's current upload or near match), kept across
     // launches. Capped: the oldest entries go once it grows past ALIAS_LIMIT.
@@ -215,7 +216,7 @@ internal object RegularYouTube {
         browseId?.takeIf(InnertubeParser::isYouTubeChannelId)?.let { return it }
         val key = artistKey(name).takeIf(String::isNotEmpty) ?: return null
         fun matches(author: String?) = author?.let(::artistKey) == key
-        val cached = prepared.value[song.videoId]?.resolved
+        val cached = preparedAudio(song.videoId)?.resolved
         cached?.audio?.takeIf { matches(it.channelName) }?.channelId?.let { return it }
         val id = (cached?.videoId ?: song.videoId).takeIf(videoIdPattern::matches)
         val channel = if (id == null) null else withTimeoutOrNull(3_000) {
@@ -265,16 +266,17 @@ internal object RegularYouTube {
         RegularYouTubeParser.channelVideos(page, id, name)
 
     suspend fun autoplay(seed: Song): List<Song> {
-        val currentId = prepared.value[seed.videoId]?.resolved?.videoId ?: savedAlias(seed.videoId) ?: seed.videoId
+        val currentId = preparedAudio(seed.videoId)?.resolved?.videoId ?: savedAlias(seed.videoId) ?: seed.videoId
         if (!videoIdPattern.matches(currentId)) return emptyList()
         val response = parseResponse(playback.next(YouTubeClient.WEB, videoId = currentId, playlistId = "RD$currentId"))
         return RegularYouTubeParser.autoplaySongs(response, currentId, seed.videoId)
     }
 
     fun discardAudio(songId: String, url: String) {
-        prepared.update { entries ->
-            val entry = entries[songId]?.takeIf { it.resolved.audio.url == url }
-            if (entry == null) entries else entries + (songId to entry.copy(reusableUntil = 0))
+        audioFlights.read {
+            prepared[songId]?.takeIf { it.resolved.audio.url == url }?.let {
+                prepared[songId] = it.copy(reusableUntil = 0)
+            }
         }
     }
 
@@ -284,11 +286,9 @@ internal object RegularYouTube {
             ?.takeIf { it > EXPIRY_MARGIN_SECONDS }
         val reusableUntil = if (expiry == null) now + UNKNOWN_EXPIRY_SECONDS
             else minOf(now + PREPARED_AUDIO_SECONDS, expiry - EXPIRY_MARGIN_SECONDS)
-        val entry = Prepared(resolved, lowQuality, reusableUntil)
-        prepared.update { entries ->
-            val updated = (entries - songId) + (songId to entry)
-            if (updated.size > MAX_PREPARED_AUDIO) updated - updated.keys.first() else updated
-        }
+        prepared.remove(songId)
+        prepared[songId] = Prepared(resolved, lowQuality, reusableUntil)
+        if (prepared.size > MAX_PREPARED_AUDIO) prepared.remove(prepared.keys.first())
     }
 
     private fun titleParts(title: String): List<String> = RegularYouTubeParser.titleParts(title)
@@ -622,28 +622,32 @@ internal object RegularYouTube {
         RegularYouTubeParser.searchHits(response)
 
     suspend fun resolve(song: Song, lowQuality: Boolean): RegularYouTubeParser.Audio {
+        val id = song.videoId
         if (song.isRegularYouTube) {
-            lastSearchRoute?.let { TrackLog.d("Laya", "Regular YouTube route: last catalog search network=$it", about = song.videoId) }
+            lastSearchRoute?.let { TrackLog.d("Laya", "Regular YouTube route: last catalog search network=$it", about = id) }
         }
-        val previous = prepared.value[song.videoId]
-        if (previous != null && previous.lowQuality == lowQuality &&
-            currentTimeMillis() / 1_000 < previous.reusableUntil
-        ) {
-            TrackLog.d("Laya", "Regular YouTube: reused prepared audio for ${previous.resolved.videoId}", about = song.videoId)
-            return previous.resolved.audio
+        return audioFlights.resolve(id to lowQuality, context = TrackLog.about(id), cached = {
+            prepared[id]?.takeIf { it.lowQuality == lowQuality && currentTimeMillis() / 1_000 < it.reusableUntil }
+                ?.let {
+                    prepared.remove(id)
+                    prepared[id] = it
+                    TrackLog.d("Laya", "Regular YouTube: reused prepared audio for ${it.resolved.videoId}", about = id)
+                    it.resolved.audio
+                }
+        }) {
+            val previous = commit { prepared[id] }
+            val visitor = visitorLock.withLock {
+                playback.visitorData ?: playback.fetchFreshVisitorData()
+            } ?: error("YouTube did not start a guest playback session")
+            val resolved = resolveFresh(song, lowQuality, visitor, previous)
+            commit { rememberAudio(id, resolved, lowQuality) }
+            resolved.audio
         }
-
-        val visitor = visitorLock.withLock {
-            playback.visitorData ?: playback.fetchFreshVisitorData()
-        } ?: error("YouTube did not start a guest playback session")
-        val resolved = resolveFresh(song, lowQuality, visitor, previous)
-        rememberAudio(song.videoId, resolved, lowQuality)
-        return resolved.audio
     }
 
     /** Requests the public upload's picture only after a video surface is shown. */
     suspend fun picture(videoId: String, maxHeight: Int): InnerTubeXResolver.VideoStream? {
-        val id = prepared.value[videoId]?.resolved?.videoId ?: savedAlias(videoId) ?: videoId
+        val id = preparedAudio(videoId)?.resolved?.videoId ?: savedAlias(videoId) ?: videoId
         if (!videoIdPattern.matches(id)) return null
         val visitor = visitorLock.withLock {
             playback.visitorData ?: playback.fetchFreshVisitorData()
@@ -678,7 +682,9 @@ internal object RegularYouTube {
         return null
     }
 
-    private suspend fun resolveFresh(song: Song, lowQuality: Boolean, visitor: String, previous: Prepared?): Resolved {
+    private suspend fun PlaybackResolutionFlights.Epoch.resolveFresh(
+        song: Song, lowQuality: Boolean, visitor: String, previous: Prepared?,
+    ): Resolved {
         // An ordinary ID already goes straight to its player. Only the previously matched ID or
         // progressive format needs a shortcut here to avoid running the discovery path again.
         val remembered = previous?.resolved
@@ -698,7 +704,7 @@ internal object RegularYouTube {
                 return Resolved(id, audio)
             }
             TrackLog.d("Laya", "Regular YouTube: saved video ID $id could not be refreshed", about = song.videoId)
-            prepared.update { entries -> if (entries[song.videoId] === previous) entries - song.videoId else entries }
+            commit { prepared[song.videoId]?.takeIf { it === previous }?.let { prepared.remove(song.videoId) } }
         }
 
         // A song whose own video is blocked here was found playing under another ID once: try that first, so only the
@@ -713,7 +719,7 @@ internal object RegularYouTube {
                 return Resolved(alias, audio)
             }
             TrackLog.d("Laya", "Regular YouTube: saved replacement $alias no longer plays", about = song.videoId)
-            forgetAlias(song.videoId)
+            commit { forgetAlias(song.videoId) }
         }
         val videoId = song.videoId.takeIf(videoIdPattern::matches) ?: matchVideo(song)
             ?: throw StreamResolver.PermanentlyUnplayableException("This track has no verified match on YouTube")
@@ -751,7 +757,7 @@ internal object RegularYouTube {
         if (!probeAudio(picked, song.videoId)) {
             throw StreamResolver.PermanentlyUnplayableException("YouTube did not serve a playable audio range")
         }
-        if (selectedId != song.videoId) saveAlias(song.videoId, selectedId)
+        if (selectedId != song.videoId) commit { saveAlias(song.videoId, selectedId) }
         return Resolved(selectedId, picked)
     }
 

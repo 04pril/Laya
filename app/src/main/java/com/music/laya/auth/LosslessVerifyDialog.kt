@@ -46,6 +46,7 @@ import com.music.laya.data.sources.lossless.ZarzSession
 import com.music.laya.proxy.AppProxyWebView
 import com.music.laya.proxy.AppWireGuard
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 
 /**
@@ -74,16 +75,22 @@ private fun LosslessVerificationAttempt(provider: LosslessProvider, onDone: () -
     LaunchedEffect(provider) {
         // Bootstrap uses the app's HTTP client; Chromium must use the same route
         // before loading or submitting the broker's network-bound challenge.
-        if (!AppProxyWebView.prepare(context)) {
+        val route = AppProxyWebView.prepare(context)
+        if (route == null) {
             failure = R.string.lossless_verify_proxy_unavailable
             return@LaunchedEffect
         }
-        runCatching { provider.session.verificationUrl() }
-            .onSuccess { if (it.isEmpty()) onDone() else url = it }
-            .onFailure {
-                if (it is CancellationException) throw it
-                failure = R.string.lossless_verify_unreachable
-            }
+        try {
+            runCatching { provider.session.verificationUrl() }
+                .onSuccess { if (it.isEmpty()) onDone() else url = it }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    failure = R.string.lossless_verify_unreachable
+                }
+            awaitCancellation()
+        } finally {
+            route.close()
+        }
     }
 
     fun intercept(target: String): Boolean {

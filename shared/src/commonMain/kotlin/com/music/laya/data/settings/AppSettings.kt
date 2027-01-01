@@ -1,14 +1,17 @@
 package com.music.laya.data.settings
 
+import com.music.laya.data.TrackLog
 import com.music.laya.data.lyrics.LyricsSource
 import com.music.laya.playback.AutoMixArtworkPreferences
 import com.music.laya.playback.EqLayout
 import com.music.laya.playback.EqualizerPreset
 import com.music.laya.playback.ReverbSettings
+import com.my.kizzy.rpc.UserInfo
 import com.russhwolf.settings.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import okio.ByteString.Companion.encodeUtf8
 
 
 /**
@@ -22,6 +25,33 @@ import kotlinx.coroutines.flow.update
 enum class OutputPcmMode(val label: String) {
     PCM_16("16-bit PCM"),
     FLOAT_32("32-bit float"),
+}
+
+/**
+ * Which exclusive output, if any, a track is sent to unchanged. Declared in
+ * the order the settings picker lists them; persisted by name, so the order
+ * can change freely.
+ *
+ * Bit-perfect output bypasses the equalizer, loudness normalization,
+ * crossfade, Automix, playback speed and software volume: any of them would
+ * change the samples. Volume belongs to the DAC.
+ *
+ * Android only; see com.music.laya.playback.audio.bitperfect.BitPerfectOutput.
+ */
+enum class BitPerfectMode {
+    OFF,
+
+    /**
+     * Laya's own USB Audio Class driver on libusb: any Android version,
+     * volume set on the DAC itself. Requires USB permission.
+     */
+    USB_DIRECT,
+
+    /** An AAudio exclusive stream to a built-in DAC, for digital audio players. */
+    DAP_EXCLUSIVE,
+
+    /** Android 14's bit-perfect mixer for a USB DAC. */
+    USB_ANDROID,
 }
 
 /**
@@ -123,6 +153,45 @@ open class AppSettingsHost {
     open var webdavPassword: String? = null
     open var smbPassword: String? = null
     open var discordToken: String? = null
+    open fun saveDiscordToken(value: String?): Boolean {
+        discordToken = value
+        return true
+    }
+    open val managesTranslationSecrets: Boolean = false
+    open var microsoftTranslatorKey: String? = null
+    open var geminiApiKey: String? = null
+    open var claudeApiKey: String? = null
+    open fun saveTranslationSecret(key: String, value: String?): Boolean = when (key) {
+        "microsoft_translator_key" -> { microsoftTranslatorKey = value; microsoftTranslatorKey == value }
+        "gemini_api_key" -> { geminiApiKey = value; geminiApiKey == value }
+        "claude_api_key" -> { claudeApiKey = value; claudeApiKey == value }
+        else -> false
+    }
+    /**
+     * The stored translation key. A failure means the store could not be read right
+     * now (a locked Keychain), not that it holds no key: success(null) is "none saved".
+     */
+    open fun readTranslationSecret(key: String): Result<String?> = Result.success(
+        when (key) {
+            "microsoft_translator_key" -> microsoftTranslatorKey
+            "gemini_api_key" -> geminiApiKey
+            "claude_api_key" -> claudeApiKey
+            else -> null
+        },
+    )
+    /** Removes a plain preference, returning only once the removal is on disk. */
+    open fun removePreferenceDurably(settings: Settings, key: String): Boolean {
+        settings.remove(key)
+        return true
+    }
+    /**
+     * True where the platform keeps the account tokens in [ACCOUNT_SECRETS]
+     * (Last.fm, ListenBrainz, Spotify, PaxSenix) in its own encrypted store,
+     * out of the backed-up settings file. Read and written by preference key.
+     */
+    open val managesAccountSecrets: Boolean = false
+    open fun accountSecret(key: String): String? = null
+    open fun setAccountSecret(key: String, value: String): Boolean = false
     open val lastfmApiKey: String = ""
     open val lastfmSecret: String = ""
     open val signatureApiUrl: String = ""
@@ -136,7 +205,7 @@ open class AppSettingsHost {
 }
 
 /** Keeps the `prefs.getX` / `prefs.edit().putX().apply()` call shape the Android code always had. */
-private class Prefs(private val s: Settings) {
+private class Prefs(val s: Settings) {
     fun getBoolean(k: String, d: Boolean) = s.getBoolean(k, d)
     fun getInt(k: String, d: Int) = s.getInt(k, d)
     fun getLong(k: String, d: Long) = s.getLong(k, d)
@@ -265,6 +334,24 @@ object AppSettings {
     /** Prefer an attached USB audio output over the system's normal route. */
     val preferUsbDac = MutableStateFlow(false)
 
+    /** Unprocessed output to a DAC; see [BitPerfectMode]. */
+    val bitPerfectMode = MutableStateFlow(BitPerfectMode.OFF)
+
+    /**
+     * Lets direct USB play to a DAC with no volume control Laya can set:
+     * full scale, with the DAC's own knob (if any) the only volume. Off unless
+     * the listener accepts a second warning.
+     */
+    val usbAllowFixedVolume = MutableStateFlow(false)
+    val usbSoftwareVolume = MutableStateFlow(false)
+
+    /**
+     * Lets the exclusive output convert a track its DAC can't take as it is, to
+     * the DAC's highest format. Off, such a track goes to normal output and no
+     * sample on the exclusive path is ever changed.
+     */
+    val convertForLimitedDac = MutableStateFlow(false)
+
     /**
      * Level every track to the same loudness, using YouTube's own
      * normalization figure for it — see
@@ -386,6 +473,18 @@ object AppSettings {
     /** Put the playing track's codec, bitrate and sample rate on the player. */
     val showNerdStats = MutableStateFlow(false)
 
+    /** Name the source serving the track beside the player's quality badge. */
+    val showAudioSource = MutableStateFlow(false)
+
+    /** Let that name open why the track is or isn't lossless; only in force with [showAudioSource]. */
+    val showLosslessReason = MutableStateFlow(false)
+
+    /** The player's right-hand timestamp shows the track's length instead of the time left. */
+    val showTotalDuration = MutableStateFlow(false)
+
+    /** Keep recording playback and auth logs across tracks for the whole app session. Off by default. */
+    val continuousSessionLog = MutableStateFlow(false)
+
     /**
      * The "Best Part" button on the player's artwork, which skips to the part of
      * the song listeners replay most. Off until turned on.
@@ -445,11 +544,18 @@ object AppSettings {
     /** Swiping a song row plays it next instead of adding it to the end of the queue. */
     val swipeToPlayNext = MutableStateFlow(false)
 
+    /** Offers an "Add to end of current list" menu action alongside "Add to queue". */
+    val showAddToEndOfQueue = MutableStateFlow(false)
+
+    /** Shortens cover changes outside Automix blends to 300ms and cuts immediately on app resume. */
+    val fastCoverTransition = MutableStateFlow(false)
+
     /** Keeps AI-generated songs out of feeds, search and radio; on unless turned off. See [com.music.laya.data.aifilter.AiSongs]. */
     val hideAiSongs = com.music.laya.data.aifilter.AiSongs.hide
 
     /** Once a song has been suggested or played this session, AutoPlay won't offer it again. */
     val dontRepeatSuggestions = MutableStateFlow(false)
+    val keepAutoplayInRepeatOne = MutableStateFlow(false)
 
     const val DEFAULT_AUTOPLAY_QUEUE_SIZE = 10
     val autoplayQueueSizes = listOf(DEFAULT_AUTOPLAY_QUEUE_SIZE, 15, 20, 25, 30)
@@ -466,6 +572,21 @@ object AppSettings {
 
     /** Plays a music video's picture, at its lowest height, in the mini player's cover slot. */
     val miniPlayerVideo = MutableStateFlow(false)
+
+    /**
+     * Which engine the translate button asks — see [TranslationEngines][com.music.laya.data.lyrics.TranslationEngines].
+     * Google needs nothing; the rest use the listener's own key below, and
+     * fall back to Google whenever they can't answer.
+     */
+    val translationProvider = MutableStateFlow(com.music.laya.data.lyrics.TranslationProvider.GOOGLE)
+    val microsoftTranslatorKey = MutableStateFlow("")
+    val microsoftTranslatorRegion = MutableStateFlow("")
+    val geminiApiKey = MutableStateFlow("")
+    val geminiModel = MutableStateFlow(com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL)
+    val claudeApiKey = MutableStateFlow("")
+    val claudeModel = MutableStateFlow(com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL)
+    /** Extra instructions the AI translation engines (Gemini, Claude) follow; blank for none. */
+    val translationPrompt = MutableStateFlow("")
 
     /**
      * The volume bar sets the app's own level instead of the device's media volume, which the
@@ -790,6 +911,12 @@ object AppSettings {
     val listenBrainzPrimaryArtistOnly = MutableStateFlow(false)
     val spotifySpdcToken = MutableStateFlow("")
 
+    /**
+     * Keep the heart in step with Spotify: a playing song shows liked if Spotify's Liked Songs has it, and liking
+     * or un-liking it in Laya does the same on Spotify as on YouTube Music. New likes only; nothing is bulk-copied.
+     */
+    val spotifyLikeSync = MutableStateFlow(false)
+
     // ── Discord Rich Presence ───────────────────────────────────────────
 
     /**
@@ -801,6 +928,20 @@ object AppSettings {
      * a scrobbler key this one is the account itself.
      */
     val discordToken = MutableStateFlow("")
+
+    class DiscordSignIn internal constructor(val token: String, val refused: Boolean = false)
+    class DiscordProfile internal constructor(
+        val signIn: DiscordSignIn,
+        val username: String,
+        val name: String,
+        val avatar: String?,
+    )
+
+    private val discordSignInLock = kotlinx.atomicfu.locks.SynchronizedObject()
+    private val _discordSignIn = MutableStateFlow(DiscordSignIn(""))
+    val discordSignIn = _discordSignIn.asStateFlow()
+    private val _discordProfile = MutableStateFlow<DiscordProfile?>(null)
+    val discordProfile = _discordProfile.asStateFlow()
 
     /**
      * Who the token belongs to, cached at login. Kept so the settings screen
@@ -980,6 +1121,12 @@ object AppSettings {
             )
         }.getOrDefault(OutputPcmMode.PCM_16)
         preferUsbDac.value = prefs.getBoolean(KEY_PREFER_USB_DAC, false)
+        bitPerfectMode.value = runCatching {
+            BitPerfectMode.valueOf(prefs.getString(KEY_BIT_PERFECT_MODE, null) ?: BitPerfectMode.OFF.name)
+        }.getOrDefault(BitPerfectMode.OFF)
+        usbAllowFixedVolume.value = prefs.getBoolean(KEY_USB_ALLOW_FIXED_VOLUME, false)
+        usbSoftwareVolume.value = prefs.getBoolean(KEY_USB_SOFTWARE_VOLUME, false)
+        convertForLimitedDac.value = prefs.getBoolean(KEY_CONVERT_FOR_LIMITED_DAC, false)
         loudnessNormalization.value = prefs.getBoolean(KEY_LOUDNESS_NORMALIZATION, true)
         loudnessOffOnSpeaker.value = prefs.getBoolean(KEY_LOUDNESS_OFF_ON_SPEAKER, true)
         dolbyAtmos.value = prefs.getBoolean(KEY_DOLBY_ATMOS, true)
@@ -1004,6 +1151,11 @@ object AppSettings {
         shuffleEnabled.value = prefs.getBoolean(KEY_SHUFFLE_ENABLED, false)
         repeatMode.value = prefs.getInt(KEY_REPEAT_MODE, REPEAT_MODE_OFF)
         showNerdStats.value = prefs.getBoolean(KEY_NERD_STATS, false)
+        showAudioSource.value = prefs.getBoolean(KEY_SHOW_AUDIO_SOURCE, false)
+        showLosslessReason.value = prefs.getBoolean(KEY_SHOW_LOSSLESS_REASON, false)
+        showTotalDuration.value = prefs.getBoolean(KEY_SHOW_TOTAL_DURATION, false)
+        continuousSessionLog.value = prefs.getBoolean(KEY_CONTINUOUS_SESSION_LOG, false)
+        TrackLog.setSessionRecording(continuousSessionLog.value)
         showBestPart.value = prefs.getBoolean(KEY_BEST_PART, false)
         lockScreenPlayer.value = prefs.getBoolean(KEY_LOCK_SCREEN_PLAYER, false)
         lockScreenLyricsInteractive.value = prefs.getBoolean(KEY_LOCK_SCREEN_LYRICS_INTERACTIVE, false)
@@ -1022,8 +1174,11 @@ object AppSettings {
         lyricsCardLogo.value = prefs.getBoolean(KEY_LYRICS_CARD_LOGO, true)
         showQueueHistory.value = prefs.getBoolean(KEY_SHOW_QUEUE_HISTORY, false)
         swipeToPlayNext.value = prefs.getBoolean(KEY_SWIPE_TO_PLAY_NEXT, false)
+        showAddToEndOfQueue.value = prefs.getBoolean(KEY_SHOW_ADD_TO_END_OF_QUEUE, false)
+        fastCoverTransition.value = prefs.getBoolean(KEY_FAST_COVER_TRANSITION, false)
         hideAiSongs.value = prefs.getBoolean(KEY_HIDE_AI_SONGS, true)
         dontRepeatSuggestions.value = prefs.getBoolean(KEY_DONT_REPEAT_SUGGESTIONS, false)
+        keepAutoplayInRepeatOne.value = prefs.getBoolean(KEY_KEEP_AUTOPLAY_IN_REPEAT_ONE, false)
         autoplayQueueSize.value = prefs.getInt(KEY_AUTOPLAY_QUEUE_SIZE, DEFAULT_AUTOPLAY_QUEUE_SIZE)
             .takeIf { it in autoplayQueueSizes } ?: DEFAULT_AUTOPLAY_QUEUE_SIZE
         preferMusicOnly.value = prefs.getBoolean(KEY_PREFER_MUSIC_ONLY, true)
@@ -1036,9 +1191,29 @@ object AppSettings {
         liquidGlass.value = prefs.getBoolean(KEY_LIQUID_GLASS, true)
         lyricsBlur.value = prefs.getBoolean(KEY_LYRICS_BLUR, true)
         lyricsOffsetMs.value = prefs.getInt(KEY_LYRICS_OFFSET_MS, 0)
-        trackLyricsOffsetRevision.value++
             .coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+        trackLyricsOffsetRevision.value++
         translationLanguage.value = prefs.getString(KEY_TRANSLATION_LANGUAGE, "").orEmpty()
+        translationProvider.value = com.music.laya.data.lyrics.TranslationProvider.named(prefs.getString(KEY_TRANSLATION_PROVIDER, null))
+        unreadableTranslationSecrets.clear()
+        if (host.managesTranslationSecrets) {
+            microsoftTranslatorKey.value = migrateTranslationSecret(KEY_MICROSOFT_TRANSLATOR_KEY)
+            geminiApiKey.value = migrateTranslationSecret(KEY_GEMINI_API_KEY)
+            claudeApiKey.value = migrateTranslationSecret(KEY_CLAUDE_API_KEY)
+        } else {
+            microsoftTranslatorKey.value = prefs.getString(KEY_MICROSOFT_TRANSLATOR_KEY, "").orEmpty()
+            geminiApiKey.value = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
+            claudeApiKey.value = prefs.getString(KEY_CLAUDE_API_KEY, "").orEmpty()
+        }
+        microsoftTranslatorRegion.value = prefs.getString(KEY_MICROSOFT_TRANSLATOR_REGION, "").orEmpty()
+        geminiModel.value = prefs.getString(KEY_GEMINI_MODEL, "").orEmpty().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL }
+        claudeModel.value = prefs.getString(KEY_CLAUDE_MODEL, "").orEmpty().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL }
+        translationPrompt.value = prefs.getString(KEY_TRANSLATION_PROMPT, "").orEmpty()
+        applyTranslationEngines()
+        kotlinx.atomicfu.locks.synchronized(alsongPinsLock) {
+            alsongPins.clear()
+            alsongPinsLoaded = false
+        }
         _retainedLyricsMode.value = if (prefs.getBoolean(KEY_RETAIN_LYRICS_MODE, false)) {
             _retainedLyricsMode.value ?: LyricsDisplayMode.Original
         } else null
@@ -1067,15 +1242,16 @@ object AppSettings {
         lyricsSources.value = readLyricsSources()
         lyricsSourceOrder.value = readLyricsSourceOrder()
         prioritizeSyllableSync.value = prefs.getBoolean(KEY_PRIORITIZE_SYLLABLE_SYNC, false)
-        paxSenixApiKey.value = prefs.getString(KEY_PAXSENIX_API_KEY, "").orEmpty()
+        migrateAccountSecrets()
+        paxSenixApiKey.value = readAccountSecret(KEY_PAXSENIX_API_KEY)
         com.music.laya.data.lyrics.PaxSenix.setApiKey(paxSenixApiKey.value)
         audioCacheLimitBytes.value = clampCacheLimit(prefs.getLong(KEY_CACHE_LIMIT, DEFAULT_CACHE_LIMIT_BYTES))
         showCacheFolder.value = prefs.getBoolean(KEY_SHOW_CACHE_FOLDER, false)
         lastfmEnabled.value = prefs.getBoolean(KEY_LASTFM_ENABLED, false)
         lastfmUsername.value = prefs.getString(KEY_LASTFM_USERNAME, "").orEmpty()
-        lastfmSessionKey.value = prefs.getString(KEY_LASTFM_SESSION_KEY, "").orEmpty()
-        lastfmApiKey.value = prefs.getString(KEY_LASTFM_API_KEY, "").orEmpty().ifBlank { host.lastfmApiKey }
-        lastfmSecret.value = prefs.getString(KEY_LASTFM_SECRET, "").orEmpty().ifBlank { host.lastfmSecret }
+        lastfmSessionKey.value = readAccountSecret(KEY_LASTFM_SESSION_KEY)
+        lastfmApiKey.value = readAccountSecret(KEY_LASTFM_API_KEY).ifBlank { host.lastfmApiKey }
+        lastfmSecret.value = readAccountSecret(KEY_LASTFM_SECRET).ifBlank { host.lastfmSecret }
         lastfmEndpoint.value = prefs.getString(KEY_LASTFM_ENDPOINT, "").orEmpty()
         lastfmScrobbleEnabled.value = prefs.getBoolean(KEY_LASTFM_SCROBBLE_ENABLED, false)
         lastfmNowPlaying.value = prefs.getBoolean(KEY_LASTFM_NOW_PLAYING, false) && lastfmScrobbleEnabled.value
@@ -1084,9 +1260,10 @@ object AppSettings {
         scrobbleDelayPercent.value = prefs.getFloat(KEY_SCROBBLE_DELAY_PERCENT, 0.5f)
         scrobbleDelaySeconds.value = prefs.getInt(KEY_SCROBBLE_DELAY_SECONDS, 180)
         listenBrainzEnabled.value = prefs.getBoolean(KEY_LISTENBRAINZ_ENABLED, false)
-        listenBrainzToken.value = prefs.getString(KEY_LISTENBRAINZ_TOKEN, "").orEmpty()
+        listenBrainzToken.value = readAccountSecret(KEY_LISTENBRAINZ_TOKEN)
         listenBrainzPrimaryArtistOnly.value = prefs.getBoolean(KEY_LISTENBRAINZ_PRIMARY_ARTIST_ONLY, false)
-        spotifySpdcToken.value = prefs.getString(KEY_SPOTIFY_SPDC_TOKEN, "").orEmpty()
+        spotifySpdcToken.value = readAccountSecret(KEY_SPOTIFY_SPDC_TOKEN)
+        spotifyLikeSync.value = prefs.getBoolean(KEY_SPOTIFY_LIKE_SYNC, false)
         replayGenres.value = prefs.getBoolean(KEY_REPLAY_GENRES, true)
         filterNonMusicAudio.value = prefs.getBoolean(KEY_FILTER_NON_MUSIC_AUDIO, true)
         localMusicSort.value = readLocalMusicSort(KEY_LOCAL_MUSIC_SORT)
@@ -1138,10 +1315,7 @@ object AppSettings {
             ?: HomeDialTileStyle.GLASS
         homeArtistDialOrder.value = readIdList(KEY_HOME_ARTIST_DIAL_ORDER)
         hiddenFromDial.value = readIdList(KEY_HIDDEN_FROM_DIAL).toSet()
-        discordToken.value = host.discordToken.orEmpty()
-        discordUsername.value = prefs.getString(KEY_DISCORD_USERNAME, "").orEmpty()
-        discordName.value = prefs.getString(KEY_DISCORD_NAME, "").orEmpty()
-        discordAvatar.value = prefs.getString(KEY_DISCORD_AVATAR, "").orEmpty()
+        loadDiscordSignIn()
         discordRpcEnabled.value = prefs.getBoolean(KEY_DISCORD_RPC_ENABLED, true)
         discordUseDetails.value = prefs.getBoolean(KEY_DISCORD_USE_DETAILS, false)
         discordShowAudioQuality.value = prefs.getBoolean(KEY_DISCORD_SHOW_AUDIO_QUALITY, true)
@@ -1394,6 +1568,27 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_NERD_STATS, value).apply()
     }
 
+    fun setShowAudioSource(value: Boolean) {
+        showAudioSource.value = value
+        prefs.edit().putBoolean(KEY_SHOW_AUDIO_SOURCE, value).apply()
+    }
+
+    fun setShowLosslessReason(value: Boolean) {
+        showLosslessReason.value = value
+        prefs.edit().putBoolean(KEY_SHOW_LOSSLESS_REASON, value).apply()
+    }
+
+    fun setShowTotalDuration(value: Boolean) {
+        showTotalDuration.value = value
+        prefs.edit().putBoolean(KEY_SHOW_TOTAL_DURATION, value).apply()
+    }
+
+    fun setContinuousSessionLog(value: Boolean) {
+        continuousSessionLog.value = value
+        prefs.edit().putBoolean(KEY_CONTINUOUS_SESSION_LOG, value).apply()
+        TrackLog.setSessionRecording(value)
+    }
+
     fun setShowBestPart(value: Boolean) {
         showBestPart.value = value
         prefs.edit().putBoolean(KEY_BEST_PART, value).apply()
@@ -1477,6 +1672,16 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_SWIPE_TO_PLAY_NEXT, value).apply()
     }
 
+    fun setShowAddToEndOfQueue(value: Boolean) {
+        showAddToEndOfQueue.value = value
+        prefs.edit().putBoolean(KEY_SHOW_ADD_TO_END_OF_QUEUE, value).apply()
+    }
+
+    fun setFastCoverTransition(value: Boolean) {
+        fastCoverTransition.value = value
+        prefs.edit().putBoolean(KEY_FAST_COVER_TRANSITION, value).apply()
+    }
+
     fun setAutoplayQueueSize(value: Int) {
         if (value !in autoplayQueueSizes) return
         autoplayQueueSize.value = value
@@ -1486,6 +1691,11 @@ object AppSettings {
     fun setDontRepeatSuggestions(value: Boolean) {
         dontRepeatSuggestions.value = value
         prefs.edit().putBoolean(KEY_DONT_REPEAT_SUGGESTIONS, value).apply()
+    }
+
+    fun setKeepAutoplayInRepeatOne(value: Boolean) {
+        keepAutoplayInRepeatOne.value = value
+        prefs.edit().putBoolean(KEY_KEEP_AUTOPLAY_IN_REPEAT_ONE, value).apply()
     }
 
     fun setPreferMusicOnly(value: Boolean) {
@@ -1598,6 +1808,141 @@ object AppSettings {
         _retainedLyricsMode.update { if (it != null) mode else null }
     }
 
+    fun setTranslationProvider(value: com.music.laya.data.lyrics.TranslationProvider) {
+        translationProvider.value = value
+        prefs.edit().putString(KEY_TRANSLATION_PROVIDER, value.name).apply()
+        applyTranslationEngines()
+    }
+
+    /**
+     * False, with nothing changed, when the key could not be stored. Without [keyEdited]
+     * the stored key is left alone and only the region is saved.
+     */
+    fun setMicrosoftTranslator(key: String, region: String, keyEdited: Boolean = true): Boolean {
+        if (keyEdited && !saveTranslationKey(KEY_MICROSOFT_TRANSLATOR_KEY, microsoftTranslatorKey, key)) return false
+        microsoftTranslatorRegion.value = region.trim()
+        prefs.edit().putString(KEY_MICROSOFT_TRANSLATOR_REGION, microsoftTranslatorRegion.value).apply()
+        applyTranslationEngines()
+        return true
+    }
+
+    /** As [setMicrosoftTranslator], with the model in place of the region. */
+    fun setGemini(key: String, model: String, keyEdited: Boolean = true): Boolean {
+        if (keyEdited && !saveTranslationKey(KEY_GEMINI_API_KEY, geminiApiKey, key)) return false
+        geminiModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_GEMINI_MODEL }
+        prefs.edit().putString(KEY_GEMINI_MODEL, geminiModel.value).apply()
+        applyTranslationEngines()
+        return true
+    }
+
+    /** As [setMicrosoftTranslator], with the model in place of the region. */
+    fun setClaude(key: String, model: String, keyEdited: Boolean = true): Boolean {
+        if (keyEdited && !saveTranslationKey(KEY_CLAUDE_API_KEY, claudeApiKey, key)) return false
+        claudeModel.value = model.trim().ifBlank { com.music.laya.data.lyrics.TranslationEngines.DEFAULT_CLAUDE_MODEL }
+        prefs.edit().putString(KEY_CLAUDE_MODEL, claudeModel.value).apply()
+        applyTranslationEngines()
+        return true
+    }
+
+    /** Translation keys the host's store held but could not read at load, so [flow] values for them are not the stored key. */
+    private val unreadableTranslationSecrets = mutableSetOf<String>()
+
+    /** Stores [input] under [key] and publishes it to [flow] only once the store reads it back. */
+    private fun saveTranslationKey(key: String, flow: MutableStateFlow<String>, input: String): Boolean {
+        val next = input.trim()
+        if (!host.managesTranslationSecrets) {
+            prefs.edit().putString(key, next).apply()
+            flow.value = next
+            return true
+        }
+        // Clear any leftover legacy plain copy durably before clearing the secure store so a crash cannot resurrect it.
+        if (next.isEmpty() && !host.removePreferenceDurably(prefs.s, key)) {
+            return false
+        }
+        val priorRead = host.readTranslationSecret(key)
+        val hasKnownPrior = priorRead.isSuccess || key !in unreadableTranslationSecrets
+        val priorValue = if (priorRead.isSuccess) priorRead.getOrNull()?.ifEmpty { null } else flow.value.ifEmpty { null }
+        val saved = host.saveTranslationSecret(key, next.ifEmpty { null })
+        val verified = saved && host.readTranslationSecret(key).map { it.orEmpty() }.getOrNull() == next
+        if (!verified) {
+            // A failed or unverified write may still have reached the store or its cache; restore the prior key when known.
+            if (hasKnownPrior) {
+                host.saveTranslationSecret(key, priorValue)
+            }
+            val actual = host.readTranslationSecret(key)
+            if (actual.isSuccess) {
+                unreadableTranslationSecrets -= key
+                flow.value = actual.getOrNull().orEmpty()
+            } else {
+                unreadableTranslationSecrets += key
+            }
+            return false
+        }
+        unreadableTranslationSecrets -= key
+        if (next.isNotEmpty() && prefs.contains(key)) prefs.edit().remove(key).apply()
+        flow.value = next
+        return true
+    }
+
+    /**
+     * The ALSong lyric picked by hand for a track, by its video id, so the track
+     * opens on it again next time. Newest last; at most [MAX_ALSONG_PINS].
+     */
+    private val alsongPins = LinkedHashMap<String, String>()
+    private var alsongPinsLoaded = false
+    private val alsongPinsLock = kotlinx.atomicfu.locks.SynchronizedObject()
+
+    private fun ensureAlsongPinsLoadedLocked() {
+        if (alsongPinsLoaded) return
+        alsongPinsLoaded = true
+        alsongPins.clear()
+        prefs.getString(KEY_ALSONG_PINS, "").orEmpty().lineSequence().forEach { line ->
+            val at = line.indexOf('=')
+            if (at > 0 && at < line.length - 1) alsongPins[line.substring(0, at)] = line.substring(at + 1)
+        }
+    }
+
+    fun alsongPin(videoId: String): String? = kotlinx.atomicfu.locks.synchronized(alsongPinsLock) {
+        ensureAlsongPinsLoadedLocked()
+        alsongPins[videoId]
+    }
+
+    /** Null forgets the track's pick, so its lyrics are looked up automatically again. */
+    fun setAlsongPin(videoId: String, lyricId: String?) {
+        val saved = kotlinx.atomicfu.locks.synchronized(alsongPinsLock) {
+            ensureAlsongPinsLoadedLocked()
+            if (lyricId == null) {
+                if (alsongPins.remove(videoId) == null) return
+            } else {
+                alsongPins.remove(videoId)
+                alsongPins[videoId] = lyricId
+                while (alsongPins.size > MAX_ALSONG_PINS) alsongPins.remove(alsongPins.keys.first())
+            }
+            alsongPins.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        }
+        prefs.edit().putString(KEY_ALSONG_PINS, saved).apply()
+        com.music.laya.data.lyrics.LyricsPicks.notifyChanged()
+    }
+
+    fun setTranslationPrompt(prompt: String) {
+        translationPrompt.value = prompt.trim()
+        prefs.edit().putString(KEY_TRANSLATION_PROMPT, translationPrompt.value).apply()
+        applyTranslationEngines()
+    }
+
+    /** Hands the saved choice to the shared translation code, which keeps no settings of its own. */
+    private fun applyTranslationEngines() {
+        val engines = com.music.laya.data.lyrics.TranslationEngines
+        engines.provider = translationProvider.value
+        engines.microsoftKey = microsoftTranslatorKey.value
+        engines.microsoftRegion = microsoftTranslatorRegion.value
+        engines.geminiApiKey = geminiApiKey.value
+        engines.geminiModel = geminiModel.value
+        engines.claudeApiKey = claudeApiKey.value
+        engines.claudeModel = claudeModel.value
+        engines.customPrompt = translationPrompt.value
+    }
+
     fun setSyncedLyrics(value: Boolean) {
         syncedLyrics.value = value
         prefs.edit().putBoolean(KEY_SYNCED_LYRICS, value).apply()
@@ -1685,9 +2030,8 @@ object AppSettings {
 
     fun setPaxSenixApiKey(value: String) {
         val normalized = com.music.laya.data.lyrics.normalizePaxSenixApiKey(value)
-        paxSenixApiKey.value = normalized
-        prefs.edit().putString(KEY_PAXSENIX_API_KEY, normalized).apply()
-        com.music.laya.data.lyrics.PaxSenix.setApiKey(normalized)
+        writeAccountSecret(KEY_PAXSENIX_API_KEY, normalized, paxSenixApiKey)
+        com.music.laya.data.lyrics.PaxSenix.setApiKey(paxSenixApiKey.value)
     }
 
     /**
@@ -1781,18 +2125,15 @@ object AppSettings {
     }
 
     fun setLastfmSessionKey(value: String) {
-        lastfmSessionKey.value = value
-        prefs.edit().putString(KEY_LASTFM_SESSION_KEY, value).apply()
+        writeAccountSecret(KEY_LASTFM_SESSION_KEY, value, lastfmSessionKey)
     }
 
     fun setLastfmApiKey(value: String) {
-        lastfmApiKey.value = value
-        prefs.edit().putString(KEY_LASTFM_API_KEY, value).apply()
+        writeAccountSecret(KEY_LASTFM_API_KEY, value, lastfmApiKey)
     }
 
     fun setLastfmSecret(value: String) {
-        lastfmSecret.value = value
-        prefs.edit().putString(KEY_LASTFM_SECRET, value).apply()
+        writeAccountSecret(KEY_LASTFM_SECRET, value, lastfmSecret)
     }
 
     fun setLastfmEndpoint(value: String) {
@@ -1800,10 +2141,20 @@ object AppSettings {
         prefs.edit().putString(KEY_LASTFM_ENDPOINT, value).apply()
     }
 
+    var spotifyProfileCache: String
+        get() = if (this::prefs.isInitialized) prefs.getString(KEY_SPOTIFY_PROFILE_CACHE, "").orEmpty() else ""
+        set(value) {
+            if (this::prefs.isInitialized) prefs.edit().putString(KEY_SPOTIFY_PROFILE_CACHE, value).apply()
+        }
+
     fun setSpotifySpdcToken(value: String) {
-        spotifySpdcToken.value = value
-        prefs.edit().putString(KEY_SPOTIFY_SPDC_TOKEN, value).apply()
+        writeAccountSecret(KEY_SPOTIFY_SPDC_TOKEN, value, spotifySpdcToken)
         host.spotifyTokenChanged()
+    }
+
+    fun setSpotifyLikeSync(value: Boolean) {
+        spotifyLikeSync.value = value
+        prefs.edit().putBoolean(KEY_SPOTIFY_LIKE_SYNC, value).apply()
     }
 
     fun setLastfmScrobbleEnabled(value: Boolean) {
@@ -1824,6 +2175,26 @@ object AppSettings {
     fun setOutputPcmMode(value: OutputPcmMode) {
         outputPcmMode.value = value
         prefs.edit().putString(KEY_OUTPUT_PCM_MODE, value.name).apply()
+    }
+
+    fun setBitPerfectMode(value: BitPerfectMode) {
+        bitPerfectMode.value = value
+        prefs.edit().putString(KEY_BIT_PERFECT_MODE, value.name).apply()
+    }
+
+    fun setUsbAllowFixedVolume(value: Boolean) {
+        usbAllowFixedVolume.value = value
+        prefs.edit().putBoolean(KEY_USB_ALLOW_FIXED_VOLUME, value).apply()
+    }
+
+    fun setUsbSoftwareVolume(value: Boolean) {
+        usbSoftwareVolume.value = value
+        prefs.edit().putBoolean(KEY_USB_SOFTWARE_VOLUME, value).apply()
+    }
+
+    fun setConvertForLimitedDac(value: Boolean) {
+        convertForLimitedDac.value = value
+        prefs.edit().putBoolean(KEY_CONVERT_FOR_LIMITED_DAC, value).apply()
     }
 
     fun setPreferUsbDac(value: Boolean) {
@@ -1872,8 +2243,7 @@ object AppSettings {
     }
 
     fun setListenBrainzToken(value: String) {
-        listenBrainzToken.value = value
-        prefs.edit().putString(KEY_LISTENBRAINZ_TOKEN, value).apply()
+        writeAccountSecret(KEY_LISTENBRAINZ_TOKEN, value, listenBrainzToken)
     }
 
     fun setListenBrainzPrimaryArtistOnly(value: Boolean) {
@@ -1881,21 +2251,84 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_LISTENBRAINZ_PRIMARY_ARTIST_ONLY, value).apply()
     }
 
-    /** Writes through to the encrypted store; pass "" to disconnect. */
-    fun setDiscordToken(value: String) {
-        discordToken.value = value
-        host.discordToken = value.ifEmpty { null }
+    private fun loadDiscordSignIn() {
+        val storedDiscordToken = host.discordToken.orEmpty()
+        val refused = storedDiscordToken.isNotEmpty() && prefs.getBoolean(KEY_DISCORD_SIGN_IN_REFUSED, false)
+        val signIn = _discordSignIn.value.takeIf { it.token == storedDiscordToken && it.refused == refused }
+            ?: DiscordSignIn(storedDiscordToken, refused)
+        val profile = if (!refused && storedDiscordToken.isNotEmpty() &&
+            prefs.getString(KEY_DISCORD_PROFILE_OWNER, null) == discordProfileOwner(storedDiscordToken)
+        ) {
+            DiscordProfile(
+                signIn,
+                prefs.getString(KEY_DISCORD_USERNAME, "").orEmpty(),
+                prefs.getString(KEY_DISCORD_NAME, "").orEmpty(),
+                prefs.getString(KEY_DISCORD_AVATAR, null),
+            )
+        } else null
+        publishDiscordProfile(profile)
+        discordToken.value = storedDiscordToken
+        _discordSignIn.value = signIn
     }
 
-    fun setDiscordAccount(username: String, name: String, avatar: String?) {
-        discordUsername.value = username
-        discordName.value = name
-        discordAvatar.value = avatar.orEmpty()
-        prefs.edit()
-            .putString(KEY_DISCORD_USERNAME, username)
-            .putString(KEY_DISCORD_NAME, name)
-            .putString(KEY_DISCORD_AVATAR, avatar.orEmpty())
-            .apply()
+    /** Writes through to the encrypted store; pass "" to disconnect. */
+    fun setDiscordToken(value: String, verifiedProfile: UserInfo? = null) {
+        kotlinx.atomicfu.locks.synchronized(discordSignInLock) {
+            val current = _discordSignIn.value
+            if (verifiedProfile == null && current.token == value && !current.refused) return
+            if (!host.saveDiscordToken(value.ifEmpty { null })) {
+                loadDiscordSignIn()
+                return
+            }
+            val signIn = DiscordSignIn(value)
+            val profile = verifiedProfile?.let { DiscordProfile(signIn, it.username, it.name, it.avatar) }
+            persistDiscordProfile(prefs.edit().remove(KEY_DISCORD_SIGN_IN_REFUSED), profile)
+            publishDiscordProfile(profile)
+            discordToken.value = value
+            _discordSignIn.value = signIn
+        }
+    }
+
+    fun refuseDiscordSignIn(signIn: DiscordSignIn): Boolean =
+        kotlinx.atomicfu.locks.synchronized(discordSignInLock) {
+            if (_discordSignIn.value !== signIn || signIn.refused || signIn.token.isEmpty()) {
+                return@synchronized false
+            }
+            prefs.edit().putBoolean(KEY_DISCORD_SIGN_IN_REFUSED, true).apply()
+            publishDiscordProfile(null)
+            _discordSignIn.value = DiscordSignIn(signIn.token, refused = true)
+            true
+        }
+
+    fun updateDiscordProfile(signIn: DiscordSignIn, info: UserInfo) {
+        kotlinx.atomicfu.locks.synchronized(discordSignInLock) {
+            if (_discordSignIn.value !== signIn || signIn.refused || signIn.token.isEmpty()) return
+            val profile = DiscordProfile(signIn, info.username, info.name, info.avatar)
+            persistDiscordProfile(prefs.edit(), profile)
+            publishDiscordProfile(profile)
+        }
+    }
+
+    private fun publishDiscordProfile(profile: DiscordProfile?) {
+        _discordProfile.value = profile
+        discordUsername.value = profile?.username.orEmpty()
+        discordName.value = profile?.name.orEmpty()
+        discordAvatar.value = profile?.avatar.orEmpty()
+    }
+
+    private fun discordProfileOwner(token: String) = token.encodeUtf8().sha256().hex()
+
+    private fun persistDiscordProfile(editor: Prefs.Editor, profile: DiscordProfile?) {
+        editor.remove(KEY_DISCORD_PROFILE_OWNER)
+        if (profile == null) {
+            editor.remove(KEY_DISCORD_USERNAME).remove(KEY_DISCORD_NAME).remove(KEY_DISCORD_AVATAR)
+        } else {
+            editor.putString(KEY_DISCORD_USERNAME, profile.username)
+                .putString(KEY_DISCORD_NAME, profile.name)
+                .putString(KEY_DISCORD_AVATAR, profile.avatar.orEmpty())
+                .putString(KEY_DISCORD_PROFILE_OWNER, discordProfileOwner(profile.signIn.token))
+        }
+        editor.apply()
     }
 
     fun setDiscordRpcEnabled(value: Boolean) {
@@ -1982,6 +2415,7 @@ object AppSettings {
         librarySort.value = value
         prefs.edit().putString(KEY_LIBRARY_SORT, value.name).apply()
     }
+
 
     fun setDetailSongSort(browseId: String, value: SongSort) {
         detailSongSorts.value = detailSongSorts.value + (browseId to value)
@@ -2185,7 +2619,6 @@ object AppSettings {
     /** Forgets the account: token and cached profile. */
     fun clearDiscordAccount() {
         setDiscordToken("")
-        setDiscordAccount("", "", null)
     }
 
     // ── Backup ──────────────────────────────────────────────────────────────
@@ -2223,9 +2656,101 @@ object AppSettings {
      */
     fun importPrefs(values: Map<String, Any?>) {
         if (!this::prefs.isInitialized) return
-        val kept = host.dumpPrefs().filterKeys { it in SECRETS || it in DEVICE_LOCAL }
-        host.replacePrefs(kept + values.filterKeys { it !in SECRETS && it !in DEVICE_LOCAL })
-        reload()
+        kotlinx.atomicfu.locks.synchronized(discordSignInLock) {
+            val kept = host.dumpPrefs().filterKeys { it in SECRETS || it in DEVICE_LOCAL }
+            host.replacePrefs(kept + values.filterKeys { it !in SECRETS && it !in DEVICE_LOCAL })
+            reload()
+        }
+    }
+
+    /**
+     * Account tokens that [AppSettingsHost.managesAccountSecrets] moves out of
+     * the plain settings file. That file is in Android's cloud backup and
+     * device-to-device transfer, and these grant access to the user's
+     * accounts, so they live in the encrypted store, which is excluded.
+     */
+    private val ACCOUNT_SECRETS = setOf(
+        KEY_LASTFM_SESSION_KEY,
+        KEY_LASTFM_API_KEY,
+        KEY_LASTFM_SECRET,
+        KEY_LISTENBRAINZ_TOKEN,
+        KEY_SPOTIFY_SPDC_TOKEN,
+        KEY_PAXSENIX_API_KEY,
+    )
+
+    private fun migrateTranslationSecret(key: String): String {
+        val legacy = prefs.getString(key, "").orEmpty()
+        val existing = host.readTranslationSecret(key).getOrElse {
+            unreadableTranslationSecrets += key
+            return legacy
+        }
+        if (legacy.isEmpty()) {
+            if (prefs.contains(key)) prefs.edit().remove(key).apply()
+            return existing.orEmpty()
+        }
+        val target = existing?.takeIf { it.isNotEmpty() } ?: legacy
+        val persisted = host.saveTranslationSecret(key, target) &&
+            host.readTranslationSecret(key).getOrNull() == target
+        if (persisted) prefs.edit().remove(key).apply()
+        return target
+    }
+
+    /** Moves any value an older version left in plain prefs into the host's store. */
+    private fun migrateAccountSecrets() {
+        if (!host.managesAccountSecrets) return
+        for (key in ACCOUNT_SECRETS) {
+            val legacy = prefs.getString(key, "").orEmpty()
+            if (legacy.isNotEmpty()) {
+                // A downgraded version can change the plain token without seeing the encrypted one.
+                if (saveLegacyAccountSecret(key, legacy)) host.removePreferenceDurably(prefs.s, key)
+            } else if (prefs.contains(key)) {
+                host.removePreferenceDurably(prefs.s, key)
+            }
+        }
+    }
+
+    private fun saveLegacyAccountSecret(key: String, legacy: String): Boolean =
+        host.setAccountSecret(key, legacy) && host.accountSecret(key) == legacy
+
+    private fun readAccountSecret(key: String): String =
+        if (host.managesAccountSecrets) {
+            prefs.getString(key, "").orEmpty().ifEmpty { host.accountSecret(key).orEmpty() }
+        } else {
+            prefs.getString(key, "").orEmpty()
+        }
+
+    /** Publishes [value] to [flow] only after durable persistence succeeds. */
+    private fun writeAccountSecret(key: String, value: String, flow: MutableStateFlow<String>) {
+        if (host.managesAccountSecrets) {
+            if (value.isEmpty()) {
+                // Unconditional: an earlier async removal can hide a plain copy still on disk, which the next launch would migrate back.
+                if (!host.removePreferenceDurably(prefs.s, key)) {
+                    flow.value = readAccountSecret(key)
+                    return
+                }
+                val persisted = host.setAccountSecret(key, value)
+                if (!persisted) {
+                    flow.value = readAccountSecret(key)
+                    return
+                }
+                flow.value = value
+            } else {
+                // Write the new encrypted token first so an unwritable secure store never destroys a newer legacy token.
+                val persisted = host.setAccountSecret(key, value) && host.accountSecret(key) == value
+                if (!persisted) {
+                    flow.value = readAccountSecret(key)
+                    return
+                }
+                if (!host.removePreferenceDurably(prefs.s, key)) {
+                    flow.value = readAccountSecret(key)
+                    return
+                }
+                flow.value = value
+            }
+        } else {
+            prefs.edit().putString(key, value).apply()
+            flow.value = value
+        }
     }
 
     /**
@@ -2239,6 +2764,9 @@ object AppSettings {
         KEY_LISTENBRAINZ_TOKEN,
         KEY_SPOTIFY_SPDC_TOKEN,
         KEY_PAXSENIX_API_KEY,
+        KEY_MICROSOFT_TRANSLATOR_KEY,
+        KEY_GEMINI_API_KEY,
+        KEY_CLAUDE_API_KEY,
     )
 
     /**
@@ -2259,6 +2787,12 @@ object AppSettings {
         KEY_LOCAL_MUSIC_FOLDER_URI,
         KEY_LAST_VERSION_CODE,
         KEY_ONBOARDING_COMPLETE,
+        KEY_SPOTIFY_PROFILE_CACHE,
+        KEY_DISCORD_SIGN_IN_REFUSED,
+        KEY_DISCORD_PROFILE_OWNER,
+        KEY_DISCORD_USERNAME,
+        KEY_DISCORD_NAME,
+        KEY_DISCORD_AVATAR,
     )
 
     const val DEFAULT_CACHE_LIMIT_BYTES = 512L * 1024 * 1024
@@ -2306,6 +2840,10 @@ object AppSettings {
     private const val KEY_SKIP_SILENCE = "skip_silence"
     private const val KEY_OUTPUT_PCM_MODE = "output_pcm_mode"
     private const val KEY_PREFER_USB_DAC = "prefer_usb_dac"
+    private const val KEY_BIT_PERFECT_MODE = "bit_perfect_mode"
+    private const val KEY_USB_ALLOW_FIXED_VOLUME = "usb_allow_fixed_volume"
+    private const val KEY_USB_SOFTWARE_VOLUME = "usb_software_volume"
+    private const val KEY_CONVERT_FOR_LIMITED_DAC = "convert_for_limited_dac"
     private const val KEY_LOUDNESS_NORMALIZATION = "loudness_normalization"
     private const val KEY_LOUDNESS_OFF_ON_SPEAKER = "loudness_off_on_speaker"
     private const val KEY_DOLBY_ATMOS = "dolby_atmos"
@@ -2325,6 +2863,10 @@ object AppSettings {
     private const val KEY_SHUFFLE_ENABLED = "shuffle_enabled"
     private const val KEY_REPEAT_MODE = "repeat_mode"
     private const val KEY_NERD_STATS = "show_nerd_stats"
+    private const val KEY_SHOW_AUDIO_SOURCE = "show_audio_source"
+    private const val KEY_SHOW_LOSSLESS_REASON = "show_lossless_reason"
+    private const val KEY_SHOW_TOTAL_DURATION = "show_total_duration"
+    private const val KEY_CONTINUOUS_SESSION_LOG = "continuous_session_log"
     private const val KEY_BEST_PART = "show_best_part"
     private const val KEY_LOCK_SCREEN_PLAYER = "lock_screen_player"
     private const val KEY_LOCK_SCREEN_LYRICS_INTERACTIVE = "lock_screen_lyrics_interactive"
@@ -2341,9 +2883,12 @@ object AppSettings {
     private const val KEY_HIDE_SONG_STATUS = "hide_song_status"
     private const val KEY_SHOW_QUEUE_HISTORY = "show_queue_history"
     private const val KEY_SWIPE_TO_PLAY_NEXT = "swipe_to_play_next"
+    private const val KEY_SHOW_ADD_TO_END_OF_QUEUE = "show_add_to_end_of_queue"
+    private const val KEY_FAST_COVER_TRANSITION = "fast_cover_transition"
     private const val KEY_HIDE_AI_SONGS = "hide_ai_songs"
     private const val KEY_LYRICS_CARD_LOGO = "lyrics_card_logo"
     private const val KEY_DONT_REPEAT_SUGGESTIONS = "dont_repeat_suggestions"
+    private const val KEY_KEEP_AUTOPLAY_IN_REPEAT_ONE = "keep_autoplay_in_repeat_one"
     private const val KEY_AUTOPLAY_QUEUE_SIZE = "autoplay_queue_size"
     private const val KEY_PREFER_MUSIC_ONLY = "prefer_music_only"
     private const val KEY_MINI_PLAYER_VIDEO = "mini_player_video"
@@ -2357,6 +2902,16 @@ object AppSettings {
     private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
     private const val KEY_TRACK_LYRICS_OFFSET_PREFIX = "track_lyrics_offset_"
     private const val KEY_TRANSLATION_LANGUAGE = "translation_language"
+    private const val KEY_TRANSLATION_PROVIDER = "translation_provider"
+    private const val KEY_MICROSOFT_TRANSLATOR_KEY = "microsoft_translator_key"
+    private const val KEY_MICROSOFT_TRANSLATOR_REGION = "microsoft_translator_region"
+    private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+    private const val KEY_GEMINI_MODEL = "gemini_model"
+    private const val KEY_CLAUDE_API_KEY = "claude_api_key"
+    private const val KEY_CLAUDE_MODEL = "claude_model"
+    private const val KEY_TRANSLATION_PROMPT = "translation_prompt"
+    private const val KEY_ALSONG_PINS = "alsong_pins"
+    private const val MAX_ALSONG_PINS = 1000
     private const val KEY_RETAIN_LYRICS_MODE = "retain_lyrics_mode"
     private const val KEY_ANIMATED_CANVAS = "animated_canvas"
     private const val KEY_CANVAS_OVER_CELLULAR = "canvas_over_cellular"
@@ -2427,11 +2982,15 @@ object AppSettings {
     private const val KEY_LISTENBRAINZ_TOKEN = "listenbrainz_token"
     private const val KEY_LISTENBRAINZ_PRIMARY_ARTIST_ONLY = "listenbrainz_primary_artist_only"
     private const val KEY_SPOTIFY_SPDC_TOKEN = "spotify_spdc_token"
+    private const val KEY_SPOTIFY_PROFILE_CACHE = "spotify_profile_cache"
+    private const val KEY_SPOTIFY_LIKE_SYNC = "spotify_like_sync"
 
     private const val KEY_DISCORD_USERNAME = "discord_username"
     private const val KEY_DISCORD_NAME = "discord_name"
     private const val KEY_DISCORD_AVATAR = "discord_avatar"
     private const val KEY_DISCORD_RPC_ENABLED = "discord_rpc_enabled"
+    private const val KEY_DISCORD_SIGN_IN_REFUSED = "discord_sign_in_refused"
+    private const val KEY_DISCORD_PROFILE_OWNER = "discord_profile_owner"
     private const val KEY_DISCORD_USE_DETAILS = "discord_use_details"
     private const val KEY_DISCORD_SHOW_AUDIO_QUALITY = "discord_show_audio_quality"
     private const val KEY_DISCORD_ADVANCED_MODE = "discord_advanced_mode"

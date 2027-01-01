@@ -10,16 +10,24 @@
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
+        <!-- Media controllers with notification access (Galaxy Watch plugin): their uid must resolve to a package. -->
+        <intent>
+            <action android:name="android.service.notification.NotificationListenerService" />
+        </intent>
     </queries>
     <!-- Tells Wi-Fi from mobile data, so the matching quality ceiling applies. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Bit-perfect output: setting Android 14's preferred mixer attributes
+         for a USB DAC. A normal permission, granted at install. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <!-- "Display over other apps": lets the lock-screen player start from the
          background as the screen comes on. Asked for only when that setting is on. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <!-- The lock-screen player's fallback without "Display over other apps": a
-         full-screen notification that opens it. -->
-    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- Lock screen setup's "Battery: no restrictions" row asks with the system dialog. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -69,6 +77,7 @@
         android:allowBackup="true"
         android:appCategory="audio"
         android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -118,6 +127,23 @@
         <activity android:name=".proxy.AppProxySettingsActivity" android:exported="false" />
         <activity android:name=".proxy.AppProxyRelaunchActivity" android:exported="false"
             android:process=":proxy_relaunch" android:excludeFromRecents="true" android:noHistory="true" />
+        <service
+            android:name=".widget.PlaybackTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_widget_play"
+            android:label="@string/tile_playback"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+        <activity
+            android:name=".widget.PlaybackShortcutActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay" />
         <activity
             android:name=".recognition.RecognizeActivity"
             android:exported="false"
@@ -257,6 +283,19 @@
                 <data android:scheme="http" />
                 <data android:scheme="https" />
                 <data android:host="youtu.be" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="open.spotify.com" />
+                <data android:host="play.spotify.com" />
+                <data android:pathPrefix="/track/" />
+                <data android:pathPrefix="/playlist/" />
+                <data android:pathPattern="/intl-.*/track/.*" />
+                <data android:pathPattern="/intl-.*/playlist/.*" />
             </intent-filter>
 
             <!-- Public Listen Together invites. autoVerify makes a tap open
@@ -530,6 +569,16 @@
         <receiver
             android:name=".data.sources.LosslessReminderReceiver"
             android:exported="false" />
+
+        <!-- Re-arms lossless renewal alarms after reboot or update (protected system broadcasts). -->
+        <receiver
+            android:name=".data.sources.LosslessAlarmRestoreReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name="androidx.media3.session.MediaButtonReceiver"

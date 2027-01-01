@@ -148,6 +148,21 @@ object KaraokeStems {
         wake()
     }
 
+    /** Retires superseded renditions of [track] other than [keepKey], freeing their decoders and cache files. */
+    fun retainRendition(track: String, keepKey: String?) {
+        var changed = false
+        synchronized(guard) {
+            val stale = live.values.filter { it.track == track && it.key != keepKey }
+            for (stems in stale) {
+                live.remove(stems.key)
+                stems.retire()
+                retired.addLast(stems)
+                changed = true
+            }
+        }
+        if (changed) wake()
+    }
+
     /** Something changed — karaoke on, a model ready, a new track — that may give the worker work. */
     fun wake() {
         wakeup.signal()

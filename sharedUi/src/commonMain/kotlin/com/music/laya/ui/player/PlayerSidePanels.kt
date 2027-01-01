@@ -11,6 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.laya.data.lyrics.LyricLine
 import com.music.laya.data.lyrics.LyricsSource
+import com.music.laya.data.lyrics.SavedLyricsStatus
+import com.music.laya.data.lyrics.lyricsContentHash
 import com.music.laya.data.model.Song
 import com.music.laya.playback.PlaybackPosition
 import com.music.laya.sharedui.resources.*
@@ -46,9 +48,26 @@ fun LyricsSidePanel(
     lyricsUnavailable: Boolean,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    onSearchLyrics: ((title: String, artist: String) -> Unit)? = null,
+    onPickAlsongLyrics: ((com.music.laya.data.lyrics.Alsong.Candidate) -> Unit)? = null,
+    pickedAlsongId: String? = null,
+    savedLyricsStatus: SavedLyricsStatus = SavedLyricsStatus(),
+    onSaveCurrentLyrics: (() -> Unit)? = null,
 ) {
     val haptics = rememberHaptics()
-    val trackOffsetKey = rememberTrackLyricsOffsetKey(song, lyricsSource, lyrics)
+    val displayedContentHash = remember(lyrics) { lyrics?.let(::lyricsContentHash) }
+    val showingSavedSnapshot = savedLyricsStatus.hasSavedLyrics &&
+        lyricsSource != null &&
+        lyricsSource == savedLyricsStatus.savedSource &&
+        (lyricsSource != LyricsSource.ALSONG || savedLyricsStatus.savedAlsongId == null || pickedAlsongId == savedLyricsStatus.savedAlsongId) &&
+        (savedLyricsStatus.savedContentHash == null || displayedContentHash == savedLyricsStatus.savedContentHash)
+    val trackOffsetKey = rememberTrackLyricsOffsetKey(
+        song,
+        lyricsSource,
+        lyrics,
+        savedOffsetKey = savedLyricsStatus.savedOffsetKey.takeIf { showingSavedSnapshot },
+        embeddedFallback = savedLyricsStatus.showingEmbeddedFallback,
+    )
     val lyricsOffset = effectiveLyricsOffset(trackOffsetKey)
     val lyricsPlayhead = rememberLyricPlayhead(position, lyricsOffset)
     val seekToLyric: (Long) -> Unit = { lineTimeMs ->
@@ -65,6 +84,7 @@ fun LyricsSidePanel(
         lyricsUnavailable = lyricsUnavailable,
         loadingText = lyricsLoadingText,
         haptics = haptics,
+        lyricsSaved = showingSavedSnapshot,
     )
     // The provider drawer frosts this column, not the page beside it.
     val haze = remember { HazeState() }
@@ -131,6 +151,15 @@ fun LyricsSidePanel(
                 states = lyricsProviderStates,
                 onSelect = onSelectLyricsProvider,
                 onDismiss = { showLyricsProviders = false },
+                searchTitle = com.music.laya.data.lyrics.cleanLyricsTitle(song.title),
+                searchArtist = com.music.laya.data.lyrics.cleanLyricsArtist(song.artist),
+                onSearch = onSearchLyrics,
+                onPickAlsong = onPickAlsongLyrics,
+                pickedAlsongId = pickedAlsongId,
+                searchKey = song.videoId,
+                savedLyricsStatus = savedLyricsStatus,
+                displayedMatchesSaved = showingSavedSnapshot,
+                onSaveCurrentLyrics = onSaveCurrentLyrics,
             )
         }
     }
@@ -142,6 +171,7 @@ fun QueueSidePanel(
     queue: List<Song>,
     queueIndex: Int,
     autoplayEnabled: Boolean,
+    autoplayPausedByRepeat: Boolean = false,
     onJumpTo: (Int) -> Unit,
     onRemove: (Int) -> Unit,
     onMove: (Int, Int) -> Unit,
@@ -153,6 +183,7 @@ fun QueueSidePanel(
         queue = queue,
         currentIndex = queueIndex,
         autoplayEnabled = autoplayEnabled,
+        autoplayPausedByRepeat = autoplayPausedByRepeat,
         controlsLocked = rememberControlsLocked(),
         onJumpTo = onJumpTo,
         onRemove = onRemove,

@@ -23,10 +23,12 @@ suspend fun fetchExternalAsset(
     imageUrl: String,
     userAgent: String? = null,
     superPropertiesBase64: String? = null,
+    onFallback: ((Throwable?, Int?) -> Unit)? = null,
 ): String? {
     if (imageUrl.startsWith("mp:")) return imageUrl
     val api = "https://discord.com/api/v9/applications/$applicationId/external-assets"
-    return runCatching {
+    var status: Int? = null
+    val result = runCatching {
         val response = client.post(api) {
             header("Authorization", token)
             header("User-Agent", userAgent ?: "Discord-Android/314013;RNA")
@@ -34,9 +36,13 @@ suspend fun fetchExternalAsset(
             header("Content-Type", "application/json")
             setBody("{\"urls\":[\"$imageUrl\"]}")
         }
+        status = response.status.value
         val text = response.body<String>()
         val json = Json { ignoreUnknownKeys = true }
         val list = json.decodeFromString<List<ExternalAssetResponse>>(text)
         list.firstOrNull()?.externalAssetPath?.let { "mp:$it" }
-    }.getOrNull()
+    }
+    val asset = result.getOrNull()
+    if (asset == null) onFallback?.invoke(result.exceptionOrNull(), status)
+    return asset
 }

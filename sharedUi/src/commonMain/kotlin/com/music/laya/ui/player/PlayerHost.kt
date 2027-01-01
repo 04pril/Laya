@@ -180,6 +180,9 @@ interface PlayerHost {
     /** A short, non-blocking notice — a Toast on the phone. */
     fun showMessage(message: String)
 
+    /** The player menu's "Copy log" for [song]: its track log on the clipboard, and a notice saying so. */
+    fun copyTrackLog(song: Song)
+
     /** The full signal-chain readout, opened from the output drawer. */
     @Composable
     fun AudioPipelineDialog(hazeState: HazeState, isPlaying: Boolean, onDismiss: () -> Unit)
@@ -193,11 +196,22 @@ interface PlayerHost {
      */
     val watchOutput: StateFlow<WatchOutputUi> get() = NoWatch
 
+    /**
+     * True while bit-perfect output is ready (a mode is on and its device is
+     * attached): the effects the player offers — reverb, karaoke — are
+     * bypassed then, so their controls lock rather than do nothing.
+     */
+    val bitPerfectReady: StateFlow<Boolean> get() = NoBitPerfect
+
     /** The output drawer opening: look for a watch in reach again. */
     fun refreshWatchOutput() = Unit
 
     /** Make the watch the speaker. */
     fun selectWatchOutput() = Unit
+
+    val connectOutput: StateFlow<ConnectOutputUi> get() = NoConnect
+
+    fun openConnectPicker() = Unit
 
     /** The device picker the output drawer's Cast row opens, in the pipeline dialog's card. */
     @Composable
@@ -260,6 +274,17 @@ internal fun MusicVideoSurface(
 
 private val NoWatch = MutableStateFlow(WatchOutputUi())
 
+private val NoConnect = MutableStateFlow(ConnectOutputUi())
+
+data class ConnectOutputUi(
+    val available: Boolean = false,
+    val title: String = "",
+    val subtitle: String = "",
+    val active: Boolean = false,
+)
+
+private val NoBitPerfect = MutableStateFlow(false)
+
 /** What the output drawer needs to draw the watch's row. */
 data class WatchOutputUi(
     /** A watch with Laya on it is in reach. False (and not [active]) hides the row. */
@@ -321,6 +346,12 @@ interface PlayerSettingsSource {
      */
     val reverbEnabled: StateFlow<Boolean>
     val showNerdStats: StateFlow<Boolean>
+    /** The serving source's name beside the quality badge. */
+    val showAudioSource: StateFlow<Boolean>
+    /** That name opening the lossless lookup's outcome; only in force with [showAudioSource]. */
+    val showLosslessReason: StateFlow<Boolean>
+    /** The scrubber's right-hand time reads the track's length rather than what is left of it. */
+    val showTotalDuration: StateFlow<Boolean>
     /** Whether the "Best Part" button is offered on the artwork. */
     val showBestPart: StateFlow<Boolean>
     val smartAnalysis: StateFlow<SmartAnalysis>
@@ -342,6 +373,7 @@ interface PlayerSettingsSource {
     fun setLastPlayerScreen(value: LastPlayerScreen)
     fun setLyricsOffsetMs(value: Int)
     fun setReverbEnabled(value: Boolean)
+    fun setShowTotalDuration(value: Boolean)
 }
 
 /** The player's name for the installed host's settings, read where AppSettings used to be. */
@@ -391,7 +423,8 @@ data class PartyUi(
 )
 
 sealed interface LyricsTranslationResult {
-    data class Translated(val lines: List<LyricLine>) : LyricsTranslationResult
+    /** [engine]: the translator that answered, by name ("" when the host does not say). */
+    data class Translated(val lines: List<LyricLine>, val engine: String = "") : LyricsTranslationResult
     data class SameLanguage(val language: String) : LyricsTranslationResult
     data object Unavailable : LyricsTranslationResult
 }

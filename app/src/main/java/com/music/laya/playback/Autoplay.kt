@@ -77,6 +77,37 @@ fun autoplayQueueNeedsRefresh(
     currentIndex >= 0 &&
     currentIndex == itemCount - 1
 
+fun isAutoplayPausedByRepeat(repeatMode: Int, keepInRepeatOne: Boolean = false): Boolean =
+    AutoplayRepeatPolicy.isPausedByRepeat(repeatMode, keepInRepeatOne)
+
+/**
+ * Resolves a press of the AutoPlay control. While repeat is suspending AutoPlay,
+ * tapping AutoPlay turns repeat off and leaves AutoPlay enabled instead of
+ * silently turning off a setting that was only paused.
+ */
+fun resolveAutoplayToggle(
+    currentlyEnabled: Boolean,
+    repeatMode: Int,
+    keepInRepeatOne: Boolean = false,
+): AutoplayToggleDecision =
+    AutoplayRepeatPolicy.resolveToggle(currentlyEnabled, repeatMode, keepInRepeatOne)
+
+/**
+ * Whether a swallowed in-place swap (such as a music-video to audio-only switch)
+ * should re-arm AutoPlay for [currentMediaId]. A same-id quality upgrade whose
+ * seed already matches keeps its in-flight load; a version swap changes the id
+ * and invalidated the old job, so AutoPlay must be re-armed for the new id.
+ */
+fun shouldRearmAutoplayAfterSwap(
+    currentMediaId: String?,
+    lastSeed: String?,
+): Boolean {
+    if (currentMediaId == null) return false
+    if (lastSeed == null) return true
+    if (currentMediaId != lastSeed) return true
+    return false
+}
+
 /**
  * Loads, de-duplicates and resolves one AutoPlay batch. The playback service is
  * the only caller for the AutoPlay toggle; the player UI's explicit radio start

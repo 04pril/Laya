@@ -19,9 +19,12 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.VerticalAlignBottom
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -48,6 +51,8 @@ import com.music.laya.data.model.UserPlaylist
 import com.music.laya.data.model.artworkAt
 import com.music.laya.download.DownloadState
 import com.music.laya.download.Downloads
+import com.music.laya.sharedui.resources.Res as SharedRes
+import com.music.laya.sharedui.resources.export_to_ytm
 import com.music.laya.ui.icons.LayaIcons
 import java.util.Locale
 
@@ -134,6 +139,7 @@ fun BrowseActionsSheet(
     target: BrowseTarget,
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
+    onAddToEndOfQueue: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     onPlay: (() -> Unit)? = null,
     onShuffle: (() -> Unit)? = null,
@@ -156,6 +162,8 @@ fun BrowseActionsSheet(
     isPinned: Boolean = false,
     onTogglePin: (() -> Unit)? = null,
     onRename: ((String) -> Unit)? = null,
+    /** Opens Add songs; under the same rule as [onRename]. */
+    onAddSongs: (() -> Unit)? = null,
     /**
      * Opens the reorder page for one of the account's own playlists — set
      * under the same rule as [onRename], since YouTube refuses to rearrange a
@@ -184,6 +192,7 @@ fun BrowseActionsSheet(
      */
     onRenameInSheet: (() -> Unit)? = null,
     startRenaming: Boolean = false,
+    onExportToYtm: (() -> Unit)? = null,
 ) {
     val menu = presentation == SongActionsPresentation.Menu
     var renaming by remember { mutableStateOf(startRenaming) }
@@ -224,6 +233,13 @@ fun BrowseActionsSheet(
                 stringResource(R.string.add_to_queue),
                 onClick = onAddToQueue,
             )
+            onAddToEndOfQueue?.let { addToEnd ->
+                ActionRow(
+                    Icons.Rounded.VerticalAlignBottom,
+                    stringResource(R.string.add_to_end_of_queue),
+                    onClick = addToEnd,
+                )
+            }
             onDownloadAll?.let { download ->
                 // Saying which of the three it is, rather than offering the same row
                 // whatever the state — this is where a release is asked for now that
@@ -265,6 +281,13 @@ fun BrowseActionsSheet(
                     onClick = download,
                 )
             }
+            onExportToYtm?.let {
+                ActionRow(
+                    Icons.Rounded.FileUpload,
+                    org.jetbrains.compose.resources.stringResource(SharedRes.string.export_to_ytm),
+                    onClick = it,
+                )
+            }
             onOpen?.let {
                 ActionRow(
                     LayaIcons.ChevronRight,
@@ -282,6 +305,7 @@ fun BrowseActionsSheet(
                     onClick = it,
                 )
             }
+            onAddSongs?.let { ActionRow(Icons.Rounded.Add, stringResource(R.string.add_songs), onClick = it) }
             if (onRename != null) {
                 ActionRow(Icons.Rounded.Edit, stringResource(R.string.rename)) {
                     if (menu && onRenameInSheet != null) {

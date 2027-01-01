@@ -5,6 +5,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
@@ -95,7 +97,7 @@ fun HomeLayoutScreen(
                 modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp),
             )
             Text(
-                stringResource(Res.string.home_sections_recents_pinned),
+                stringResource(Res.string.home_sections_subtitle),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
@@ -144,6 +146,28 @@ fun HomeLayoutScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = GROUP_INSET + 4.dp, end = GROUP_INSET, top = 26.dp, bottom = 8.dp),
             )
+            val recentsId = HomeSection.RECENTS.id
+            val recentsTitle = if (korean) HomeSection.RECENTS.korean else HomeSection.RECENTS.english
+            val recentsVisible = layout.isVisible(recentsId, profile)
+            SettingsGroup(topSpacing = 0.dp) {
+                SettingsRow(
+                    title = recentsTitle,
+                    subtitle = stringResource(Res.string.home_sections_recents_pinned),
+                    onClick = { HomeLayoutPreferences.setVisible(recentsId, !recentsVisible) },
+                    trailing = {
+                        Switch(
+                            checked = recentsVisible,
+                            onCheckedChange = { HomeLayoutPreferences.setVisible(recentsId, it) },
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedBorderColor = MaterialTheme.colorScheme.primary,
+                            ),
+                            modifier = Modifier.semantics { contentDescription = recentsTitle },
+                        )
+                    },
+                )
+            }
+            Spacer(Modifier.height(10.dp))
         }
         items(reorder.order, key = { it }) { id ->
             val section = known[id]
@@ -205,32 +229,19 @@ fun HomeLayoutScreen(
         }
     }
     if (choosing) {
-        HomePlaylistPicker(
-            signedIn = profile != null,
-            selected = selected,
-            onAdd = { item ->
-                val current = HomeLayoutPreferences.layout.value.playlists(profile)
-                HomeLayoutPreferences.setPlaylists(profile, current + item)
-            },
-            onToggle = { item ->
-                val current = HomeLayoutPreferences.layout.value.playlists(profile)
-                HomeLayoutPreferences.setPlaylists(profile,
-                    if (current.any { it.id == item.id }) current.filterNot { it.id == item.id } else current + item)
-            },
-            onDismiss = { choosing = false },
-        )
+        HomePlaylistPicker(profile, selected, onDismiss = { choosing = false })
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HomePlaylistPicker(
-    signedIn: Boolean,
+internal fun HomePlaylistPicker(
+    profile: String?,
     selected: List<HomePlaylist>,
-    onToggle: (HomePlaylist) -> Unit,
-    onAdd: (HomePlaylist) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val signedIn = profile != null
+    val onToggle: (HomePlaylist) -> Unit = { HomeLayoutPreferences.togglePlaylist(profile, it) }
     var query by rememberSaveable { mutableStateOf("") }
     var url by rememberSaveable { mutableStateOf("") }
     var urlMessage by remember { mutableStateOf<StringResource?>(null) }
@@ -261,7 +272,6 @@ private fun HomePlaylistPicker(
         }
     }
 
-    val checked = selected.mapTo(mutableSetOf()) { it.id }
     fun addUrl() {
         if (adding || url.isBlank()) return
         val input = url
@@ -273,7 +283,8 @@ private fun HomePlaylistPicker(
                 if (item == null) {
                     urlMessage = Res.string.home_playlist_link_invalid
                 } else {
-                    onAdd(item)
+                    val current = HomeLayoutPreferences.layout.value.playlists(profile)
+                    HomeLayoutPreferences.setPlaylists(profile, current + item)
                     url = ""
                     urlMessage = Res.string.home_playlist_added
                 }
@@ -334,7 +345,6 @@ private fun HomePlaylistPicker(
                     disconnected = Res.string.home_playlists_sign_in,
                     query = query,
                     selected = selected.filterNot { it.id.startsWith(SPOTIFY_PAGE_PREFIX) },
-                    checked = checked,
                     onRetry = { retryYouTube++ },
                     onToggle = onToggle,
                 )
@@ -345,7 +355,6 @@ private fun HomePlaylistPicker(
                     disconnected = Res.string.home_playlist_spotify_connect,
                     query = query,
                     selected = selected.filter { it.id.startsWith(SPOTIFY_PAGE_PREFIX) },
-                    checked = checked,
                     onRetry = { retrySpotify++ },
                     onToggle = onToggle,
                 )
@@ -361,12 +370,12 @@ private fun LazyListScope.playlistGroup(
     disconnected: StringResource,
     query: String,
     selected: List<HomePlaylist>,
-    checked: Set<String>,
     onRetry: () -> Unit,
     onToggle: (HomePlaylist) -> Unit,
 ) {
     val available = if (connected) (result as? UiState.Success)?.data.orEmpty() else emptyList()
-    val matching = (selected + available).distinctBy(HomePlaylist::id).filter {
+    val unselected = available.filterNot { item -> selected.any { it.matches(item.id) } }
+    val matching = (selected + unselected).filter {
         it.title.contains(query.trim(), ignoreCase = true)
     }
     item {
@@ -390,7 +399,7 @@ private fun LazyListScope.playlistGroup(
     items(matching, key = { it.id }) { playlist ->
         ListItem(
             headlineContent = { Text(playlist.title) },
-            trailingContent = { Checkbox(checked = playlist.id in checked, onCheckedChange = null) },
+            trailingContent = { Checkbox(checked = playlist in selected, onCheckedChange = null) },
             modifier = Modifier.clickable { onToggle(playlist) },
         )
     }

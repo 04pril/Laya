@@ -30,6 +30,7 @@ import com.music.laya.auth.normalizeDataSyncId
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.checking
 import com.music.laya.sharedui.resources.close
+import com.music.laya.sharedui.resources.lossless_verify_proxy_unavailable
 import com.music.laya.sharedui.resources.profile_unavailable
 import com.music.laya.sharedui.resources.sign_in_youtube_music
 import com.music.laya.sharedui.resources.switch_profile_hint
@@ -105,20 +106,25 @@ internal fun IosLoginScreen(onClose: () -> Unit) {
     var pageReady by remember { mutableStateOf(false) }
     var checking by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
+    var proxyFailed by remember { mutableStateOf(false) }
     val delegate = remember { PageDelegate { url -> pageReady = url?.startsWith("https://$MUSIC_HOST") == true } }
+    val host = remember { IosNative.host }
+    val isolated = remember { host?.googleLoginUsesIsolatedStore() == true }
     val webView = remember {
         WKWebView(
             frame = CGRectMake(0.0, 0.0, 0.0, 0.0),
-            configuration = WKWebViewConfiguration().apply { websiteDataStore = WKWebsiteDataStore.defaultDataStore() },
+            configuration = WKWebViewConfiguration().apply {
+                websiteDataStore = if (isolated) WKWebsiteDataStore.nonPersistentDataStore() else WKWebsiteDataStore.defaultDataStore()
+            },
         ).also { it.customUserAgent = SAFARI_AGENT; it.navigationDelegate = delegate }
     }
     // Forget the previous Google login first, or the page waves straight through as the last account.
     androidx.compose.runtime.LaunchedEffect(Unit) {
-        if (IosNative.host?.configureBrowser(webView.configuration.websiteDataStore) == false) {
-            failed = true
+        if (host?.configureBrokerBrowser(webView.configuration.websiteDataStore) != true) {
+            proxyFailed = true
             return@LaunchedEffect
         }
-        IosAuth.clearGoogleCookies()
+        if (!isolated) IosAuth.clearGoogleCookies()
         webView.loadRequest(NSURLRequest.requestWithURL(NSURL.URLWithString(LOGIN_URL)!!))
     }
 
@@ -139,7 +145,13 @@ internal fun IosLoginScreen(onClose: () -> Unit) {
                 IconButton(onClick = onClose) { Icon(Icons.Rounded.Close, stringResource(Res.string.close)) }
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(Res.string.sign_in_youtube_music), style = MaterialTheme.typography.titleMedium)
-                    if (pageReady) {
+                    if (proxyFailed) {
+                        Text(
+                            stringResource(Res.string.lossless_verify_proxy_unavailable),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    } else if (pageReady) {
                         Text(
                             stringResource(if (failed) Res.string.profile_unavailable else Res.string.switch_profile_hint),
                             style = MaterialTheme.typography.bodySmall,
@@ -161,7 +173,8 @@ internal fun IosLoginScreen(onClose: () -> Unit) {
 
 /** The session as the live page has it, or null while mid-login / signed out. */
 private suspend fun capture(view: WKWebView): WebSession? {
-    val cookies = IosAuth.cookieHeader(MUSIC_HOST)?.takeIf(IosAuth::hasApiSid) ?: return null
+    val cookieStore = view.configuration.websiteDataStore.httpCookieStore
+    val cookies = IosAuth.cookieHeader(MUSIC_HOST, cookieStore)?.takeIf(IosAuth::hasApiSid) ?: return null
     val raw = suspendCoroutine<String?> { c -> view.evaluateJavaScript(YTCFG_PROBE) { r, _ -> c.resume(r as? String) } }
     val config = raw?.let { runCatching { Json.parseToJsonElement(it).jsonObject }.getOrNull() } ?: return null
     if ((config["loggedIn"] as? JsonPrimitive)?.content != "true") return null
@@ -174,6 +187,6 @@ private suspend fun capture(view: WKWebView): WebSession? {
         authUser = config.string("authUser"),
         visitorData = config.string("visitorData"),
         clientVersion = config.string("clientVersion"),
-        youTubeCookie = IosAuth.cookieHeader("www.youtube.com"),
+        youTubeCookie = IosAuth.cookieHeader("www.youtube.com", cookieStore),
     )
 }

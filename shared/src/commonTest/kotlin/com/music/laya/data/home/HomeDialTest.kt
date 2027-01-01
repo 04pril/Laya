@@ -1,6 +1,7 @@
 package com.music.laya.data.home
 
 import com.music.laya.data.model.HomeShelf
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.ShelfItem
 import com.music.laya.data.settings.HomeDialSource
 import kotlin.test.Test
@@ -39,6 +40,24 @@ class HomeDialTest {
         val entries = SpeedDial.entries(listOf(pin), listOf(track("a"), pin), listOf(track("b")), pageSize = 3, newReleases = setOf("a"))
         assertEquals(listOf("VLPLpin", "a", "b"), entries.map { it.item.dialId })
         assertTrue(entries[0].pinned && entries[1].isNewRelease)
+    }
+
+    @Test
+    fun keptTilesGainLiveEvidenceWithoutMovingOrLosingPrivateEvidence() {
+        val album = card("MPREalbum")
+        val private = track("savedpriv01").copy(partyCatalogueStatus = PartyCatalogueStatus.PRIVATE)
+        val public = track("livepub0001").copy(partyCatalogueStatus = PartyCatalogueStatus.PUBLIC)
+        val recent = track("livepriv001").copy(partyCatalogueStatus = PartyCatalogueStatus.PRIVATE)
+        val saved = listOf(album, recent.copy(partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED),
+            private, public.copy(partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED))
+        val live = SpeedDial.pool(
+            HomeDialSource.YOUTUBE,
+            listOf(HomeShelf("Speed dial", listOf(track("livepriv001"), public, track("savedpriv01"), album))),
+            listOf(recent, private.copy(partyCatalogueStatus = PartyCatalogueStatus.PUBLIC)),
+            emptyList(), emptySet(), withArtists = false,
+        )
+        val entries = SpeedDial.entries(emptyList(), saved, live, pageSize = saved.size, newReleases = emptySet())
+        assertEquals(listOf(album, recent, private, public), entries.map { it.item })
     }
 
     @Test

@@ -23,6 +23,7 @@ import com.music.laya.data.stats.ArtistFacts
 import com.music.laya.data.stats.ListeningStats
 import com.music.laya.data.TrackLog
 import com.music.laya.data.innertube.InnerTubeXResolver
+import com.music.laya.data.lyrics.DownloadedLyricsStore
 import com.music.laya.data.lyrics.LyricsTranslation
 import com.music.laya.data.sources.lossless.VerificationLoss
 import com.music.laya.ui.AppUi
@@ -48,18 +49,27 @@ import kotlinx.coroutines.launch
 
 private const val IMAGE_CACHE_BYTES = 100L * 1024 * 1024
 
+// Keychain accounts for the listener's translation keys; the names match the
+// preference keys the defaults used before, so a log line reads the same.
+private const val KEYCHAIN_MICROSOFT_TRANSLATOR_KEY = "microsoft_translator_key"
+private const val KEYCHAIN_GEMINI_API_KEY = "gemini_api_key"
+private const val KEYCHAIN_CLAUDE_API_KEY = "claude_api_key"
+
 /** Entry point called from Swift: hosts the UI with the Swift-side AVFoundation [engine]; [onStatusBarLight] tells the host VC which status bar icon colour the screen needs. */
-@OptIn(ExperimentalComposeUiApi::class)
+@OptIn(ExperimentalComposeUiApi::class, kotlinx.cinterop.ExperimentalForeignApi::class)
 fun MainViewController(
     engine: AudioEngine,
     cast: CastNative,
     /** Serves an HLS index on loopback; every segment is fetched with [headers] through the app's own URLSession. */
     registerTidalHls: (playlist: String, segments: List<String>, headers: Map<String, String>) -> String?,
+    /** Restarts the loopback HLS listener if iOS reclaimed it and returns the live URL for a retained playlist. */
+    reviveTidalHls: (url: String) -> String?,
     onStatusBarLight: (Boolean) -> Unit,
 ): UIViewController {
     // Not NSLog: Kotlin strings passed through its C varargs crash (EXC_BAD_ACCESS).
     DebugLog.sink = DebugLog.Sink { level, tag, message, error -> println("$tag/$level: $message ${error ?: ""}") }
     TrackLog.echo = { level, tag, message, error -> println("$tag/$level: $message ${error ?: ""}") }
+    com.music.laya.data.innertube.UploadedTracks.install(NSUserDefaultsSettings(NSUserDefaults.standardUserDefaults))
     val dir = NSFileManager.defaultManager
         .URLsForDirectory(NSApplicationSupportDirectory, NSUserDomainMask).first().let { (it as platform.Foundation.NSURL).path!! }
     val caches = NSFileManager.defaultManager
@@ -96,6 +106,33 @@ fun MainViewController(
             override val signatureApiUrl = SIGNATURE_API_URL
             override val lastfmApiKey = LASTFM_API_KEY
             override val lastfmSecret = LASTFM_SECRET
+
+            // The listener's own translation keys go in the Keychain, as
+            // Android keeps them in its encrypted store, not in
+            // NSUserDefaults (plain text in device backups). AppSettings moves
+            // any key an earlier build left in the defaults over on launch.
+            override val managesTranslationSecrets = true
+            override var microsoftTranslatorKey: String?
+                get() = Keychain.get(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY)
+                set(value) { Keychain.set(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY, value) }
+            override var geminiApiKey: String?
+                get() = Keychain.get(KEYCHAIN_GEMINI_API_KEY)
+                set(value) { Keychain.set(KEYCHAIN_GEMINI_API_KEY, value) }
+            override var claudeApiKey: String?
+                get() = Keychain.get(KEYCHAIN_CLAUDE_API_KEY)
+                set(value) { Keychain.set(KEYCHAIN_CLAUDE_API_KEY, value) }
+            override fun saveTranslationSecret(key: String, value: String?): Boolean = when (key) {
+                "microsoft_translator_key" -> Keychain.set(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY, value)
+                "gemini_api_key" -> Keychain.set(KEYCHAIN_GEMINI_API_KEY, value)
+                "claude_api_key" -> Keychain.set(KEYCHAIN_CLAUDE_API_KEY, value)
+                else -> false
+            }
+            override fun readTranslationSecret(key: String): Result<String?> = when (key) {
+                "microsoft_translator_key" -> Keychain.read(KEYCHAIN_MICROSOFT_TRANSLATOR_KEY)
+                "gemini_api_key" -> Keychain.read(KEYCHAIN_GEMINI_API_KEY)
+                "claude_api_key" -> Keychain.read(KEYCHAIN_CLAUDE_API_KEY)
+                else -> Result.success(null)
+            }
         },
     )
     com.music.laya.data.settings.IosCustomization.install(NSUserDefaultsSettings(NSUserDefaults.standardUserDefaults),
@@ -111,6 +148,12 @@ fun MainViewController(
     // The device's own listening record (Replay), under Application Support the way Android keeps it in filesDir.
     ListeningStats.init(dir.toPath() / ListeningStats.DIRECTORY)
     ArtistFacts.init(dir.toPath() / ArtistFacts.FILE_NAME)
+    // Beside Downloads, not inside it: IosDownloads.readIndex deletes files its index doesn't name.
+    val lyricsDir = (dir.toPath() / "DownloadedLyrics").also {
+        runCatching { okio.FileSystem.SYSTEM.createDirectories(it) }
+        platform.Foundation.NSURL.fileURLWithPath(it.toString()).setResourceValue(true, platform.Foundation.NSURLIsExcludedFromBackupKey, null)
+    }
+    DownloadedLyricsStore.init(lyricsDir)
     watchIosConnection()
     IosParty.install()
     com.music.laya.ui.screens.PartyPlatform.host = IosPartyPlatform
@@ -124,6 +167,7 @@ fun MainViewController(
         }
     }
     IosLongStream.register = registerTidalHls
+    IosLongStream.revive = reviveTidalHls
     SourceRegistry.init(IosSourcesHost)
     com.music.laya.data.sources.LosslessSource.watchExpiry(kotlinx.coroutines.MainScope()) { provider ->
         val notice = if (provider.session.verificationLoss.value == VerificationLoss.Rejected) {
@@ -139,6 +183,16 @@ fun MainViewController(
         val substitution = player?.song?.let(player::canSubstitute) ?: false
         "sources: " + SourceRegistry.active().joinToString(" > ") { it.displayName }.ifEmpty { "none" } +
             " substitution=$substitution mode=${com.music.laya.data.settings.IosCustomization.playbackMode.value.name}"
+    }
+    TrackLog.headerLines = {
+        val bundle = NSBundle.mainBundle
+        val version = bundle.objectForInfoDictionaryKey("CFBundleShortVersionString") ?: "?"
+        val build = bundle.objectForInfoDictionaryKey("CFBundleVersion") ?: "?"
+        val device = platform.UIKit.UIDevice.currentDevice
+        listOf(
+            "build: $version ($build)",
+            "device: ${device.model}, iOS ${device.systemVersion}",
+        )
     }
     DetailExtras.host = IosDetailHost
     IosSpotify.restore()

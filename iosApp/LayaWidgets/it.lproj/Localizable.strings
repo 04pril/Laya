@@ -1,4 +1,8 @@
 "Recognize Music" = "Riconosci musica";
+"Play or Pause" = "Riproduci o metti in pausa";
+"Resume or pause Laya without opening it." = "Riprendi o metti in pausa Laya senza aprirla.";
+"Playing" = "In riproduzione";
+"Paused" = "In pausa";
 "Identify the song playing around you with Laya." = "Identifica con Laya il brano che sta suonando intorno a te.";
 "Now playing" = "In riproduzione";
 "Album art with the track and playback controls." = "Copertina con il brano e i controlli di riproduzione.";

@@ -53,6 +53,7 @@ import androidx.compose.material.icons.rounded.ThumbDown
 import androidx.compose.material.icons.rounded.ThumbDownOffAlt
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VerticalAlignBottom
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -73,6 +74,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import com.music.laya.sharedui.resources.Res as SharedRes
+import com.music.laya.sharedui.resources.playback_info
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -86,6 +89,7 @@ import com.music.laya.data.model.LikeStatus
 import com.music.laya.data.model.ROW_ART_PX
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
+import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.webdav.WebDavUploads
 import com.music.laya.download.DownloadState
 import com.music.laya.download.Downloads
@@ -108,9 +112,11 @@ import java.util.Locale
  * Everything that writes to the account is hidden outright when [signedIn] is
  * false rather than shown and refused. The same goes for a track that is
  * playing from a local file or a finished download (`song.localUri != null`):
- * rating, playlists, downloading it again and sharing all assume a YouTube
- * identity the file doesn't carry, so those rows drop out regardless of
- * [signedIn].
+ * rating, downloading it again and sharing assume a YouTube identity, so
+ * those rows drop out regardless of [signedIn]. Device playlists still work.
+ *
+ * [spotifyConnected] brings back just the playlist rows for a guest: the
+ * Spotify account's playlists are a place to add to without YouTube's.
  *
  * [showSleepTimer] and [onShare] are the player's extras: a sleep timer isn't a
  * property of some row in a list, so it only appears where it means something.
@@ -131,8 +137,12 @@ fun SongActionsSheet(
     song: Song,
     signedIn: Boolean,
     likeStatus: LikeStatus,
+    spotifyConnected: Boolean = false,
+    /** Spotify like sync is on: the Like row is offered signed out of YouTube too (Spotify alone takes it). */
+    spotifyLikes: Boolean = false,
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
+    onAddToEndOfQueue: (() -> Unit)? = null,
     onStartRadio: (() -> Unit)?,
     onDownload: () -> Unit,
     /**
@@ -186,11 +196,14 @@ fun SongActionsSheet(
     /** Which cut is playing now, so the row can offer the other one. */
     isAudioVersion: Boolean = false,
     onShare: (() -> Unit)? = null,
+    onPlaybackInfo: (() -> Unit)? = null,
     /**
      * Copies what the app logged while starting this track. Null everywhere
      * except the player, where "this track" means something.
      */
     onCopyLog: (() -> Unit)? = null,
+    /** Exports the continuous session log when opt-in session recording is active. */
+    onShareSessionLog: (() -> Unit)? = null,
     /** Opens the timing control offered only by the main player's menu. */
     onLyricsOffset: (() -> Unit)? = null,
     /**
@@ -230,8 +243,6 @@ fun SongActionsSheet(
     }
     val liked = likeStatus == LikeStatus.LIKE
     val disliked = likeStatus == LikeStatus.DISLIKE
-    // A local file or a finished download has no YouTube identity behind it to
-    // rate, save, queue into a playlist, fetch again, or share a link for.
     val isOffline = song.localUri != null
 
     val rows: @Composable ColumnScope.() -> Unit = {
@@ -280,40 +291,49 @@ fun SongActionsSheet(
             GroupSeparator(palette)
         }
 
-        if (signedIn && !isOffline) {
-            ActionRow(
-                icon = if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                label = if (liked) stringResource(R.string.remove_from_liked) else stringResource(R.string.like),
-                tint = if (liked) palette.accent else null,
-                accent = palette.accent,
-                onClick = onToggleLike,
-            )
-            ActionRow(
-                icon = if (disliked) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt,
-                label = if (disliked) stringResource(R.string.undo_dislike) else stringResource(R.string.dislike),
-                tint = if (disliked) palette.accent else null,
-                accent = palette.accent,
-                onClick = onToggleDislike,
-            )
-            ActionRow(
-                icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                label = stringResource(R.string.add_to_playlist),
-                accent = palette.accent,
-                onClick = onAddToPlaylist,
-            )
+        val accountActions = (signedIn || spotifyConnected) && !isOffline
+        if (accountActions) {
+            if ((signedIn || spotifyLikes) && !song.isRegularYouTube) {
+                ActionRow(
+                    icon = if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    label = if (liked) stringResource(R.string.remove_from_liked) else stringResource(R.string.like),
+                    tint = if (liked) palette.accent else null,
+                    accent = palette.accent,
+                    onClick = onToggleLike,
+                )
+            }
+            if (signedIn) {
+                ActionRow(
+                    icon = if (disliked) Icons.Rounded.ThumbDown else Icons.Rounded.ThumbDownOffAlt,
+                    label = if (disliked) stringResource(R.string.undo_dislike) else stringResource(R.string.dislike),
+                    tint = if (disliked) palette.accent else null,
+                    accent = palette.accent,
+                    onClick = onToggleDislike,
+                )
+            }
+        }
+        ActionRow(
+            icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+            label = stringResource(R.string.add_to_playlist),
+            accent = palette.accent,
+            onClick = onAddToPlaylist,
+        )
+        if (accountActions) {
             playingRemoval?.invoke()
             onRemoveFromLibrary?.let {
                 ActionRow(icon = Icons.Rounded.DeleteSweep, label = stringResource(R.string.remove_from_library), accent = palette.accent, onClick = it)
             }
-            onRemoveFromPlaylist?.let {
-                ActionRow(
-                    icon = Icons.Rounded.PlaylistRemove,
-                    label = stringResource(R.string.remove_from_playlist),
-                    accent = palette.accent,
-                    onClick = it,
-                )
-            }
-            onRemoveFromHistory?.let {
+        }
+        onRemoveFromPlaylist?.let {
+            ActionRow(
+                icon = Icons.Rounded.PlaylistRemove,
+                label = stringResource(R.string.remove_from_playlist),
+                accent = palette.accent,
+                onClick = it,
+            )
+        }
+        if (accountActions) {
+            onRemoveFromHistory?.takeIf { signedIn }?.let {
                 ActionRow(
                     icon = Icons.Rounded.History,
                     label = stringResource(R.string.remove_from_history),
@@ -321,8 +341,8 @@ fun SongActionsSheet(
                     onClick = it,
                 )
             }
-            GroupSeparator(palette)
         }
+        GroupSeparator(palette)
 
         DownloadRow(song, palette, isOffline, onDownload)
         onRemoveFromCache?.let {
@@ -354,6 +374,14 @@ fun SongActionsSheet(
             accent = palette.accent,
             onClick = onAddToQueue,
         )
+        onAddToEndOfQueue?.let { addToEnd ->
+            ActionRow(
+                icon = Icons.Rounded.VerticalAlignBottom,
+                label = stringResource(R.string.add_to_end_of_queue),
+                accent = palette.accent,
+                onClick = addToEnd,
+            )
+        }
         when (val id = song.albumId) {
             null -> if (resolvingLinks) {
                 LoadingActionRow(Icons.Rounded.Album, stringResource(R.string.open_album), palette)
@@ -402,11 +430,18 @@ fun SongActionsSheet(
                 ActionRow(Icons.Rounded.Share, stringResource(R.string.share), accent = palette.accent, onClick = it)
             }
         }
+        onPlaybackInfo?.let {
+            ActionRow(Icons.Rounded.Info, org.jetbrains.compose.resources.stringResource(SharedRes.string.playback_info),
+                accent = palette.accent, onClick = it)
+        }
         // Last, and only from the player: it is about the track playing right
         // now rather than about the song as a thing in a library, and it is
         // the one row here nobody reaches for by accident.
         onCopyLog?.let {
             ActionRow(Icons.Rounded.BugReport, stringResource(R.string.copy_log), accent = palette.accent, onClick = it)
+        }
+        onShareSessionLog?.let {
+            ActionRow(Icons.Rounded.BugReport, stringResource(R.string.share_session_log), accent = palette.accent, onClick = it)
         }
     }
 
@@ -972,8 +1007,10 @@ internal fun SheetTrackHeader(
         )
         Spacer(Modifier.width(14.dp))
         // The title's "AI" badge, once this song has been looked up.
-        androidx.compose.runtime.LaunchedEffect(song.videoId) {
-            com.music.laya.data.aifilter.AiSongs.request(listOf(song.videoId))
+        if (song.localUri == null && !song.isPersonalUpload()) {
+            androidx.compose.runtime.LaunchedEffect(song.videoId) {
+                com.music.laya.data.aifilter.AiSongs.request(listOf(song.videoId))
+            }
         }
         Column(Modifier.weight(1f)) {
             ExplicitSongTitle(

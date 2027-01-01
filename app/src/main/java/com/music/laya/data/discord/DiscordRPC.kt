@@ -2,8 +2,11 @@ package com.music.laya.data.discord
 
 import android.content.Context
 import com.music.laya.R
+import com.music.laya.data.TrackLog
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.artworkAt
+import com.music.laya.data.settings.AppSettings
+import com.my.kizzy.gateway.DiscordPresencePush
 import com.my.kizzy.rpc.KizzyRPC
 import com.my.kizzy.rpc.RpcImage
 import java.util.Locale
@@ -32,14 +35,16 @@ import java.util.Locale
  */
 class DiscordRPC(
     val context: Context,
-    token: String,
+    signIn: AppSettings.DiscordSignIn,
 ) : KizzyRPC(
-    token = token,
+    token = signIn.token,
     os = "Android",
     browser = "Discord Android",
     device = android.os.Build.DEVICE,
     userAgent = SuperProperties.userAgent,
     superPropertiesBase64 = SuperProperties.superPropertiesBase64,
+    gatewayDiagnostics = { TrackLog.i("Laya", it, about = null) },
+    onAuthenticationRefused = { AppSettings.refuseDiscordSignIn(signIn) },
 ) {
     /**
      * Pushes [song] to Discord as the current activity.
@@ -67,6 +72,7 @@ class DiscordRPC(
         activityType: String = "listening",
         activityName: String = "",
         audioQuality: String? = null,
+        diagnostic: DiscordPresencePush? = null,
     ) = runCatching {
         val currentTime = System.currentTimeMillis()
 
@@ -136,6 +142,7 @@ class DiscordRPC(
             endTime = currentTime + adjustedRemainingDuration,
             applicationId = DiscordApplication.ID,
             status = status,
+            diagnostic = diagnostic,
         )
     }
 
@@ -149,6 +156,10 @@ class DiscordRPC(
         context.getString(R.string.app_name).removeSuffix(" Dev")
 
     companion object {
+        suspend fun getUserInfo(token: String) = KizzyRPC.getUserInfo(
+            token, SuperProperties.userAgent, SuperProperties.superPropertiesBase64,
+        )
+
         const val PROJECT_URL = "https://github.com/impin2rex/Laya"
 
         const val DEFAULT_BUTTON_1 = "Listen on YouTube Music"

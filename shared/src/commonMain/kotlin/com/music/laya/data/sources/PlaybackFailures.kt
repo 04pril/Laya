@@ -19,10 +19,29 @@ import com.russhwolf.settings.Settings
  * Another source's failure, or another track, is unaffected.
  */
 object PlaybackFailures {
-    private const val SESSION_TTL_MS = 60 * 60 * 1000L
-    private const val KEPT_TTL_MS = 2 * 24 * 60 * 60 * 1000L
-    private const val MAX_ENTRIES = 256
-    private const val KEY = "playback_failures_v1"
+    private val history = PlaybackFailureHistory(::currentTimeMillis)
+
+    /** Called once settings exist (AppSettings.init): brings back what earlier launches kept. */
+    fun install(settings: Settings) = history.install(settings)
+
+    /** [configId] could not play [target] in the player. Skipped for that track for an hour. */
+    fun record(configId: String, target: TrackMatcher.Target) = history.record(configId, target)
+
+    /** [configId]'s failure of [target] is its own (another source played it): remembered across launches. */
+    fun keep(configId: String, target: TrackMatcher.Target) = history.keep(configId, target)
+
+    /** The config ids to leave out for [target] now. */
+    fun ruledOut(target: TrackMatcher.Target): Set<String> = history.ruledOut(target)
+}
+
+internal class PlaybackFailureHistory(private val clock: () -> Long) {
+    private companion object {
+        private const val SESSION_TTL_MS = 60 * 60 * 1000L
+        private const val KEPT_TTL_MS = 2 * 24 * 60 * 60 * 1000L
+        private const val MAX_ENTRIES = 256
+        private const val KEY = "playback_failures_v1"
+        private const val SEPARATOR = "\u0001"
+    }
 
     private class Failure(val at: Long, val kept: Boolean)
 
@@ -30,10 +49,9 @@ object PlaybackFailures {
     private val failed = ConcurrentMap<String, Map<String, Failure>>()
     private var store: Settings? = null
 
-    /** Called once settings exist (AppSettings.init): brings back what earlier launches kept. */
     fun install(settings: Settings) {
         store = settings
-        val now = currentTimeMillis()
+        val now = clock()
         settings.getStringOrNull(KEY)?.lineSequence()?.forEach { line ->
             val parts = line.split(SEPARATOR)
             if (parts.size != 3) return@forEach
@@ -43,26 +61,23 @@ object PlaybackFailures {
         }
     }
 
-    /** [configId] could not play [target] in the player. Skipped for that track for an hour. */
     fun record(configId: String, target: TrackMatcher.Target) {
         val key = keyOf(target) ?: return
         if (failed.size >= MAX_ENTRIES) failed.clear()
         val previous = live(key)?.get(configId)
-        failed[key] = (live(key) ?: emptyMap()) + (configId to Failure(currentTimeMillis(), previous?.kept == true))
+        failed[key] = (live(key) ?: emptyMap()) + (configId to Failure(clock(), previous?.kept == true))
     }
 
-    /** [configId]'s failure of [target] is its own (another source played it): remembered across launches. */
     fun keep(configId: String, target: TrackMatcher.Target) {
         val key = keyOf(target) ?: return
-        failed[key] = (live(key) ?: emptyMap()) + (configId to Failure(currentTimeMillis(), kept = true))
+        failed[key] = (live(key) ?: emptyMap()) + (configId to Failure(clock(), kept = true))
         persist()
     }
 
-    /** The config ids to leave out for [target] now. */
     fun ruledOut(target: TrackMatcher.Target): Set<String> = keyOf(target)?.let { live(it)?.keys } ?: emptySet()
 
     private fun live(key: String): Map<String, Failure>? {
-        val now = currentTimeMillis()
+        val now = clock()
         val entries = failed[key]?.filterValues { now - it.at < if (it.kept) KEPT_TTL_MS else SESSION_TTL_MS } ?: return null
         if (entries.isEmpty()) failed.remove(key) else failed[key] = entries
         return entries.takeIf { it.isNotEmpty() }
@@ -70,15 +85,13 @@ object PlaybackFailures {
 
     private fun persist() {
         val store = store ?: return
-        val now = currentTimeMillis()
+        val now = clock()
         val lines = failed.entries.flatMap { (key, sources) ->
             sources.filter { (_, f) -> f.kept && now - f.at < KEPT_TTL_MS }
                 .map { (config, f) -> listOf(key, config, f.at.toString()).joinToString(SEPARATOR) }
         }.takeLast(MAX_ENTRIES)
         if (lines.isEmpty()) store.remove(KEY) else store.putString(KEY, lines.joinToString("\n"))
     }
-
-    private const val SEPARATOR = "\u0001"
 
     private fun keyOf(target: TrackMatcher.Target): String? {
         val title = CatalogueResults.titleOf(target.title)

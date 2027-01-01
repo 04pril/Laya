@@ -5,11 +5,13 @@
 package com.music.laya.data.home
 
 import com.music.laya.data.model.HomeShelf
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.ShelfItem
 import com.music.laya.data.model.Song
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.HomeDialSource
 import com.music.laya.data.stats.RankedEntry
+import com.music.laya.playback.PartySyncLogic
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
@@ -35,7 +37,8 @@ val ShelfItem.dialKind: DialKind?
 /** One id for a card whatever it is, as the dials and "Remove from dial" key it. */
 val ShelfItem.dialId: String get() = videoId ?: browseId ?: title
 
-fun Song.toShelfItem(): ShelfItem = ShelfItem(title, artist, thumbnailUrl, videoId, null)
+fun Song.toShelfItem(): ShelfItem =
+    ShelfItem(title, artist, thumbnailUrl, videoId, null, partyCatalogueStatus = partyCatalogueStatus)
 
 /** A tile on a dial: the card, and what the dial adds to it. */
 data class DialEntry(
@@ -81,14 +84,13 @@ object SpeedDial {
             HomeDialSource.YOUTUBE -> ranked(0) + ranked(1) + playedLately + ranked(2) + ranked(3) +
                 shelves.filter { shelfRank(it.title) == OTHER }.flatMap { it.items }
         }
-        return items.asSequence()
+        val eligible = items.asSequence()
             .filter { it.dialKind != null }
             // With the Artists page on, artists are its own.
             .filterNot { withArtists && it.dialKind == DialKind.ARTIST }
             .filterNot { it.dialId in hidden }
-            .distinctBy { it.dialId }
-            .take(MAX_ITEMS)
             .toList()
+        return withLiveEvidence(eligible.distinctBy { it.dialId }.take(MAX_ITEMS), eligible)
     }
 
     /** A mood's dial: its shelves dealt in turn, songs only unless it has none. */
@@ -105,10 +107,30 @@ object SpeedDial {
         shelves.filter { it.title.contains("release", ignoreCase = true) || it.title.contains("new music", ignoreCase = true) }
             .flatMap { it.items }.mapTo(HashSet()) { it.dialId }
 
+    fun withLiveEvidence(items: List<ShelfItem>, live: List<ShelfItem>): List<ShelfItem> {
+        val evidence = mutableMapOf<String, PartyCatalogueStatus>()
+        for (item in live) {
+            val id = item.videoId ?: continue
+            val status = item.partyCatalogueStatus ?: continue
+            evidence[id] = mergeEvidence(evidence[id], status)
+        }
+        return items.map { item ->
+            val status = evidence[item.videoId] ?: return@map item
+            val merged = mergeEvidence(item.partyCatalogueStatus, status)
+            if (merged == item.partyCatalogueStatus) item else item.copy(partyCatalogueStatus = merged)
+        }
+    }
+
+    private fun mergeEvidence(stored: PartyCatalogueStatus?, live: PartyCatalogueStatus): PartyCatalogueStatus = when {
+        stored == PartyCatalogueStatus.PRIVATE || live == PartyCatalogueStatus.PRIVATE -> PartyCatalogueStatus.PRIVATE
+        stored == PartyCatalogueStatus.PUBLIC || live == PartyCatalogueStatus.PUBLIC -> PartyCatalogueStatus.PUBLIC
+        else -> live
+    }
+
     /** Pins first, then the round's deal, topped up from [live] when the deal is short of a page. */
     fun entries(pins: List<ShelfItem>, dealt: List<ShelfItem>, live: List<ShelfItem>, pageSize: Int, newReleases: Set<String>): List<DialEntry> {
         val pinned = pins.mapTo(HashSet()) { it.dialId }
-        val picks = dealt.filterNot { it.dialId in pinned }
+        val picks = withLiveEvidence(dealt.filterNot { it.dialId in pinned }, live)
         val fill = if (pins.size + picks.size < pageSize) live.filterNot { it.dialId in pinned } else emptyList()
         return (pins.map { DialEntry(it, pinned = true) } + (picks + fill).map { DialEntry(it, isNewRelease = it.dialId in newReleases) })
             .distinctBy { it.item.dialId }
@@ -173,7 +195,14 @@ object HomeDialRounds {
     @Serializable
     private data class Saved(val key: String, val items: List<SavedItem>)
     @Serializable
-    private data class SavedItem(val title: String, val subtitle: String, val thumb: String?, val video: String?, val browse: String?)
+    private data class SavedItem(
+        val title: String,
+        val subtitle: String,
+        val thumb: String?,
+        val video: String?,
+        val browse: String?,
+        val partyCatalogueStatus: PartyCatalogueStatus? = null,
+    )
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -182,10 +211,16 @@ object HomeDialRounds {
         AppSettings.savedHomeDial(name)
             ?.let { runCatching { json.decodeFromString(Saved.serializer(), it) }.getOrNull() }
             ?.takeIf { it.key == key }
-            ?.items?.map { ShelfItem(it.title, it.subtitle, it.thumb, it.video, it.browse) }
+            ?.items?.map {
+                val status = if (it.video == null) it.partyCatalogueStatus
+                    else PartySyncLogic.restoredCatalogueStatus(it.video, it.partyCatalogueStatus)
+                ShelfItem(it.title, it.subtitle, it.thumb, it.video, it.browse, partyCatalogueStatus = status)
+            }
 
     fun save(name: String, key: String, items: List<ShelfItem>) {
-        val saved = Saved(key, items.map { SavedItem(it.title, it.subtitle, it.thumbnailUrl, it.videoId, it.browseId) })
+        val saved = Saved(key, items.map {
+            SavedItem(it.title, it.subtitle, it.thumbnailUrl, it.videoId, it.browseId, it.partyCatalogueStatus)
+        })
         AppSettings.saveHomeDial(name, json.encodeToString(Saved.serializer(), saved))
     }
 

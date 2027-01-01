@@ -11,6 +11,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.laya.data.listentogether.ListenTogether
 import com.music.laya.data.settings.AppSettings
+import com.music.laya.playback.audio.bitperfect.BitPerfectOutput
 import com.music.laya.data.settings.MixBlend
 import com.music.laya.data.settings.SmartAnalysis
 import com.music.laya.data.settings.TrackAnalysisState
@@ -268,8 +269,10 @@ class CrossfadeController(
 
     private fun armAutoMixVisual(outIndex: Int, nextIndex: Int, items: List<MediaItem>) {
         fun trackAt(index: Int): AutoMixVisualTrack? {
+            val item = items[index]
             val identity = queueEntryIdentityAt(items, index, MediaItem::mediaId) { it.queueEntryId } ?: return null
-            return AutoMixVisualTrack(identity, index, items[index].mediaMetadata.artworkUri?.toString())
+            val artwork = LocalMediaSources.localArtwork(item, item.mediaMetadata.artworkUri?.toString())
+            return AutoMixVisualTrack(identity, index, artwork)
         }
         val from = trackAt(outIndex) ?: return
         val to = trackAt(nextIndex) ?: return
@@ -763,6 +766,15 @@ class CrossfadeController(
             // otherwise sit on screen for as long as the party lasts.
             AppSettings.smartTransitionWindow.value = null
             AppSettings.smartMixInProgress.value = false
+            return
+        }
+        // Bit-perfect output carries one stream to the DAC, unchanged. A blend
+        // needs two, with gain on both, so the queue plays gapless instead.
+        // That holds while the output is merely ready, too: a lossy track
+        // playing normally now can still hand over to a lossless one that
+        // opens the DAC, ignores the fade's gain and starts at full volume.
+        if (BitPerfectOutput.status.value.active || BitPerfectOutput.ready.value) {
+            AppSettings.smartTransitionWindow.value = null
             return
         }
         // Nothing to transition *into*, so any analysis state left over from the

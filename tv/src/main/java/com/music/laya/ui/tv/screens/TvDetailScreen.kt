@@ -46,11 +46,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.session.MediaController
+import com.music.laya.data.listentogether.ListenTogether
 import com.music.laya.data.model.BrowseType
 import com.music.laya.data.model.DetailPage
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.UiState
+import com.music.laya.data.model.isUnresolvedSpotify
 import com.music.laya.playback.PlayerState
+import com.music.laya.playback.QueueShuffle
 import com.music.laya.playback.playSongs
 import com.music.laya.ui.MainViewModel
 import com.music.laya.ui.tv.components.ProvideTvComfortScrolling
@@ -103,11 +106,22 @@ fun TvDetailScreen(
 
     LaunchedEffect(browseId) { if (page == null) reopen() }
 
-    val play: (List<Song>, Int) -> Unit = { songs, index ->
-        scope.launch { mediaController?.playSongs(songs, index) }
+    fun play(songs: List<Song>, index: Int, shuffle: Boolean? = null) {
+        if (ListenTogether.state.value.controlsLocked) return
+        scope.launch {
+            val controller = mediaController ?: return@launch
+            if (!QueueShuffle.prepareNextQueue(shuffle, ListenTogether.state.value.controlsLocked)) return@launch
+            controller.playSongs(songs, index)
+        }
         onNavigateToNowPlaying()
     }
-    val shuffle: (List<Song>) -> Unit = { songs -> if (songs.isNotEmpty()) play(songs.shuffled(), 0) }
+    val playInOrder: (List<Song>) -> Unit = { songs ->
+        val playable = songs.filterNot { it.isUnresolvedSpotify }
+        if (playable.isNotEmpty()) play(playable, 0, shuffle = false)
+    }
+    val shuffle: (List<Song>) -> Unit = { songs ->
+        if (songs.isNotEmpty()) play(songs, songs.indices.random(), shuffle = true)
+    }
 
     if ((page?.type ?: type) == BrowseType.ARTIST) {
         TvArtistContent(
@@ -116,7 +130,8 @@ fun TvDetailScreen(
             artworkUrl = page?.thumbnailUrl ?: initialThumbnailUrl,
             playingId = playerState.song?.videoId,
             isPlaying = playerState.isPlaying,
-            onPlay = play,
+            onPlayInOrder = playInOrder,
+            onPlay = { songs, index -> play(songs, index) },
             onShuffle = shuffle,
             onSongMenu = { menuSong = it },
             onToggleSubscription = { viewModel.toggleSubscription(browseId) },
@@ -133,7 +148,8 @@ fun TvDetailScreen(
             type = page?.type ?: type,
             playingId = playerState.song?.videoId,
             isPlaying = playerState.isPlaying,
-            onPlay = play,
+            onPlayInOrder = playInOrder,
+            onPlay = { songs, index -> play(songs, index) },
             onShuffle = shuffle,
             onSongMenu = { menuSong = it },
             onRetry = reopen,
@@ -170,6 +186,7 @@ private fun TvReleaseContent(
     type: BrowseType,
     playingId: String?,
     isPlaying: Boolean,
+    onPlayInOrder: (List<Song>) -> Unit,
     onPlay: (List<Song>, Int) -> Unit,
     onShuffle: (List<Song>) -> Unit,
     onSongMenu: (Song) -> Unit,
@@ -216,7 +233,7 @@ private fun TvReleaseContent(
                     summary = songs.summary(),
                     description = page?.description,
                     canPlay = songs.isNotEmpty(),
-                    onPlay = { onPlay(songs, 0) },
+                    onPlay = { onPlayInOrder(songs) },
                     onShuffle = { onShuffle(songs) },
                     onActionsFocused = { scope.launch { listState.animateScrollToItem(0) } },
                 )

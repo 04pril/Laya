@@ -57,7 +57,7 @@ import coil3.compose.AsyncImage
 import com.music.laya.R
 import com.music.laya.data.NerdStats
 import com.music.laya.data.discord.DiscordRPC
-import com.music.laya.data.discord.SuperProperties
+import com.music.laya.auth.BrowserSession
 import com.music.laya.data.discord.discordAudioQualityLine
 import com.music.laya.data.model.CARD_ART_PX
 import com.music.laya.data.model.Song
@@ -67,7 +67,7 @@ import com.music.laya.ui.components.ChoiceAlert
 import com.music.laya.ui.components.DiscordTokenAlert
 import com.music.laya.ui.components.TextValueAlert
 import com.music.laya.ui.components.thumbnailBorder
-import com.my.kizzy.rpc.KizzyRPC
+import com.my.kizzy.rpc.DiscordAuthenticationRefused
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -164,10 +164,9 @@ fun DiscordScreen(
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
 ) {
-    val token by AppSettings.discordToken.collectAsStateWithLifecycle()
-    val username by AppSettings.discordUsername.collectAsStateWithLifecycle()
-    val name by AppSettings.discordName.collectAsStateWithLifecycle()
-    val avatar by AppSettings.discordAvatar.collectAsStateWithLifecycle()
+    val signIn by AppSettings.discordSignIn.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val profile by AppSettings.discordProfile.collectAsStateWithLifecycle()
     val rpcEnabled by AppSettings.discordRpcEnabled.collectAsStateWithLifecycle()
     val useDetails by AppSettings.discordUseDetails.collectAsStateWithLifecycle()
     val showAudioQuality by AppSettings.discordShowAudioQuality.collectAsStateWithLifecycle()
@@ -182,26 +181,22 @@ fun DiscordScreen(
     val infoDismissed by AppSettings.discordInfoDismissed.collectAsStateWithLifecycle()
     val nerdStats by NerdStats.current.collectAsStateWithLifecycle()
 
-    val connected = token.isNotEmpty()
+    val connected = signIn.token.isNotEmpty() && !signIn.refused
     val discordIcon = ImageVector.vectorResource(R.drawable.ic_discord)
 
     // Refreshes the cached profile whenever the connected account changes. A
     // failure is left to stand rather than clearing the cache: the usual reason
     // for one is being offline, and blanking the name every time the phone loses
     // signal would read as having been signed out.
-    LaunchedEffect(token) {
-        if (token.isEmpty()) {
-            AppSettings.setDiscordAccount("", "", null)
-            return@LaunchedEffect
-        }
-        withContext(Dispatchers.IO) {
-            KizzyRPC.getUserInfo(
-                token,
-                SuperProperties.userAgent,
-                SuperProperties.superPropertiesBase64,
-            ).onSuccess {
-                AppSettings.setDiscordAccount(it.username, it.name, it.avatar)
-            }
+    val currentSignIn = signIn
+    val currentProfile = profile?.takeIf { connected && it.signIn === currentSignIn }
+    LaunchedEffect(currentSignIn) {
+        if (!connected) return@LaunchedEffect
+        val info = withContext(Dispatchers.IO) { DiscordRPC.getUserInfo(currentSignIn.token) }
+        info.onSuccess {
+            AppSettings.updateDiscordProfile(currentSignIn, it)
+        }.onFailure {
+            if (it is DiscordAuthenticationRefused) AppSettings.refuseDiscordSignIn(currentSignIn)
         }
     }
 
@@ -220,9 +215,10 @@ fun DiscordScreen(
 
         DiscordAccountCard(
             connected = connected,
-            name = name,
-            username = username,
-            avatar = avatar,
+            refused = signIn.refused,
+            name = currentProfile?.name.orEmpty(),
+            username = currentProfile?.username.orEmpty(),
+            avatar = currentProfile?.avatar.orEmpty(),
             status = statusOf(status),
             icon = discordIcon,
             onConnect = onOpenLogin,
@@ -414,11 +410,14 @@ fun DiscordScreen(
             )
         }
 
-        if (connected) {
+        if (signIn.token.isNotEmpty()) {
             SettingsGroup {
                 DestructiveRow(
                     label = stringResource(R.string.disconnect),
-                    onClick = { AppSettings.clearDiscordAccount() },
+                    onClick = {
+                        AppSettings.clearDiscordAccount()
+                        BrowserSession.clearDiscordData(context)
+                    },
                 )
             }
         }
@@ -431,6 +430,7 @@ fun DiscordScreen(
 @Composable
 private fun DiscordAccountCard(
     connected: Boolean,
+    refused: Boolean,
     name: String,
     username: String,
     avatar: String,
@@ -496,11 +496,14 @@ private fun DiscordAccountCard(
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                text = if (connected) name.ifEmpty { stringResource(R.string.connected) }
-                else stringResource(R.string.not_connected),
+                text = when {
+                    refused -> stringResource(R.string.discord_sign_in_refused)
+                    connected -> name.ifEmpty { stringResource(R.string.connected) }
+                    else -> stringResource(R.string.not_connected)
+                },
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
+                maxLines = if (refused) 3 else 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(2.dp))
@@ -766,6 +769,7 @@ fun DiscordDialogHost(
     onDismiss: () -> Unit,
 ) {
     val rejectedToken = stringResource(R.string.discord_token_rejected)
+    val checkFailed = stringResource(R.string.discord_sign_in_check_failed)
     when (which) {
         DiscordDialog.TOKEN -> {
             val scope = rememberCoroutineScope()
@@ -786,19 +790,12 @@ fun DiscordDialogHost(
                     error = null
                     scope.launch {
                         val trimmed = input.trim()
-                        val info = withContext(Dispatchers.IO) {
-                            KizzyRPC.getUserInfo(
-                                trimmed,
-                                SuperProperties.userAgent,
-                                SuperProperties.superPropertiesBase64,
-                            )
-                        }
+                        val info = withContext(Dispatchers.IO) { DiscordRPC.getUserInfo(trimmed) }
                         info.onSuccess {
-                            AppSettings.setDiscordAccount(it.username, it.name, it.avatar)
-                            AppSettings.setDiscordToken(trimmed)
+                            AppSettings.setDiscordToken(trimmed, it)
                             onDismiss()
                         }.onFailure {
-                            error = rejectedToken
+                            error = if (it is DiscordAuthenticationRefused) rejectedToken else checkFailed
                             checking = false
                         }
                     }

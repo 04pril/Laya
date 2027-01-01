@@ -267,6 +267,8 @@ private fun AddonEditor(config: SourceConfig, onDismiss: () -> Unit) {
     val isNew = SourceRegistry.config(config.id) == null
     var baseUrl by remember { mutableStateOf(config.baseUrl) }
     var userAgent by remember { mutableStateOf(config.userAgent) }
+    var apiKey by remember { mutableStateOf(config.apiKey) }
+    val muzo = SourceRegistry.isMuzo(baseUrl)
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
@@ -278,8 +280,9 @@ private fun AddonEditor(config: SourceConfig, onDismiss: () -> Unit) {
         busy = true
         status = null
         scope.launch {
-            val identified = runCatching { SourceRegistry.identify(baseUrl.trim(), config.takeUnless { isNew }, userAgent) }
-                .getOrElse { Result.failure(it) }
+            val identified = runCatching {
+                SourceRegistry.identify(baseUrl.trim(), config.takeUnless { isNew }, userAgent, if (muzo) apiKey else "")
+            }.getOrElse { Result.failure(it) }
             val found = identified.getOrNull()
             if (found == null) {
                 status = (identified.exceptionOrNull()?.message ?: unreadable) to false
@@ -306,6 +309,8 @@ private fun AddonEditor(config: SourceConfig, onDismiss: () -> Unit) {
         }
     }
 
+    val canSubmit = baseUrl.isNotBlank() && (!muzo || apiKey.isNotBlank()) && !busy
+
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(if (isNew) stringResource(Res.string.add_addon) else config.displayName) },
@@ -326,20 +331,32 @@ private fun AddonEditor(config: SourceConfig, onDismiss: () -> Unit) {
                     enabled = !busy,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 )
-                PillTextField(
-                    value = userAgent,
-                    onValueChange = { userAgent = it; status = null }, // a new agent is a new question
-                    placeholder = AddonClient.DEFAULT_USER_AGENT,
-                    enabled = !busy,
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-                TextButton(onClick = { run(thenSave = false) }, enabled = baseUrl.isNotBlank() && !busy) {
+                if (muzo) {
+                    PillTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it; status = null },
+                        placeholder = stringResource(Res.string.addon_api_key),
+                        enabled = !busy,
+                        isPassword = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                } else {
+                    PillTextField(
+                        value = userAgent,
+                        onValueChange = { userAgent = it; status = null }, // a new agent is a new question
+                        placeholder = AddonClient.DEFAULT_USER_AGENT,
+                        enabled = !busy,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+                TextButton(onClick = { run(thenSave = false) }, enabled = canSubmit) {
                     Text(stringResource(if (busy) Res.string.testing else Res.string.test))
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = { run(thenSave = true) }, enabled = baseUrl.isNotBlank() && !busy) {
+            TextButton(onClick = { run(thenSave = true) }, enabled = canSubmit) {
                 Text(stringResource(Res.string.save))
             }
         },

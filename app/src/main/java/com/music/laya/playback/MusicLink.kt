@@ -4,6 +4,8 @@ import android.app.SearchManager
 import android.content.Intent
 import android.net.Uri
 import android.provider.MediaStore
+import com.music.laya.data.spotify.SPOTIFY_PAGE_PREFIX
+import com.music.laya.data.spotify.isSpotifyTrackId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,6 +14,8 @@ import kotlinx.coroutines.flow.asStateFlow
 sealed interface LinkRequest {
     /** A song, by video id — `watch?v=`, a `youtu.be` short link, a Short. */
     data class Track(val videoId: String) : LinkRequest
+
+    data class SpotifyTrack(val trackId: String) : LinkRequest
 
     /** An album, playlist or artist page, by browse id. */
     data class Page(val browseId: String) : LinkRequest
@@ -103,7 +107,7 @@ object MusicLink {
     }
 
     /**
-     * What a YouTube or YouTube Music URL points at, or null for one this app
+     * What a YouTube, YouTube Music or Spotify URL points at, or null for one this app
      * has nothing to show for.
      *
      * Deliberately forgiving about the host: `music.youtube.com`,
@@ -115,6 +119,7 @@ object MusicLink {
     fun parse(uri: Uri): LinkRequest? {
         val host = uri.host?.lowercase()?.removePrefix("www.") ?: return null
         val segments = uri.pathSegments.orEmpty()
+        parseSpotify(host, segments)?.let { return it }
         if (host == "youtu.be") {
             return segments.firstOrNull()?.let(::track)
         }
@@ -141,6 +146,19 @@ object MusicLink {
             // account page. Opening the app on its own tab is the right answer,
             // and that has already happened by the time this is read.
             else -> list.takeIf { it.isNotEmpty() }?.let { playlist(it) }
+        }
+    }
+
+    internal fun parseSpotify(host: String, segments: List<String>): LinkRequest? {
+        if (host != "open.spotify.com" && host != "play.spotify.com") return null
+        val localized = segments.firstOrNull()?.let { it.startsWith("intl-") && it.length > 5 } == true
+        val kindAt = if (localized) 1 else 0
+        if (segments.size != kindAt + 2) return null
+        val id = segments[kindAt + 1].takeIf(::isSpotifyTrackId) ?: return null
+        return when (segments[kindAt]) {
+            "track" -> LinkRequest.SpotifyTrack(id)
+            "playlist" -> LinkRequest.Page(SPOTIFY_PAGE_PREFIX + id)
+            else -> null
         }
     }
 

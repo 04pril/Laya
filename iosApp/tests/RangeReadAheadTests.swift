@@ -26,12 +26,13 @@ enum RangeReadAheadTests {
         check(ahead.take(1000, end: 1999) { got = $0 }, "covers a fetched range")
         check(got??.count == 1000, "hands over a landed range at once")
 
-        // Wanted before it lands: handed over when it does.
+        // Rolling the window forward must not cancel the in-flight range being consumed.
         var later: Data?? = nil
-        check(ahead.take(2000, end: 2999) { later = $0 }, "covers a range in flight")
+        check(ahead.take(2000, end: 2999, planNext: (3999, 1000)) { later = $0 }, "covers an in-flight range while planning ahead")
         check(later == nil, "waits for it")
-        pending[2000]!(bytes(2000, 2999))
-        check(later??.count == 1000, "hands it over on landing")
+        let originalPayload = Data(repeating: 7, count: 1000)
+        pending[2000]!(originalPayload)
+        check(later == .some(originalPayload), "hands over the original payload after the window advances")
 
         // A short or failed range is nil: fetched the usual way.
         ahead.plan(after: 2999, limit: 3999, chunkBytes: 1000)
@@ -49,6 +50,32 @@ enum RangeReadAheadTests {
         check(ahead.count == 2, "only the new window is held")
         ahead.cancelAll()
         check(ahead.count == 0, "cancelAll empties it")
+
+        // Multiple waiters for the same in-flight range all receive the payload.
+        ahead.plan(after: 999, limit: 3999, chunkBytes: 1000)
+        var firstWaiter: Data?? = nil
+        var secondWaiter: Data?? = nil
+        check(ahead.take(1000, end: 1999) { firstWaiter = $0 }, "first waiter attaches to in-flight range")
+        check(ahead.take(1000, end: 1999) { secondWaiter = $0 }, "second waiter attaches without dropping first")
+        pending[1000]!(bytes(1000, 1999))
+        check(firstWaiter??.count == 1000 && secondWaiter??.count == 1000, "both waiters receive the landed bytes")
+
+        // A late response from a cancelled fetch must not disturb a new slot for the same range.
+        ahead.cancelAll()
+        ahead.plan(after: 999, limit: 3999, chunkBytes: 1000)
+        let staleDone = pending[1000]!
+        ahead.cancelAll()
+        ahead.plan(after: 999, limit: 3999, chunkBytes: 1000)
+        let freshDone = pending[1000]!
+        var freshWaiter: Data?? = nil
+        check(ahead.take(1000, end: 1999) { freshWaiter = $0 }, "attaches to the replanned slot")
+        staleDone(nil)
+        check(freshWaiter == nil, "stale nil from cancelled fetch is ignored")
+        staleDone(Data(repeating: 9, count: 1000))
+        check(freshWaiter == nil, "stale payload from cancelled fetch is ignored")
+        freshDone(Data(repeating: 7, count: 1000))
+        check(freshWaiter??.first == 7 && freshWaiter??.count == 1000, "fresh fetch delivers to the new slot")
+
         print("PASS: read-ahead plans, hands over in order, falls back and follows a seek")
     }
 }

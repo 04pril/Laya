@@ -45,6 +45,8 @@ data class SourceConfig(
      */
     val checkValidLossless: Boolean = false,
     val userAgent: String = "",
+    /** A keyed addon's API key (Muzo): its tracks are looked up by YouTube video id, with no search. */
+    val apiKey: String = "",
 ) {
     /** Whether this source is shut out right now because it needs an output that isn't connected. */
     val awaitsLosslessOutput: Boolean
@@ -122,7 +124,7 @@ object SourceRegistry {
         // disabled source, the next launch would otherwise believe the forced
         // opt-out had already happened and silently restore the old on state.
         publish(after, persist = false)
-        if (after != stored || !jioOptInMigrationDone || !orderUnified) {
+        if (host.persistInitialSeed && (after != stored || !jioOptInMigrationDone || !orderUnified)) {
             host.storedSources = json.encodeToString(ListSerializer(SourceConfig.serializer()), after)
             host.jioSaavnOptInDone = true
             host.sourceOrderUnified = true
@@ -287,9 +289,19 @@ object SourceRegistry {
             .forEach(AddonSource::clearCompletedTrackCalls)
     }
 
+    /**
+     * [url] from [configId] failed in the player: that source is asked again for the track rather than answering with
+     * what it kept. Only addons keep stream answers here; the built-in sources ask every time.
+     */
+    fun forgetStream(configId: String, trackId: String, url: String) {
+        (instances[configId] as? AddonSource)?.forgetStream(trackId, url)
+    }
+
     // ── Editing ─────────────────────────────────────────────────────────
 
-    fun add(config: SourceConfig) = publish(configs.value + config.tidied())
+    /** A keyed addon goes first: it answers by id at once, so it is asked before anything that has to search. */
+    fun add(config: SourceConfig) =
+        publish(if (config.apiKey.isNotBlank()) listOf(config.tidied()) + configs.value else configs.value + config.tidied())
 
     fun update(config: SourceConfig) =
         config.tidied().let { tidied ->
@@ -411,7 +423,25 @@ object SourceRegistry {
         url: String,
         existing: SourceConfig? = null,
         userAgent: String = existing?.userAgent.orEmpty(),
+        apiKey: String = existing?.apiKey.orEmpty(),
     ): Result<SourceConfig> {
+        // Muzo publishes no manifest: its lossless endpoint is the addon, keyed by the listener's API key.
+        if (isMuzo(url)) {
+            if (apiKey.isBlank()) return Result.failure(AddonException("Muzo needs an API key"))
+            val wasMuzo = existing != null && isMuzo(existing.baseUrl)
+            val fresh = SourceConfig(kind = SourceKind.ADDON)
+            return Result.success(
+                (existing ?: fresh).copy(
+                    kind = SourceKind.ADDON,
+                    baseUrl = MUZO_ENDPOINT,
+                    label = existing?.label?.ifBlank { null }?.takeIf { wasMuzo } ?: MUZO_LABEL,
+                    allowDownloads = if (wasMuzo) existing.allowDownloads else fresh.allowDownloads,
+                    checkValidLossless = if (wasMuzo) existing.checkValidLossless else fresh.checkValidLossless,
+                    apiKey = apiKey.trim(),
+                    userAgent = userAgent.trim(),
+                ),
+            )
+        }
         val detected = SourceFormats.identify(url, userAgent).getOrElse { return Result.failure(it) }
         return when (detected) {
             is DetectedFormat.Addon -> Result.success(
@@ -422,6 +452,7 @@ object SourceRegistry {
                     allowDownloads = detected.manifest.downloadsAllowed,
                     checkValidLossless = detected.manifest.requiresLosslessOutput,
                     userAgent = userAgent.trim(),
+                    apiKey = "",
                 ),
             )
             is DetectedFormat.ModuleIndex -> Result.success(
@@ -432,6 +463,7 @@ object SourceRegistry {
                     baseUrl = detected.url,
                     label = existing?.label.orEmpty(),
                     userAgent = userAgent.trim(),
+                    apiKey = "",
                 ),
             )
             is DetectedFormat.Unsupported -> Result.failure(AddonException(detected.reason))
@@ -530,6 +562,13 @@ object SourceRegistry {
     fun parseTrackKey(key: String): Pair<String, String>? = SourceTrackKeys.parse(key)
 
     private val BUILT_IN_KINDS = listOf(SourceKind.TIDAL, SourceKind.QOBUZ, SourceKind.JIOSAAVN, SourceKind.YOUTUBE)
+
+    /** Whether [url] is on Muzo Data, which the addon editor asks an API key for. */
+    fun isMuzo(url: String): Boolean = parseHttpUrl(url.trim())?.host.equals(MUZO_HOST, ignoreCase = true)
+
+    private const val MUZO_HOST = "data.kouzu.in"
+    private const val MUZO_ENDPOINT = "https://$MUZO_HOST/api/v1/stream/lossless"
+    private const val MUZO_LABEL = "Muzo"
 
     private const val PREFIX = "src:"
     private const val SEPARATOR = "::"

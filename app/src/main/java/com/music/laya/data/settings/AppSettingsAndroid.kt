@@ -19,6 +19,23 @@ private class AndroidAppSettingsHost(
     override var webdavPassword: String? by authStore::webdavPassword
     override var smbPassword: String? by authStore::smbPassword
     override var discordToken: String? by authStore::discordToken
+    override fun saveDiscordToken(value: String?): Boolean = authStore.saveDiscordToken(value)
+    override val managesTranslationSecrets: Boolean = true
+    override var microsoftTranslatorKey: String? by authStore::microsoftTranslatorKey
+    override var geminiApiKey: String? by authStore::geminiApiKey
+    override var claudeApiKey: String? by authStore::claudeApiKey
+    override fun saveTranslationSecret(key: String, value: String?): Boolean = authStore.saveTranslationSecret(key, value)
+    override fun readTranslationSecret(key: String): Result<String?> = authStore.readTranslationSecret(key)
+    override val managesAccountSecrets: Boolean = true
+    override fun accountSecret(key: String): String? = authStore.accountSecret(key)
+    override fun setAccountSecret(key: String, value: String): Boolean = authStore.setAccountSecret(key, value)
+    override fun removePreferenceDurably(settings: com.russhwolf.settings.Settings, key: String): Boolean {
+        val previous = prefs.getString(key, null)
+        if (prefs.edit().remove(key).commit()) return true
+        // A failed commit still lands in the in-memory cache; keep it matching the file.
+        if (previous != null) prefs.edit().putString(key, previous).apply()
+        return false
+    }
     override val lastfmApiKey: String = BuildConfig.LASTFM_API_KEY
     override val lastfmSecret: String = BuildConfig.LASTFM_SECRET
     override val signatureApiUrl: String = BuildConfig.SIGNATURE_API_URL

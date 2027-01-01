@@ -1,11 +1,16 @@
 package com.music.laya.ios
 
 import com.music.laya.data.listentogether.ListenTogether
+import com.music.laya.data.listentogether.PartyTrack
 import com.music.laya.data.listentogether.partyQueueIndexOf
 import com.music.laya.data.listentogether.partyUpcomingAfter
+import com.music.laya.data.model.Song
+import com.music.laya.data.settings.IosCustomization
 import com.music.laya.platform.nanoTime
 import com.music.laya.playback.PartyDriftCorrector
+import com.music.laya.playback.PartyOwnTracks
 import com.music.laya.playback.PartySyncLogic
+import com.music.laya.playback.isUnproven
 import com.music.laya.playback.toPartyTrack
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -47,6 +52,41 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
     private var quietUntilMs = 0L
     private val clock = TimeSource.Monotonic.markNow()
 
+    /** Which of the tracks this listener put on, and the party is not told of, it has to leave playing. */
+    private val ownTracks = PartyOwnTracks()
+
+    /** Rows like those that the party's order took out of the queue here, for when this listener leaves. */
+    private val setAside = mutableListOf<Song>()
+
+    /** @see PartySyncLogic.isShareable, with what the download records still know about uploads. */
+    private fun isShareable(song: Song) =
+        PartySyncLogic.isShareable(song) && !IosPlayerStore.isDownloadedUpload(song.videoId)
+
+    /** [isShareable], and not kept from this party before; see [PartyOwnTracks.mayShare]. */
+    private fun mayShare(song: Song) = ownTracks.mayShare(song, ::isShareable)
+
+    private fun leftAlone(party: ListenTogether.State, song: Song) =
+        ownTracks.leftAlone(party, song.videoId, song.queueEntryId, song.isUnproven()) { isShareable(song) }
+
+    private fun tellNotShared() =
+        IosPlayerHost.showMessage(PartySyncLogic.notSharedNotice(korean = IosCustomization.language.value == "ko"))
+
+    /** Called before [tracks] replace the queue from [from] on. */
+    private fun setAsideOwnRows(from: Int, tracks: List<PartyTrack>) {
+        val rows = ownTracks.withheld(player.queue.drop(from), tracks.map { it.videoId }, ::isShareable)
+        if (rows.isEmpty()) return
+        setAside += rows
+        tellNotShared()
+    }
+
+    /** Not onto a player its listener has dismissed: queueing on an empty one starts it. */
+    private fun returnSetAside() {
+        if (setAside.isEmpty()) return
+        val rows = setAside.toList()
+        setAside.clear()
+        if (player.song != null) player.addToQueue(rows)
+    }
+
     private fun nowMs() = clock.elapsedNow().inWholeMilliseconds
 
     fun start() {
@@ -81,6 +121,8 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
     fun onLocalIntent() {
         val party = ListenTogether.state.value
         if (!party.inParty || party.controlsLocked) return
+        // Dismissing the player empties its queue, what the party's order took out of it included.
+        if (player.song == null) setAside.clear()
         // Coming back after a system pause: the gap is this device's to close, and published as a
         // seek it would haul everyone back to where the call came in. So nothing is sent.
         if (detached) {
@@ -139,15 +181,26 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
 
     fun reconcile() {
         val party = ListenTogether.state.value
+        ownTracks.follow(party) { player.queue.map { PartyOwnTracks.entryKey(it.videoId, it.queueEntryId) } }
         if (!party.inParty) {
             loadingVideoId = null
             locallyPaused = false
             detached = false
+            returnSetAside()
             return
         }
         if (detached) return
         if (!party.controlsLocked) locallyPaused = false
         if (nowMs() < quietUntilMs) return
+        // Something this listener put on since joining that the party is not told of (a file, an upload, a
+        // stored song nothing proves to be neither): the party cannot follow it, and it should not be
+        // taken from under them. Until playback returns to a track everyone can play.
+        val alone = player.song?.let { leftAlone(party, it) } == true
+        if (ownTracks.shouldTell(alone)) tellNotShared()
+        if (alone) {
+            loadingVideoId = null
+            return
+        }
         val target = party.playback
         val track = target.track
         if (track == null) {
@@ -164,7 +217,9 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
                 // The queue is only usable if the track is in it; between a queue and a track
                 // control the party holds a new order with the old song still current.
                 val at = partyQueueIndexOf(party.queue, target, track.videoId)
-                if (at >= 0) player.partyLoad(party.queue.items, at) else player.partyLoad(listOf(track), 0)
+                val tracks = if (at >= 0) party.queue.items else listOf(track)
+                setAsideOwnRows(from = player.index.coerceAtLeast(0), tracks)
+                player.partyLoad(tracks, at.coerceAtLeast(0))
             }
             return
         }
@@ -214,9 +269,9 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
         if (party.queue.items.isEmpty()) return
         val currentId = player.song?.videoId ?: return
         if (partyQueueIndexOf(party.queue, party.playback, currentId) < 0) return
-        player.partyUpcoming(
-            partyUpcomingAfter(party.queue, party.playback, currentId).take(PartySyncLogic.MAX_PARTY_UPCOMING_QUEUE),
-        )
+        val upcoming = partyUpcomingAfter(party.queue, party.playback, currentId).take(PartySyncLogic.MAX_PARTY_UPCOMING_QUEUE)
+        setAsideOwnRows(from = player.index + 1, upcoming)
+        player.partyUpcoming(upcoming)
     }
 
     /** Tells the party what this device just did. */
@@ -224,6 +279,17 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
         val party = ListenTogether.state.value
         if (!party.inParty || player.isLoading) return
         val song = player.song ?: return
+        // A file or an upload is never told to the party, title and cover included, nor is a song left
+        // playing as not shared. The one the party is already on, from an app that still shares them, can
+        // still be paused and moved within.
+        //
+        // Asked first without [mayShare]: what was already on at join may still seed the party once proven.
+        val shareable = !leftAlone(party, song) && isShareable(song) && mayShare(song)
+        // Nor is a track that would not play here: sent as it stands, paused, it would stop everyone's music.
+        if ((!shareable || player.awaitsListener) && party.playback.track?.videoId != song.videoId) {
+            quietUntilMs = 0L
+            return
+        }
         val track = song.toPartyTrack(player.durationMs)
         val position = player.position.positionMs.coerceAtLeast(0L)
         val basePlayback = party.playback.seq
@@ -231,20 +297,23 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
         var playbackControls = 0
         var queueControls = 0
 
-        val (shareable, shareIndex) = PartySyncLogic.queueForPartyPublish(
-            songs = player.queue,
-            currentIndex = player.index,
-            currentVideoId = song.videoId,
-            currentDurationMs = player.durationMs,
-        )
-        // Compared from the playing track on, by track and section, not by index or history.
-        val partyAt = partyQueueIndexOf(party.queue, party.playback, song.videoId)
-        if (partyAt < 0 || shareIndex < 0 ||
-            shareable.drop(shareIndex).map { it.videoId to it.fromAutoplay } !=
-            party.queue.items.drop(partyAt).map { it.videoId to it.fromAutoplay }
-        ) {
-            ListenTogether.setQueue(shareable, shareIndex)
-            queueControls++
+        if (shareable) {
+            val (tracks, trackIndex) = PartySyncLogic.queueForPartyPublish(
+                songs = player.queue,
+                currentIndex = player.index,
+                currentVideoId = song.videoId,
+                currentDurationMs = player.durationMs,
+                shareable = ::mayShare,
+            )
+            // Compared from the playing track on, by track and section, not by index or history.
+            val partyAt = partyQueueIndexOf(party.queue, party.playback, song.videoId)
+            if (partyAt < 0 || trackIndex < 0 ||
+                tracks.drop(trackIndex).map { it.videoId to it.fromAutoplay } !=
+                party.queue.items.drop(partyAt).map { it.videoId to it.fromAutoplay }
+            ) {
+                ListenTogether.setQueue(tracks, trackIndex)
+                queueControls++
+            }
         }
 
         // After the queue, never before: a track change pointing into a running order nobody has yet plays the wrong song.
@@ -253,6 +322,8 @@ internal class IosPartySync(private val scope: CoroutineScope, private val playe
                 ListenTogether.setTrack(track, position, player.isPlaying)
                 playbackControls++
             }
+            // This device could not play the track; that is no reason to pause it for the others.
+            player.awaitsListener && party.playback.isPlaying -> Unit
             player.isPlaying && !party.playback.isPlaying -> {
                 ListenTogether.play(position)
                 playbackControls++

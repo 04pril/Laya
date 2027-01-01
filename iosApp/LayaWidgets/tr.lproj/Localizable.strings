@@ -1,4 +1,8 @@
 "Recognize Music" = "Müziği tanı";
+"Play or Pause" = "Oynat veya Duraklat";
+"Resume or pause Laya without opening it." = "Laya'yı açmadan devam ettirin veya duraklatın.";
+"Playing" = "Çalıyor";
+"Paused" = "Duraklatıldı";
 "Identify the song playing around you with Laya." = "Laya ile çevrende çalan şarkıyı tanı.";
 "Now playing" = "Şu an çalıyor";
 "Album art with the track and playback controls." = "Parça ve oynatma denetimleriyle albüm kapağı.";

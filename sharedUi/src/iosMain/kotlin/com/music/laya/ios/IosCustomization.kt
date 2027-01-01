@@ -34,6 +34,8 @@ interface IosCustomizationNative {
     fun wireGuardSummary(): String?
     /** Null when the clipboard's profile was imported (and WireGuard selected), else why not. */
     fun importWireGuardFromClipboard(): String?
+    /** Saves an external proxy server through the native settings' save path; null when saved, else why not. */
+    fun saveProxyServer(kind: String, host: String, port: Int, username: String, password: String): String?
     /** Shows a file picker for a .conf; [done] gets null when it was imported, else why not. */
     fun pickWireGuardFile(done: (String?) -> Unit)
     fun pickDeviceAudioFiles(done: (String?) -> Unit)
@@ -41,6 +43,8 @@ interface IosCustomizationNative {
     fun deviceAudioFileUrl(id: String): String?
     fun removeDeviceAudioFile(id: String): Boolean
     fun configureBrowser(store: WKWebsiteDataStore): Boolean
+    fun configureBrokerBrowser(store: WKWebsiteDataStore): Boolean
+    fun googleLoginUsesIsolatedStore(): Boolean
     fun applyLanguage(language: String)
     fun setCarScreenOn(enabled: Boolean)
     /** The Now Playing to app association's state, appended to Copy log (#27). */

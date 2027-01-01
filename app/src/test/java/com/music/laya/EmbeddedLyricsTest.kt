@@ -63,11 +63,51 @@ class EmbeddedLyricsTest {
     @Test
     fun `lyrics with no timestamps show as plain lines`() {
         assertEquals(
-            listOf(LyricLine(0L, "first line"), LyricLine(0L, "second line")),
-            EmbeddedLyrics.linesOf("first line\n\nsecond line\n"),
+            listOf(LyricLine(0L, "<3"), LyricLine(0L, "first < second")),
+            mp3Lyrics("<3\n\nfirst < second\n"),
         )
-        assertEquals(2, EmbeddedLyrics.linesOf(lrc)!!.size)
+        assertEquals(
+            listOf(LyricLine(1_000L, "first line"), LyricLine(5_000L, "second line")),
+            mp3Lyrics(lrc),
+        )
         assertNull(EmbeddedLyrics.linesOf("  \n"))
+    }
+
+    private fun mp3Lyrics(text: String): List<LyricLine>? =
+        EmbeddedLyrics.linesOf(requireNotNull(EmbeddedLyrics.fromBytes(id3(4, 3, text))))
+
+    @Test
+    fun `TTML in an MP3 tag keeps line timing`() {
+        val line = mp3Lyrics("""<tt><body><div><p begin="1s" end="2s">line</p></div></body></tt>""")!!.single()
+        assertEquals(LyricLine(1_000L, "line", sungUntilMs = 2_000L), line)
+    }
+
+    @Test
+    fun `TTML in an MP3 tag keeps word timing`() {
+        val line = mp3Lyrics("""
+            <tt><body><div><p begin="1s"><span begin="1s" end="1.5s">one</span> <span begin="1.5s" end="2s">two</span></p></div></body></tt>
+        """.trimIndent())!!.single()
+        assertEquals("one two", line.text)
+        assertEquals(listOf(LyricWord(1_000L, 1_500L, "one"), LyricWord(1_500L, 2_000L, "two")), line.words)
+    }
+
+    @Test
+    fun `untimed TTML in an MP3 tag shows just its lyrics`() {
+        assertEquals(
+            listOf(LyricLine(0L, "one\ntwo & three")),
+            mp3Lyrics("""<tt><body><div><p>one<br/>two &amp; three</p></div></body></tt>"""),
+        )
+    }
+
+    @Test
+    fun `malformed TTML in an MP3 tag is absent`() {
+        assertNull(mp3Lyrics("""<tt><body><div><p begin="1s">not a result</div></body></tt>"""))
+    }
+
+    @Test
+    fun `TTML with unusable timing in an MP3 tag is absent`() {
+        assertNull(mp3Lyrics("""<tt><body><p><span begin="" end="broken">skip</span></p></body></tt>"""))
+        assertNull(mp3Lyrics("""<tt><body dur="broken"><p>skip</p></body></tt>"""))
     }
 
     @Test

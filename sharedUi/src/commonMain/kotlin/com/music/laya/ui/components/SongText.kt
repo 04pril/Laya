@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.aifilter.AiSongs
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -136,7 +137,9 @@ fun ExplicitBadge(color: Color, modifier: Modifier = Modifier) {
  */
 @Composable
 fun titleBadges(song: Song, color: Color): (@Composable () -> Unit)? {
-    LaunchedEffect(song.videoId) { AiSongs.request(listOf(song.videoId)) }
+    if (song.localUri == null && !song.isPersonalUpload()) {
+        LaunchedEffect(song.videoId) { AiSongs.request(listOf(song.videoId)) }
+    }
     val aiFlagged by AiSongs.flagged.collectAsState()
     val ai = song.videoId in aiFlagged
     val explicit = song.isExplicit == true

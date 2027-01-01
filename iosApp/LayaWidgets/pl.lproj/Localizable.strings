@@ -1,4 +1,8 @@
 "Recognize Music" = "Rozpoznaj muzykę";
+"Play or Pause" = "Odtwórz lub wstrzymaj";
+"Resume or pause Laya without opening it." = "Wznów lub wstrzymaj Laya bez otwierania aplikacji.";
+"Playing" = "Odtwarzanie";
+"Paused" = "Wstrzymano";
 "Identify the song playing around you with Laya." = "Rozpoznaj za pomocą Layi utwór, który gra wokół ciebie.";
 "Now playing" = "Teraz odtwarzane";
 "Album art with the track and playback controls." = "Okładka albumu z utworem i przyciskami odtwarzania.";

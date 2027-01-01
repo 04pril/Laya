@@ -38,6 +38,8 @@ codesign --force --sign - --entitlements "$task_tmp/groups.plist" "$task_tmp/gro
 xcrun clang -fobjc-arc -framework Foundation "$task_root/iosApp/tests/NowPlayingLaunchTests.m" -o "$task_tmp/nowplaying"
 "$task_tmp/nowplaying"
 
+xcrun clang -fobjc-arc -framework Foundation -framework Network -framework Security "$task_root/iosApp/tests/ProxyLaunchGuardTests.m" -o "$task_tmp/proxy-launch-guard"
+"$task_tmp/proxy-launch-guard"
 
 xcrun swiftc "$task_root/iosApp/iosApp/AdaptiveContentBounds.swift" "$task_root/iosApp/tests/AdaptiveContentBoundsTests.swift" -o "$task_tmp/adaptive-bounds"
 "$task_tmp/adaptive-bounds"

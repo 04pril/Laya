@@ -185,7 +185,7 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
             if (!self.selectedWireGuard) return 5; // host, port, user, password, save
             return [YTMUWGSettingKind() isEqualToString:YTMUWGKindWireGuard] ? 0 : 1; // save
         case WGSectionProfile:
-            return self.selectedWireGuard ? (NSInteger)self.profileRows.count + 2 + (self.profile ? 1 : 0) : 0;
+            return self.selectedWireGuard ? (NSInteger)self.profileRows.count + 3 + (self.profile ? 1 : 0) : 0;
         case WGSectionChecks: return WGCheckCount;
         case WGSectionAdvanced: return 0;
         case WGSectionResult: return self.resultText.length ? 1 : 0;
@@ -292,9 +292,10 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
             NSInteger action = row - (NSInteger)rows.count;
             NSArray *titles = @[self.profile ? WGLOC(@"WG_REIMPORT_FILE", @"Replace from .conf file") : WGLOC(@"WG_IMPORT_FILE", @"Import .conf file"),
                                 WGLOC(@"WG_IMPORT_PASTEBOARD", @"Import from clipboard"),
+                                WGLOC(@"WG_IMPORT_LINK", @"Import from link"),
                                 WGLOC(@"WG_DELETE_PROFILE", @"Delete profile")];
             cell.textLabel.text = titles[action];
-            cell.textLabel.textColor = action == 2 ? UIColor.systemRedColor : WGActionColor();
+            cell.textLabel.textColor = action == 3 ? UIColor.systemRedColor : WGActionColor();
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         }
     } else if (indexPath.section == WGSectionChecks) {
@@ -324,7 +325,8 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
         NSInteger action = indexPath.row - (NSInteger)self.profileRows.count;
         if (action == 0) [self pickFile];
         else if (action == 1) [self importText:UIPasteboard.generalPasteboard.string fromPasteboard:YES];
-        else if (action == 2) [self confirmDelete];
+        else if (action == 2) [self promptLink];
+        else if (action == 3) [self confirmDelete];
     } else if (indexPath.section == WGSectionChecks) {
         if (indexPath.row == WGCheckCopy) [self copyDiagnostics];
         else if (self.busy) return;
@@ -362,35 +364,58 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     NSString *host = [self.hostField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
     NSString *port = [self.portField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
     NSString *username = [self.userField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *password = self.passField.text;
     if (!self.selectedWireGuard && [host containsString:@"://"]) {
-        NSArray<NSString *> *parts = self.parseServerAddress ? self.parseServerAddress(host) : nil;
-        if (parts.count != 3) {
-            [self alert:WGLOC(@"WG_SAVE_FAILED", @"Could not save")
-                message:WGLOC(@"WG_INVALID_SERVER_URL", @"Enter a valid proxy address, including its port.")];
+        NSArray<NSString *> *parts = [self parsedLink:host];
+        if (!parts) {
+            [self alertInvalidLink];
             return;
         }
         kind = parts[0];
         host = parts[1];
         port = parts[2];
+        if (parts[3].length) {
+            username = parts[3];
+            if (parts[4].length) password = parts[4];
+        }
     }
+    [self saveKind:kind host:host port:port username:username password:password];
+}
 
+- (NSArray<NSString *> *)parsedLink:(NSString *)text {
+    NSArray<NSString *> *parts = self.parseServerAddress ? self.parseServerAddress(text) : nil;
+    return parts.count == 5 ? parts : nil;
+}
+
+- (void)alertInvalidLink {
+    [self alert:WGLOC(@"WG_SAVE_FAILED", @"Could not save")
+        message:WGLOC(@"WG_INVALID_SERVER_URL", @"Enter a valid proxy address, including its port.")];
+}
+
++ (NSString *)saveProxyKind:(NSString *)kind host:(NSString *)host port:(NSString *)port
+                   username:(NSString *)username password:(NSString *)password {
     NSDictionary *savedServer = YTMUWGSettingExternalProxy();
     BOOL sameLogin = [kind isEqualToString:YTMUWGSettingKind()] &&
         [host caseInsensitiveCompare:savedServer[@"host"] ?: @""] == NSOrderedSame &&
         port.integerValue == [savedServer[@"port"] integerValue] && [username isEqualToString:savedServer[@"username"] ?: @""];
-    NSString *password = self.passField.text;
     if (!password.length) password = sameLogin && username.length ? nil : @"";
-    if (!self.selectedWireGuard && password.length && !username.length) {
-        [self alert:WGLOC(@"WG_SAVE_FAILED", @"Could not save")
-            message:WGLOC(@"WG_PROXY_USERNAME_REQUIRED", @"Enter a user name to use a password.")];
-        return;
-    }
-
+    if (![kind isEqualToString:YTMUWGKindWireGuard] && password.length && !username.length)
+        return WGLOC(@"WG_PROXY_USERNAME_REQUIRED", @"Enter a user name to use a password.");
     NSString *reason = nil;
-    if (!YTMUWGSaveConnection(kind, host, port, username, password, &reason)) {
-        [self alert:WGLOC(@"WG_SAVE_FAILED", @"Could not save") message:reason ?: @""];
+    if (!YTMUWGSaveConnection(kind, host, port, username, password, &reason)) return reason ?: @"";
+    return nil;
+}
+
+- (void)saveKind:(NSString *)kind host:(NSString *)host port:(NSString *)port username:(NSString *)username password:(NSString *)password {
+    NSString *reason = [YTMUWGSettingsController saveProxyKind:kind host:host port:port username:username password:password];
+    if (reason) {
+        [self alert:WGLOC(@"WG_SAVE_FAILED", @"Could not save") message:reason];
         return;
     }
+    [self didSaveKind:kind host:host port:port username:username];
+}
+
+- (void)didSaveKind:(NSString *)kind host:(NSString *)host port:(NSString *)port username:(NSString *)username {
     if (self.requestedCatalogOnly && YTMUWGIsSupportedOS()) {
         BOOL listsOnly = self.requestedCatalogOnly.boolValue;
         YTMUWGSetCatalogProxyMode(YES, listsOnly);
@@ -407,6 +432,42 @@ static NSArray<NSString *> *Kinds(void) { return @[YTMUWGKindWireGuard, YTMUWGKi
     [self reloadState];
     if (YTMUWGSettingEnabled() || YTMUWGActiveThisLaunch()) [self offerRestart];
     else [self alert:WGLOC(@"WG_SAVED", @"Saved") message:WGLOC(@"WG_SAVED_ENABLE", @"Turn on \"Use this connection in the app\", then restart the app.")];
+}
+
+- (void)promptLink {
+    [self promptLinkWithText:nil error:nil];
+}
+
+/// An alert always closes on Save, so a rejected link reopens the prompt with the text kept and the reason shown.
+- (void)promptLinkWithText:(NSString *)text error:(NSString *)error {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:WGLOC(@"WG_IMPORT_LINK", @"Import from link")
+        message:error ?: WGLOC(@"WG_IMPORT_LINK_MESSAGE", @"Paste a proxy link such as socks5h://user:password@host:1080.") preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = text;
+        field.placeholder = @"socks5h://user:password@host:1080";
+        field.keyboardType = UIKeyboardTypeURL;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.spellCheckingType = UITextSpellCheckingTypeNo;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:WGLOC(@"WG_CANCEL", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:WGLOC(@"WG_SAVE", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *link = weakAlert.textFields.firstObject.text ?: @"";
+        NSArray<NSString *> *parts = [self parsedLink:link];
+        if (!parts) {
+            [self promptLinkWithText:link error:WGLOC(@"WG_INVALID_SERVER_URL", @"Enter a valid proxy address, including its port.")];
+            return;
+        }
+        NSString *reason = [YTMUWGSettingsController saveProxyKind:parts[0] host:parts[1] port:parts[2] username:parts[3] password:parts[4]];
+        if (reason) {
+            [self promptLinkWithText:link error:reason.length ? reason : WGLOC(@"WG_SAVE_FAILED", @"Could not save")];
+            return;
+        }
+        [self didSaveKind:parts[0] host:parts[1] port:parts[2] username:parts[3]];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)toggleEnabled:(UISwitch *)sender {

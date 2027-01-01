@@ -120,8 +120,8 @@ private val ICON_GRADIENT = listOf(Color(0xFF5D44E5), Color(0xFFCC68E5), Color(0
 /** Frames the logo holds still for while the app composes under it. */
 private const val SETTLE_FRAMES = 4
 
-private const val BOB_MS = 850L
-private const val SETTLE_MS = 450L
+private const val BOB_MS = 900L
+private const val SETTLE_MS = 550L
 /** Melo's iris: how long the splash takes to open into the app, on its curve, and its soft edge. */
 private const val IRIS_MS = 700
 private val IRIS_EASING = CubicBezierEasing(0.4f, 0f, 0.2f, 1f)

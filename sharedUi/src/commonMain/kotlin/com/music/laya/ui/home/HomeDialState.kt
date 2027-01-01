@@ -82,13 +82,22 @@ fun rememberHomeDials(
     val saved = remember(key) { HomeDialRounds.saved(HomeDialRounds.SPEED_DIAL, key) }
 
     LaunchedEffect(round, key, settled, live) {
+        if (!settled || live.isEmpty()) return@LaunchedEffect
         val dealt = HomeDialRounds.speedDial.value
-        if (!settled || live.isEmpty() || (dealt != null && dealt.round == round && dealt.key == key)) return@LaunchedEffect
+        if (dealt != null && dealt.round == round && dealt.key == key) {
+            val items = SpeedDial.withLiveEvidence(dealt.items, live)
+            if (items != dealt.items) {
+                HomeDialRounds.speedDial.value = dealt.copy(items = items)
+                HomeDialRounds.save(HomeDialRounds.SPEED_DIAL, key, items)
+            }
+            return@LaunchedEffect
+        }
         // At launch the last launch's tiles stay put while they are still to be had; a refresh deals anew.
         val kept = saved?.takeIf { dealt == null && round == 0 }
         val items = if (kept == null) live else {
             val available = live.mapTo(HashSet()) { it.dialId }
-            (kept.filter { it.dialId in available } + live).distinctBy { it.dialId }.take(SpeedDial.MAX_ITEMS)
+            val ordered = (kept.filter { it.dialId in available } + live).distinctBy { it.dialId }.take(SpeedDial.MAX_ITEMS)
+            SpeedDial.withLiveEvidence(ordered, live)
         }
         HomeDialRounds.speedDial.value = DealtDial(round, key, items)
         HomeDialRounds.save(HomeDialRounds.SPEED_DIAL, key, items)

@@ -91,7 +91,7 @@ android {
     namespace = "com.music.laya.shared"
     compileSdk = 36
 }
-// The User-Agent the Tidal/Qobuz broker calls send, from LOSSLESS_USER_AGENT (local.properties,
+// The User-Agent the Tidal/Qobuz catalogue calls send, from LOSSLESS_USER_AGENT (local.properties,
 // then the environment — CI passes the GitHub repository variable). Unset keeps the pinned default.
 val genLosslessUserAgent by tasks.registering {
     val out = layout.buildDirectory.dir("generated/losslessUserAgent")
@@ -102,7 +102,7 @@ val genLosslessUserAgent by tasks.registering {
     doLast {
         val props = Properties().apply { if (localFile.exists()) localFile.inputStream().use { load(it) } }
         val ua = (props.getProperty("LOSSLESS_USER_AGENT") ?: System.getenv("LOSSLESS_USER_AGENT") ?: "")
-            .trim().ifEmpty { "Mornye/5.4.0" }
+            .trim().ifEmpty { "Mornye/5.5.1" }
             .replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")
         val f = out.get().file("com/music/laya/data/sources/lossless/LosslessUserAgent.kt").asFile
         f.parentFile.mkdirs()

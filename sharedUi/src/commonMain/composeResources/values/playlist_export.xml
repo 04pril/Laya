@@ -1,0 +1,19 @@
+<resources>
+    <string name="export_to_ytm">Export to YouTube Music</string>
+    <string name="playlist_export_confirm">Create “%1$s” as a new private playlist on YouTube Music? Only songs from the YouTube Music catalog will be added.</string>
+    <string name="playlist_export_counts">Eligible songs: %1$d\nSongs skipped: %2$d</string>
+    <string name="playlist_export_empty">No songs to export</string>
+    <string name="playlist_export_no_songs">This playlist has no eligible songs from the YouTube Music catalog. No playlist will be created.</string>
+    <string name="playlist_export_not_started">Export not started</string>
+    <string name="playlist_export_account_mismatch">Couldn’t verify the selected YouTube Music account. No playlist was created.</string>
+    <string name="playlist_export_creating">Creating the private playlist “%1$s” and adding songs…</string>
+    <string name="playlist_export_created">Private playlist created</string>
+    <plurals name="playlist_export_added">
+        <item quantity="one">Added %1$d song to “%2$s” on YouTube Music.</item>
+        <item quantity="other">Added %1$d songs to “%2$s” on YouTube Music.</item>
+    </plurals>
+    <string name="playlist_export_incomplete">Export incomplete</string>
+    <string name="playlist_export_partial">“%1$s” was created. YouTube Music confirmed adding %2$d of %3$d eligible songs. Check the playlist there. Exporting again would create another playlist.</string>
+    <string name="playlist_export_unconfirmed">Couldn’t confirm export</string>
+    <string name="playlist_export_check_library">Check your YouTube Music library for “%1$s”. Exporting again could create a duplicate playlist.</string>
+</resources>

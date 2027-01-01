@@ -13,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -29,6 +30,9 @@ import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.Image as CoilImage
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -51,6 +55,8 @@ import com.music.laya.playback.AutoMixArtworkTuning
 import com.music.laya.playback.AutoMixVisualFeed
 import com.music.laya.playback.AutoMixVisualPhase
 import com.music.laya.playback.AutoMixVisualState
+import com.music.laya.data.settings.AppSettings
+import com.music.laya.ui.rememberIsForeground
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -537,25 +543,52 @@ private fun SongChangeReveal(
     content: @Composable (Modifier) -> Unit,
 ) {
     val reduced by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
-    // The artwork last shown, kept as the model itself: a composable lambda is updated in place
-    // by Compose, so a kept one would draw the new song's cover, not the old. Never written while
-    // composing. A null key (the next song's artwork still being found) changes nothing.
-    val shown = remember { ShownCover() }
-    val outgoing = remember(key) {
-        val before = shown.key
-        if (key != null && before != null && before != key && !reduced) before else null
+    val fastCover by AppSettings.fastCoverTransition.collectAsStateWithLifecycle()
+    val foreground = rememberIsForeground()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val tracker = remember { SongChangeRevealTracker() }
+    // Catch backgrounding synchronously on lifecycle pause/stop even if Compose
+    // never runs a recomposition while the activity is away.
+    DisposableEffect(lifecycle, tracker) {
+        val observer = LifecycleEventObserver { owner, _ ->
+            if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                tracker.onLeftForeground()
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
-    SideEffect { if (key != null) shown.key = key }
-    val reveal = remember(key) { Animatable(if (outgoing == null) 1f else 0f) }
-    var done by remember(key) { mutableStateOf(outgoing == null) }
-    LaunchedEffect(key) {
-        if (outgoing == null) return@LaunchedEffect
-        reveal.animateTo(1f, tween(SONG_CHANGE_REVEAL_MS, easing = LinearEasing))
+    // Only key on foreground when fastCover is enabled so focus/dialog transitions
+    // never interrupt or snap the default 2600ms dissolve.
+    val effectiveForeground = if (fastCover) foreground else true
+    // Pure read during composition — tracker history is committed only in SideEffect
+    // so progress ticks write nothing and discarded compositions never corrupt state.
+    val transition = remember(key, effectiveForeground, reduced, fastCover) {
+        tracker.plan(
+            key = key,
+            reducedMotion = reduced,
+            fastCoverTransition = fastCover,
+            foreground = effectiveForeground,
+        )
+    }
+    SideEffect { tracker.commit(key = key, foreground = foreground) }
+    val reveal = remember(key) { Animatable(if (transition.durationMs == 0) 1f else 0f) }
+    var done by remember(key) { mutableStateOf(transition.durationMs == 0) }
+    LaunchedEffect(key, transition.durationMs, fastCover, effectiveForeground) {
+        if (transition.durationMs == 0 || (fastCover && !effectiveForeground)) {
+            reveal.snapTo(1f)
+            done = true
+            return@LaunchedEffect
+        }
+        if (done) return@LaunchedEffect
+        reveal.animateTo(1f, tween(transition.durationMs, easing = LinearEasing))
         done = true
     }
     val density = LocalDensity.current.density
     val blurs = remember(density) { arrayOfNulls<androidx.compose.ui.graphics.RenderEffect>(REVEAL_BLUR_STEPS + 1) }
+    val useBlur = blur && !fastCover
     Box(modifier) {
+        val outgoing = transition.outgoing
         if (!done && outgoing != null) {
             // The last song's cover, from Coil's memory cache, under the next.
             AsyncImage(
@@ -571,7 +604,7 @@ private fun SongChangeReveal(
                 val eased = p * p * (3f - 2f * p)
                 val revealed = eased + (p - eased) * 0.25f
                 alpha = revealed
-                renderEffect = if (!blur || revealed >= 0.85f) null else {
+                renderEffect = if (!useBlur || revealed >= 0.85f) null else {
                     // Melo's blur steps: a handful of radii, each made once and reused.
                     val left = 1f - revealed / 0.85f
                     val step = (left * left * REVEAL_BLUR_STEPS).roundToInt()
@@ -593,11 +626,56 @@ private fun SongChangeReveal(
 fun SongChangeCover(model: Any?, modifier: Modifier, content: @Composable (Modifier) -> Unit) =
     SongChangeReveal(model, modifier, blur = true, content)
 
-private class ShownCover {
-    var key: Any? = null
+internal data class SongChangeTransition(
+    val outgoing: Any?,
+    val durationMs: Int,
+)
+
+/**
+ * Tracks the last displayed cover and whether the surface left the foreground,
+ * separating pure transition planning (during composition) from history updates
+ * (committed in [SideEffect] and lifecycle callbacks).
+ */
+internal class SongChangeRevealTracker {
+    var shownKey: Any? = null
+        private set
+    private var leftForeground: Boolean = false
+
+    fun onLeftForeground() {
+        leftForeground = true
+    }
+
+    fun plan(
+        key: Any?,
+        reducedMotion: Boolean,
+        fastCoverTransition: Boolean,
+        foreground: Boolean,
+    ): SongChangeTransition {
+        val before = shownKey
+        if (key == null || before == null || before == key || reducedMotion) {
+            return SongChangeTransition(outgoing = null, durationMs = 0)
+        }
+        if (fastCoverTransition && (!foreground || leftForeground)) {
+            return SongChangeTransition(outgoing = null, durationMs = 0)
+        }
+        val duration = if (fastCoverTransition) FAST_SONG_CHANGE_REVEAL_MS else SONG_CHANGE_REVEAL_MS
+        return SongChangeTransition(outgoing = before, durationMs = duration)
+    }
+
+    fun commit(key: Any?, foreground: Boolean) {
+        if (key != null) shownKey = key
+        if (!foreground) {
+            leftForeground = true
+        } else {
+            leftForeground = false
+        }
+    }
 }
 
 private const val REVEAL_BLUR_STEPS = 64
 
 /** Melo's cover-mix length. */
-private const val SONG_CHANGE_REVEAL_MS = 2_600
+internal const val SONG_CHANGE_REVEAL_MS = 2_600
+
+/** Short dissolve used when the "Fast cover transition" setting is on. */
+internal const val FAST_SONG_CHANGE_REVEAL_MS = 300

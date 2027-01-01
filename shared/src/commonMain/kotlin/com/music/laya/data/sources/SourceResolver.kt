@@ -1,6 +1,12 @@
 package com.music.laya.data.sources
 
+import com.music.laya.data.LosslessMissReason
+import com.music.laya.data.LosslessOutcomes
 import com.music.laya.data.TrackLog
+import com.music.laya.data.NerdStats
+import kotlin.math.abs
+import com.music.laya.data.innertube.ExtractionPriority
+import com.music.laya.data.sources.lossless.missReasonOf
 import com.music.laya.data.model.Song
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.AudioQuality
@@ -12,15 +18,22 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Deferred
 import com.music.laya.platform.ioDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.Duration
 
 /**
  * Turns a queued track into an openable stream, using whichever source can
@@ -49,6 +62,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 object SourceResolver {
 
     private const val TAG = "Laya"
+
+    suspend fun <T> withBackgroundPriority(block: suspend () -> T): T =
+        withContext(ExtractionPriority(foreground = false)) { block() }
 
     /**
      * What to ask a source for, right now.
@@ -127,6 +143,31 @@ object SourceResolver {
     const val MIX_ATMOS = "atmos"
     const val MIX_ANY = "any"
 
+    /** Tracks longer than 15 minutes skip automatic lossless/addon substitution and play YouTube directly. */
+    const val MAX_SUBSTITUTE_DURATION_SEC = 15 * 60
+
+    fun skipsLongTrackSubstitution(target: TrackMatcher.Target): Boolean =
+        (target.durationSec ?: 0) > MAX_SUBSTITUTE_DURATION_SEC
+
+    /**
+     * Starts [mediaId]'s recorded lossless outcome afresh for a new lookup, with any reason known up front.
+     * [substituteFor] is the target of a lookup that skips long tracks; null for a source row, which never does.
+     */
+    fun beginLosslessOutcome(
+        mediaId: String?, substituteFor: TrackMatcher.Target?, speculative: Boolean = false, retry: Boolean = false,
+    ): LosslessOutcomes.Track {
+        val lookup = LosslessOutcomes.track(mediaId)
+        when {
+            requestForNow() !is StreamRequest.Lossless ||
+                SourceRegistry.activeForPlayback().none { it.kind.canServeLossless } ->
+                lookup.overall(LosslessMissReason.DISABLED)
+            substituteFor != null && skipsLongTrackSubstitution(substituteFor) ->
+                lookup.overall(LosslessMissReason.TOO_LONG)
+        }
+        if (!speculative) lookup.activate(preserveDelivery = retry)
+        return lookup
+    }
+
     /**
      * @param target is what a cross-source match is made on. Without it the
      *   only possible behaviour is "the pinned source or nothing", which is
@@ -144,18 +185,30 @@ object SourceResolver {
         late: CompletableDeferred<SourceStream?>? = null,
         allowYouTubeFallback: Boolean = true,
         respectSourceOrder: Boolean = false,
+    ): SourceStream? = resolve(
+        configId, trackId, target,
+        SourceRegistry.activeForPlayback().filter { allowYouTubeFallback || it.kind != SourceKind.YOUTUBE },
+        requestForNow(), pickedMix, late, respectSourceOrder,
+    )
+
+    internal suspend fun resolve(
+        configId: String,
+        trackId: String,
+        target: TrackMatcher.Target,
+        active: List<MusicSource>,
+        request: StreamRequest,
+        pickedMix: String? = null,
+        late: CompletableDeferred<SourceStream?>? = null,
+        respectSourceOrder: Boolean = false,
     ): SourceStream? {
-        val request = requestForNow()
-        val active = SourceRegistry.activeForPlayback().filter { allowYouTubeFallback || it.kind != SourceKind.YOUTUBE }
         // A pin identifies where the row originally came from; it does not
         // override the source switch. Looking the instance up directly used to
         // reopen disabled JioSaavn/addon tracks already sitting in the queue.
         // Resolve the pin only from the enabled list so Off means off for both
         // newly matched tracks and source-backed rows queued earlier.
-        // Not the pinned source when it failed this very track in the player lately (PlaybackFailures): the same
-        // file that would not download would be handed over again. The fallback below finds it elsewhere instead.
-        val skipped = PlaybackFailures.ruledOut(target)
-        val pinned = active.firstOrNull { it.configId == configId && it.configId !in skipped }
+        val original = active.firstOrNull { it.configId == configId }
+        val picked = pickedMix != null && original?.kind == SourceKind.ADDON
+        val pinned = original?.takeUnless { !picked && configId in PlaybackFailures.ruledOut(target) }
 
         // The upgrade path: with lossless asked for and the pinned source
         // unable to serve it, anything ranked above it that can is worth
@@ -171,7 +224,6 @@ object SourceResolver {
         // transcode has not beaten the pinned source at anything, so only a
         // lossless (or Atmos) answer counts.
         // A row picked by hand is not up for substitution — see [MIX_PARAM].
-        val picked = pickedMix != null && pinned is AddonSource
         val upgrades = if (!picked && request is StreamRequest.Lossless && pinned?.kind?.canServeLossless != true) {
             rankedAbove(configId, active).filter { it.kind.canServeLossless }
         } else {
@@ -179,19 +231,30 @@ object SourceResolver {
         }
 
         if (pinned != null) {
-            val own = attempt(pinned) {
-                if (picked) {
-                    pinned.stream(trackId, request, stereoOnly = pickedMix == MIX_STEREO)
-                } else {
-                    pinned.stream(trackId, request)
+            var failed: LosslessMissReason? = null
+            val evidence = OutcomeFailure { failed = it }
+            val own = withContext(evidence) {
+                attempt(pinned, evidence::report) {
+                    if (picked && pinned is AddonSource) {
+                        pinned.stream(trackId, request, stereoOnly = pickedMix == MIX_STEREO)
+                    } else {
+                        pinned.stream(trackId, request)
+                    }
                 }
+            }
+            val outcomeFor = LosslessOutcomes.currentLookup()
+            if ((own == null || own.format.isLossless == false && !own.format.isDolbyAtmos) &&
+                outcomeFor != null && request is StreamRequest.Lossless && pinned.kind.canServeLossless) {
+                val reason = failed ?: LosslessMissReason.VERIFY_REQUIRED.takeIf { pinned.unverified() }
+                    ?: LosslessMissReason.NOT_FOUND.takeUnless { evidence.unknown }
+                reason?.let { outcomeFor.provider(pinned.configId, pinned.displayName, it) }
             }
             if (own != null) {
                 if (late != null) {
                     if (upgrades.isEmpty() || own.format.isLossless == true || own.format.isDolbyAtmos) {
                         late.complete(null)
                     } else {
-                        searchLossless(upgrades, target, request, late)
+                        searchLossless(upgrades, target, request, late, outcomeFor ?: EmptyCoroutineContext)
                     }
                 }
                 return own.copy(sourceConfigId = pinned.configId)
@@ -206,7 +269,7 @@ object SourceResolver {
         // Opus is a lesser copy of a different upload, and the listener chose
         // this addon's precisely to not be hearing it — see [MIX_PARAM].
         val fallbacks = active.filterNot {
-            it.configId == configId || it.configId in skipped || (pickedMix != null && it.kind == SourceKind.YOUTUBE)
+            it.configId == configId || (pickedMix != null && it.kind == SourceKind.YOUTUBE)
         }
         // The other catalogues first, YouTube only if none has it: raced together, YouTube's quicker Opus could win
         // over another source's FLAC of the same track.
@@ -227,8 +290,9 @@ object SourceResolver {
         target: TrackMatcher.Target,
         request: StreamRequest,
         late: CompletableDeferred<SourceStream?>,
+        outcomeTrack: CoroutineContext,
     ) {
-        val job = CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+        val job = CoroutineScope(SupervisorJob() + ioDispatcher).launch(ExtractionPriority(false) + outcomeTrack) {
             val found = runCatching {
                 bestAcross(sources, target, request) { _, stream ->
                     stream.format.isLossless == true || stream.format.isDolbyAtmos
@@ -270,18 +334,106 @@ object SourceResolver {
         target: TrackMatcher.Target,
         late: CompletableDeferred<SourceStream?>? = null,
         respectSourceOrder: Boolean = false,
-    ): SourceStream? {
+    ): SourceStream? = substituteForYouTubeAnswer(target, late, respectSourceOrder).stream
+
+    suspend fun substituteForYouTubeAnswer(
+        target: TrackMatcher.Target,
+        late: CompletableDeferred<SourceStream?>? = null,
+        respectSourceOrder: Boolean = false,
+    ): PrefetchAnswer {
         // Video rows always use YouTube's own stream unless the listener
         // explicitly converts the current item in the player. A module match
         // is another recording and can be a wrong song altogether.
-        if (target.title.isBlank() || target.isVideo) return null
+        if (target.title.isBlank() || target.isVideo) {
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = false)
+        }
+        if (skipsLongTrackSubstitution(target)) {
+            TrackLog.d(TAG, "skipping lossless lookup for '${target.title}' (${target.durationSec}s > ${MAX_SUBSTITUTE_DURATION_SEC}s)")
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = true)
+        }
         val active = SourceRegistry.activeForPlayback()
-        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
-        val request = requestForNow()
-        // A source that failed this track in the player lately is not offered it again (PlaybackFailures).
-        val skipped = PlaybackFailures.ruledOut(target)
-        val (source, stream) = bestAcross(rankedAbove(youtube.configId, active).filter { it.configId !in skipped }, target, request, late = late, respectSourceOrder = respectSourceOrder)
-            ?: return null
+        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: run {
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = false)
+        }
+        val ranked = rankedAbove(youtube.configId, active)
+        return substituteForYouTubeAnswer(target, ranked, requestForNow(), late, respectSourceOrder)
+    }
+
+    private val foregroundSubstitutes = MutableStateFlow(0)
+
+    /**
+     * Marks a foreground lookup scope (such as a track's first lookup -> second-look upgrade handoff)
+     * so background next-track prefetches stay deferred until the current track finishes asking brokers.
+     */
+    suspend fun <T> withForegroundLookup(block: suspend () -> T): T {
+        foregroundSubstitutes.update { it + 1 }
+        return try {
+            block()
+        } finally {
+            foregroundSubstitutes.update { (it - 1).coerceAtLeast(0) }
+        }
+    }
+
+    private suspend fun awaitForegroundSubstitutes(target: TrackMatcher.Target) {
+        if (foregroundSubstitutes.value > 0) {
+            TrackLog.d(TAG, "deferring prefetch for '${target.title}' while foreground lookup is active")
+            foregroundSubstitutes.first { it == 0 }
+        }
+    }
+
+    internal suspend fun substituteForYouTubeAnswer(
+        target: TrackMatcher.Target,
+        ranked: List<MusicSource>,
+        request: StreamRequest,
+        late: CompletableDeferred<SourceStream?>? = null,
+        respectSourceOrder: Boolean = false,
+    ): PrefetchAnswer {
+        if (target.title.isBlank() || target.isVideo) {
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = false)
+        }
+        if (skipsLongTrackSubstitution(target)) {
+            TrackLog.d(TAG, "skipping lossless lookup for '${target.title}' (${target.durationSec}s > ${MAX_SUBSTITUTE_DURATION_SEC}s)")
+            late?.complete(null)
+            return PrefetchAnswer(null, exhausted = true)
+        }
+        val eligible = ranked.withoutPlaybackFailures(target)
+        val failures = currentCoroutineContext()[SourceFailures] ?: SourceFailures()
+        val found = if (eligible.isEmpty()) {
+            late?.complete(null)
+            null
+        } else {
+            foregroundSubstitutes.update { it + 1 }
+            var handedOffToLate = false
+            try {
+                val result = withContext(failures) {
+                    bestAcross(eligible, target, request, late = late, respectSourceOrder = respectSourceOrder)
+                }
+                if (result != null && result.second.belowRequest && late != null && !late.isCompleted) {
+                    handedOffToLate = true
+                    late.invokeOnCompletion {
+                        foregroundSubstitutes.update { (it - 1).coerceAtLeast(0) }
+                    }
+                }
+                result
+            } finally {
+                if (!handedOffToLate) {
+                    foregroundSubstitutes.update { (it - 1).coerceAtLeast(0) }
+                }
+            }
+        }
+        // bestAcross can stop early or hand off to late only after finding a stream.
+        // Module quick searches can still truncate their own backend searches.
+        val (source, stream) = found ?: return PrefetchAnswer(
+            stream = null,
+            exhausted = target.durationSec != null && request is StreamRequest.Lossless &&
+                eligible.any { it.kind.canServeLossless } &&
+                eligible.none { it.kind == SourceKind.MODULE || it.kind == SourceKind.CUSTOM_MODULE } &&
+                !failures.any && late?.isCompleted != false,
+        )
         // Says what was found, not what the caller will do with it. This
         // line used to read "substituted" unconditionally, including for
         // streams the caller went on to refuse — which made a log of a
@@ -291,7 +443,7 @@ object SourceResolver {
             "substituted: '${target.title}' served by ${source.displayName} over YouTube" +
                 " at ${stream.format.summary}" + if (stream.belowRequest) " (below request)" else "",
         )
-        return stream
+        return PrefetchAnswer(stream, exhausted = false)
     }
 
     /**
@@ -306,15 +458,25 @@ object SourceResolver {
         failed: Set<String>,
         losslessSourcesOnly: Boolean = false,
         respectSourceOrder: Boolean = false,
+    ): Pair<MusicSource, SourceStream>? = otherSourceFor(
+        target, failed, SourceRegistry.activeForPlayback(), requestForNow(), losslessSourcesOnly, respectSourceOrder,
+    )
+
+    internal suspend fun otherSourceFor(
+        target: TrackMatcher.Target,
+        failed: Set<String>,
+        active: List<MusicSource>,
+        request: StreamRequest,
+        losslessSourcesOnly: Boolean = false,
+        respectSourceOrder: Boolean = false,
     ): Pair<MusicSource, SourceStream>? {
         if (target.title.isBlank() || target.isVideo) return null
-        val active = SourceRegistry.activeForPlayback()
         val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE }
         val candidates = (if (youtube != null) rankedAbove(youtube.configId, active) else active)
-            .filter { it.configId !in failed && it.configId !in PlaybackFailures.ruledOut(target) && it.kind != SourceKind.YOUTUBE }
+            .filter { it.configId !in failed && it.kind != SourceKind.YOUTUBE }
             .filter { !losslessSourcesOnly || it.kind.canServeLossless }
         if (candidates.isEmpty()) return null
-        return bestAcross(candidates, target, requestForNow(), respectSourceOrder = respectSourceOrder)
+        return bestAcross(candidates, target, request, respectSourceOrder = respectSourceOrder)
     }
 
     /**
@@ -345,11 +507,38 @@ object SourceResolver {
         target: TrackMatcher.Target,
         rejects: suspend (SourceStream) -> Boolean = { false },
     ): DirectAnswer {
-        if (target.title.isBlank() || target.isVideo) return DirectAnswer(null, errored = false)
+        if (target.title.isBlank() || target.isVideo || skipsLongTrackSubstitution(target)) {
+            if (skipsLongTrackSubstitution(target)) {
+                LosslessOutcomes.currentLookup()?.overall(LosslessMissReason.TOO_LONG)
+                TrackLog.d(TAG, "skipping direct lossless lookup for '${target.title}' (${target.durationSec}s > ${MAX_SUBSTITUTE_DURATION_SEC}s)")
+            }
+            return DirectAnswer(null, errored = false)
+        }
         val sources = directSources()
         if (sources.isEmpty()) return DirectAnswer(null, errored = false)
+        return directStream(target, sources, requestForNow(), rejects)
+    }
+
+    internal suspend fun directStream(
+        target: TrackMatcher.Target,
+        sources: List<MusicSource>,
+        request: StreamRequest,
+        rejects: suspend (SourceStream) -> Boolean = { false },
+    ): DirectAnswer {
+        val eligible = sources.withoutPlaybackFailures(target)
+        if (target.title.isBlank() || target.isVideo || eligible.isEmpty() || skipsLongTrackSubstitution(target)) {
+            if (skipsLongTrackSubstitution(target)) LosslessOutcomes.currentLookup()?.overall(LosslessMissReason.TOO_LONG)
+            return DirectAnswer(null, errored = false)
+        }
         val failures = SourceFailures()
-        val request = requestForNow()
+        val foreground = currentCoroutineContext()[ExtractionPriority]?.isForeground != false
+        val resolvedTarget = withContext(failures) {
+            if (eligible.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
+                EnglishTrackAliases.enrich(target)
+            } else {
+                target
+            }
+        }
         var everyoneAnswered = false
         // In the listener's rank order, not the order they answer in: a quick JioSaavn 320 must
         // not end the search while a Tidal or Qobuz ranked above it is still looking — taking the
@@ -357,21 +546,28 @@ object SourceResolver {
         // waited on in turn for up to [DIRECT_BUDGET_MS]; past that the best-ranked answer already
         // in hand plays rather than YouTube.
         val found = coroutineScope {
-            val running = sources.map { source ->
+            val running = eligible.map { source ->
                 async(failures) {
                     matchAndStream(
                         source,
-                        target,
+                        resolvedTarget,
                         request,
-                        strictLength = target.durationSec != null,
-                        requireSharedArtist = target.artist.isNotBlank(),
+                        strictLength = resolvedTarget.durationSec != null,
+                        requireSharedArtist = target.artist.isNotBlank() || TrackMatcher.hasArtist(resolvedTarget),
                     )?.takeUnless { rejects(it) }?.let { source to it }
                 }
             }
             try {
+                var completed = false
                 withTimeoutOrNull(DIRECT_BUDGET_MS) {
-                    running.firstNotNullOfOrNull { it.await() }.also { everyoneAnswered = it == null }
-                } ?: running.firstNotNullOfOrNull { if (it.isCompleted && !it.isCancelled) it.await() else null }
+                    running.firstNotNullOfOrNull { it.await() }.also {
+                        everyoneAnswered = it == null
+                        completed = true
+                    }
+                } ?: run {
+                    if (!completed) LosslessOutcomes.currentLookup()?.overall(LosslessMissReason.TIMEOUT)
+                    running.firstNotNullOfOrNull { if (it.isCompleted && !it.isCancelled) it.await() else null }
+                }
             } finally {
                 running.forEach { it.cancel() }
             }
@@ -401,6 +597,11 @@ object SourceResolver {
         val youtube = SourceRegistry.activeForPlayback()
             .firstOrNull { it.kind == SourceKind.YOUTUBE }
             ?: return null
+        return youtubeFallback(target, knownId, youtube)
+    }
+
+    internal suspend fun youtubeFallback(target: TrackMatcher.Target, knownId: String?, youtube: MusicSource): SourceStream? {
+        if (youtube.configId in PlaybackFailures.ruledOut(target)) return null
         // The upload this row was matched to before: asked for by id, so every
         // revert lands on the same one without searching again.
         if (knownId != null) {
@@ -484,42 +685,90 @@ object SourceResolver {
      *   rather than only the quick ones — for the next queued track, which has
      *   the current one's whole length to be found in.
      */
+    data class PrefetchAnswer(val stream: SourceStream?, val exhausted: Boolean)
+
     suspend fun prefetchSubstitute(
         target: TrackMatcher.Target,
         patient: Boolean = false,
         respectSourceOrder: Boolean = false,
-    ): SourceStream? {
-        if (target.title.isBlank() || target.isVideo) return null
-        val active = SourceRegistry.activeForPlayback()
-        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
-        val ranked = rankedAbove(youtube.configId, active)
-        val request = requestForNow()
-        val losslessRanked = request is StreamRequest.Lossless && ranked.any { it.kind.canServeLossless }
+    ): SourceStream? = prefetchSubstituteAnswer(target, patient, respectSourceOrder).stream
+
+    suspend fun prefetchSubstituteAnswer(
+        target: TrackMatcher.Target,
+        patient: Boolean = false,
+        respectSourceOrder: Boolean = false,
+    ): PrefetchAnswer = withContext(ExtractionPriority(false)) {
+        if (target.title.isBlank() || target.isVideo) return@withContext PrefetchAnswer(null, exhausted = false)
+        if (skipsLongTrackSubstitution(target)) return@withContext PrefetchAnswer(null, exhausted = true)
+        var ranked: List<MusicSource>
+        var request: StreamRequest
+        while (true) {
+            awaitForegroundSubstitutes(target)
+            val active = SourceRegistry.activeForPlayback()
+            val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE }
+                ?: return@withContext PrefetchAnswer(null, exhausted = false)
+            ranked = rankedAbove(youtube.configId, active)
+            request = requestForNow()
+            if (foregroundSubstitutes.value == 0) break
+        }
+        prefetchSubstituteAnswer(target, ranked, request, patient, respectSourceOrder, awaitForeground = false)
+    }
+
+    internal suspend fun prefetchSubstituteAnswer(
+        target: TrackMatcher.Target,
+        ranked: List<MusicSource>,
+        request: StreamRequest,
+        patient: Boolean = false,
+        respectSourceOrder: Boolean = false,
+        awaitForeground: Boolean = true,
+    ): PrefetchAnswer = withContext(ExtractionPriority(false)) {
+        if (target.title.isBlank() || target.isVideo) return@withContext PrefetchAnswer(null, exhausted = false)
+        if (skipsLongTrackSubstitution(target)) return@withContext PrefetchAnswer(null, exhausted = true)
+        if (awaitForeground) awaitForegroundSubstitutes(target)
+        val eligible = ranked.withoutPlaybackFailures(target)
+        val losslessRanked = request is StreamRequest.Lossless && eligible.any { it.kind.canServeLossless }
+        val failures = SourceFailures()
+        val askedAll = patient && losslessRanked
         // [patient] is the next track in the queue: there is a whole track's
         // length to wait, so every source is asked and a lossless answer is
         // waited for — that is what lets automix cut straight into the FLAC.
-        val (source, stream) = if (patient && losslessRanked) {
-            // Every source's *patient* search, all waited for, best kept. The
-            // quick per-source search this used before gave up on exactly the
-            // slow module or addon backend holding the FLAC, so the next track
-            // was pinned to JioSaavn's 320 and only reached lossless through a
-            // mid-track upgrade — the break this lookup exists to avoid.
-            bestAcross(ranked, target, request, waitForAll = true, respectSourceOrder = respectSourceOrder) ?: return null
-        } else {
-            val quick = ranked.filter { it.kind.worthPrefetching }
-            if (quick.isEmpty()) return null
-            bestAcross(quick, target, request, respectSourceOrder = respectSourceOrder) ?: return null
-        }
+        val match = withContext(failures) {
+            if (askedAll) {
+                // Every source's *patient* search, all waited for, best kept. The
+                // quick per-source search this used before gave up on exactly the
+                // slow module or addon backend holding the FLAC, so the next track
+                // was pinned to JioSaavn's 320 and only reached lossless through a
+                // mid-track upgrade — the break this lookup exists to avoid.
+                bestAcross(
+                    eligible,
+                    target,
+                    request,
+                    waitForAll = true,
+                    respectSourceOrder = respectSourceOrder,
+                    satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
+                )
+            } else {
+                val quick = eligible.filter { it.kind.worthPrefetching }
+                if (quick.isEmpty()) null
+                else bestAcross(quick, target, request, respectSourceOrder = respectSourceOrder)
+            }
+        } ?: return@withContext PrefetchAnswer(
+            stream = null,
+            exhausted = askedAll && !failures.any && target.durationSec != null,
+        )
+        val (source, stream) = match
         // Pinning a lossy settle-for locks the track to it before the lossless
         // sources ranked alongside ever get asked — playback then opened
         // JioSaavn's 320 and only reached the FLAC via the slow second look.
         // Left unpinned, playback races every source instead.
-        if (!patient && stream.belowRequest && losslessRanked) return null
+        if (!patient && stream.belowRequest && losslessRanked) {
+            return@withContext PrefetchAnswer(null, exhausted = false)
+        }
         TrackLog.d(
             TAG,
             "warmed: '${target.title}' from ${source.displayName} at ${stream.format.summary}",
         )
-        return stream
+        PrefetchAnswer(stream, exhausted = false)
     }
 
     /**
@@ -583,11 +832,37 @@ object SourceResolver {
         byHand: Boolean = false,
         respectSourceOrder: Boolean = false,
         losslessSourcesOnly: Boolean = false,
-    ): SourceStream? {
-        if (target.title.isBlank() || target.durationSec == null || target.isVideo) return null
+    ): SourceStream? = withContext(ExtractionPriority(true)) {
+        if (target.title.isBlank() || target.durationSec == null || target.isVideo) return@withContext null
+        if (!byHand && skipsLongTrackSubstitution(target)) return@withContext null
         val request = requestForNow()
         val active = SourceRegistry.activeForPlayback()
-        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return null
+        val youtube = active.firstOrNull { it.kind == SourceKind.YOUTUBE } ?: return@withContext null
+        val ranked = rankedAbove(youtube.configId, active).filter {
+            it.configId != servedBy && (!losslessSourcesOnly || it.kind.canServeLossless)
+        }
+        upgradeFor(
+            target = target,
+            ranked = ranked,
+            request = request,
+            playing = playing,
+            byHand = byHand,
+            respectSourceOrder = respectSourceOrder,
+        )
+    }
+
+    internal suspend fun upgradeFor(
+        target: TrackMatcher.Target,
+        ranked: List<MusicSource>,
+        request: StreamRequest,
+        playing: StreamFormat? = null,
+        byHand: Boolean = false,
+        respectSourceOrder: Boolean = false,
+    ): SourceStream? = withContext(ExtractionPriority(true)) {
+        if (target.title.isBlank() || target.durationSec == null || target.isVideo || ranked.isEmpty()) {
+            return@withContext null
+        }
+        if (!byHand && skipsLongTrackSubstitution(target)) return@withContext null
         // Every source gets asked, whether or not it can serve lossless, and
         // they are asked at once.
         //
@@ -616,49 +891,50 @@ object SourceResolver {
         // Thirteen seconds of a 143-second track played at the wrong bitrate,
         // and the seam then landed mid-song rather than near its start. Raced,
         // the same swap happens inside a second.
-        val (source, chosen) = bestAcross(
-            rankedAbove(youtube.configId, active).filter {
-                it.configId != servedBy && (!losslessSourcesOnly || it.kind.canServeLossless)
-            },
-            target,
-            request,
-            waitForAll = true,
-            respectSourceOrder = respectSourceOrder,
-            strictLength = !byHand,
-            // A manual upgrade uses the same artist requirements as first play.
-            requireSharedArtist = !byHand,
-        ) { candidate, stream ->
-            val better = if (byHand) {
-                // Spelled out rather than [isBetter]: what is playing is often
-                // only a bitrate measured off the cache, codec unknown, and
-                // isBetter reads lossy-vs-unknown as a lossless difference —
-                // which refused JioSaavn's 320 over a 147 kbps Opus.
-                val candidate = stream.format
-                playing?.isDolbyAtmos != true && (
-                    candidate.isLossless == true || candidate.isDolbyAtmos ||
-                        (candidate.kbps ?: 0) > (playing?.kbps ?: 0)
-                    )
-            } else {
-                worthSwapping(stream.format, playing)
-            }
-            better.also { worth ->
-                // Named rather than skipped silently. This is the one refusal
-                // in the upgrade path that discards a stream already found,
-                // matched and length-checked, and a silent skip reads in the log
-                // exactly like a source having nothing — which is how a null
-                // [playing] came to quietly turn the whole cached-track path
-                // lossless-only for a while without leaving a trace.
-                if (!worth) {
-                    TrackLog.d(
-                        TAG,
-                        "${candidate.displayName}'s ${stream.format.summary} isn't worth swapping " +
-                            "'${target.title}' off ${playing?.summary ?: "an unmeasured stream"}",
-                    )
+        val (source, chosen) = withForegroundLookup {
+            bestAcross(
+                ranked,
+                target,
+                request,
+                waitForAll = true,
+                respectSourceOrder = respectSourceOrder,
+                satisfiedGraceMs = PATIENT_SATISFIED_GRACE_MS,
+                strictLength = !byHand,
+                // A manual upgrade uses the same artist requirements as first play.
+                requireSharedArtist = !byHand,
+            ) { candidate, stream ->
+                val better = if (byHand) {
+                    // Spelled out rather than [isBetter]: what is playing is often
+                    // only a bitrate measured off the cache, codec unknown, and
+                    // isBetter reads lossy-vs-unknown as a lossless difference —
+                    // which refused JioSaavn's 320 over a 147 kbps Opus.
+                    val candidate = stream.format
+                    playing?.isDolbyAtmos != true && (
+                        candidate.isLossless == true || candidate.isDolbyAtmos ||
+                            (candidate.kbps ?: 0) > (playing?.kbps ?: 0)
+                        )
+                } else {
+                    worthSwapping(stream.format, playing)
+                }
+                better.also { worth ->
+                    // Named rather than skipped silently. This is the one refusal
+                    // in the upgrade path that discards a stream already found,
+                    // matched and length-checked, and a silent skip reads in the log
+                    // exactly like a source having nothing — which is how a null
+                    // [playing] came to quietly turn the whole cached-track path
+                    // lossless-only for a while without leaving a trace.
+                    if (!worth) {
+                        TrackLog.d(
+                            TAG,
+                            "${candidate.displayName}'s ${stream.format.summary} isn't worth swapping " +
+                                "'${target.title}' off ${playing?.summary ?: "an unmeasured stream"}",
+                        )
+                    }
                 }
             }
-        } ?: return null
+        } ?: return@withContext null
         TrackLog.d(TAG, "upgrade found: '${target.title}' at ${chosen.format.summary} from ${source.displayName}")
-        return chosen
+        chosen
     }
 
     /**
@@ -743,8 +1019,14 @@ object SourceResolver {
         target: TrackMatcher.Target,
         request: StreamRequest = requestForDownload(),
         acceptSource: (SourceKind) -> Boolean = { true },
-    ): SourceStream? = coroutineScope {
-        if (target.title.isBlank()) return@coroutineScope null
+    ): SourceStream? = forDownload(target, request, SourceRegistry.activeForDownload().filter { acceptSource(it.kind) })
+
+    internal suspend fun forDownload(
+        target: TrackMatcher.Target,
+        request: StreamRequest,
+        active: List<MusicSource>,
+    ): SourceStream? = withContext(ExtractionPriority(false)) {
+        if (target.title.isBlank()) return@withContext null
         val wantsLossless = when (request) {
             is StreamRequest.Lossless -> true
             is StreamRequest.Best -> false
@@ -753,7 +1035,7 @@ object SourceResolver {
             // has no way to be asked for *that* rung rather than for the best it
             // has. JioSaavn's 320 is not a better answer to it, it is the wrong
             // answer to it. YouTube's ladder is the only one that can be capped.
-            is StreamRequest.Capped -> return@coroutineScope null
+            is StreamRequest.Capped -> return@withContext null
         }
         // [SourceRegistry.active] rather than the playback list: a download is
         // not budgeted by the connection's streaming ceiling. What it keeps is
@@ -762,14 +1044,19 @@ object SourceResolver {
         // has no business deciding that a file saved over Wi-Fi later is a
         // YouTube one. Minus any addon whose manifest says `allowDownloads: 0`:
         // that one plays, but the file comes from whoever is next in line.
-        val active = SourceRegistry.activeForDownload().filter { acceptSource(it.kind) }
         // YouTube can be switched off, and a download still goes to it when
         // nothing here answers — the download path never consults this list. So
         // an absent YouTube means everything enabled outranks it, which is
         // already what [rankedAbove] says about a config that isn't in the list.
         val youtubeId = active.firstOrNull { it.kind == SourceKind.YOUTUBE }?.configId
-        val ranked = rankedAbove(youtubeId.orEmpty(), active)
-        val strictLength = target.durationSec != null
+        val ranked = rankedAbove(youtubeId.orEmpty(), active).withoutPlaybackFailures(target)
+        val foreground = currentCoroutineContext()[ExtractionPriority]?.isForeground != false
+        val resolvedTarget = if (ranked.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
+            EnglishTrackAliases.enrich(target)
+        } else {
+            target
+        }
+        val strictLength = resolvedTarget.durationSec != null
 
         // Who is in the bit-exact walk, and who is left to the race below it.
         //
@@ -790,7 +1077,7 @@ object SourceResolver {
         val elsewhereBest = async {
             bestAcross(
                 elsewhere,
-                target,
+                resolvedTarget,
                 // Their best lossy rendition, whichever rung is being served.
                 // Putting the lossless request to a source that cannot meet it
                 // would only come back marked [SourceStream.belowRequest] to
@@ -798,6 +1085,7 @@ object SourceResolver {
                 StreamRequest.Best,
                 waitForAll = true,
                 strictLength = strictLength,
+                enrichAliases = false,
             ) { source, stream ->
                 // Bit-exact audio is *over* budget on the High rung, not a
                 // bonus on it. Someone who picked High over Lossless picked the
@@ -824,7 +1112,7 @@ object SourceResolver {
         for (source in bitExact) {
             val stream = matchAndStream(
                 source,
-                target,
+                resolvedTarget,
                 // The request the guard above already narrowed, rather than a
                 // second statement of it that could drift from the first.
                 request,
@@ -844,7 +1132,7 @@ object SourceResolver {
                 // would hold this whole call open on a source whose answer has
                 // just been beaten by the requested premium rendition.
                 elsewhereBest.cancel()
-                return@coroutineScope stream
+                return@withContext stream
             }
             TrackLog.d(
                 TAG,
@@ -858,14 +1146,14 @@ object SourceResolver {
         elsewhereBest.await()?.let { (source, stream) ->
             if (isBetter(stream.format, best?.second?.format)) best = source to stream
         }
-        val (winner, chosen) = best ?: return@coroutineScope null
+        val (winner, chosen) = best ?: return@withContext null
         if (!beatsYouTubeAac(chosen.format)) {
             TrackLog.d(
                 TAG,
                 "best offered for '${target.title}' is ${winner.displayName}'s " +
                     "${chosen.format.summary}; taking YouTube's AAC over that",
             )
-            return@coroutineScope null
+            return@withContext null
         }
         TrackLog.d(
             TAG,
@@ -959,6 +1247,11 @@ object SourceResolver {
             .let { if (it < 0) active.size else it }
             .let { active.take(it) }
 
+    private fun List<MusicSource>.withoutPlaybackFailures(target: TrackMatcher.Target): List<MusicSource> {
+        val failed = PlaybackFailures.ruledOut(target)
+        return if (failed.isEmpty()) this else filterNot { it.configId in failed }
+    }
+
     /**
      * The best stream the configured [sources] can serve for [target] — **all
      * of them asked at once** — or null if none of them has the recording.
@@ -1025,8 +1318,27 @@ object SourceResolver {
         late: CompletableDeferred<SourceStream?>? = null,
         respectSourceOrder: Boolean = false,
         sourceOrderGraceMs: Long = SOURCE_ORDER_GRACE_MS,
+        satisfiedGraceMs: Long? = null,
+        enrichAliases: Boolean = true,
         accept: suspend (MusicSource, SourceStream) -> Boolean = { _, _ -> true },
     ): Pair<MusicSource, SourceStream>? {
+        val eligible = sources.withoutPlaybackFailures(target)
+        if (eligible.isEmpty()) {
+            late?.complete(null)
+            return null
+        }
+        val callerContext = currentCoroutineContext()
+        val foreground = callerContext[ExtractionPriority]?.isForeground != false
+        val resolvedTarget = try {
+            if (enrichAliases && eligible.any { it.kind != SourceKind.YOUTUBE && it.brokerCooldownRemaining(foreground) == null }) {
+                EnglishTrackAliases.enrich(target)
+            } else {
+                target
+            }
+        } catch (e: Throwable) {
+            late?.complete(null)
+            throw e
+        }
         // The searches run under their own job rather than this call's, so the
         // ones still going when a lossy answer is taken can outlive it — see
         // [late]. Every other exit cancels them, as before.
@@ -1035,24 +1347,14 @@ object SourceResolver {
         // (the resolving data source) takes its event loop with it when it
         // returns, and anything still running on it would never run again.
         // Otherwise the caller's own dispatcher, as before.
-        val context = currentCoroutineContext().minusKey(Job) + searches
+        val latePriority = if (late != null && foreground) {
+            ExtractionPriority(true)
+        } else {
+            null
+        }
+        val context = callerContext.minusKey(Job) + searches + (latePriority ?: EmptyCoroutineContext)
         val scope = CoroutineScope(if (late != null) context + ioDispatcher else context)
-        val searchesByRank = sources
-            .map { source ->
-                scope.async {
-                    source to matchAndStream(
-                        source,
-                        target,
-                        request,
-                        waitForAll,
-                        strictLength,
-                        requireSharedArtist,
-                    )
-                }
-            }
-        val running = searchesByRank.toMutableList()
-        val ranks = sources.mapIndexed { rank, source -> source.configId to rank }.toMap()
-        val rankedSearches = searchesByRank.withIndex().associate { (rank, search) -> search to rank }
+        val ranks = eligible.mapIndexed { rank, source -> source.configId to rank }.toMap()
         var best: Pair<MusicSource, SourceStream>? = null
         var handedOff = false
         fun rank(source: MusicSource) = ranks.getValue(source.configId)
@@ -1069,39 +1371,119 @@ object SourceResolver {
             if (isBetter(next, old)) return true
             return !isBetter(old, next) && rank(candidateSource) < rank(currentSource)
         }
-        suspend fun collectReady(candidates: List<Deferred<Pair<MusicSource, SourceStream?>>>) {
-            val first = select { candidates.forEach { candidate -> candidate.onAwait { candidate } } }
-            val ready = running.filter { it === first || it.isCompleted }
+        val satisfied: (Pair<MusicSource, SourceStream>?) -> Boolean = { candidate ->
+            val stream = candidate?.second
+            stream != null && !stream.belowRequest &&
+                when (request) {
+                    is StreamRequest.Lossless ->
+                        if (atmosWanted()) stream.format.isDolbyAtmos
+                        else stream.format.isLossless == true || stream.format.isDolbyAtmos
+                    else -> true
+                }
+        }
+        suspend fun evaluate(source: MusicSource): Pair<MusicSource, SourceStream>? {
+            val stream = matchAndStream(
+                source,
+                resolvedTarget,
+                request,
+                waitForAll,
+                strictLength,
+                requireSharedArtist,
+            )
+            if (stream == null) {
+                if (respectSourceOrder) TrackLog.d(TAG, "source order: ${source.displayName} returned no eligible stream")
+                return null
+            }
+            currentCoroutineContext().ensureActive()
+            if (!accept(source, stream)) {
+                if (respectSourceOrder) TrackLog.d(TAG, "source order: ${source.displayName} rejected by playback validation")
+                return null
+            }
+            return source to stream
+        }
+        // Tidal and Qobuz share the same api.zarz.moe gateway; start only the highest-ranked
+        // broker source up front and launch the next one only if the previous did not satisfy
+        // the request. Each keeps its own fixed rank and delivers its stream immediately.
+        val remainingBrokers = ArrayDeque(eligible.filter { it.sharesZarzBroker() })
+        fun startTask(source: MusicSource) = SearchTask(
+            source = source,
+            rank = rank(source),
+            deferred = scope.async { evaluate(source) },
+        )
+        fun shouldContinueBroker(candidate: Pair<MusicSource, SourceStream>?): Boolean {
+            if (remainingBrokers.isEmpty()) return false
+            if (candidate == null) return true
+            if (satisfied(candidate)) return false
+            if (candidate.second.format.isLossless == true && remainingBrokers.none { it.kind == SourceKind.TIDAL }) {
+                return false
+            }
+            return true
+        }
+        val running = buildList {
+            if (remainingBrokers.isNotEmpty()) {
+                add(startTask(remainingBrokers.removeFirst()))
+            }
+            for (source in eligible) {
+                if (source.sharesZarzBroker()) continue
+                add(startTask(source))
+            }
+        }.toMutableList()
+        suspend fun collectReady(candidates: List<SearchTask>) {
+            val first = select { candidates.forEach { candidate -> candidate.deferred.onAwait { candidate } } }
+            val ready = running.filter { it === first || it.deferred.isCompleted }
             for (done in ready) {
-                val (source, stream) = done.await()
-                if (stream == null) {
-                    if (respectSourceOrder) TrackLog.d(TAG, "source order: ${source.displayName} returned no eligible stream")
-                } else if (!accept(source, stream)) {
-                    if (respectSourceOrder) TrackLog.d(TAG, "source order: ${source.displayName} rejected by playback validation")
-                } else {
-                    val candidate = source to stream
+                val candidate = done.deferred.await()
+                if (candidate != null) {
                     val previous = best
                     if (previous == null || outranks(candidate, previous)) best = candidate
                 }
                 running.remove(done)
+                if (done.source.sharesZarzBroker() && shouldContinueBroker(candidate)) {
+                    running += startTask(remainingBrokers.removeFirst())
+                }
             }
         }
         try {
             while (running.isNotEmpty()) {
                 collectReady(running)
-                if (best != null && !waitForAll) break
+                if (best != null && (!waitForAll || (satisfiedGraceMs != null && satisfied(best)))) break
             }
-            if (respectSourceOrder && !waitForAll && best != null && sourceOrderGraceMs > 0) {
-                val completed = withTimeoutOrNull(sourceOrderGraceMs) {
-                    while (true) {
-                        val rank = rank(checkNotNull(best).first)
-                        val higher = running.filter { rankedSearches.getValue(it) < rank }
-                        if (higher.isEmpty()) break
-                        collectReady(higher)
-                    }
-                    true
+            val graceMs = when {
+                best == null -> 0L
+                !waitForAll && respectSourceOrder -> sourceOrderGraceMs
+                waitForAll && satisfiedGraceMs != null && satisfied(best) -> satisfiedGraceMs
+                else -> 0L
+            }
+            if (graceMs > 0 && running.isNotEmpty()) {
+                val higherOnly = respectSourceOrder
+                val pending = if (higherOnly) {
+                    val rank = rank(checkNotNull(best).first)
+                    running.filter { it.rank < rank }
+                } else {
+                    running.toList()
                 }
-                if (completed == null) TrackLog.d(TAG, "source order: higher-ranked lookup exceeded ${sourceOrderGraceMs}ms grace")
+                if (pending.isNotEmpty()) {
+                    val completed = withTimeoutOrNull(graceMs) {
+                        while (true) {
+                            val targets = if (higherOnly) {
+                                val rank = rank(checkNotNull(best).first)
+                                running.filter { it.rank < rank }
+                            } else {
+                                running.toList()
+                            }
+                            if (targets.isEmpty()) break
+                            collectReady(targets)
+                        }
+                        true
+                    }
+                    if (completed == null) {
+                        TrackLog.d(
+                            TAG,
+                            if (higherOnly) "source order: higher-ranked lookup exceeded ${graceMs}ms grace"
+                            else "source lookup: slower sources exceeded ${graceMs}ms grace",
+                        )
+                    }
+                }
             }
             if (respectSourceOrder) {
                 best?.let { (source, stream) ->
@@ -1114,11 +1496,24 @@ object SourceResolver {
             // much slower second look in [upgradeFor]. They carry on, and the
             // first lossless answer completes [late] for the caller to swap in.
             if (late != null && best?.second?.belowRequest == true && running.isNotEmpty()) {
+                latePriority?.demote()
                 handedOff = true
                 late.invokeOnCompletion { searches.cancel() }
                 // runCatching: [late] must complete whatever happens, or a caller
                 // awaiting it would wait forever.
-                scope.launch { late.complete(runCatching { firstLossless(running, accept) }.getOrNull()) }
+                scope.launch {
+                    late.complete(
+                        runCatching {
+                            firstLossless(running) { done, candidate ->
+                                if (done.source.sharesZarzBroker() && shouldContinueBroker(candidate)) {
+                                    startTask(remainingBrokers.removeFirst())
+                                } else {
+                                    null
+                                }
+                            }
+                        }.getOrNull(),
+                    )
+                }
             }
         } finally {
             if (!handedOff) {
@@ -1133,22 +1528,38 @@ object SourceResolver {
         return best
     }
 
+    private class SearchTask(
+        val source: MusicSource,
+        val rank: Int,
+        val deferred: Deferred<Pair<MusicSource, SourceStream>?>,
+    )
+
+    private fun MusicSource.sharesZarzBroker(): Boolean =
+        kind == SourceKind.TIDAL || kind == SourceKind.QOBUZ
+
+    private fun MusicSource.brokerCooldownRemaining(foreground: Boolean): Duration? =
+        (this as? BrokerCooldownSource)?.brokerCooldownRemaining(foreground)
+
     private const val SOURCE_ORDER_GRACE_MS = 250L
+    private const val PATIENT_SATISFIED_GRACE_MS = 3_000L
 
     /** The first of [running] to answer lossless (or Atmos), or null once none has. */
     private suspend fun firstLossless(
-        running: MutableList<Deferred<Pair<MusicSource, SourceStream?>>>,
-        accept: suspend (MusicSource, SourceStream) -> Boolean,
+        running: MutableList<SearchTask>,
+        nextOnDone: (SearchTask, Pair<MusicSource, SourceStream>?) -> SearchTask?,
     ): SourceStream? {
         while (running.isNotEmpty()) {
-            val done = select { running.forEach { candidate -> candidate.onAwait { candidate } } }
+            val done = select { running.forEach { candidate -> candidate.deferred.onAwait { candidate } } }
             running -= done
-            val (source, stream) = done.await()
-            if (stream == null || !accept(source, stream)) continue
-            if (stream.format.isLossless == true || stream.format.isDolbyAtmos) {
-                TrackLog.d(TAG, "late lossless: ${source.displayName} at ${stream.format.summary}")
-                return stream
+            val candidate = done.deferred.await()
+            if (candidate != null) {
+                val (source, stream) = candidate
+                if (stream.format.isLossless == true || stream.format.isDolbyAtmos) {
+                    TrackLog.d(TAG, "late lossless: ${source.displayName} at ${stream.format.summary}")
+                    return stream
+                }
             }
+            nextOnDone(done, candidate)?.let { running += it }
         }
         return null
     }
@@ -1185,10 +1596,48 @@ object SourceResolver {
         // Covers can share both title and runtime. A lossless catalogue has to
         // corroborate a known credit before its audio can replace the selected song.
         val needsArtistMatch = requireSharedArtist ||
-            (source.kind.canServeLossless && TrackMatcher.artistNames(target.artist).isNotEmpty())
+            (source.kind.canServeLossless && TrackMatcher.hasArtist(target))
+        val priority = currentCoroutineContext()[ExtractionPriority]
+        val outcomeFor = LosslessOutcomes.currentLookup()
+            ?.takeIf { request is StreamRequest.Lossless && source.kind.canServeLossless }
+        var failed: LosslessMissReason? = null
+        fun note(reason: LosslessMissReason) {
+            outcomeFor?.provider(source.configId, source.displayName, reason)
+        }
+        val onMiss: (LosslessMissReason) -> Unit = { failed = it }
+        val evidence = OutcomeFailure(onMiss)
+        // An ID-keyed addon (Muzo) has no search: it serves the very YouTube upload by its video id, so there is
+        // nothing to match.
+        if (source is AddonSource && source.keyedByVideoId) {
+            val id = target.videoId ?: return null
+            val stream = withContext(evidence) { attempt(source, onMiss) { source.stream(id, request) } } ?: run {
+                note(failed ?: if (evidence.unknown) LosslessMissReason.LOOKUP_FAILED else LosslessMissReason.NOT_FOUND)
+                return null
+            }
+            // The id names an upload, not a cut: refuse a copy whose length says it is another one.
+            val wanted = target.durationSec
+            val got = stream.durationSec
+            // A strict caller holds every source to UPGRADE_DRIFT_SEC; a looser keyed copy would only be dropped later.
+            val drift = if (strictLength) UPGRADE_DRIFT_SEC else KEYED_DRIFT_SEC
+            if (wanted != null && got != null && abs(got - wanted) > drift) {
+                TrackLog.d(TAG, "${source.displayName}'s copy of '${target.title}' is ${got}s against ${wanted}s; a different cut")
+                NerdStats.noteDurationMiss(target.videoId, source.displayName, got, wanted)
+                note(LosslessMissReason.NOT_FOUND)
+                return null
+            }
+            NerdStats.clearUpgradeMiss(target.videoId)
+            return stream.copy(sourceConfigId = source.configId, matchedId = id)
+        }
         for (query in TrackMatcher.queries(target)) {
-            val candidates = attempt(source) {
-                source.search(
+            source.brokerCooldownRemaining(priority?.isForeground != false)?.let { left ->
+                currentCoroutineContext()[SourceFailures]?.any = true
+                val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
+                TrackLog.d(TAG, "${source.displayName}: skipping lookup during broker cooldown (${leftMs}ms left)")
+                note(LosslessMissReason.RATE_LIMITED)
+                return null
+            }
+            val candidates = attempt(source, onMiss) {
+                withContext(evidence) { source.search(
                     query,
                     limit = MATCH_CANDIDATES,
                     waitForAll = waitForAll,
@@ -1196,11 +1645,14 @@ object SourceResolver {
                     // catalogue that files its rows by tier should describe
                     // them at the tier this is about to ask for.
                     request = request,
-                )
-            } ?: return null
+                ) }
+            } ?: run {
+                note(failed ?: if (source.unverified()) LosslessMissReason.VERIFY_REQUIRED else LosslessMissReason.LOOKUP_FAILED)
+                return null
+            }
             var matches = TrackMatcher.ranked(candidates, target)
             if (needsArtistMatch) {
-                matches = matches.filter { TrackMatcher.sharesArtist(target.artist, it.artist) }
+                matches = matches.filter { TrackMatcher.sharesArtist(target, it.artist) }
             }
             // JioSaavn can return different audio under the same title and
             // artist on different releases. With no album on the requested
@@ -1236,10 +1688,26 @@ object SourceResolver {
                 matches = matches.filter { TrackMatcher.withinSeconds(it, target, UPGRADE_DRIFT_SEC) }
             }
             if (matches.isEmpty()) continue
-            return streamBest(source, matches, target, request)
+            val opened = withContext(evidence) { streamBest(source, matches, target, request, onMiss) }
+            if (opened == null) currentCoroutineContext()[SourceFailures]?.any = true
+            when {
+                opened == null || opened.belowRequest ->
+                    note(failed ?: if (source.unverified()) LosslessMissReason.VERIFY_REQUIRED
+                        else if (evidence.unknown) LosslessMissReason.LOOKUP_FAILED else LosslessMissReason.NOT_FOUND)
+            }
+            return opened
+        }
+        source.brokerCooldownRemaining(priority?.isForeground != false)?.let { left ->
+            currentCoroutineContext()[SourceFailures]?.any = true
+            val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
+            TrackLog.d(TAG, "${source.displayName}: skipping lookup during broker cooldown (${leftMs}ms left)")
+            note(LosslessMissReason.RATE_LIMITED)
+            return null
         }
         // Named: a silent miss read in the log exactly like a source never asked.
         TrackLog.d(TAG, "${source.displayName} has no match for '${target.title}' by '${target.artist}'")
+        note(failed ?: if (source.unverified()) LosslessMissReason.VERIFY_REQUIRED
+            else if (evidence.unknown) LosslessMissReason.LOOKUP_FAILED else LosslessMissReason.NOT_FOUND)
         return null
     }
 
@@ -1328,13 +1796,22 @@ object SourceResolver {
         matches: List<Song>,
         target: TrackMatcher.Target,
         request: StreamRequest,
+        onMiss: (LosslessMissReason) -> Unit,
     ): SourceStream? {
         val wantsLossless = request is StreamRequest.Lossless
         val ordered = preferred(matches, target, wantsLossless)
+        val priority = currentCoroutineContext()[ExtractionPriority]
         var settleFor: SourceStream? = null
         for (match in ordered.take(STREAM_ATTEMPTS)) {
+            source.brokerCooldownRemaining(priority?.isForeground != false)?.let { left ->
+                currentCoroutineContext()[SourceFailures]?.any = true
+                val leftMs = left.inWholeMilliseconds.coerceAtLeast(1L)
+                TrackLog.d(TAG, "${source.displayName}: skipping remaining matches during broker cooldown (${leftMs}ms left)")
+                onMiss(LosslessMissReason.RATE_LIMITED)
+                return settleFor
+            }
             val trackId = SourceRegistry.parseTrackKey(match.videoId)?.second ?: match.videoId
-            val opened = attempt(source) { source.stream(trackId, request) } ?: continue
+            val opened = attempt(source, onMiss) { source.stream(trackId, request) } ?: continue
             // The row this URL came from knows how long the recording is; the
             // URL itself doesn't. Carried along so a caller swapping this into
             // a track already playing can check it — see [SourceStream.durationSec].
@@ -1425,14 +1902,32 @@ object SourceResolver {
      * swallowing it would keep walking sources for a track nobody is waiting
      * for any more.
      */
-    private suspend fun <T> attempt(source: MusicSource, block: suspend () -> T): T? = try {
+    private suspend fun <T> attempt(
+        source: MusicSource,
+        onMiss: (LosslessMissReason) -> Unit = {},
+        block: suspend () -> T,
+    ): T? = try {
         block()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         TrackLog.w(TAG, "${source.displayName} failed: ${e::class.simpleName}: ${e.message}")
         currentCoroutineContext()[SourceFailures]?.any = true
+        missReasonOf(e)?.let(onMiss) ?: currentCoroutineContext()[OutcomeFailure]?.report(null)
         null
+    }
+
+    private fun MusicSource.unverified(): Boolean =
+        (this as? LosslessSource)?.provider?.session?.verified?.value == false
+
+    internal class OutcomeFailure(private val onMiss: (LosslessMissReason) -> Unit) :
+        kotlin.coroutines.AbstractCoroutineContextElement(OutcomeFailure) {
+        companion object Key : CoroutineContext.Key<OutcomeFailure>
+        var unknown = false
+            private set
+        fun report(reason: LosslessMissReason?) {
+            if (reason == null) unknown = true else onMiss(reason)
+        }
     }
 
     /**
@@ -1481,6 +1976,9 @@ object SourceResolver {
      * rounding a runtime differently and nothing else.
      */
     private const val UPGRADE_DRIFT_SEC = 2
+
+    /** A keyed addon's copy of a video may run this far from it and still be the same cut. */
+    private const val KEYED_DRIFT_SEC = 5
 
     /** How long a direct lookup waits on higher-ranked sources; inside the phone's 15s wait. */
     private const val DIRECT_BUDGET_MS = 12_000L

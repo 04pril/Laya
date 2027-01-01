@@ -1,9 +1,14 @@
 package com.music.laya.playback
 
+import com.music.laya.data.listentogether.ListenTogether
 import com.music.laya.data.listentogether.PartyPlayback
 import com.music.laya.data.listentogether.PartyTrack
+import com.music.laya.data.innertube.UploadedTracks
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
+import com.music.laya.data.model.hasPersonalUploadMarker
+import com.music.laya.data.model.isPersonalUpload
 import kotlin.math.abs
 
 /**
@@ -91,6 +96,105 @@ class PartyDriftCorrector {
         listOf(target.track?.videoId, target.isPlaying, target.positionMs, target.anchorMs)
 }
 
+/**
+ * Tells the files, uploads and unproven songs a listener put on after joining a party from what was
+ * already on this device then, and from what the party itself put here.
+ *
+ * Only the first may keep a device off the party's music: leaving the others alone too would strand a
+ * listener who joined with a file playing, or who was sent one by an app that still shares them.
+ */
+class PartyOwnTracks {
+    private var code: String? = null
+
+    /** Entries that were on at join, and those the party has been on since. */
+    private val notStartedHere = HashSet<String>()
+    private val fromParty = HashSet<String>()
+
+    /** Entries this party was not told of when it could have been; see [mayShare]. */
+    private val refused = HashSet<String>()
+    private var told = false
+
+    /**
+     * Keeps up with [party]; called before anything acts on it. [onPlayer] lists the player's queue by
+     * [entryKey] and is read once per party, or asked again next time when it answers null. Every id the
+     * party has shown is kept, because a track it loaded here outlives its place in the party's queue.
+     */
+    fun follow(party: ListenTogether.State, onPlayer: () -> List<String>?) {
+        if (party.code != code) {
+            code = null
+            notStartedHere.clear()
+            fromParty.clear()
+            refused.clear()
+            told = false
+            if (party.code == null) return
+            notStartedHere += onPlayer() ?: return
+            code = party.code
+        }
+        party.playback.track?.let { fromParty += it.videoId }
+        party.queue.items.forEach { fromParty += it.videoId }
+    }
+
+    /**
+     * Whether this listener put the entry on since joining. The queue that was on at join stays the one
+     * from before however far it has played: moving through it is not starting something new.
+     *
+     * [unproven] is a stored song without catalogue proof. The party's own rows are never that, so its
+     * having carried the same song does not make this row the party's.
+     */
+    fun startedHere(videoId: String, entryId: String?, unproven: Boolean = false): Boolean =
+        code != null && (unproven || videoId !in fromParty) && entryKey(videoId, entryId) !in notStartedHere
+
+    /**
+     * Whether the party may be told of [song]. An entry [shareable] once refused stays the listener's for
+     * the whole party, whatever proof turns up later. Putting the song on again is another entry.
+     */
+    fun mayShare(song: Song, shareable: (Song) -> Boolean): Boolean =
+        mayShare(entryKey(song.videoId, song.queueEntryId)) { shareable(song) }
+
+    private fun mayShare(entry: String, shareable: () -> Boolean): Boolean {
+        if (entry !in refused && shareable()) return true
+        refused += entry
+        return false
+    }
+
+    /** Whether the party leaves the playing entry alone. [shareable] is only asked when the rest allows it. */
+    fun leftAlone(
+        party: ListenTogether.State,
+        videoId: String,
+        entryId: String?,
+        unproven: Boolean = false,
+        shareable: () -> Boolean,
+    ): Boolean {
+        val entry = entryKey(videoId, entryId)
+        if (party.playback.track?.videoId == videoId) notStartedHere += entry
+        return !party.controlsLocked && startedHere(videoId, entryId, unproven) && !mayShare(entry, shareable)
+    }
+
+    /**
+     * Of [rows], which the party's order of [partyIds] is about to replace, those this listener queued
+     * since joining and the party is never told of. Nobody else has them, so the device has to keep them.
+     */
+    fun withheld(rows: List<Song>, partyIds: Collection<String>, shareable: (Song) -> Boolean): List<Song> =
+        rows.filter {
+            it.videoId !in partyIds && startedHere(it.videoId, it.queueEntryId, it.isUnproven()) &&
+                !mayShare(it, shareable)
+        }
+
+    /** Whether to say now that this is not shared: once each time the listener goes off on their own. */
+    fun shouldTell(leftAlone: Boolean): Boolean {
+        val tell = leftAlone && !told
+        told = leftAlone
+        return tell
+    }
+
+    companion object {
+        fun entryKey(videoId: String, entryId: String?): String = entryId ?: videoId
+    }
+}
+
+/** Stored before catalogue proof was kept, so nothing says whether it is everyone's or an upload. */
+fun Song.isUnproven(): Boolean = partyCatalogueStatus == PartyCatalogueStatus.UNVERIFIED
+
 /** The rules a device follows to stay in time with a party, free of any player. */
 object PartySyncLogic {
     /**
@@ -131,14 +235,56 @@ object PartySyncLogic {
         if (playing && sampledAtNanos > 0) positionMs + ((nowNanos - sampledAtNanos) / 1_000_000L).coerceIn(0L, 1_000L)
         else positionMs
 
-    /** The queue a device shares with a party: the playing track onwards, the listener's own and AutoPlay's. */
+    /**
+     * Ids that name a file its listener keeps, on the device or on a server of their own. Named one by
+     * one rather than allowing only YouTube's: a party also carries `src:` tracks and the desktop's
+     * `jiosaavn:`, `lossless:`, `addon:` and `module:` ones.
+     */
+    private val OWN_FILE_IDS = listOf("content:", "file:", "/", "local:", "device-audio:", "webdav:", "smb:")
+
+    /** Asked of the id, not of where the bytes come from: a downloaded catalogue track is still everyone's. */
+    fun isShareableId(videoId: String): Boolean = OWN_FILE_IDS.none { videoId.startsWith(it) }
+
+    /** Whether a party may hear of [song] at all: not a file of the listener's, nor their private upload. */
+    fun isPrivateSource(song: Song): Boolean = !isShareableId(song.videoId) || song.isPersonalUpload()
+
+    fun isShareable(song: Song): Boolean = !isPrivateSource(song) &&
+        (!song.isUnproven() || UploadedTracks.hasCatalogueEvidence(song.videoId))
+
+    /** A stored YouTube row without evidence is not thereby a private upload. */
+    fun restoredCatalogueStatus(videoId: String, stored: PartyCatalogueStatus?): PartyCatalogueStatus? = when {
+        stored == PartyCatalogueStatus.PRIVATE -> stored
+        !YOUTUBE_ID.matches(videoId) -> null
+        UploadedTracks.isConfirmed(videoId) -> PartyCatalogueStatus.PRIVATE
+        stored == PartyCatalogueStatus.PUBLIC || UploadedTracks.hasCatalogueEvidence(videoId) -> PartyCatalogueStatus.PUBLIC
+        else -> PartyCatalogueStatus.UNVERIFIED
+    }
+
+    fun catalogueStatusForStorage(song: Song): PartyCatalogueStatus? = when {
+        song.hasPersonalUploadMarker() || UploadedTracks.isConfirmed(song.videoId) -> PartyCatalogueStatus.PRIVATE
+        song.partyCatalogueStatus == PartyCatalogueStatus.PUBLIC ||
+            UploadedTracks.hasCatalogueEvidence(song.videoId) -> PartyCatalogueStatus.PUBLIC
+        else -> song.partyCatalogueStatus
+    }
+
+    private val YOUTUBE_ID = Regex("[A-Za-z0-9_-]{11}")
+
+    /** What a listener who starts something [isShareable] refuses is told. */
+    fun notSharedNotice(korean: Boolean): String =
+        if (korean) "이 곡은 파티에 공유되지 않아요" else "This track isn't shared with the party"
+
+    /**
+     * The queue a device shares with a party: the playing track onwards, the listener's own and AutoPlay's.
+     * [shareable] is [isShareable] plus whatever else the device knows about its listener's uploads.
+     */
     fun queueForPartyPublish(
         songs: List<Song>,
         currentIndex: Int,
         currentVideoId: String,
         currentDurationMs: Long,
+        shareable: (Song) -> Boolean = this::isShareable,
     ): Pair<List<PartyTrack>, Int> {
-        val raw = songs.withIndex().filter { (_, song) -> song.localPath == null && song.localUri == null }
+        val raw = songs.withIndex().filter { (_, song) -> shareable(song) }
         val rawCurrent = raw.indexOfFirst { (originalIndex, song) ->
             originalIndex == currentIndex && song.videoId == currentVideoId
         }.takeIf { it >= 0 } ?: raw.indexOfFirst { it.value.videoId == currentVideoId }
@@ -163,12 +309,15 @@ object PartySyncLogic {
     }
 }
 
-/** This device's row as the party knows it: identity and artwork, not how the audio was got. */
+/**
+ * This device's row as the party knows it: identity and artwork, not how the audio was got. A download's
+ * cover is a file here, so it stays here.
+ */
 fun Song.toPartyTrack(durationMs: Long): PartyTrack = PartyTrack(
     videoId = videoId,
     title = title,
     artist = artist,
-    thumbnailUrl = thumbnailUrl,
+    thumbnailUrl = thumbnailUrl?.takeIf { it.startsWith("http") },
     durationMs = durationMs.takeIf { it > 0 },
     fromAutoplay = queueTier == QueueTier.AUTOPLAY,
 )
