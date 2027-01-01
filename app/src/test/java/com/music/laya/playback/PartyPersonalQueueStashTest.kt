@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.PRIVATELY_OWNED_TRACK
 import com.music.laya.data.model.PartyCatalogueStatus
+import com.music.laya.data.model.PlaybackSourceType
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.isPersonalUpload
@@ -141,6 +142,167 @@ class PartyPersonalQueueStashTest {
         assertEquals("personal-1", restored.songs[0].videoId)
         assertEquals(15000L, restored.positionMs)
         assertFalse(restored.wasPlaying)
+    }
+
+    @Test
+    fun `reopened party stash resumes the bounded playlist beyond the physical queue`() {
+        val canonical = List(100) { row("track-$it", QueueTier.CONTEXT) }
+        val window = QueueWindow(canonical.size).startAt(0)
+        val physical = canonical.take(26).mapIndexed { index, song ->
+            BoundedContextPersistence.Entry(song.copy(queueEntryId = "entry-$index"), index, window.cycleId)
+        }
+        val source = QueueSource("Playlist", PlaybackSourceType.BROWSE, "playlist")
+        val boundedPrefs = FakeSharedPreferences()
+        BoundedContextPersistence.initForTesting(boundedPrefs)
+        BoundedContextPersistence.save(
+            BoundedContextPersistence.State(
+                context = ContextSnapshot(
+                    contextToken = "playlist-token",
+                    sourceKey = "BROWSE:playlist",
+                    browseId = "playlist",
+                    songs = canonical,
+                    version = 1L,
+                    continuationToken = null,
+                    continuationState = ContinuationState.EXHAUSTED,
+                ),
+                source = source,
+                window = window.snapshot(),
+                entries = physical,
+                currentIndex = 0,
+                positionMs = 1_000L,
+            ),
+        )
+        PartyPersonalQueueStash.stash(physical.map { it.song }, index = 0, positionMs = 4_000L, wasPlaying = true)
+        PartyPersonalQueueStash.append(listOf(row("queued-during-party")))
+
+        BoundedContextPersistence.initForTesting(boundedPrefs)
+        PartyPersonalQueueStash.initForTesting(fakePrefs)
+        val persisted = requireNotNull(BoundedContextPersistence.load())
+        val stash = requireNotNull(PartyPersonalQueueStash.load())
+        val recovered = requireNotNull(stash.recoverBoundedContext(persisted))
+        val projected = requireNotNull(BoundedContextPersistence.restoreProjection(recovered))
+
+        assertEquals("entry-0", projected.entries[projected.currentIndex].song.queueEntryId)
+        assertEquals(4_000L, projected.positionMs)
+        assertEquals("queued-during-party", projected.entries[projected.currentIndex + 1].song.videoId)
+        val restoredWindow = QueueWindow.restore(projected.window)
+        repeat(25) { assertNotNull(restoredWindow.advanceAutomatically()) }
+        val next = requireNotNull(restoredWindow.advanceAutomatically())
+        assertEquals("track-26", projected.context.songs[next.canonicalIndex].videoId)
+
+        val otherCopy = stash.songs[stash.index].copy(queueEntryId = "unrelated-copy")
+        val unrelated = stash.copy(songs = listOf(otherCopy) + stash.songs.drop(1))
+        assertNull(unrelated.recoverBoundedContext(persisted))
+    }
+
+    @Test
+    fun `reopened party stash keeps a promoted context occurrence in user queue for this cycle and restores it in repeat all`() {
+        val canonical = List(100) { row("track-$it", QueueTier.CONTEXT) }.toMutableList()
+        canonical[2] = canonical[2].copy(setVideoId = "promoted")
+        canonical[4] = canonical[2].copy(setVideoId = "second-copy")
+        val window = QueueWindow(canonical.size).startAt(0)
+        val physical = canonical.take(26).mapIndexed { index, song ->
+            BoundedContextPersistence.Entry(
+                song.copy(queueEntryId = "window:uuid-$index"),
+                index,
+                window.cycleId,
+            )
+        }.toMutableList()
+        val promotedEntry = physical.removeAt(2)
+        physical.add(
+            1,
+            BoundedContextPersistence.Entry(
+                song = promotedEntry.song.copy(queueTier = QueueTier.USER_QUEUE),
+                promotedCanonicalIndex = promotedEntry.canonicalIndex,
+                promotedCycleId = promotedEntry.cycleId,
+            ),
+        )
+        val boundedPrefs = FakeSharedPreferences()
+        BoundedContextPersistence.initForTesting(boundedPrefs)
+        BoundedContextPersistence.save(
+            BoundedContextPersistence.State(
+                context = ContextSnapshot("playlist-token", "BROWSE:playlist", "playlist", canonical, 1L, null, ContinuationState.EXHAUSTED),
+                source = QueueSource("Playlist", PlaybackSourceType.BROWSE, "playlist"),
+                window = window.snapshot(),
+                entries = physical,
+                currentIndex = 0,
+                positionMs = 1_000L,
+            ),
+        )
+        PartyPersonalQueueStash.stash(physical.map { it.song }, index = 0, positionMs = 1_000L, wasPlaying = true)
+
+        BoundedContextPersistence.initForTesting(boundedPrefs)
+        PartyPersonalQueueStash.initForTesting(fakePrefs)
+        val persisted = requireNotNull(BoundedContextPersistence.load())
+        val stash = requireNotNull(PartyPersonalQueueStash.load())
+        val recovered = requireNotNull(stash.recoverBoundedContext(persisted))
+        val projected = requireNotNull(BoundedContextPersistence.restoreProjection(recovered, repeatAll = true))
+
+        assertEquals(100, projected.context.songs.size)
+        assertEquals(100, projected.window.order.size)
+        assertEquals(listOf("track-0", "track-2", "track-1", "track-3", "track-2"), projected.entries.take(5).map { it.song.videoId })
+        assertEquals(
+            listOf(QueueTier.USER_QUEUE to "promoted", QueueTier.CONTEXT to "second-copy"),
+            projected.entries.filter { it.song.videoId == "track-2" }.map { it.song.queueTier to it.song.setVideoId },
+        )
+        assertEquals("window:uuid-2", projected.entries[1].song.queueEntryId)
+
+        // Also when the promoted track is currently playing (currentIndex = 1), it is not regenerated in cycle 0.
+        val playingPromoted = requireNotNull(
+            BoundedContextPersistence.restoreProjection(recovered.copy(currentIndex = 1), repeatAll = true),
+        )
+        assertEquals(listOf("track-0", "track-2", "track-1", "track-3", "track-2"), playingPromoted.entries.take(5).map { it.song.videoId })
+
+        // Next Repeat All cycle still contains the promoted track (canonical index 2).
+        val restoredWindow = QueueWindow.restore(projected.window)
+        restoredWindow.jumpTo(99)
+        val nextCycle = BoundedQueuePlanner.physicalUpcoming(restoredWindow, repeatAll = true, count = 5)
+        assertEquals(listOf(0, 1, 2, 3, 4), nextCycle.map { it.canonicalIndex })
+        assertEquals("promoted", projected.context.songs[nextCycle[2].canonicalIndex].setVideoId)
+    }
+
+    @Test
+    fun `party recovery preserves consumed promoted tracks, deletions, and reordered rows while refilling beyond the window`() {
+        val canonical = List(100) { row("track-$it", QueueTier.CONTEXT) }
+        val window = QueueWindow(canonical.size).startAt(1)
+        // Simulate: track-20 was promoted, played, and consumed; track-5 was deleted; track-8 dragged ahead of track-4.
+        val editedOrder = listOf(0, 1, 2, 3, 8, 4, 6, 7) + (9..19) + (21..25)
+        val physical = editedOrder.map { idx ->
+            BoundedContextPersistence.Entry(
+                canonical[idx].copy(queueEntryId = "window:uuid-$idx"),
+                idx,
+                window.cycleId,
+            )
+        }
+        val boundedPrefs = FakeSharedPreferences()
+        BoundedContextPersistence.initForTesting(boundedPrefs)
+        BoundedContextPersistence.save(
+            BoundedContextPersistence.State(
+                context = ContextSnapshot("playlist-token", "BROWSE:playlist", "playlist", canonical, 1L, null, ContinuationState.EXHAUSTED),
+                source = QueueSource("Playlist", PlaybackSourceType.BROWSE, "playlist"),
+                window = window.snapshot(),
+                entries = physical,
+                currentIndex = 1,
+                positionMs = 2_000L,
+            ),
+        )
+        PartyPersonalQueueStash.stash(physical.map { it.song }, index = 1, positionMs = 2_000L, wasPlaying = true)
+
+        BoundedContextPersistence.initForTesting(boundedPrefs)
+        PartyPersonalQueueStash.initForTesting(fakePrefs)
+        val persisted = requireNotNull(BoundedContextPersistence.load())
+        val stash = requireNotNull(PartyPersonalQueueStash.load())
+        val recovered = requireNotNull(stash.recoverBoundedContext(persisted))
+        val projected = requireNotNull(
+            BoundedContextPersistence.restoreProjection(recovered, repeatAll = true, preserveUpcomingContext = true),
+        )
+
+        val upcomingIds = projected.entries.drop(projected.currentIndex + 1).map { it.song.videoId }
+        // Edited prefix stays intact (no track-5, no track-20, track-8 before track-4) and track-26 is appended after track-25.
+        assertEquals(listOf("track-2", "track-3", "track-8", "track-4", "track-6", "track-7"), upcomingIds.take(6))
+        assertFalse("track-5" in upcomingIds)
+        assertFalse("track-20" in upcomingIds)
+        assertEquals("track-26", upcomingIds.last())
     }
 
     @Test

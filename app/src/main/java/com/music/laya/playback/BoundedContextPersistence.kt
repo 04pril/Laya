@@ -32,6 +32,8 @@ object BoundedContextPersistence {
         val canonicalIndex: Int? = null,
         val cycleId: Long? = null,
         val appendedTail: Boolean = false,
+        val promotedCanonicalIndex: Int? = null,
+        val promotedCycleId: Long? = null,
     )
 
     data class State(
@@ -218,7 +220,11 @@ object BoundedContextPersistence {
      * Context entries are matched by their logical `(canonicalIndex, cycleId)`
      * anchor so their existing physical entry ids survive a restart.
      */
-    internal fun restoreProjection(state: State, repeatAll: Boolean = false): State? {
+    internal fun restoreProjection(
+        state: State,
+        repeatAll: Boolean = false,
+        preserveUpcomingContext: Boolean = false,
+    ): State? {
         val restoredWindow = validateState(state) ?: return null
         val current = state.entries[state.currentIndex]
         val history = state.entries
@@ -233,6 +239,13 @@ object BoundedContextPersistence {
         val autoplayTail = state.entries
             .subList(state.currentIndex + 1, state.entries.size)
             .filter { it.song.queueTier == QueueTier.AUTOPLAY }
+        val stashedContextUpcoming = if (preserveUpcomingContext) {
+            state.entries
+                .subList(state.currentIndex + 1, state.entries.size)
+                .filter { it.song.queueTier == QueueTier.CONTEXT && !it.appendedTail }
+        } else {
+            emptyList()
+        }
         val anchoredEntries = state.entries.drop(state.currentIndex + 1)
             .asSequence()
             .filter { it.canonicalIndex != null && it.cycleId != null }
@@ -246,18 +259,38 @@ object BoundedContextPersistence {
                 count = MAX_CONTEXT_UPCOMING,
             )
         }.getOrNull() ?: return null
-        val usedIds = (history + current + userTail + appendedTail + autoplayTail)
+        val usedIds = (history + current + userTail + stashedContextUpcoming + appendedTail + autoplayTail)
             .mapTo(HashSet()) { it.song.queueEntryId!! }
             .apply { state.pendingTail.mapNotNullTo(this) { it.queueEntryId } }
-        val retainedAnchors = (history + current)
+        val retainedAnchors = (history + current + stashedContextUpcoming)
             .mapNotNull { entry ->
                 val canonicalIndex = entry.canonicalIndex
                 val cycleId = entry.cycleId
                 if (canonicalIndex == null || cycleId == null) null else canonicalIndex to cycleId
             }
-            .toSet()
-        val contextUpcoming = upcoming
-            .filterNot { it.canonicalIndex to it.cycleId in retainedAnchors }
+            .toMutableSet()
+            .apply {
+                (history + current + userTail).forEach { entry ->
+                    val canonicalIndex = entry.promotedCanonicalIndex
+                    val cycleId = entry.promotedCycleId
+                    if (canonicalIndex != null && cycleId != null) add(canonicalIndex to cycleId)
+                }
+            }
+        val logicalToGenerate = if (preserveUpcomingContext && stashedContextUpcoming.isNotEmpty()) {
+            val stashedAnchors = stashedContextUpcoming
+                .mapNotNull { entry ->
+                    val canonicalIndex = entry.canonicalIndex
+                    val cycleId = entry.cycleId
+                    if (canonicalIndex == null || cycleId == null) null else canonicalIndex to cycleId
+                }
+                .toSet()
+            val furthest = upcoming.indexOfLast { (it.canonicalIndex to it.cycleId) in stashedAnchors }
+            if (furthest >= 0) upcoming.drop(furthest + 1) else emptyList()
+        } else {
+            upcoming
+        }
+        val generatedUpcoming = logicalToGenerate
+            .filterNot { (it.canonicalIndex to it.cycleId) in retainedAnchors }
             .map { logicalEntry ->
                 val canonical = state.context.songs[logicalEntry.canonicalIndex]
                 val matching = anchoredEntries[logicalEntry.canonicalIndex to logicalEntry.cycleId]
@@ -278,6 +311,7 @@ object BoundedContextPersistence {
                     cycleId = logicalEntry.cycleId,
                 )
             }
+        val contextUpcoming = stashedContextUpcoming + generatedUpcoming
 
         val activeContextUpcoming = contextUpcoming.filter { it.cycleId == restoredWindow.cycleId }
         val nextCycleContextUpcoming = contextUpcoming.filter { it.cycleId != null && it.cycleId > restoredWindow.cycleId }
@@ -454,6 +488,8 @@ object BoundedContextPersistence {
         val canonicalIndex: Int?,
         val cycleId: Long?,
         val appendedTail: Boolean = false,
+        val promotedCanonicalIndex: Int? = null,
+        val promotedCycleId: Long? = null,
     ) {
         fun toEntry(contextSongs: List<Song>): Entry? {
             val resolvedSong = song.toSong() ?: return null
@@ -469,7 +505,19 @@ object BoundedContextPersistence {
             } else if (cycleId != null) {
                 return null
             }
-            return Entry(resolvedSong, canonicalIndex, cycleId, appendedTail = false)
+            val validPromoted = promotedCanonicalIndex != null && promotedCycleId != null &&
+                resolvedSong.queueTier == QueueTier.USER_QUEUE &&
+                promotedCanonicalIndex in contextSongs.indices &&
+                promotedCycleId >= 0L &&
+                resolvedSong.contextEntryKey() == contextSongs[promotedCanonicalIndex].contextEntryKey()
+            return Entry(
+                song = resolvedSong,
+                canonicalIndex = canonicalIndex,
+                cycleId = cycleId,
+                appendedTail = false,
+                promotedCanonicalIndex = if (validPromoted) promotedCanonicalIndex else null,
+                promotedCycleId = if (validPromoted) promotedCycleId else null,
+            )
         }
 
         companion object {
@@ -478,6 +526,8 @@ object BoundedContextPersistence {
                 canonicalIndex = entry.canonicalIndex,
                 cycleId = entry.cycleId,
                 appendedTail = entry.appendedTail,
+                promotedCanonicalIndex = entry.promotedCanonicalIndex,
+                promotedCycleId = entry.promotedCycleId,
             )
         }
     }

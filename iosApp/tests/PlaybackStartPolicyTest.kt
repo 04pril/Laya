@@ -69,5 +69,17 @@ fun main() {
     val elsewhere = seek.resumePoint("first", at = 30_000)
     seek.record("second", 45_000)
     check(elsewhere() == 30_000L)
-    println("PASS: iOS start deadline, serving source, recorded catalogue pick, giving up, source blame, per-entry failures, and seeks during a retry")
+
+    val recovery = RecoveryBudget(3)
+    check(recovery.nextAttempt() == 1)
+    recovery.progress(30_000)
+    recovery.progress(30_000)
+    check(recovery.nextAttempt() == 2) // reporting the resume point is not progress
+    recovery.progress(null)
+    check(recovery.nextAttempt() == 3)
+    check(recovery.nextAttempt() == null)
+    recovery.progress(30_000)
+    recovery.progress(30_250)
+    check(recovery.nextAttempt() == 1)
+    println("PASS: iOS start deadline, serving source, recorded catalogue pick, giving up, source blame, per-entry failures, seeks, and bounded recovery")
 }

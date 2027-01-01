@@ -5,6 +5,7 @@ import com.music.laya.data.settings.AppSettings
 import com.music.laya.platform.HttpRequest
 import com.music.laya.platform.NetHttp
 import com.music.laya.platform.currentTimeMillis
+import com.music.laya.data.spotify.SpotifyAccount
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
@@ -87,6 +88,7 @@ object SpotifyToken {
             activeHarvest
         }
         stale?.cancel()
+        SpotifyAccount.refreshLikedAccount()
     }
 
     // Called under accountGuard. Object identity also distinguishes sign-ins that reuse a cookie.

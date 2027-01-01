@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import com.music.laya.data.LosslessMissReason
 import com.music.laya.data.LosslessOutcomes
+import com.music.laya.data.MonotonicClock
 import com.music.laya.data.NerdStats
 import com.music.laya.data.TelemetryProvenance
 import com.music.laya.data.TrackLog
@@ -334,6 +335,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private val offSite = mutableSetOf<String>()
     /** What failed for the queue entry that started last. */
     private val entryFailures = EntryFailures()
+    private val recoveryBudget = RecoveryBudget(MAX_RECOVERIES)
     private val lastSeek = LastSeek()
     private val slowStarts = mutableListOf<Opened>()
     private var patientSlowStart = false
@@ -675,7 +677,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * A cast load the receiver has not answered goes by what it was asked to do.
      */
     fun togglePlayPause() = setPlaying(
-        !(castLoading?.let { castLoadPlay }
+        !(castPlaybackIntent
             ?: (isPlaying || isLoading || startJob?.isActive == true || autoplayEndJob?.isActive == true)),
     )
     fun setPlaying(play: Boolean) {
@@ -695,14 +697,15 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             party.onLocalIntent()
             return
         }
-        val castResolving = IosCast.active && castLoading != null && !castLoadSubmitted
-        if (castLoading != null) castLoadPlay = play
-        if (!play) {
+        if (castPlaybackIntent != null) {
+            updateCastLoadPlay(play)
+            if (!play) pauseOut()
+        } else if (!play) {
             if (cancelAutoplayWait()) finishAtQueueEnd()
             cancelAutoMixVisual()
             dropPendingStart()
             pauseOut()
-        } else if (at != null) start(index, at, recovering = at > 0L && currentTrackSounded) else if (!castResolving) resumeOut()
+        } else if (at != null) start(index, at, recovering = at > 0L && currentTrackSounded) else resumeOut()
         party.onLocalIntent()
     }
 
@@ -740,6 +743,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     fun seekTo(ms: Long) = intent { rawSeek(ms) }
 
     private fun rawSeek(ms: Long) {
+        recoveryBudget.progress(null)
         val request = playbackRequest()
         song?.let { TrackLog.d("Laya", "iosPlayback id=${request.id} event=seekRequested targetMs=$ms", about = it.videoId) }
         song?.let { playbackLog.event(it.videoId, "seek requested fromMs=${position.positionMs} toMs=$ms") }
@@ -1101,15 +1105,14 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     // ---- Listen Together: the party's writes to the engine, which are never intents ----
 
     internal fun partyPause() {
-        if (castLoading != null) castLoadPlay = false
+        if (castPlaybackIntent != null) updateCastLoadPlay(false)
         dropPendingStart()
         pauseOut()
     }
     internal fun partyResume() {
         if (awaitsListener) return
-        val castResolving = IosCast.active && castLoading != null && !castLoadSubmitted
-        if (castLoading != null) castLoadPlay = true
-        if (pendingMs != null) start(index, pendingMs ?: 0) else if (!castResolving) resumeOut()
+        if (castPlaybackIntent != null) updateCastLoadPlay(true)
+        else if (pendingMs != null) start(index, pendingMs ?: 0) else resumeOut()
     }
     internal fun partySeek(ms: Long) { if (!awaitsListener) rawSeek(ms) }
 
@@ -1150,7 +1153,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     internal val connectIsPlaying: Boolean
-        get() = isPlaying || (isLoading && (castLoading == null || castLoadPlay))
+        get() = transportPlaying
 
     internal fun connectLoadFailed(entryId: String, play: Boolean): Boolean =
         connectCastFailedEntry == entryId || (play && !isLoading && !isPlaying && pendingMs != null)
@@ -1169,6 +1172,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             pendingMs = position.positionMs
             isLoading = false
             isPlaying = false
+            publishCastPlayback()
         }
         setPlaying(false)
     }
@@ -2038,6 +2042,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     private fun beginEntry(song: Song) {
         if (!entryFailures.begin(versionEntryKey(song))) return
+        recoveryBudget.reset()
         autoplayJob?.cancel()
         unproven = null
         refusedAutoVersionEntries.clear()
@@ -2724,7 +2729,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         gaveUpEntry = null
         isLoading = true
         handing = true
-        if (!recovering) currentTrackSounded = false
+        if (!recovering) {
+            recoveryBudget.reset()
+            currentTrackSounded = false
+        }
         startupRequest = request
         durationMs = 0
         position.report(fromMs)
@@ -2896,13 +2904,26 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private var castLoading by mutableStateOf<String?>(null)
     /** Whether the listener wants [castLoading] playing: asked of the receiver when its URL resolves, so a later tap counts. */
     private var castLoadPlay by mutableStateOf(false)
+    private val castPlaybackIntent: Boolean?
+        get() = castLoadPlay.takeIf { IosCast.active && castLoading != null }
+    internal val transportPlaying: Boolean
+        get() = castPlaybackIntent ?: (isPlaying || isLoading)
     /** False while [castLoad] is still resolving the URL so ticks from an earlier item with the same id cannot clear [castLoading]. */
     private var castLoadSubmitted = false
     private val connectCastPrefix = "laya-connect:"
-    private var connectCastPlaySent = false
+    private var castPlaySentAtMs: Long? = null
     private var connectCastFailedEntry by mutableStateOf<String?>(null)
     private var castSeekAt = 0.0
     private var castReconcileJob: Job? = null
+
+    private fun publishCastPlayback() =
+        engine.setCastPlayback(IosCast.active, transportPlaying)
+
+    private fun updateCastLoadPlay(play: Boolean) {
+        castLoadPlay = play
+        if (!play) castPlaySentAtMs = null
+        publishCastPlayback()
+    }
 
     /** What the receiver can open by itself, or null (with a notice) for a local file or a source that needs headers. */
     private suspend fun castItem(s: Song, patient: Boolean): CastItem? {
@@ -2920,9 +2941,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         castLoading = mediaId
         castLoadPlay = play
         castLoadSubmitted = false
-        connectCastPlaySent = false
+        castPlaySentAtMs = null
         if (connect) isPlaying = false
         isLoading = true
+        publishCastPlayback()
         position.report(at)
         pendingMs = null
         if (!connect && reuseQueued && play && at == 0L && native.jumpTo(s.videoId)) {
@@ -2941,6 +2963,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     castLoading = null
                     castLoadSubmitted = false
                     isLoading = false
+                    isPlaying = false
+                    publishCastPlayback()
                 }
                 return@launch
             }
@@ -2983,6 +3007,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val was = isPlaying
         isPlaying = false
         isLoading = false
+        publishCastPlayback()
         if (song == null) return
         if (resumeHere && was) start(index, at) else pendingMs = at
     }
@@ -3005,27 +3030,39 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     connectCastFailedEntry = loading.removePrefix(connectCastPrefix)
                 }
                 castLoading = null; castLoadSubmitted = false; isLoading = false
+                isPlaying = false
+                publishCastPlayback()
                 song?.let { directLookups.remove(it.videoId) }
                 IosPlayerHost.showMessage(Res.string.cant_cast_track)
                 return
             }
             if (mediaId != loading || state !in 1..2) return
-            if (connect && castLoadPlay && state == 2) {
-                if (ListenTogether.state.value.inParty) {
+            if (castLoadPlay && state == 2) {
+                if (connect && ListenTogether.state.value.inParty) {
                     connectCastFailedEntry = loading.removePrefix(connectCastPrefix)
                     castLoading = null
                     castLoadSubmitted = false
                     isLoading = false
+                    publishCastPlayback()
                     return
                 }
-                if (!connectCastPlaySent) {
-                    connectCastPlaySent = true
+                val now = MonotonicClock.nowMs()
+                val sentAt = castPlaySentAtMs
+                if (sentAt == null) {
+                    castPlaySentAtMs = now
                     IosCast.native?.play()
+                    return
                 }
+                // Cast republishes its last status while Play is in flight. Connect owns its handoff timeout.
+                if (connect || now - sentAt < 3_000L) return
+            }
+            if (!castLoadPlay && state == 1) {
+                IosCast.native?.pause()
                 return
             }
             castLoading = null
             castLoadSubmitted = false
+            castPlaySentAtMs = null
             castReconcile()
         } else if (mediaId != null && trackId == null) {
             return
@@ -3042,6 +3079,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
         isPlaying = state == 1
         isLoading = state == 3
+        publishCastPlayback()
         if (durationMs > 0) this.durationMs = durationMs
         // A seek is asked now and answered a moment later; until then the receiver's clock still reads the old place.
         if (NSDate().timeIntervalSinceReferenceDate - castSeekAt > 1.5) position.report(positionMs)
@@ -3082,6 +3120,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             return
         }
         if ((handing && isLoading) || autoplayEndJob?.isActive == true) return
+        recoveryBudget.progress(positionMs.takeIf { isPlaying && pendingMs == null })
         if (isPlaying) {
             startupRequest = null
             currentTrackSounded = true
@@ -3328,17 +3367,19 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     override fun onPlaybackNeedsReload(positionMs: Long, resume: Boolean) {
         if (handing || song == null || IosCast.active) return
+        pendingSwap = null
+        restorePendingVersion()
+        val failed = song ?: return
         val at = pendingMs ?: positionMs.takeIf { it >= 0 } ?: position.positionMs
+        cancelNextJob()
+        upgradeJob?.cancel()
         if (resume) {
-            start(index, at, startupRequest ?: playbackRequest(), recovering = true)
+            isPlaying = false
+            recover(failed, "audio deck reload", httpStatus = 0, at = at)
         } else {
-            pendingSwap = null
-            restorePendingVersion()
             startJob?.cancel()
             startJob = null
             startupRequest = null
-            cancelNextJob()
-            upgradeJob?.cancel()
             pendingMs = at
             isLoading = false
             isPlaying = false
@@ -3523,10 +3564,6 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         preResolveNext()
     }
 
-    private var recoverFor: String? = null
-    private var recoverCount = 0
-    private var recoverAt = 0.0
-
     /**
      * A track that broke (a dropped connection, a refused URL) starts again where it stopped, with a fresh
      * URL when the old one was refused. It is never skipped: after [MAX_RECOVERIES] it waits, paused, for Play.
@@ -3538,23 +3575,22 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             if (usesRegularYouTube(failed)) IosRegularYouTube.discardAudio(failed.videoId, url)
             if (httpStatus > 0) StreamResolver.onPlaybackRefused(url, httpStatus) else StreamResolver.onPlaybackStalled(url)
         }
-        val now = NSDate().timeIntervalSinceReferenceDate
-        if (recoverFor != failed.videoId || now - recoverAt > 60) { recoverFor = failed.videoId; recoverCount = 0 }
-        recoverAt = now
-        playbackLog.event(failed.videoId, "playback recovery positionMs=$at httpStatus=$httpStatus priorRetries=$recoverCount")
+        startJob?.cancel()
         // Only native playback can confirm the end. durationMs can be the seekbar's estimate.
-        if (++recoverCount > MAX_RECOVERIES) {
+        val attempt = recoveryBudget.nextAttempt()
+        if (attempt == null) {
             TrackLog.w("Laya", "gave up after $MAX_RECOVERIES retries: $reason", about = failed.videoId)
             return giveUp(failed, at)
         }
-        TrackLog.w("Laya", "playback broke ($reason); retry $recoverCount at ${at} ms", about = failed.videoId)
+        playbackLog.event(failed.videoId, "playback recovery positionMs=$at httpStatus=$httpStatus priorRetries=${attempt - 1}")
+        TrackLog.w("Laya", "playback broke ($reason); retry $attempt at ${at} ms", about = failed.videoId)
         isLoading = true
         val failedEntry = song?.queueEntryId
         val generation = dismissalGeneration
         val request = startupRequest ?: playbackRequest()
         val resumeAt = lastSeek.resumePoint(versionEntryKey(failed), at)
         startJob = scope.launch {
-            delay(recoverCount * 1000L)
+            delay(attempt * 1000L)
             if (!IosCast.active && generation == dismissalGeneration && song?.queueEntryId == failedEntry && song?.videoId == failed.videoId) {
                 start(index, resumeAt(), request, recovering = true)
             }
@@ -3575,7 +3611,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         engine.stop()
         noTransition()
         unproven = null
-        recoverFor = null
+        recoveryBudget.reset()
         gaveUpEntry = versionEntryKey(failed)
         pendingMs = at
         playingOpened = null

@@ -20,6 +20,7 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.util.Log
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The USB side of the direct driver that is not about streaming: which
@@ -45,7 +46,13 @@ internal object UsbDirectDevices {
     private val volumes = HashMap<Int, RememberedVolume>()
 
     /** A DAC was attached, detached or granted: whatever is playing should decide again. */
-    @Volatile var onChanged: (() -> Unit)? = null
+    private val onChanged = AtomicReference<(() -> Unit)?>(null)
+
+    fun setOnChanged(callback: () -> Unit) = onChanged.set(callback)
+
+    fun clearOnChanged(callback: () -> Unit) {
+        onChanged.compareAndSet(callback, null)
+    }
 
     /** Told when a device goes away, so an open stream on it stops at once. */
     @Volatile var onDetached: ((Int) -> Unit)? = null
@@ -62,14 +69,14 @@ internal object UsbDirectDevices {
                         if (requested == device.deviceId) requested = null
                     }
                     onDetached?.invoke(device.deviceId)
-                    onChanged?.invoke()
+                    onChanged.get()?.invoke()
                 }
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> onChanged?.invoke()
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> onChanged.get()?.invoke()
                 permissionAction -> {
                     synchronized(this@UsbDirectDevices) { requested = null }
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                     Log.i(TAG, "USB permission for ${device.productName}: $granted")
-                    if (granted) onChanged?.invoke()
+                    if (granted) onChanged.get()?.invoke()
                 }
             }
         }

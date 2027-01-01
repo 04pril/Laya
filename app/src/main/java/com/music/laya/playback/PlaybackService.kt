@@ -2399,12 +2399,17 @@ class PlaybackService : MediaLibraryService() {
         watchSleepTimer()
         val restored = if (PartyPersonalQueueStash.hasStash()) {
             val stashed = PartyPersonalQueueStash.load()
-            PartyPersonalQueueStash.clear()
             if (stashed != null && stashed.songs.isNotEmpty()) {
-                persistedQueueStart = 0
-                exoPlayer.setMediaItems(stashed.songs.map { it.toMediaItem() }, stashed.index, stashed.positionMs)
+                val recovered = !ListenTogether.state.value.inParty && restorePartyBoundedQueue(exoPlayer, stashed)
+                if (!recovered) {
+                    persistedQueueStart = 0
+                    exoPlayer.setMediaItems(stashed.songs.map { it.toMediaItem() }, stashed.index, stashed.positionMs)
+                }
+                PartyPersonalQueueStash.clear()
+                if (recovered) saveBoundedContextSnapshot(exoPlayer)
                 true
             } else {
+                PartyPersonalQueueStash.clear()
                 restoreLastQueue(exoPlayer)
             }
         } else {
@@ -2908,20 +2913,33 @@ class PlaybackService : MediaLibraryService() {
                 }
                 val currentIndex = activePlayer.currentMediaItemIndex
 
+                fun softwareGainBypassed() =
+                    BitPerfectOutput.status.value.active || BitPerfectOutput.ready.value
+
+                fun swapOnActivePlayer() {
+                    val index = activePlayer.currentMediaItemIndex
+                    val position = (activePlayer.currentPosition + alignmentOffsetMs).coerceAtLeast(0L)
+                    val resume = activePlayer.playWhenReady
+                    activePlayer.pause()
+                    activePlayer.replaceMediaItem(index, targetMediaItem)
+                    activePlayer.seekTo(index, position)
+                    if (resume) activePlayer.play()
+                    onSwapCommitted?.invoke()
+                }
+
                 val standbyPlayer = spare
-                // Crossfade is unconditional: the setting that used to gate it
-                // is gone, so the only thing that can decline the fade is having
-                // no standby player to fade with.
+                val bypassesGain = softwareGainBypassed()
                 val canCrossfade = standbyPlayer != null &&
+                    !bypassesGain &&
                     (activePlayer.isPlaying || activePlayer.playbackState == Player.STATE_READY)
 
                 if (!canCrossfade) {
-                    val pos = (activePlayer.currentPosition + alignmentOffsetMs).coerceAtLeast(0L)
-                    val wasPlaying = activePlayer.playWhenReady
-                    activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
-                    activePlayer.seekTo(currentIndex, pos)
-                    if (wasPlaying) activePlayer.play()
-                    onSwapCommitted?.invoke()
+                    if (bypassesGain && standbyPlayer != null) {
+                        standbyPlayer.stop()
+                        standbyPlayer.clearMediaItems()
+                        standbyPlayer.volume = 1f
+                    }
+                    swapOnActivePlayer()
                     refreshCustomLayouts()
                     swappingMediaId = null
                     return@launch
@@ -2973,18 +2991,17 @@ class PlaybackService : MediaLibraryService() {
                 delay(20)
             }
 
-            if (!isReady) {
-                TrackLog.w("Laya", "version swap standby player failed to prepare, applying directly", about = mediaId)
+            // The incoming sink can ignore volume even if only the DAC, not the outgoing track, is ready.
+            if (!isReady || softwareGainBypassed()) {
+                if (!isReady) {
+                    TrackLog.w("Laya", "version swap standby player failed to prepare, applying directly", about = mediaId)
+                }
                 standbyPlayer.stop()
                 standbyPlayer.clearMediaItems()
                 standbyPlayer.volume = 1f
                 swappingMediaId = null
                 if (!stillPlaying()) return@launch
-                val liveIndex = activePlayer.currentMediaItemIndex
-                val pos = (activePlayer.currentPosition + alignmentOffsetMs).coerceAtLeast(0L)
-                activePlayer.replaceMediaItem(liveIndex, targetMediaItem)
-                activePlayer.seekTo(liveIndex, pos)
-                onSwapCommitted?.invoke()
+                swapOnActivePlayer()
                 onTrackBecameCurrent(
                     targetMediaItem,
                     previousEnded = false,
@@ -3847,6 +3864,15 @@ class PlaybackService : MediaLibraryService() {
     /** Re-establishes the local bounded projection after PartySync gives up ownership. */
     private fun rebuildBoundedContextAfterParty() {
         val exoPlayer = player ?: return
+        if (exoPlayer.mediaItemCount > 0 && (boundedContextWindow == null || boundedContextAnchor(exoPlayer) == null)) {
+            val stashed = PartyPersonalQueueStash.Snapshot(
+                songs = (0 until exoPlayer.mediaItemCount).map { exoPlayer.getMediaItemAt(it).toSong() },
+                index = exoPlayer.currentMediaItemIndex,
+                positionMs = exoPlayer.currentPosition,
+                wasPlaying = exoPlayer.playWhenReady,
+            )
+            if (restorePartyBoundedQueue(exoPlayer, stashed)) return
+        }
         val window = boundedContextWindow ?: return
         val snapshot = boundedContextRegistry.snapshot() ?: return
         if (snapshot.contextToken != boundedContextToken) return
@@ -4344,15 +4370,20 @@ class PlaybackService : MediaLibraryService() {
 
         val listener = LikeState.currentSession().listener
         val spotifyAccount = com.music.laya.data.canvas.SpotifyToken.accountIdentity()
+        if (spotifyOnly && spotifyAccount == null) return
         // Match the player UI: update both surfaces immediately, then reconcile
         // the optimistic state across YouTube and Spotify in the background.
-        LikeState.set(videoId, target)
+        LikeState.set(videoId, target, spotifyOnly = spotifyOnly)
         refreshCustomLayouts()
         favoriteActionJob = scope.launch {
             if (spotifyOnly) {
                 val sync = SpotifyAccount.syncLike(videoId, target == LikeStatus.LIKE, song, spotifyAccount)
+                if (com.music.laya.data.canvas.SpotifyToken.accountIdentity() !== spotifyAccount) {
+                    refreshCustomLayouts()
+                    return@launch
+                }
                 if (sync != SpotifyAccount.LikeSync.SYNCED) {
-                    if (LikeState.rollBack(videoId, target, previous, listener)) refreshCustomLayouts()
+                    if (LikeState.rollBack(videoId, target, previous, listener, spotifyOnly = true)) refreshCustomLayouts()
                     TrackLog.w("Laya", "notification Spotify-only like sync: $sync", about = videoId)
                 }
                 return@launch
@@ -7194,7 +7225,10 @@ class PlaybackService : MediaLibraryService() {
 
     /** Capture logical state and only the materialized bounded projection. */
     private fun saveBoundedContextSnapshot(player: ExoPlayer) {
-        if (player.mediaItemCount == 0 || ListenTogether.state.value.inParty) return
+        if (player.mediaItemCount == 0 || ListenTogether.state.value.inParty ||
+            // PartySync reinstalls the physical rows before handing the queue back to the service.
+            PartyPersonalQueueStash.hasStash()
+        ) return
         val window = boundedContextWindow ?: return
         val context = boundedContextRegistry.snapshot() ?: return
         val source = boundedContextSource ?: return
@@ -7205,11 +7239,14 @@ class PlaybackService : MediaLibraryService() {
         val entries = range.map { index ->
             val item = player.getMediaItemAt(index)
             val appended = item.isAppendedTail && item.queueTier == QueueTier.CONTEXT
+            val promoted = item.queueTier == QueueTier.USER_QUEUE && item.canonicalIndex != null && item.contextCycleId != null
             BoundedContextPersistence.Entry(
                 song = item.toSong(),
                 canonicalIndex = if (item.queueTier == QueueTier.CONTEXT && !appended) item.canonicalIndex else null,
                 cycleId = if (item.queueTier == QueueTier.CONTEXT && !appended) item.contextCycleId else null,
                 appendedTail = appended,
+                promotedCanonicalIndex = if (promoted) item.canonicalIndex else null,
+                promotedCycleId = if (promoted) item.contextCycleId else null,
             )
         }
         val state = BoundedContextPersistence.State(
@@ -7271,13 +7308,21 @@ class PlaybackService : MediaLibraryService() {
         return restoreLastQueue(player)
     }
 
+    private fun restorePartyBoundedQueue(exoPlayer: ExoPlayer, stashed: PartyPersonalQueueStash.Snapshot): Boolean {
+        val persisted = BoundedContextPersistence.load() ?: return false
+        val recovered = stashed.recoverBoundedContext(persisted) ?: return false
+        return restoreBoundedQueue(exoPlayer, recovered, preserveUpcomingContext = true)
+    }
+
     private fun restoreBoundedQueue(
         exoPlayer: ExoPlayer,
         persisted: BoundedContextPersistence.State,
+        preserveUpcomingContext: Boolean = false,
     ): Boolean {
         val projected = BoundedContextPersistence.restoreProjection(
             persisted,
             repeatAll = exoPlayer.repeatMode == Player.REPEAT_MODE_ALL,
+            preserveUpcomingContext = preserveUpcomingContext,
         ) ?: return false
         val restoredWindow = runCatching { QueueWindow.restore(projected.window) }.getOrNull()
             ?: return false
@@ -7295,11 +7340,21 @@ class PlaybackService : MediaLibraryService() {
             val canonicalIndex = entry.canonicalIndex
             when {
                 entry.appendedTail -> entry.song.toAppendedTailMediaItem()
+                canonicalIndex == null && entry.promotedCanonicalIndex != null && entry.promotedCycleId != null ->
+                    QueueShuffle.withQueueMetadata(
+                        entry.song.toMediaItem(),
+                        newEntryId = entry.song.queueEntryId,
+                        newCanonicalIndex = entry.promotedCanonicalIndex,
+                        newTier = QueueTier.USER_QUEUE,
+                        newContextCycleId = entry.promotedCycleId,
+                    )
                 canonicalIndex == null -> entry.song.toMediaItem()
-                else -> boundedMediaItem(
-                    entry.song.copy(queueTier = QueueTier.CONTEXT),
-                    canonicalIndex,
-                    entry.cycleId ?: restoredWindow.cycleId,
+                else -> QueueShuffle.withQueueMetadata(
+                    entry.song.toMediaItem(),
+                    newEntryId = entry.song.queueEntryId,
+                    newCanonicalIndex = canonicalIndex,
+                    newTier = QueueTier.CONTEXT,
+                    newContextCycleId = entry.cycleId ?: restoredWindow.cycleId,
                 )
             }
         }
@@ -7373,7 +7428,9 @@ class PlaybackService : MediaLibraryService() {
         // it. Unknown is not "not liked", so keep what was last published for
         // this same track rather than emptying a heart that was right.
         val liked = LikeState.overrides.value[song.videoId]?.let { it == LikeStatus.LIKE }
-            ?: MediaWidgetSnapshot.load(this).takeIf { it.mediaId == song.videoId }?.isLiked
+            ?: MediaWidgetSnapshot.load(this)
+                .takeIf { it.mediaId == song.videoId && LikeState.allowsSnapshotFallback(song.videoId) }
+                ?.isLiked
             ?: false
         val reported: Player = mediaSession?.player ?: exoPlayer
         val snapshot = MediaWidgetSnapshot(
@@ -8351,15 +8408,7 @@ class PlaybackService : MediaLibraryService() {
                 available = now
             }
         }
-        UsbDirectDevices.onChanged = {
-            BitPerfectOutput.refreshReady(this)
-            scope.launch {
-                if (AppSettings.bitPerfectMode.value == BitPerfectMode.USB_DIRECT) {
-                    UsbDirectDevices.requestPermission(this@PlaybackService)
-                    requestOutputReconfiguration(rebuild = true)
-                }
-            }
-        }
+        UsbDirectDevices.setOnChanged(usbDirectDevicesChanged)
         scope.launch {
             // The sinks decide per format, so the playing track only moves on
             // or off the exclusive output when its sink is configured again.
@@ -9038,7 +9087,18 @@ class PlaybackService : MediaLibraryService() {
     }
 
 
+    private val usbDirectDevicesChanged: () -> Unit = {
+        BitPerfectOutput.refreshReady(this)
+        scope.launch {
+            if (AppSettings.bitPerfectMode.value == BitPerfectMode.USB_DIRECT) {
+                UsbDirectDevices.requestPermission(this@PlaybackService)
+                requestOutputReconfiguration(rebuild = true)
+            }
+        }
+    }
+
     override fun onDestroy() {
+        UsbDirectDevices.clearOnChanged(usbDirectDevicesChanged)
         SongInfoRepository.playing(null)
         parkedPlaybackState.value = null
         startupStallProbe.reset()

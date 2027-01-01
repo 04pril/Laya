@@ -180,6 +180,7 @@ object SpotifyAccount {
     /** Reloads profile and playlists; called by each app when its Spotify sign-in changes. Signed out clears. */
     suspend fun refresh(connected: Boolean) {
         if (!connected) return clear()
+        refreshLikedAccount()
         _connected.value = true
         if (_profile.value == null) _profile.value = cachedProfile()
         val session = AppSettings.spotifySpdcToken.value
@@ -199,7 +200,7 @@ object SpotifyAccount {
         _profile.value = null
         AppSettings.spotifyProfileCache = ""
         _playlists.value = emptyList()
-        kotlinx.atomicfu.locks.synchronized(likedGuard) { _likedOnSpotify.value = emptySet() }
+        kotlinx.atomicfu.locks.synchronized(likedGuard) { resetLikedAccount(null) }
     }
 
     private fun cachedProfile(): SpotifyProfile? =
@@ -227,11 +228,15 @@ object SpotifyAccount {
     data class AddResult(val added: Int, val unmatched: List<String>, val uris: Map<String, String> = emptyMap())
 
     /** Adds [songs] to [playlistId] (or Liked Songs), matching each YouTube track to Spotify's first. */
-    suspend fun add(playlistId: String, songs: List<Song>): AddResult = withContext(ioDispatcher) {
+    suspend fun add(
+        playlistId: String,
+        songs: List<Song>,
+        account: Any? = SpotifyToken.accountIdentity(),
+    ): AddResult = withContext(ioDispatcher) {
         val matched = songs.map { it to spotifyIdOf(it) }
         val ids = matched.mapNotNull { it.second }
         if (playlistId == SpotifyLibrary.LIKED_ID) {
-            ids.chunked(50).forEach { setSaved(it, saved = true) }
+            ids.chunked(50).forEach { setSaved(it, saved = true, account = account) }
         } else {
             ids.chunked(100).forEach { chunk ->
                 playlistChange(playlistId, op(ADD) {
@@ -239,7 +244,7 @@ object SpotifyAccount {
                         put("addLast", true)
                         putJsonArray("items") { chunk.forEach { id -> addJsonObject { put("uri", spotifyTrackUri(id)) } } }
                     }
-                })
+                }, account)
             }
         }
         AddResult(
@@ -253,27 +258,40 @@ object SpotifyAccount {
      * Takes the rows [rowIds] (see [spotifyRowId]) out of [playlistId] or Liked Songs. In a playlist each row is one
      * entry, never every copy of its track; a row that can't be told apart from another copy fails instead.
      */
-    suspend fun remove(playlistId: String, rowIds: List<String>) = withContext(ioDispatcher) {
+    suspend fun remove(
+        playlistId: String,
+        rowIds: List<String>,
+        account: Any? = SpotifyToken.accountIdentity(),
+    ) = withContext(ioDispatcher) {
         val trackIds = rowIds.map { spotifyTrackIdOfRow(it) ?: error("Not a Spotify playlist row: $it") }
         if (playlistId == SpotifyLibrary.LIKED_ID) {
-            trackIds.chunked(50).forEach { setSaved(it, saved = false) }
+            trackIds.chunked(50).forEach { setSaved(it, saved = false, account = account) }
         } else {
             rowIds.zip(trackIds).forEach { (rowId, trackId) ->
-                removeEntry(playlistId, spotifyTrackUri(trackId), rowId.substringAfter('#', "").ifEmpty { null })
+                removeEntry(playlistId, spotifyTrackUri(trackId), rowId.substringAfter('#', "").ifEmpty { null }, account)
             }
         }
     }
 
-    private suspend fun removeEntry(playlistId: String, uri: String, uid: String?) {
+    private suspend fun removeEntry(playlistId: String, uri: String, uid: String?, account: Any?) {
         val path = "/playlist/${playlistId.encodeURLPathPart()}"
         // A REM names its row by position, so the position and the revision come from the same read.
-        val page = playlistService("GET", "$path?decorate=revision&from=0&length=$PLAYLIST_READ", null)
+        val page = playlistService(
+            "GET", "$path?decorate=revision&from=0&length=$PLAYLIST_READ", null, SpotifyLibrary.authHeaders(account),
+        )
         val items = page["contents"]?.jsonObject?.get("items")?.jsonArray.orEmpty().map { it.jsonObject }
         val at = spotifyEntryIndex(items, uri, uid) ?: error("That entry couldn't be found in the Spotify playlist")
-        removeAt(path, page.str("revision"), at, uri, _profile.value?.id)
+        removeAt(path, page.str("revision"), at, uri, _profile.value?.id, account)
     }
 
-    private suspend fun removeAt(path: String, revision: String?, at: Int, uri: String, user: String?) {
+    private suspend fun removeAt(
+        path: String,
+        revision: String?,
+        at: Int,
+        uri: String,
+        user: String?,
+        account: Any? = SpotifyToken.accountIdentity(),
+    ) {
         playlistService("POST", "$path/changes", buildJsonObject {
             revision?.let { put("baseRevision", it) }
             putJsonArray("deltas") {
@@ -295,7 +313,7 @@ object SpotifyAccount {
             }
             put("wantResultingRevisions", false)
             put("wantSyncResult", false)
-        })
+        }, SpotifyLibrary.authHeaders(account))
     }
 
     suspend fun rename(playlistId: String, name: String) = withContext(ioDispatcher) {
@@ -406,13 +424,35 @@ object SpotifyAccount {
     /** Video ids Spotify's Liked Songs is known to hold — the desktop's heart reads this; the phones read LikeState. */
     val likedOnSpotify: StateFlow<Set<String>> = _likedOnSpotify.asStateFlow()
     private val likedGuard = kotlinx.atomicfu.locks.SynchronizedObject()
+    private var likedAccount: Any? = null
+
+    private fun resetLikedAccount(account: Any?, hadPreviousAccount: Boolean = true) {
+        likedAccount = account
+        _likedOnSpotify.value = emptySet()
+        if (hadPreviousAccount) LikeState.clearSpotifyLikes()
+    }
+
+    internal fun refreshLikedAccount() {
+        kotlinx.atomicfu.locks.synchronized(likedGuard) {
+            val account = SpotifyToken.accountIdentity()
+            val previous = likedAccount
+            if (previous !== account) {
+                // First detection after cold start adopts the restored account without clearing widget snapshot fallback.
+                resetLikedAccount(account, hadPreviousAccount = previous != null)
+            }
+        }
+    }
 
     /** Records [liked] unless [account], the [SpotifyToken.accountIdentity] it was asked or set for, has left; true if recorded. */
-    private fun recordLiked(videoId: String, liked: Boolean, account: Any?): Boolean =
+    private fun recordLiked(videoId: String, liked: Boolean, account: Any?, lookup: LikeState.SpotifyLookup? = null): Boolean =
         kotlinx.atomicfu.locks.synchronized(likedGuard) {
-            val current = SpotifyToken.accountIdentity() === account
-            if (current) _likedOnSpotify.update { if (liked) it + videoId else it - videoId }
-            current
+            if (SpotifyToken.accountIdentity() !== account) return@synchronized false
+            val previous = likedAccount
+            if (previous !== account) resetLikedAccount(account, hadPreviousAccount = previous != null)
+            if (lookup == null) LikeState.rememberSpotifyOnlyRating(videoId, liked)
+            else if (!LikeState.updateSpotifyLike(lookup, liked)) return@synchronized false
+            _likedOnSpotify.update { if (liked) it + videoId else it - videoId }
+            true
         }
 
     private val likeSyncLocks = mutableMapOf<String, kotlinx.coroutines.sync.Mutex>()
@@ -470,7 +510,7 @@ object SpotifyAccount {
     suspend fun checkLiked(song: Song) = withContext(ioDispatcher) {
         if (!likeSyncOn || !isCatalogueId(song.videoId)) return@withContext
         val account = SpotifyToken.accountIdentity()
-        val listener = LikeState.currentSession()
+        val lookup = LikeState.beginSpotifyLookup(song.videoId)
         val id = try {
             identify(song)?.takeUnless { it.isPersonalUpload() }?.let { matchedId(it) }
         } catch (cancelled: CancellationException) {
@@ -478,8 +518,8 @@ object SpotifyAccount {
         } catch (_: Exception) {
             null
         } ?: return@withContext
-        val liked = runCatching { isSaved(id) }.getOrNull() ?: return@withContext
-        if (recordLiked(song.videoId, liked, account) && liked) LikeState.seedLiked(setOf(song.videoId), listener)
+        val liked = runCatching { isSaved(id, account) }.getOrNull() ?: return@withContext
+        recordLiked(song.videoId, liked, account, lookup)
     }
 
     /**
@@ -547,7 +587,7 @@ object SpotifyAccount {
     }
 
     /** Saves [ids] to, or takes them out of, the Liked Songs of [account]; fails rather than touch another's. */
-    private suspend fun setSaved(ids: List<String>, saved: Boolean, account: Any? = SpotifyToken.accountIdentity()) {
+    private suspend fun setSaved(ids: List<String>, saved: Boolean, account: Any?) {
         runCatching {
             SpotifyLibrary.query(
                 if (saved) SAVE else UNSAVE,
@@ -566,13 +606,17 @@ object SpotifyAccount {
     }
 
     /** Whether Liked Songs holds track [id]. */
-    private suspend fun isSaved(id: String): Boolean =
+    private suspend fun isSaved(id: String, account: Any?): Boolean =
         runCatching {
-            parseSaved(SpotifyLibrary.query(IN_LIBRARY, buildJsonObject { putJsonArray("uris") { add(spotifyTrackUri(id)) } }))
-                ?: error("no answer")
+            parseSaved(SpotifyLibrary.query(
+                IN_LIBRARY,
+                buildJsonObject { putJsonArray("uris") { add(spotifyTrackUri(id)) } },
+                SpotifyLibrary.authHeaders(account),
+            )) ?: error("no answer")
         }.getOrElse {
-            json.parseToJsonElement(call("GET", "$API/me/tracks/contains?ids=$id", null).text())
-                .jsonArray.firstOrNull()?.jsonPrimitive?.contentOrNull == "true"
+            json.parseToJsonElement(
+                call("GET", "$API/me/tracks/contains?ids=$id", null, SpotifyLibrary.authHeaders(account)).text(),
+            ).jsonArray.firstOrNull()?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: error("no answer")
         }
 
     /**
@@ -657,15 +701,27 @@ object SpotifyAccount {
     // ── The web player's playlist service (spclient) ─────────────────────────
     // JSON forms of Spotify's playlist4 protobufs, as open.spotify.com sends them. Undocumented: Spotify may change it.
 
-    private suspend fun playlistService(method: String, path: String, body: JsonObject?): JsonObject {
-        val text = call(method, PLAYLIST_SERVICE + path, body).text()
+    private suspend fun playlistService(
+        method: String,
+        path: String,
+        body: JsonObject?,
+        headers: Map<String, String>? = null,
+    ): JsonObject {
+        val text = call(method, PLAYLIST_SERVICE + path, body, headers).text()
         return if (text.isBlank()) JsonObject(emptyMap()) else json.parseToJsonElement(text).jsonObject
     }
 
     /** Applies [op] to the list at [path] on top of its current revision; a clash with another edit is retried once. */
-    private suspend fun listChange(path: String, op: JsonObject, user: String? = null) {
+    private suspend fun listChange(
+        path: String,
+        op: JsonObject,
+        user: String? = null,
+        account: Any? = SpotifyToken.accountIdentity(),
+    ) {
         repeat(2) { attempt ->
-            val revision = playlistService("GET", "$path?decorate=revision&length=0", null).str("revision")
+            val revision = playlistService(
+                "GET", "$path?decorate=revision&length=0", null, SpotifyLibrary.authHeaders(account),
+            ).str("revision")
             val sent = runCatching {
                 playlistService("POST", "$path/changes", buildJsonObject {
                     revision?.let { put("baseRevision", it) }
@@ -680,7 +736,7 @@ object SpotifyAccount {
                     }
                     put("wantResultingRevisions", false)
                     put("wantSyncResult", false)
-                })
+                }, SpotifyLibrary.authHeaders(account))
             }
             if (sent.isSuccess) return
             val conflict = sent.exceptionOrNull()?.message?.contains("(409)") == true
@@ -688,8 +744,8 @@ object SpotifyAccount {
         }
     }
 
-    private suspend fun playlistChange(playlistId: String, op: JsonObject) =
-        listChange("/playlist/${playlistId.encodeURLPathPart()}", op, _profile.value?.id)
+    private suspend fun playlistChange(playlistId: String, op: JsonObject, account: Any? = SpotifyToken.accountIdentity()) =
+        listChange("/playlist/${playlistId.encodeURLPathPart()}", op, _profile.value?.id, account)
 
     private fun op(kind: Int, body: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) =
         buildJsonObject { put("kind", kind); body() }

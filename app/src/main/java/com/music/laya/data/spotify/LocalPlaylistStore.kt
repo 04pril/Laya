@@ -83,9 +83,11 @@ open class DevicePlaylistStorage internal constructor() {
     }
 
     @Synchronized
-    fun removeSong(id: String, videoId: String) {
+    fun removeSong(id: String, videoId: String, position: Int? = null) {
         val playlist = getPlaylist(id) ?: return
-        replace(playlist.copy(songs = playlist.songs.filterNot { it.videoId == videoId }))
+        val at = position ?: playlist.songs.indexOfFirst { it.videoId == videoId }
+        if (playlist.songs.getOrNull(at)?.videoId != videoId) return
+        replace(playlist.copy(songs = playlist.songs.toMutableList().also { it.removeAt(at) }))
     }
 
     @Synchronized

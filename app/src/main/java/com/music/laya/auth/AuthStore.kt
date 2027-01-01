@@ -129,7 +129,9 @@ class AuthStore(context: Context) {
 
     var discordToken: String?
         get() = getSingleSecret(KEY_DISCORD_TOKEN)
-        set(value) { setSingleSecret(KEY_DISCORD_TOKEN, value) }
+        set(value) { saveDiscordToken(value) }
+
+    fun saveDiscordToken(value: String?): Boolean = setSingleSecret(KEY_DISCORD_TOKEN, value)
 
     /**
      * The WebDAV server password. Encrypted like every other credential here:

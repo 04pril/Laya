@@ -259,8 +259,11 @@ object SpotifyLibrary {
     }
 
     /** [authHeaders] of [account], a [SpotifyToken.accountIdentity], and never of one signed in since: then it throws. */
-    internal suspend fun authHeaders(account: Any?): Map<String, String> = authHeaders().also {
+    internal suspend fun authHeaders(account: Any?): Map<String, String> {
         check(SpotifyToken.accountIdentity() === account) { "The Spotify account changed" }
+        return authHeaders().also {
+            check(SpotifyToken.accountIdentity() === account) { "The Spotify account changed" }
+        }
     }
 
     /** Any web-player query or mutation, with [headers] or else the signed-in account's token. */

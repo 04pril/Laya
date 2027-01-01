@@ -69,6 +69,27 @@ internal class LastSeek {
     }
 }
 
+internal class RecoveryBudget(private val limit: Int) {
+    private var attempts = 0
+    private var lastPlayingMs: Long? = null
+
+    fun nextAttempt(): Int? {
+        lastPlayingMs = null
+        return if (attempts < limit) ++attempts else null
+    }
+
+    fun progress(playingMs: Long?) {
+        val previous = lastPlayingMs
+        if (playingMs != null && previous != null && playingMs > previous) attempts = 0
+        lastPlayingMs = playingMs
+    }
+
+    fun reset() {
+        attempts = 0
+        lastPlayingMs = null
+    }
+}
+
 internal enum class SourceFailure {
     /** Our own loopback server went, or no source served it. */
     NOT_ITS_FAULT,
@@ -134,6 +155,7 @@ interface AudioEngine {
     fun setEffects(dsp: Boolean, skipSilence: Boolean)
 
     fun setNowPlaying(trackId: String, title: String, artist: String, album: String?, artworkUrl: String?)
+    fun setCastPlayback(active: Boolean, playing: Boolean)
     fun supportsNowPlayingCanvas(): Boolean
     fun setNowPlayingCanvas(trackId: String, clipUrl: String?)
     fun setQueueCapabilities(hasNext: Boolean, hasPrevious: Boolean)

@@ -121,6 +121,23 @@ class DownloadResumeTest {
     }
 
     @Test
+    fun lastModifiedMustMatchWhenResumingWithoutAStrongEtag() = runBlocking<Unit> {
+        val date = "Wed, 21 Oct 2015 07:28:00 GMT"
+        val original = whole("abcd", true, "Last-Modified" to date)
+        download(original, part("4-9/10", "efghij", false, "Last-Modified" to date))
+        assertEquals(file, saved.readUtf8())
+
+        for (answer in listOf(
+            part("4-9/10", "EFGHIJ", false, "Last-Modified" to "Thu, 22 Oct 2015 07:28:00 GMT"),
+            part("4-9/10", "EFGHIJ"),
+        )) {
+            asked.clear()
+            assertFailsWith<DownloadMismatch> { download(original, answer) }
+            assertEquals("abcd", saved.readUtf8())
+        }
+    }
+
+    @Test
     fun theSourcesOwnRangeIsLeftOut() = runBlocking<Unit> {
         download(
             whole("abcd", drops = true), part("4-9/10", "efghij"),

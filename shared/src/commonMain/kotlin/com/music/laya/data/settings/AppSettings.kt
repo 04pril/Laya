@@ -153,6 +153,10 @@ open class AppSettingsHost {
     open var webdavPassword: String? = null
     open var smbPassword: String? = null
     open var discordToken: String? = null
+    open fun saveDiscordToken(value: String?): Boolean {
+        discordToken = value
+        return true
+    }
     open val managesTranslationSecrets: Boolean = false
     open var microsoftTranslatorKey: String? = null
     open var geminiApiKey: String? = null
@@ -1311,23 +1315,7 @@ object AppSettings {
             ?: HomeDialTileStyle.GLASS
         homeArtistDialOrder.value = readIdList(KEY_HOME_ARTIST_DIAL_ORDER)
         hiddenFromDial.value = readIdList(KEY_HIDDEN_FROM_DIAL).toSet()
-        val storedDiscordToken = host.discordToken.orEmpty()
-        val refused = storedDiscordToken.isNotEmpty() && prefs.getBoolean(KEY_DISCORD_SIGN_IN_REFUSED, false)
-        val signIn = _discordSignIn.value.takeIf { it.token == storedDiscordToken && it.refused == refused }
-            ?: DiscordSignIn(storedDiscordToken, refused)
-        val profile = if (!refused && storedDiscordToken.isNotEmpty() &&
-            prefs.getString(KEY_DISCORD_PROFILE_OWNER, null) == discordProfileOwner(storedDiscordToken)
-        ) {
-            DiscordProfile(
-                signIn,
-                prefs.getString(KEY_DISCORD_USERNAME, "").orEmpty(),
-                prefs.getString(KEY_DISCORD_NAME, "").orEmpty(),
-                prefs.getString(KEY_DISCORD_AVATAR, null),
-            )
-        } else null
-        publishDiscordProfile(profile)
-        discordToken.value = storedDiscordToken
-        _discordSignIn.value = signIn
+        loadDiscordSignIn()
         discordRpcEnabled.value = prefs.getBoolean(KEY_DISCORD_RPC_ENABLED, true)
         discordUseDetails.value = prefs.getBoolean(KEY_DISCORD_USE_DETAILS, false)
         discordShowAudioQuality.value = prefs.getBoolean(KEY_DISCORD_SHOW_AUDIO_QUALITY, true)
@@ -2263,14 +2251,37 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_LISTENBRAINZ_PRIMARY_ARTIST_ONLY, value).apply()
     }
 
+    private fun loadDiscordSignIn() {
+        val storedDiscordToken = host.discordToken.orEmpty()
+        val refused = storedDiscordToken.isNotEmpty() && prefs.getBoolean(KEY_DISCORD_SIGN_IN_REFUSED, false)
+        val signIn = _discordSignIn.value.takeIf { it.token == storedDiscordToken && it.refused == refused }
+            ?: DiscordSignIn(storedDiscordToken, refused)
+        val profile = if (!refused && storedDiscordToken.isNotEmpty() &&
+            prefs.getString(KEY_DISCORD_PROFILE_OWNER, null) == discordProfileOwner(storedDiscordToken)
+        ) {
+            DiscordProfile(
+                signIn,
+                prefs.getString(KEY_DISCORD_USERNAME, "").orEmpty(),
+                prefs.getString(KEY_DISCORD_NAME, "").orEmpty(),
+                prefs.getString(KEY_DISCORD_AVATAR, null),
+            )
+        } else null
+        publishDiscordProfile(profile)
+        discordToken.value = storedDiscordToken
+        _discordSignIn.value = signIn
+    }
+
     /** Writes through to the encrypted store; pass "" to disconnect. */
     fun setDiscordToken(value: String, verifiedProfile: UserInfo? = null) {
         kotlinx.atomicfu.locks.synchronized(discordSignInLock) {
             val current = _discordSignIn.value
             if (verifiedProfile == null && current.token == value && !current.refused) return
+            if (!host.saveDiscordToken(value.ifEmpty { null })) {
+                loadDiscordSignIn()
+                return
+            }
             val signIn = DiscordSignIn(value)
             val profile = verifiedProfile?.let { DiscordProfile(signIn, it.username, it.name, it.avatar) }
-            host.discordToken = value.ifEmpty { null }
             persistDiscordProfile(prefs.edit().remove(KEY_DISCORD_SIGN_IN_REFUSED), profile)
             publishDiscordProfile(profile)
             discordToken.value = value
@@ -2690,40 +2701,52 @@ object AppSettings {
         for (key in ACCOUNT_SECRETS) {
             val legacy = prefs.getString(key, "").orEmpty()
             if (legacy.isNotEmpty()) {
-                val existing = host.accountSecret(key)
-                val target = existing?.takeIf { it.isNotEmpty() } ?: legacy
-                val persisted = host.setAccountSecret(key, target) && host.accountSecret(key) == target
-                if (persisted) prefs.edit().remove(key).apply()
+                // A downgraded version can change the plain token without seeing the encrypted one.
+                if (saveLegacyAccountSecret(key, legacy)) host.removePreferenceDurably(prefs.s, key)
             } else if (prefs.contains(key)) {
-                prefs.edit().remove(key).apply()
+                host.removePreferenceDurably(prefs.s, key)
             }
         }
     }
 
+    private fun saveLegacyAccountSecret(key: String, legacy: String): Boolean =
+        host.setAccountSecret(key, legacy) && host.accountSecret(key) == legacy
+
     private fun readAccountSecret(key: String): String =
         if (host.managesAccountSecrets) {
-            host.accountSecret(key).orEmpty().ifEmpty { prefs.getString(key, "").orEmpty() }
+            prefs.getString(key, "").orEmpty().ifEmpty { host.accountSecret(key).orEmpty() }
         } else {
             prefs.getString(key, "").orEmpty()
         }
 
-    /** Publishes [value] to [flow] only after durable persistence succeeds; a failed clear keeps [flow] on the stored token. */
+    /** Publishes [value] to [flow] only after durable persistence succeeds. */
     private fun writeAccountSecret(key: String, value: String, flow: MutableStateFlow<String>) {
         if (host.managesAccountSecrets) {
-            // Unconditional: an earlier async removal can hide a plain copy still on disk, which the next launch would migrate back.
-            if (value.isEmpty() && !host.removePreferenceDurably(prefs.s, key)) {
-                flow.value = readAccountSecret(key)
-                return
+            if (value.isEmpty()) {
+                // Unconditional: an earlier async removal can hide a plain copy still on disk, which the next launch would migrate back.
+                if (!host.removePreferenceDurably(prefs.s, key)) {
+                    flow.value = readAccountSecret(key)
+                    return
+                }
+                val persisted = host.setAccountSecret(key, value)
+                if (!persisted) {
+                    flow.value = readAccountSecret(key)
+                    return
+                }
+                flow.value = value
+            } else {
+                // Write the new encrypted token first so an unwritable secure store never destroys a newer legacy token.
+                val persisted = host.setAccountSecret(key, value) && host.accountSecret(key) == value
+                if (!persisted) {
+                    flow.value = readAccountSecret(key)
+                    return
+                }
+                if (!host.removePreferenceDurably(prefs.s, key)) {
+                    flow.value = readAccountSecret(key)
+                    return
+                }
+                flow.value = value
             }
-            val persisted = host.setAccountSecret(key, value)
-            if (!persisted) {
-                flow.value = readAccountSecret(key)
-                return
-            }
-            if (value.isNotEmpty() && prefs.contains(key) && host.accountSecret(key).orEmpty() == value) {
-                prefs.edit().remove(key).apply()
-            }
-            flow.value = value
         } else {
             prefs.edit().putString(key, value).apply()
             flow.value = value

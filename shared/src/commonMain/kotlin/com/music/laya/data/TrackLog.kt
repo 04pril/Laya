@@ -329,11 +329,14 @@ object TrackLog {
         } else {
             header + "\n" +
                 snap.lines.joinToString("\n") { line ->
-                    val scope = line.track?.let { "[$it] " } ?: ""
+                    val scope = line.track?.let { "[${exportTrackId(it)}] " } ?: ""
                     "${clock(line.at)} ${line.level} $scope${sanitizeForExport(line.text)}"
                 } + "\n"
         }
     }
+
+    private fun exportTrackId(id: String): String =
+        if (PRIVATE_TRACK_ID.containsMatchIn(id)) "<redacted>" else id
 
     fun sanitizeForExport(text: String): String {
         var out = URL_SENSITIVE_REGEX.replace(text) { m ->
@@ -378,7 +381,7 @@ object TrackLog {
         elsewhere: Int,
     ) = buildString {
         appendLine("Laya log — ${song.title} — ${song.artist}")
-        appendLine("id=${song.videoId} duration=${song.durationText ?: "?"} album=${song.albumName ?: "?"}")
+        appendLine("id=${exportTrackId(song.videoId)} duration=${song.durationText ?: "?"} album=${song.albumName ?: "?"}")
         appendLine("playing: ${stats.describe()}")
         sourcesLine()?.let(::appendLine)
         appendLine(
@@ -437,6 +440,8 @@ object TrackLog {
     private const val MAX_LINE_CHARS = 2_000
 
     private const val MAX_REMEMBERED = 32
+
+    private val PRIVATE_TRACK_ID = Regex("""(?i)^(?:[\\/]|(?:~|\.\.?)[\\/]|[a-z]:[\\/]|local:|device-audio:)|(?:webdav:|smb:|https?://|file:|content:)""")
 
     // Redacts remote URLs (host, signed path, userinfo, query/fragment) and auth/cookie headers or JSON fields.
     private val URL_SENSITIVE_REGEX = Regex("""(?i)(https?)://(?:[^/\s@]+@)?([^/\s?#"'<>]+)([^\s?#"'<>]*)([?#][^\s"'<>]*)?""")

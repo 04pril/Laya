@@ -5,8 +5,10 @@ import android.content.SharedPreferences
 import androidx.media3.common.Player
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.PartyCatalogueStatus
+import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.isPersonalUpload
 import com.music.laya.data.model.personalUploadVideoType
+import com.music.laya.playback.QueueCoordinator.asQueueEntry
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -27,7 +29,38 @@ object PartyPersonalQueueStash {
         val index: Int,
         val positionMs: Long,
         val wasPlaying: Boolean,
-    )
+    ) {
+        internal fun recoverBoundedContext(persisted: BoundedContextPersistence.State): BoundedContextPersistence.State? {
+            val current = songs.getOrNull(index) ?: return null
+            val savedCurrent = persisted.entries.getOrNull(persisted.currentIndex)?.song ?: return null
+            if (current.queueEntryId.isNullOrBlank() || current.queueEntryId != savedCurrent.queueEntryId ||
+                current.videoId != savedCurrent.videoId || current.queueTier != savedCurrent.queueTier
+            ) return null
+
+            val savedById = persisted.entries.associateBy { it.song.queueEntryId }
+            val entries = songs.mapIndexed { row, song ->
+                val saved = savedById[song.queueEntryId]
+                if (saved != null) {
+                    if (saved.song.videoId != song.videoId) return null
+                    when {
+                        saved.song.queueTier == song.queueTier -> saved
+                        saved.canonicalIndex != null && song.queueTier == QueueTier.USER_QUEUE ->
+                            BoundedContextPersistence.Entry(
+                                song = saved.song.copy(queueTier = song.queueTier),
+                                promotedCanonicalIndex = saved.canonicalIndex,
+                                promotedCycleId = saved.cycleId,
+                            )
+                        else -> return null
+                    }
+                } else {
+                    // A future context row needs an anchor or an explicit appended-tail marker.
+                    if (row >= index && song.queueTier == QueueTier.CONTEXT) return null
+                    BoundedContextPersistence.Entry(song.asQueueEntry(song.queueTier))
+                }
+            }
+            return persisted.copy(entries = entries, currentIndex = index, positionMs = positionMs)
+        }
+    }
 
     private lateinit var prefs: SharedPreferences
     private val json = Json { ignoreUnknownKeys = true }
@@ -187,6 +220,7 @@ object PartyPersonalQueueStash {
         val partyCatalogueStatus: PartyCatalogueStatus? = null,
         /** Queued during the party rather than before it. */
         val setAside: Boolean = false,
+        val setVideoId: String? = null,
     ) {
         fun toSong(): Song {
             val resolvedTier = tier?.let { runCatching { com.music.laya.data.model.QueueTier.valueOf(it) }.getOrNull() }
@@ -203,6 +237,7 @@ object PartyPersonalQueueStash {
                 isRegularYouTube = regularYouTube,
                 queueTier = resolvedTier,
                 queueEntryId = entryId,
+                setVideoId = setVideoId,
                 radioName = radio,
                 playbackSource = source,
                 playbackSourceType = sourceType?.let {
@@ -225,6 +260,7 @@ object PartyPersonalQueueStash {
                 auto = song.fromAutoplay,
                 tier = song.queueTier.name,
                 entryId = song.queueEntryId,
+                setVideoId = song.setVideoId,
                 local = song.localUri,
                 path = song.localPath,
                 duration = song.durationText,

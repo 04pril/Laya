@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class AppSettingsTest {
@@ -260,7 +261,7 @@ class AppSettingsTest {
             override fun removePreferenceDurably(settings: Settings, key: String): Boolean = false
         }
 
-        // The migrated copy's removal is lost, so the plain token is still on disk.
+        // The durable removal failed during migration, so the plain token is still on disk.
         AppSettings.init(LosesAsyncRemovals(disk), host)
         AppSettings.setListenBrainzToken("")
         assertEquals("old-token", AppSettings.listenBrainzToken.value)
@@ -275,6 +276,7 @@ class AppSettingsTest {
         val disk = MapSettings()
         disk.putString("lastfm_session_key", "old-token")
         val secure = mutableMapOf<String, String>()
+        var canRemove = false
         val host = object : AppSettingsHost() {
             override val managesAccountSecrets: Boolean = true
             override fun accountSecret(key: String): String? = secure[key]
@@ -283,20 +285,111 @@ class AppSettingsTest {
                 return true
             }
             override fun removePreferenceDurably(settings: Settings, key: String): Boolean {
+                if (!canRemove) return false
                 disk.remove(key)
                 return true
             }
         }
 
-        // Migration copies the plain token over and removes it asynchronously.
-        AppSettings.init(LosesAsyncRemovals(disk), host)
+        val memory = LosesAsyncRemovals(disk)
+        AppSettings.init(memory, host)
         assertEquals("old-token", AppSettings.lastfmSessionKey.value)
+        memory.remove("lastfm_session_key")
+        canRemove = true
         AppSettings.setLastfmSessionKey("")
 
         // The process dies before any asynchronous removal reaches disk.
         AppSettings.init(LosesAsyncRemovals(disk), host)
         assertEquals("", AppSettings.lastfmSessionKey.value)
         assertNull(secure["lastfm_session_key"])
+    }
+
+    @Test
+    fun replacementAccountTokenSurvivesRestartAfterAnAsyncRemovalWasLost() {
+        val key = "listenbrainz_token"
+        val disk = MapSettings().apply { putString(key, "account-a") }
+        var secure: String? = null
+        var canRemove = false
+        val host = object : AppSettingsHost() {
+            override val managesAccountSecrets: Boolean = true
+            override fun accountSecret(key: String): String? = secure.takeIf { key == "listenbrainz_token" }
+            override fun setAccountSecret(key: String, value: String): Boolean {
+                if (key != "listenbrainz_token") return false
+                secure = value
+                return true
+            }
+            override fun removePreferenceDurably(settings: Settings, key: String): Boolean {
+                if (!canRemove) return false
+                disk.remove(key)
+                return true
+            }
+        }
+        val memory = LosesAsyncRemovals(disk)
+        AppSettings.init(memory, host)
+        assertEquals("account-a", secure)
+        memory.remove(key)
+        canRemove = true
+
+        AppSettings.setListenBrainzToken("account-b")
+        AppSettings.init(LosesAsyncRemovals(disk), host)
+
+        assertEquals("account-b", AppSettings.listenBrainzToken.value)
+        assertEquals("account-b", secure)
+        assertNull(disk.getStringOrNull(key))
+    }
+
+    @Test
+    fun failedDiscordClearKeepsTheStoredSignIn() {
+        val host = object : AppSettingsHost() {
+            override fun saveDiscordToken(value: String?): Boolean =
+                if (value == null) false else super.saveDiscordToken(value)
+        }
+        AppSettings.init(MapSettings(), host)
+        AppSettings.setDiscordToken("live-discord-token")
+        val signIn = AppSettings.discordSignIn.value
+
+        AppSettings.setDiscordToken("")
+
+        assertEquals("live-discord-token", host.discordToken)
+        assertEquals("live-discord-token", AppSettings.discordToken.value)
+        assertSame(signIn, AppSettings.discordSignIn.value)
+    }
+
+    @Test
+    fun listenBrainzChangeMadeOnDowngradeReplacesTheEncryptedTokenAfterReupgrade() {
+        val key = "listenbrainz_token"
+        val disk = MapSettings()
+        var secure = "account-a"
+        var writable = false
+        val host = object : AppSettingsHost() {
+            override val managesAccountSecrets: Boolean = true
+            override fun accountSecret(key: String): String? = secure.takeIf { key == "listenbrainz_token" }
+            override fun setAccountSecret(key: String, value: String): Boolean {
+                if (!writable || key != "listenbrainz_token") return false
+                secure = value
+                return true
+            }
+            override fun removePreferenceDurably(settings: Settings, key: String): Boolean {
+                disk.remove(key)
+                return true
+            }
+        }
+        disk.putString(key, "account-b")
+        AppSettings.init(LosesAsyncRemovals(disk), host)
+        assertEquals("account-b", disk.getStringOrNull(key))
+        assertEquals("account-b", AppSettings.listenBrainzToken.value)
+
+        // Retrying the save while secure storage is still unwritable must keep legacy B intact.
+        AppSettings.setListenBrainzToken("account-b")
+        assertEquals("account-b", disk.getStringOrNull(key))
+        assertEquals("account-b", AppSettings.listenBrainzToken.value)
+
+        writable = true
+        AppSettings.init(LosesAsyncRemovals(disk), host)
+
+        assertEquals("account-b", secure)
+        assertEquals("account-b", AppSettings.listenBrainzToken.value)
+        assertNull(disk.getStringOrNull(key))
     }
 
     @Test

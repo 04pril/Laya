@@ -34,6 +34,7 @@ suspend fun downloadResuming(
     var written = 0L
     var total: Long? = null
     var etag: String? = null
+    var lastModified: String? = null
     var writeFailure: Throwable? = null
     while (true) {
         val known = total
@@ -48,9 +49,14 @@ suspend fun downloadResuming(
                     ) throw DownloadMismatch()
                     total = end
                     etag = response.header("ETag")?.trim()
+                    lastModified = if (etag?.startsWith('"') == true) null
+                        else response.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
                 } else {
                     val tag = response.header("ETag")?.trim()
                     if (etag != null && tag != null && tag != etag) throw DownloadMismatch()
+                    if (lastModified != null && response.header("Last-Modified")?.trim() != lastModified) {
+                        throw DownloadMismatch()
+                    }
                     end = resumedDownloadEnd(written, known, response.status, response.header("Content-Range"))
                         ?: throw DownloadMismatch()
                 }

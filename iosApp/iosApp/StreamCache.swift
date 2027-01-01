@@ -152,7 +152,7 @@ final class StreamCache {
         private var _complete = false
         private var fileFailed = false
         private var refs = 0
-        private enum Readiness { case bytes(Int64), length, headers, flacHead }
+        private enum Readiness { case bytes(Int64), length, headers, flacHead(DispatchTime) }
         private var waiters: [Int: (need: Readiness, queue: DispatchQueue, block: () -> Void)] = [:]
         private var nextToken = 0
         /// Opened on demand and closed once nobody holds the entry, so idle entries don't pin descriptors. Guarded by `lock`.
@@ -250,8 +250,8 @@ final class StreamCache {
             wait(for: headers ? .headers : (need.map(Readiness.bytes) ?? .length), on: queue, block)
         }
 
-        func waitForFlacHead(on queue: DispatchQueue, _ block: @escaping () -> Void) -> Int {
-            wait(for: .flacHead, on: queue, block)
+        func waitForFlacHead(until deadline: DispatchTime, on queue: DispatchQueue, _ block: @escaping () -> Void) -> Int {
+            wait(for: .flacHead(deadline), on: queue, block)
         }
 
         private func wait(for need: Readiness, on queue: DispatchQueue, _ block: @escaping () -> Void) -> Int {
@@ -277,7 +277,9 @@ final class StreamCache {
             case let .bytes(count): return _written >= count
             case .length: return _length != nil
             case .headers: return _receivedHeaders
-            case .flacHead: return Self.hasFlacHead(written: _written, length: _length, complete: _complete)
+            case let .flacHead(deadline):
+                return Self.hasFlacHead(written: _written, length: _length, complete: _complete) ||
+                    (cooldownDeadline.map { $0 >= deadline } ?? false)
             }
         }
 
@@ -429,7 +431,10 @@ final class StreamCache {
             let allowed = atStart ? min(Self.startRetries, delays.count) : delays.count
             let delay = max(delays[min(attempt, allowed - 1)], retryAfter)
             let deadline = DispatchTime.now() + delay
-            if status == 429 { cache.throttle(host, until: deadline) }
+            if status == 429 {
+                cache.throttle(host, until: deadline)
+                wake()
+            }
             guard attempt < allowed else {
                 nativeLog("StreamCache[\(id)]: last failure: \(reason)", warn: true)
                 let transportCode = error.flatMap { $0.domain == NSURLErrorDomain ? $0.code : nil }

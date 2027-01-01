@@ -86,7 +86,7 @@ object IosWidgets {
         if (playbackObserver?.isActive == true) return
         playbackObserver = scope.launch {
             val playback = widgetSnapshots {
-                WidgetPlayback(player.song, player.isPlaying || player.isLoading, player.hasPrevious, player.hasNext)
+                WidgetPlayback(player.song, player.transportPlaying, player.hasPrevious, player.hasNext)
             }
             val canRate = combine(IosAuth.signedIn, SpotifyAccount.connected, AppSettings.spotifyLikeSync) { signedIn, connected, sync ->
                 signedIn || (connected && sync)
@@ -145,7 +145,7 @@ object IosWidgets {
                 val p = observedPlayer(e)
                 if (p.song == null) return@dispatch_async
                 if (requestedPlaying != null) {
-                    if (!requestedPlaying || (!p.isPlaying && !p.isLoading)) p.setPlaying(requestedPlaying)
+                    if (!requestedPlaying || !p.transportPlaying) p.setPlaying(requestedPlaying)
                     return@dispatch_async
                 }
                 when (command) {

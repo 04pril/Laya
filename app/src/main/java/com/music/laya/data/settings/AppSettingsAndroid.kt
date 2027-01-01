@@ -19,6 +19,7 @@ private class AndroidAppSettingsHost(
     override var webdavPassword: String? by authStore::webdavPassword
     override var smbPassword: String? by authStore::smbPassword
     override var discordToken: String? by authStore::discordToken
+    override fun saveDiscordToken(value: String?): Boolean = authStore.saveDiscordToken(value)
     override val managesTranslationSecrets: Boolean = true
     override var microsoftTranslatorKey: String? by authStore::microsoftTranslatorKey
     override var geminiApiKey: String? by authStore::geminiApiKey

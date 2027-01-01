@@ -80,6 +80,32 @@ class TrackSessionLogTest {
     }
 
     @Test
+    fun sessionLogRedactsPrivateTrackScopesOnStartAndDiagnosticLines() = runBlocking {
+        TrackLog.setSessionRecording(true)
+        val ids = listOf(
+            "webdav:https://user:pass@nas.example/private/Music/track.flac",
+            "SMB://nas.example/private/Music/track.flac",
+            "http://localhost:8080/private/Music/track.flac",
+            "https://nas.example/private/Music/track.flac",
+            "file:///private/Music/track.flac",
+            "content://media/private/Music/track.flac",
+            "/private/Music/track.flac",
+            """C:\private\Music\track.flac""",
+        )
+        ids.forEach { id ->
+            TrackLog.onTrackStarted(id)
+            TrackLog.d("Test", "Private track diagnostic", about = id)
+        }
+
+        val exported = TrackLog.forSession()
+        assertEquals(ids.size, exported.lineSequence().count { it.endsWith("[<redacted>] Track started") })
+        assertEquals(ids.size, exported.lineSequence().count { it.endsWith("[<redacted>] Private track diagnostic") })
+        assertFalse(exported.contains("nas.example"))
+        assertFalse(exported.contains("localhost:8080"))
+        assertFalse(exported.contains("track.flac"))
+    }
+
+    @Test
     fun sessionLogRedactsSensitiveTokensUrlsAndBotguardPayloads() = runBlocking {
         TrackLog.setSessionRecording(true)
         val countBefore = TrackLog.sessionLineCountFlow.value

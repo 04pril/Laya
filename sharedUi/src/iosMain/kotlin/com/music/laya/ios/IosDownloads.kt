@@ -8,6 +8,7 @@ import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.innertube.PlayerClient
 import com.music.laya.data.innertube.StreamResolver
 import com.music.laya.data.model.DetailPage
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.durationMillis
 import com.music.laya.data.model.isPersonalUpload
@@ -36,6 +37,7 @@ import com.music.laya.download.matchesDownloadRange
 import com.music.laya.download.resumedDownloadEnd
 import com.music.laya.platform.ioDispatcher
 import com.music.laya.platform.ktorClient
+import com.music.laya.playback.PartySyncLogic
 import com.music.laya.playback.youtubeSeedFor
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.timeout
@@ -155,7 +157,8 @@ internal object IosDownloads {
         val album: String? = null, val albumId: String? = null, val artistId: String? = null,
         val explicit: Boolean? = null, val video: Boolean = false, val badge: String? = null, val added: Double = 0.0,
         val streamDurationMs: Long? = null,
-        val personalUpload: Boolean = false,
+        val personalUpload: Boolean? = null,
+        val partyCatalogueStatus: PartyCatalogueStatus? = null,
     )
 
     private class Route(
@@ -277,8 +280,16 @@ internal object IosDownloads {
         videoId = e.id, title = e.title, artist = e.artist,
         thumbnailUrl = e.artwork?.takeIf { fs.exists(dir / it) }?.let { "file://${dir / it}" } ?: e.thumb,
         durationText = e.duration, artistId = e.artistId, albumId = e.albumId, albumName = e.album,
-        isExplicit = e.explicit, isVideo = e.video, videoType = personalUploadVideoType(e.personalUpload),
+        isExplicit = e.explicit, isVideo = e.video, videoType = personalUploadVideoType(e.personalUpload == true),
         localUri = NSURL.fileURLWithPath(fileOf(e).toString()).absoluteString, localPath = fileOf(e).toString(), downloadFormat = e.badge,
+        partyCatalogueStatus = PartySyncLogic.restoredCatalogueStatus(
+            e.id,
+            when (e.personalUpload) {
+                true -> PartyCatalogueStatus.PRIVATE
+                false -> e.partyCatalogueStatus ?: PartyCatalogueStatus.PUBLIC
+                null -> e.partyCatalogueStatus
+            },
+        ),
     )
 
     /** The Downloads page, newest first. Missing lengths are filled in the background and announced by [indexVersion]. */
@@ -489,7 +500,8 @@ internal object IosDownloads {
                     savedId, track.title, track.artist, target.name, artwork?.name, track.thumbnailUrl, duration,
                     track.albumName ?: song.albumName, track.albumId ?: song.albumId, track.artistId ?: song.artistId,
                     track.isExplicit, track.isVideo, route.badge, NSDate().timeIntervalSince1970, route.streamDurationMs,
-                    track.isPersonalUpload(),
+                    personalUpload = true.takeIf { track.isPersonalUpload() },
+                    partyCatalogueStatus = PartySyncLogic.catalogueStatusForStorage(track),
                 )),
             )
         }

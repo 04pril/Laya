@@ -3,7 +3,7 @@ package com.music.laya.connect
 import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.listentogether.PartyTrack
 import com.music.laya.data.model.Song
-import com.music.laya.data.model.isPersonalUpload
+import com.music.laya.playback.PartySyncLogic
 import com.music.laya.playback.toPartyTrack
 
 object ConnectTracks {
@@ -14,7 +14,7 @@ object ConnectTracks {
         videoId !in RESERVED_IDS && YOUTUBE_VIDEO_ID.matches(videoId) && !UploadedTracks.isKnown(videoId)
 
     fun isShareable(song: Song): Boolean =
-        song.localUri == null && song.localPath == null && !song.isPersonalUpload() && isShareableId(song.videoId)
+        song.localUri == null && song.localPath == null && isShareableId(song.videoId) && PartySyncLogic.isShareable(song)
 
     fun sanitizeIncoming(playback: ConnectPlayback): ConnectPlayback? {
         if (playback.track?.videoId?.let(::isShareableId) != true) return null

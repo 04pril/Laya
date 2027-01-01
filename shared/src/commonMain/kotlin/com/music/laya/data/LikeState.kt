@@ -23,11 +23,25 @@ object LikeState {
      */
     class Session internal constructor(val listener: Any, internal val identity: Any?)
 
+    internal class SpotifyLookup internal constructor(val videoId: String, val session: Session, val writeVersion: Long)
+
     /** Library pages are seeded off the main thread, where a switch clears. */
     private val lock = SynchronizedObject()
     private var listener = Any()
+    private var snapshotFallbackCleared = false
     private val _overrides = MutableStateFlow<Map<String, LikeStatus>>(emptyMap())
+    private val spotifyLikes = mutableSetOf<String>()
+    private val spotifySeeded = mutableSetOf<String>()
+    private val writeVersions = mutableMapOf<String, Long>()
     val overrides: StateFlow<Map<String, LikeStatus>> = _overrides.asStateFlow()
+
+    /**
+     * Whether a missing entry in [overrides] still means "unseen in this process"
+     * rather than cleared or rolled back, so a cold widget/watch snapshot may fill in.
+     */
+    fun allowsSnapshotFallback(videoId: String): Boolean = synchronized(lock) {
+        !snapshotFallbackCleared && videoId !in writeVersions && videoId !in _overrides.value
+    }
 
     fun currentSession(): Session = synchronized(lock) { Session(listener, Innertube.playlistWriteGeneration()) }
 
@@ -35,18 +49,42 @@ object LikeState {
         session.listener === listener && session.identity === Innertube.playlistWriteGeneration()
     }
 
-    fun set(videoId: String, status: LikeStatus) {
-        synchronized(lock) { _overrides.value += (videoId to status) }
+    fun set(videoId: String, status: LikeStatus, spotifyOnly: Boolean = false) {
+        synchronized(lock) {
+            spotifySeeded.remove(videoId)
+            if (spotifyOnly) {
+                spotifyLikes.add(videoId)
+            } else if (Innertube.playlistWriteGeneration() != null) {
+                spotifyLikes.remove(videoId)
+            }
+            advanceWriteVersion(videoId)
+            _overrides.value += (videoId to status)
+        }
     }
 
     /**
      * Takes back a rating its service refused, unless it has changed since or the [listener] who gave
      * it has left: the next one may have rated the same track. Returns whether it did.
      */
-    fun rollBack(videoId: String, refused: LikeStatus, previous: LikeStatus, listener: Any): Boolean =
+    fun rollBack(
+        videoId: String,
+        refused: LikeStatus,
+        previous: LikeStatus,
+        listener: Any,
+        spotifyOnly: Boolean = false,
+    ): Boolean =
         synchronized(lock) {
             val stands = listener === this.listener && _overrides.value[videoId] == refused
-            if (stands) set(videoId, previous)
+            if (stands) {
+                if (spotifyOnly && previous == LikeStatus.INDIFFERENT) {
+                    spotifyLikes.remove(videoId)
+                    spotifySeeded.remove(videoId)
+                    advanceWriteVersion(videoId)
+                    _overrides.value -= videoId
+                } else {
+                    set(videoId, previous, spotifyOnly = spotifyOnly)
+                }
+            }
             stands
         }
 
@@ -59,8 +97,11 @@ object LikeState {
      */
     fun rememberStated(videoId: String, stated: LikeStatus?) {
         synchronized(lock) {
-            if (stated != null && stated != LikeStatus.INDIFFERENT && videoId !in _overrides.value) {
-                set(videoId, stated)
+            if (stated != null && stated != LikeStatus.INDIFFERENT &&
+                (videoId !in _overrides.value || spotifyLikes.remove(videoId))
+            ) {
+                spotifySeeded.remove(videoId)
+                _overrides.value += (videoId to stated)
             }
         }
     }
@@ -74,16 +115,79 @@ object LikeState {
         synchronized(lock) {
             if (videoIds.isNotEmpty() && isCurrent(session)) {
                 val next = _overrides.value.toMutableMap()
-                videoIds.forEach { next.getOrPut(it) { LikeStatus.LIKE } }
+                videoIds.forEach {
+                    spotifyLikes.remove(it)
+                    spotifySeeded.remove(it)
+                    next.getOrPut(it) { LikeStatus.LIKE }
+                }
                 if (next != _overrides.value) _overrides.value = next
             }
+        }
+    }
+
+    private fun writeVersion(videoId: String): Long = writeVersions[videoId] ?: 0L
+
+    private fun advanceWriteVersion(videoId: String) {
+        writeVersions[videoId] = writeVersion(videoId) + 1
+    }
+
+    internal fun beginSpotifyLookup(videoId: String): SpotifyLookup =
+        synchronized(lock) { SpotifyLookup(videoId, currentSession(), writeVersion(videoId)) }
+
+    internal fun updateSpotifyLike(lookup: SpotifyLookup, liked: Boolean): Boolean =
+        synchronized(lock) {
+            val videoId = lookup.videoId
+            if (!isCurrent(lookup.session) || writeVersion(videoId) != lookup.writeVersion) return@synchronized false
+            if (liked) {
+                if (videoId !in _overrides.value) {
+                    spotifyLikes.add(videoId)
+                    spotifySeeded.add(videoId)
+                    _overrides.value += (videoId to LikeStatus.LIKE)
+                }
+            } else if (spotifySeeded.remove(videoId)) {
+                spotifyLikes.remove(videoId)
+                advanceWriteVersion(videoId)
+                _overrides.value -= videoId
+            }
+            true
+        }
+
+    internal fun rememberSpotifyOnlyRating(videoId: String, liked: Boolean) {
+        synchronized(lock) {
+            advanceWriteVersion(videoId)
+            val status = if (liked) LikeStatus.LIKE else LikeStatus.INDIFFERENT
+            if (Innertube.playlistWriteGeneration() == null && _overrides.value[videoId] == status) {
+                spotifySeeded.remove(videoId)
+                spotifyLikes.add(videoId)
+            }
+        }
+    }
+
+    internal fun clearSpotifyLikes() {
+        synchronized(lock) {
+            spotifyLikes.forEach(::advanceWriteVersion)
+            if (Innertube.playlistWriteGeneration() == null) snapshotFallbackCleared = true
+            _overrides.value -= spotifyLikes
+            spotifyLikes.clear()
+            spotifySeeded.clear()
         }
     }
 
     fun clear() {
         synchronized(lock) {
             listener = Any()
+            snapshotFallbackCleared = true
+            spotifyLikes.clear()
+            spotifySeeded.clear()
+            writeVersions.clear()
             _overrides.value = emptyMap()
+        }
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            clear()
+            snapshotFallbackCleared = false
         }
     }
 }

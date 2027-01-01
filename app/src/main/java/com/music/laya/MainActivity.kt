@@ -2803,7 +2803,7 @@ private fun LayaApp(
     // stuck without album/artist rows even after the ids come in. Keep it in
     // sync while it's showing this track.
     LaunchedEffect(playerSong) {
-        if (playerSong != null && songActions?.videoId == playerSong.videoId) {
+        if (menuFromPlayer && playerSong != null && songActions?.videoId == playerSong.videoId) {
             songActions = playerSong
         }
     }

@@ -2,6 +2,7 @@ package com.music.laya.connect
 
 import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.listentogether.PartyTrack
+import com.music.laya.data.model.PartyCatalogueStatus
 import com.music.laya.data.model.PRIVATELY_OWNED_TRACK
 import com.music.laya.data.model.Song
 import kotlin.test.Test
@@ -34,6 +35,18 @@ class ConnectTracksTest {
         val upload = song("upload00001").copy(videoType = PRIVATELY_OWNED_TRACK)
         assertFalse(ConnectTracks.isShareable(upload))
         assertNull(ConnectTracks.snapshot(listOf(upload), 0, true, 0, 0))
+    }
+
+    @Test
+    fun legacyUnverifiedTrackIsNeitherPublishedNorQueuedForHandoff() {
+        val restored = song("legacyUp001").copy(partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED)
+        val catalogue = song("catalogue01")
+        val queue = listOf(restored, catalogue)
+
+        assertNull(ConnectTracks.snapshot(queue, 0, true, 0, 0))
+        val snapshot = ConnectTracks.snapshot(queue, 1, true, 0, 0)!!
+        assertEquals(listOf(catalogue.videoId), snapshot.queue.map { it.videoId })
+        assertEquals(0, snapshot.index)
     }
 
     @Test

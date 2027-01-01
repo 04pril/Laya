@@ -169,12 +169,22 @@ class LocalPlaylistStoreTest {
     @Test
     fun removesOnlyTheRequestedPlaylistSong() {
         val store = open()
-        val first = store.savePlaylist("First", listOf(local, online))
+        val first = store.savePlaylist("First", listOf(local, online, local))
         val second = store.savePlaylist("Second", listOf(local))
         store.removeSong(first.browseId, local.videoId)
         val reloaded = open()
-        assertEquals(listOf(online), reloaded.getPlaylist(first.id)?.songs)
+        assertEquals(listOf(online, local), reloaded.getPlaylist(first.id)?.songs)
         assertEquals(listOf(local), reloaded.getPlaylist(second.id)?.songs)
+    }
+
+    @Test
+    fun removesTheSecondOccurrenceWithoutRemovingTheFirst() {
+        val store = open()
+        val playlist = store.savePlaylist("Imported", listOf(online, local, online))
+
+        store.removeSong(playlist.browseId, online.videoId, position = 2)
+
+        assertEquals(listOf(online, local), open().getPlaylist(playlist.id)?.songs)
     }
 
     @Test

@@ -417,7 +417,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 lap("make item (off main)")
                 self.timing("built", for: trace, extra: " buildMs=\(buildMs)")
                 self.preparingPlayAsset = built
-                self.gateFlac(built, bounded: !allowSlowStart) { [weak self] result in
+                self.gateFlac(built, patient: allowSlowStart) { [weak self] result in
                     guard let self, self.playGeneration == generation else { return }
                     self.preparingPlayAsset = nil
                     let held = self.heldCalls ?? []
@@ -451,10 +451,10 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         }
     }
 
-    private func gateFlac(_ built: Built?, bounded: Bool,
+    private func gateFlac(_ built: Built?, patient: Bool,
                           completion: @escaping (ChunkedResourceLoader.FlacHeadResult) -> Void) {
         guard let loader = built?.loader, loader.needsFlacHead else { return completion(.ready) }
-        loader.waitForFlacHead(bounded: bounded) { result in
+        loader.waitForFlacHead(patient: patient) { result in
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -573,7 +573,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                 }
                 self.preparingNextAsset = built
                 let durationDeadline = DispatchTime.now() + Self.nextDurationWait
-                self.gateFlac(built, bounded: false) { [weak self] result in
+                self.gateFlac(built, patient: true) { [weak self] result in
                     guard let self, self.preparingNext == generation else { return }
                     guard case .ready = result else { return self.cancelNextPreparation() }
                     if DispatchTime.now() < durationDeadline,
@@ -1674,7 +1674,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
                     self.cancelSwap()
                     self.swapRefused("did not become ready to switch in time; staying on the playing copy", warn: true)
                 }
-                self.gateFlac(built, bounded: false) { [weak self, weak old] result in
+                self.gateFlac(built, patient: true) { [weak self, weak old] result in
                     guard let self, self.swapGen == gen else { return }
                     self.preparingSwap = false
                     self.preparingSwapAsset = nil
@@ -2349,6 +2349,17 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
 
     // MARK: - Now Playing timing
 
+    private var castPlaying: Bool?
+
+    func setCastPlayback(active: Bool, playing: Bool) {
+        onMain {
+            let next = active ? playing : nil
+            guard self.castPlaying != next else { return }
+            self.castPlaying = next
+            self.updateNowPlayingTiming()
+        }
+    }
+
     /// The lock screen extrapolates the position from elapsed time + rate, so
     /// it only needs telling on play/pause/seek/track change, not every tick.
     private func publishNowPlayingInfo() {
@@ -2363,8 +2374,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             nowPlaying[MPMediaItemPropertyPlaybackDuration] = duration
         }
         nowPlaying[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position.isFinite ? position : 0
-        let playing = player.timeControlStatus != .paused
-        nowPlaying[MPNowPlayingInfoPropertyPlaybackRate] = player.timeControlStatus == .playing ? Double(speed) : 0.0
+        let playing = castPlaying ?? (player.timeControlStatus != .paused)
+        nowPlaying[MPNowPlayingInfoPropertyPlaybackRate] = castPlaying == nil && player.timeControlStatus == .playing ? Double(speed) : 0.0
         let center = nowPlayingSession.nowPlayingInfoCenter
         publishNowPlayingInfo()
         // The lock screen's button reads this, not the rate: a pause the app made itself (another device in a

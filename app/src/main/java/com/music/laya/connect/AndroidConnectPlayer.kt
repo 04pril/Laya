@@ -7,11 +7,13 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.music.laya.data.listentogether.ListenTogether
 import com.music.laya.data.model.QueueEntryIdentity
+import com.music.laya.data.model.queueEntryIdentityAt
 import com.music.laya.playback.PlaybackService
 import com.music.laya.playback.QueueCoordinator.asQueueEntry
 import com.music.laya.playback.QueueShuffle
 import com.music.laya.playback.beginRadioQueue
 import com.music.laya.playback.currentQueueEntryIdentity
+import com.music.laya.playback.queueEntryId
 import com.music.laya.playback.toMediaItem
 import com.music.laya.playback.toQueueSong
 import com.music.laya.playback.toSong
@@ -111,10 +113,11 @@ internal class AndroidConnectPlayer(private val context: Context) : ConnectPlaye
 
     override suspend fun apply(playback: ConnectPlayback): String? {
         val safe = ConnectTracks.sanitizeIncoming(playback) ?: return ConnectReason.LOCAL_TRACK
-        val target = safe.track?.videoId ?: return ConnectReason.LOCAL_TRACK
         val items = withContext(Dispatchers.Default) {
             safe.queue.map { it.toQueueSong().let { song -> song.asQueueEntry(song.queueTier).toMediaItem() } }
         }
+        val target = queueEntryIdentityAt(items, safe.index, { it.mediaId }, { it.queueEntryId })
+            ?: return ConnectReason.LOCAL_TRACK
         var appliedOnMain = false
         return try {
             withContext(Dispatchers.Main) {
@@ -135,12 +138,11 @@ internal class AndroidConnectPlayer(private val context: Context) : ConnectPlaye
                     player.prepare()
                     // An explicit handoff starts the receiver even when the sender was paused.
                     player.play()
-                    var sawTarget = player.currentMediaItem?.mediaId == target
+                    var sawTarget = player.currentQueueEntryIdentity() == target
                     val failure = withTimeoutOrNull(APPLY_TIMEOUT_MS) {
                         while (player.isConnected && player.playerError == null) {
                             refusal()?.let { return@withTimeoutOrNull it }
-                            val currentId = player.currentMediaItem?.mediaId
-                            if (currentId == target) {
+                            if (player.currentQueueEntryIdentity() == target) {
                                 sawTarget = true
                                 if (player.isPlaying) return@withTimeoutOrNull ""
                             } else if (sawTarget) {
@@ -162,7 +164,7 @@ internal class AndroidConnectPlayer(private val context: Context) : ConnectPlaye
                 } catch (_: Exception) {
                     ConnectReason.FAILED
                 } finally {
-                    if (!started && refusal() == null && player.isConnected && player.currentMediaItem?.mediaId == target) {
+                    if (!started && refusal() == null && player.isConnected && player.currentQueueEntryIdentity() == target) {
                         player.pause()
                         if (player.playbackState == Player.STATE_BUFFERING || player.playbackState == Player.STATE_IDLE) {
                             player.stop()
@@ -174,7 +176,7 @@ internal class AndroidConnectPlayer(private val context: Context) : ConnectPlaye
             if (appliedOnMain) {
                 withContext(NonCancellable + Dispatchers.Main) {
                     val player = controller()
-                    if (player != null && refusal() == null && player.isConnected && player.currentMediaItem?.mediaId == target) {
+                    if (player != null && refusal() == null && player.isConnected && player.currentQueueEntryIdentity() == target) {
                         player.pause()
                     }
                 }

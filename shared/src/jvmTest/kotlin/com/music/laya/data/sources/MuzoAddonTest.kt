@@ -1,7 +1,12 @@
 package com.music.laya.data.sources
 
+import com.music.laya.data.sources.addon.AddonClient
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import okio.Buffer
 import java.net.InetSocketAddress
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -140,6 +145,18 @@ class MuzoAddonTest {
         assertEquals(208, stream?.durationSec)
         assertEquals(true, stream?.format?.isLossless)
         assertEquals(muzo.configId, stream?.sourceConfigId)
+    }
+
+    @Test
+    fun flacProbeFinishesAfterTheHeaderEvenWhenTheServerIgnoresRange() {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setBody(Buffer().write(flacHead(208)).write(ByteArray(128)))
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+            )
+            val url = server.url("/audio.flac").toString()
+            assertEquals<Pair<Int, Long?>?>(208 to null, runBlocking { AddonClient(url).flacInfo(url) })
+        }
     }
 
     @Test

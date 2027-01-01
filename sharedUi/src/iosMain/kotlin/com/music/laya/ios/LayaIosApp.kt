@@ -951,7 +951,12 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             return
         }
         val spotifyAccount = com.music.laya.data.canvas.SpotifyToken.accountIdentity()
-        LikeState.set(id, next)
+        if (!toYouTube && spotifyAccount == null) {
+            pendingRatings.remove(pending)
+            return
+        }
+        val listener = LikeState.currentSession().listener
+        LikeState.set(id, next, spotifyOnly = !toYouTube)
         scope.launch {
             try {
                 if (session != IosAuth.sessionVersion.value) return@launch
@@ -960,8 +965,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     // A dislike never reaches Spotify, so without YouTube there is nothing to keep it.
                     val result = if (requested == LikeStatus.LIKE) SpotifyAccount.syncLike(id, next == LikeStatus.LIKE, track, spotifyAccount) else null
                     if (session != IosAuth.sessionVersion.value) return@launch
+                    if (com.music.laya.data.canvas.SpotifyToken.accountIdentity() !== spotifyAccount) return@launch
                     if (result != SpotifyAccount.LikeSync.SYNCED) {
-                        LikeState.set(id, previous)
+                        LikeState.rollBack(id, next, previous, listener, spotifyOnly = true)
                         when (result) {
                             SpotifyAccount.LikeSync.NO_MATCH -> IosPlayerHost.showMessage(spotifyNoMatchMessage)
                             SpotifyAccount.LikeSync.FAILED -> IosPlayerHost.showMessage(Res.string.spotify_like_failed)
@@ -992,12 +998,18 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                     }
                 }
             } catch (cancelled: CancellationException) {
-                if (session == IosAuth.sessionVersion.value) LikeState.set(id, previous)
+                if (session == IosAuth.sessionVersion.value &&
+                    (toYouTube || com.music.laya.data.canvas.SpotifyToken.accountIdentity() === spotifyAccount)
+                ) {
+                    LikeState.rollBack(id, next, previous, listener, spotifyOnly = !toYouTube)
+                }
                 throw cancelled
             } catch (failure: Exception) {
                 TrackLog.w("Laya", "Rating $next failed on $serviceName: ${failure::class.simpleName}", about = id)
                 if (session == IosAuth.sessionVersion.value) {
-                    LikeState.set(id, previous)
+                    if (toYouTube || com.music.laya.data.canvas.SpotifyToken.accountIdentity() === spotifyAccount) {
+                        LikeState.rollBack(id, next, previous, listener, spotifyOnly = !toYouTube)
+                    }
                     val message = getString(Res.string.rating_failed, friendly(failure))
                     if (session == IosAuth.sessionVersion.value) IosPlayerHost.showMessage(message)
                 }

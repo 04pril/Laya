@@ -207,7 +207,12 @@ class AddonClient(rawBaseUrl: String, userAgent: String = "", apiKey: String = "
         withContext(ioDispatcher) {
             runCatching {
                 val response = NetHttp.executeSuspend(
-                    HttpRequest(url = url, headers = headers + ("Range" to "bytes=0-41"), callTimeoutMs = PROBE_TIMEOUT_MS),
+                    HttpRequest(
+                        url = url,
+                        headers = headers + ("Range" to "bytes=0-41"),
+                        callTimeoutMs = PROBE_TIMEOUT_MS,
+                        maxResponseBytes = 42,
+                    ),
                 )
                 val head = response.body
                 if (head.size < 42 || head.decodeToString(0, 4) != "fLaC") return@runCatching null

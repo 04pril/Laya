@@ -381,12 +381,17 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
      * refuses shortcuts just goes without.
      */
     private fun registerShortcuts() {
-        val playback = ShortcutInfoCompat.Builder(this, SHORTCUT_PLAYBACK)
-            .setShortLabel(getString(R.string.tile_playback))
-            .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_playback))
-            .setIntent(Intent(PlaybackShortcutActivity.ACTION, null, this, PlaybackShortcutActivity::class.java))
-            .setRank(0)
-            .build()
+        val playbackIntent = Intent(PlaybackShortcutActivity.ACTION, null, this, PlaybackShortcutActivity::class.java)
+        val playback = if (packageManager.resolveActivity(playbackIntent, 0) != null) {
+            ShortcutInfoCompat.Builder(this, SHORTCUT_PLAYBACK)
+                .setShortLabel(getString(R.string.tile_playback))
+                .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_playback))
+                .setIntent(playbackIntent)
+                .setRank(0)
+                .build()
+        } else {
+            null
+        }
         val search = ShortcutInfoCompat.Builder(this, SHORTCUT_SEARCH)
             .setShortLabel(getString(R.string.search))
             .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_search))
@@ -400,7 +405,7 @@ class LayaApplication : Application(), SingletonImageLoader.Factory {
             .setRank(2)
             .build()
         runCatching {
-            ShortcutManagerCompat.addDynamicShortcuts(this, listOf(playback, search, recognize))
+            ShortcutManagerCompat.addDynamicShortcuts(this, listOfNotNull(playback, search, recognize))
         }
     }
 

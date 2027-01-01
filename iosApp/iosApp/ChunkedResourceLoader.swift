@@ -801,7 +801,7 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private let seekWindow: Int64 = 1024 * 1024
     private var flacHeadToken: Int?
     private var flacHeadCompletion: ((FlacHeadResult) -> Void)?
-    private var flacHeadDeadline: DispatchTime?
+    private var flacHeadDeadline: FlacHeadDeadline?
 
     enum FlacHeadResult { case ready, slow, failed(Int) }
 
@@ -810,22 +810,20 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
             mimeType.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() == "audio/flac"
     }
 
-    func waitForFlacHead(bounded: Bool = true, completion: @escaping (FlacHeadResult) -> Void) {
+    func waitForFlacHead(patient: Bool, completion: @escaping (FlacHeadResult) -> Void) {
         queue.async { [self] in
             guard !self.invalidated else { return }
+            let deadline = FlacHeadDeadline(patient: patient)
             self.flacHeadCompletion = completion
+            self.flacHeadDeadline = deadline
             if self.entry == nil { self.entry = StreamCache.shared.acquire(self.source, headers: self.headers) }
-            if bounded {
-                let deadline = DispatchTime.now() + 4
-                self.flacHeadDeadline = deadline
-                self.queue.asyncAfter(deadline: deadline) { [weak self] in self?.checkFlacHead() }
-            }
+            self.queue.asyncAfter(deadline: deadline.time) { [weak self] in self?.checkFlacHead() }
             self.checkFlacHead()
         }
     }
 
     private func checkFlacHead() {
-        guard let entry, let completion = flacHeadCompletion else { return }
+        guard let entry, let completion = flacHeadCompletion, let deadline = flacHeadDeadline else { return }
         if let token = flacHeadToken { entry.cancelWait(token); flacHeadToken = nil }
         let state = entry.state
         let result: FlacHeadResult
@@ -834,14 +832,19 @@ final class ChunkedResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         } else if state.status != 0 || state.complete {
             if switchedMirror(written: state.written) { return checkFlacHead() }
             result = .failed(state.status == 0 ? NSURLErrorZeroByteResource : state.status)
-        } else if let deadline = flacHeadDeadline, DispatchTime.now() >= deadline {
-            result = .slow
         } else {
-            flacHeadToken = entry.waitForFlacHead(on: queue) { [weak self, weak entry] in
-                guard let self, self.entry === entry else { return }
-                self.checkFlacHead()
+            switch deadline.outcome(cooldown: entry.cooldownDeadline) {
+            case .slow: result = .slow
+            case let .failed(status):
+                if status == 429, switchedMirror(written: state.written) { return checkFlacHead() }
+                result = .failed(status)
+            case .wait:
+                flacHeadToken = entry.waitForFlacHead(until: deadline.time, on: queue) { [weak self, weak entry] in
+                    guard let self, self.entry === entry else { return }
+                    self.checkFlacHead()
+                }
+                return
             }
-            return
         }
         flacHeadCompletion = nil
         completion(result)
