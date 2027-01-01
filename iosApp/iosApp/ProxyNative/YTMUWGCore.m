@@ -292,8 +292,7 @@ static BOOL ConfigureBrowserDataStore(id dataStore, BOOL includeCatalogOnly) {
         atomic_fetch_add(&gBrowserConfigFailures, 1);
         return NO;
     }
-    // Lists only: Google sign-in works from any region, so it stays direct,
-    // while broker verification follows the catalog proxy route.
+    // In Lists only, only catalog browser flows use the proxy.
     if (gCatalogOnly && !includeCatalogOnly) return YES;
     @try {
         if (!YTMUWGIsSupportedOS() || ![dataStore respondsToSelector:sSetProxyConfigurations] ||

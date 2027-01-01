@@ -1,6 +1,9 @@
 package com.music.laya.connect
 
 import com.music.laya.data.listentogether.PartyTrack
+import com.music.laya.data.model.QueueEntryIdentity
+import com.music.laya.data.model.entryIdentityAt
+import com.music.laya.playback.toQueueSong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -12,6 +15,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -95,18 +99,29 @@ class ConnectNodeTest {
         }
     }
 
-    private class FakePlayer(initial: ConnectPlayback? = null) : ConnectPlayer {
+    /** Every row carries [entryId]: none by default, as for tracks a peer sent, or one kept by a re-queued row. */
+    private class FakePlayer(
+        initial: ConnectPlayback? = null,
+        reportsChanges: Boolean = true,
+        private val entryId: String? = null,
+    ) : ConnectPlayer {
         val playback = MutableStateFlow(initial)
         var refuseWith: String? = null
         var blockSendWith: String? = null
+        var onApply: () -> Unit = {}
         val controls = Channel<ConnectAction>(Channel.UNLIMITED)
-        override val changes = playback.map { Unit }
-        override suspend fun snapshot() = playback.value
+        override val changes = if (reportsChanges) playback.map { Unit } else emptyFlow<Unit>()
+        override suspend fun snapshot() = playback.value?.let { now ->
+            val rows = now.queue.map { it.toQueueSong().copy(queueEntryId = entryId) }
+            now.copy(localEntry = rows.entryIdentityAt(now.index))
+        }
         override suspend fun apply(playback: ConnectPlayback): String? {
+            onApply()
             this.playback.value = playback.copy(isPlaying = true)
             return null
         }
-        override suspend fun pause() {
+        override suspend fun pause(localEntry: QueueEntryIdentity?) {
+            if (localEntry != null && localEntry != snapshot()?.localEntry) return
             playback.value = playback.value?.copy(isPlaying = false)
         }
         override suspend fun control(action: ConnectAction, positionMs: Long?) {
@@ -275,6 +290,46 @@ class ConnectNodeTest {
         phone.sendTo(pc.id)
         assertEquals(ConnectHandoff.Outcome.Failed(pc.id, ConnectReason.IN_PARTY), phone.awaitNotice().outcome)
         assertTrue(phonePlayer.playback.value!!.isPlaying)
+    }
+
+    @Test
+    fun `handoff success leaves another copy of the song selected meanwhile playing`() = runBlocking {
+        val repeated = listOf(tracks[0], tracks[1], tracks[0])
+        for (entryId in listOf(null, "kept")) {
+            val phonePlayer = FakePlayer(ConnectPlayback(repeated, 0, isPlaying = true, positionMs = 61_000), entryId = entryId)
+            val pcPlayer = FakePlayer().apply {
+                onApply = { phonePlayer.playback.value = ConnectPlayback(repeated, 2, isPlaying = true) }
+            }
+            val phone = node(MapStore("phone"), phonePlayer, "Pixel", ConnectPlatform.ANDROID)
+            val pc = node(MapStore("desktop"), pcPlayer, "Desktop", ConnectPlatform.DESKTOP)
+            autoAnswer(pc)
+            phone.start()
+            pc.start()
+            phone.awaitDevice(pc.id) { it.online }
+            phone.sendTo(pc.id)
+
+            assertEquals(ConnectHandoff.Outcome.MovedTo(pc.id), phone.awaitNotice().outcome)
+            assertEquals(ConnectPlayback(repeated, 2, isPlaying = true), phonePlayer.playback.value, "entry id $entryId")
+            phone.stop()
+            pc.stop()
+        }
+    }
+
+    @Test
+    fun `peer shown as playing is corrected when a pause was not reported as a change`() = runBlocking {
+        val phonePlayer = FakePlayer(ConnectPlayback(tracks, 0, isPlaying = true), reportsChanges = false)
+        val phone = node(MapStore("phone"), phonePlayer, "Pixel", ConnectPlatform.ANDROID)
+        val pc = node(MapStore("desktop"), FakePlayer(), "Desktop", ConnectPlatform.DESKTOP)
+        autoAnswer(pc)
+        phone.start()
+        pc.start()
+        phone.awaitDevice(pc.id) { it.online }
+        phone.pair(pc.id)
+        pc.awaitDevice(phone.id) { it.isPlaying }
+
+        phonePlayer.pause()
+        pc.awaitDevice(phone.id) { it.connected && it.playback?.isPlaying == false }
+        Unit
     }
 
     @Test
@@ -722,7 +777,7 @@ class ConnectNodeTest {
                     throw e
                 }
             }
-            override suspend fun pause() {
+            override suspend fun pause(localEntry: QueueEntryIdentity?) {
                 playing.value = false
             }
             override suspend fun control(action: ConnectAction, positionMs: Long?) = Unit
@@ -787,7 +842,7 @@ class ConnectNodeTest {
                 playing.value = true
                 return null
             }
-            override suspend fun pause() {
+            override suspend fun pause(localEntry: QueueEntryIdentity?) {
                 playing.value = false
                 paused.complete(Unit)
             }

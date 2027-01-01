@@ -55,11 +55,11 @@ YTMUWGState YTMUWGCurrentState(void);
 BOOL YTMUWGActiveThisLaunch(void);
 NSString *YTMUWGStateDescription(YTMUWGState state);
 
-// Apply this launch's proxy to a WKWebsiteDataStore before creating/loading the
-// login web view. Off returns YES without changing it. NO means do not navigate.
+// Apply this launch's proxy to a WKWebsiteDataStore in All mode only.
+// Off returns YES without changing it. NO means do not navigate.
 BOOL YTMUWGConfigureBrowserDataStore(id dataStore);
-// Apply this launch's proxy to a WKWebsiteDataStore for broker verification web
-// views (proxied in both All and Lists-only modes). Off returns YES without
+// Apply this launch's proxy to a WKWebsiteDataStore for YouTube Music sign-in
+// and broker verification (All and Lists-only modes). Off returns YES without
 // changing it. NO means do not navigate.
 BOOL YTMUWGConfigureCatalogBrowserDataStore(id dataStore);
 

@@ -1,6 +1,5 @@
 package com.music.laya.playback
 
-import androidx.media3.common.Player
 import com.music.laya.data.innertube.RegularYouTube
 import com.music.laya.data.AppProxyScope
 import com.music.laya.data.Http
@@ -78,18 +77,8 @@ fun autoplayQueueNeedsRefresh(
     currentIndex >= 0 &&
     currentIndex == itemCount - 1
 
-/**
- * Whether [repeatMode] suspends AutoPlay. Both repeat-all and repeat-one loop
- * instead of advancing into AutoPlay suggestions.
- */
-fun isAutoplayPausedByRepeat(repeatMode: Int): Boolean =
-    repeatMode != Player.REPEAT_MODE_OFF
-
-/** Outcome of pressing the AutoPlay toggle given the current playback mode. */
-data class AutoplayToggleDecision(
-    val autoplayEnabled: Boolean,
-    val clearRepeat: Boolean,
-)
+fun isAutoplayPausedByRepeat(repeatMode: Int, keepInRepeatOne: Boolean = false): Boolean =
+    AutoplayRepeatPolicy.isPausedByRepeat(repeatMode, keepInRepeatOne)
 
 /**
  * Resolves a press of the AutoPlay control. While repeat is suspending AutoPlay,
@@ -99,12 +88,9 @@ data class AutoplayToggleDecision(
 fun resolveAutoplayToggle(
     currentlyEnabled: Boolean,
     repeatMode: Int,
+    keepInRepeatOne: Boolean = false,
 ): AutoplayToggleDecision =
-    if (isAutoplayPausedByRepeat(repeatMode)) {
-        AutoplayToggleDecision(autoplayEnabled = true, clearRepeat = true)
-    } else {
-        AutoplayToggleDecision(autoplayEnabled = !currentlyEnabled, clearRepeat = false)
-    }
+    AutoplayRepeatPolicy.resolveToggle(currentlyEnabled, repeatMode, keepInRepeatOne)
 
 /**
  * Whether a swallowed in-place swap (such as a music-video to audio-only switch)

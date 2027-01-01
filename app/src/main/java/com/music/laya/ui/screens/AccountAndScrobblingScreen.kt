@@ -147,8 +147,9 @@ fun AccountAndScrobblingScreen(
                 DestructiveRow(
                     label = stringResource(R.string.spotify_disconnect),
                     onClick = {
-                        clearSpotifyWebSession()
+                        // Stops a running token harvest, which could sign the cleared browser back in.
                         AppSettings.setSpotifySpdcToken("")
+                        clearSpotifyWebSession()
                     },
                 )
             }

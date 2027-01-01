@@ -4,6 +4,7 @@ import com.music.laya.connect.ConnectHandoff.Effect
 import com.music.laya.connect.ConnectHandoff.Outcome
 import com.music.laya.connect.ConnectHandoff.Phase
 import com.music.laya.data.listentogether.PartyTrack
+import com.music.laya.data.model.QueueEntryIdentity
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -12,15 +13,17 @@ import kotlin.test.assertTrue
 class ConnectHandoffTest {
     private var ids = 0
     private fun machine() = ConnectHandoff(newId = { "h${++ids}" }, timeoutMs = 1_000)
-    private val playback = ConnectPlayback(listOf(PartyTrack("v1", "One")), 0, isPlaying = true, positionMs = 30_000)
+    private val entry = QueueEntryIdentity("v1", "id", 1)
+    private val playback =
+        ConnectPlayback(listOf(PartyTrack("v1", "One")), 0, isPlaying = true, positionMs = 30_000, localEntry = entry)
 
     @Test
     fun pushPausesOnlyAfterReceiverReportsSuccess() {
         val m = machine()
         assertEquals(listOf<Effect>(Effect.Send("pc", ConnectMessage.Handoff("h1", playback))), m.push("pc", playback, 0))
-        assertEquals(Phase.Pushing("h1", "pc", 0), m.phase)
+        assertEquals(Phase.Pushing("h1", "pc", 0, entry), m.phase)
         val done = m.onMessage("pc", ConnectMessage.HandoffResult("h1", ok = true), 10, { null })
-        assertEquals(listOf(Effect.PauseHere, Effect.Notify(Outcome.MovedTo("pc"))), done)
+        assertEquals(listOf(Effect.PauseHere(entry), Effect.Notify(Outcome.MovedTo("pc"))), done)
         assertEquals(Phase.Idle, m.phase)
     }
 
@@ -95,7 +98,7 @@ class ConnectHandoffTest {
         assertEquals(listOf(busy), m.onMessage("pc", second, 1, { null }))
         m.disconnected("phone")
         assertEquals(listOf(busy), m.onMessage("pc", second, 2, { null }))
-        assertEquals(listOf<Effect>(Effect.PauseHere), m.applied("x", ok = true))
+        assertEquals(listOf<Effect>(Effect.PauseHere()), m.applied("x", ok = true))
         assertEquals(listOf(Effect.Apply("pc", "y", playback)), m.onMessage("pc", second, 3, { null }))
         m.disconnected("pc")
         assertTrue(m.applied("y", ok = false, reason = ConnectReason.DISCONNECTED).isEmpty())
@@ -151,9 +154,9 @@ class ConnectHandoffTest {
         val m = machine()
         val effects = m.onMessage("phone", ConnectMessage.HandoffRequest("r"), 7, { playback })
         assertEquals(listOf<Effect>(Effect.Send("phone", ConnectMessage.Handoff("r", playback))), effects)
-        assertEquals(Phase.Pushing("r", "phone", 7), m.phase)
+        assertEquals(Phase.Pushing("r", "phone", 7, entry), m.phase)
         val done = m.onMessage("phone", ConnectMessage.HandoffResult("r", ok = true), 9, { null })
-        assertEquals(Effect.PauseHere, done[0])
+        assertEquals(Effect.PauseHere(entry), done[0])
     }
 
     @Test

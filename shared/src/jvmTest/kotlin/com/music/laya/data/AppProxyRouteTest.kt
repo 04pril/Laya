@@ -1,5 +1,6 @@
 package com.music.laya.data
 
+import java.net.InetSocketAddress
 import java.net.Proxy
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -15,6 +16,16 @@ class AppProxyRouteTest {
         assertEquals(Proxy.Type.HTTP, AppProxyRoute(AppProxyKind.HTTPS, "proxy.example", 443).javaProxy().type())
         assertEquals(Proxy.Type.SOCKS, AppProxyRoute(AppProxyKind.SOCKS5, "proxy.example", 1080).javaProxy().type())
         assertEquals(Proxy.Type.HTTP, AppProxyRoute(AppProxyKind.WIREGUARD_LOCAL, "127.0.0.1", 8080).javaProxy().type())
+    }
+
+    @Test fun creatingHttpProxyClientsDefersHostnameLookupUntilConnection() {
+        for (kind in listOf(AppProxyKind.HTTP, AppProxyKind.HTTPS)) {
+            val client = Http.newClient(AppProxyRoute(kind, "localhost", 8080))
+            val address = client.proxy?.address() as InetSocketAddress
+            assertTrue(address.isUnresolved, "$kind proxy resolved during startup")
+            assertEquals("localhost", address.hostString)
+            assertEquals(8080, address.port)
+        }
     }
 
     @Test fun rejectsInvalidEndpoints() {

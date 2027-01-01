@@ -12,6 +12,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AutoplayFallbackTest {
+    private val repeatCases = listOf(
+        Triple(Player.REPEAT_MODE_OFF, false, false),
+        Triple(Player.REPEAT_MODE_OFF, true, false),
+        Triple(Player.REPEAT_MODE_ONE, false, true),
+        Triple(Player.REPEAT_MODE_ONE, true, false),
+        Triple(Player.REPEAT_MODE_ALL, false, true),
+        Triple(Player.REPEAT_MODE_ALL, true, true),
+    )
+
     @Test
     fun `enabled autoplay refreshes when current track has no queue after it`() {
         assertTrue(
@@ -32,42 +41,50 @@ class AutoplayFallbackTest {
     }
 
     @Test
-    fun `disabled autoplay repeat modes and a missing current track do not refresh`() {
+    fun `disabled autoplay and a missing current track do not refresh`() {
         assertFalse(autoplayQueueNeedsRefresh(false, false, 0, 1, false))
-        assertFalse(autoplayQueueNeedsRefresh(true, isAutoplayPausedByRepeat(Player.REPEAT_MODE_ALL), 0, 1, false))
-        assertFalse(autoplayQueueNeedsRefresh(true, isAutoplayPausedByRepeat(Player.REPEAT_MODE_ONE), 0, 1, false))
         assertFalse(autoplayQueueNeedsRefresh(true, false, -1, 0, false))
     }
 
     @Test
-    fun `both repeat all and repeat one pause autoplay`() {
-        assertFalse(isAutoplayPausedByRepeat(Player.REPEAT_MODE_OFF))
-        assertTrue(isAutoplayPausedByRepeat(Player.REPEAT_MODE_ALL))
-        assertTrue(isAutoplayPausedByRepeat(Player.REPEAT_MODE_ONE))
+    fun `an empty autoplay queue refreshes only when the repeat policy allows it`() {
+        for ((mode, keepInRepeatOne, paused) in repeatCases) {
+            assertEquals(
+                "repeatMode=$mode, keepInRepeatOne=$keepInRepeatOne",
+                !paused,
+                autoplayQueueNeedsRefresh(
+                    enabled = true,
+                    repeatAll = isAutoplayPausedByRepeat(mode, keepInRepeatOne),
+                    currentIndex = 0,
+                    itemCount = 1,
+                    loadInProgress = false,
+                ),
+            )
+        }
     }
 
     @Test
-    fun `tapping autoplay while repeat is active clears repeat and enables autoplay`() {
-        assertEquals(
-            AutoplayToggleDecision(autoplayEnabled = true, clearRepeat = true),
-            resolveAutoplayToggle(currentlyEnabled = true, repeatMode = Player.REPEAT_MODE_ALL),
-        )
-        assertEquals(
-            AutoplayToggleDecision(autoplayEnabled = true, clearRepeat = true),
-            resolveAutoplayToggle(currentlyEnabled = false, repeatMode = Player.REPEAT_MODE_ALL),
-        )
-        assertEquals(
-            AutoplayToggleDecision(autoplayEnabled = true, clearRepeat = true),
-            resolveAutoplayToggle(currentlyEnabled = true, repeatMode = Player.REPEAT_MODE_ONE),
-        )
-        assertEquals(
-            AutoplayToggleDecision(autoplayEnabled = false, clearRepeat = false),
-            resolveAutoplayToggle(currentlyEnabled = true, repeatMode = Player.REPEAT_MODE_OFF),
-        )
-        assertEquals(
-            AutoplayToggleDecision(autoplayEnabled = true, clearRepeat = false),
-            resolveAutoplayToggle(currentlyEnabled = false, repeatMode = Player.REPEAT_MODE_OFF),
-        )
+    fun `repeat all always pauses autoplay and repeat one pauses unless opted in`() {
+        for ((mode, keepInRepeatOne, paused) in repeatCases) {
+            assertEquals(
+                "repeatMode=$mode, keepInRepeatOne=$keepInRepeatOne",
+                paused,
+                isAutoplayPausedByRepeat(mode, keepInRepeatOne),
+            )
+        }
+    }
+
+    @Test
+    fun `tapping autoplay clears repeat only when repeat pauses autoplay`() {
+        for ((mode, keepInRepeatOne, paused) in repeatCases) {
+            for (enabled in listOf(false, true)) {
+                assertEquals(
+                    "repeatMode=$mode, keepInRepeatOne=$keepInRepeatOne, enabled=$enabled",
+                    AutoplayToggleDecision(autoplayEnabled = paused || !enabled, clearRepeat = paused),
+                    resolveAutoplayToggle(enabled, mode, keepInRepeatOne),
+                )
+            }
+        }
     }
 
     @Test

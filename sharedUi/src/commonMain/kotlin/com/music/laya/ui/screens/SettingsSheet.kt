@@ -84,6 +84,7 @@ import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.SmartDisplay
@@ -326,6 +327,7 @@ fun SettingsScreen(
     val fastCoverTransition by AppSettings.fastCoverTransition.collectAsStateWithLifecycle()
     val hideAiSongs by AppSettings.hideAiSongs.collectAsStateWithLifecycle()
     val dontRepeatSuggestions by AppSettings.dontRepeatSuggestions.collectAsStateWithLifecycle()
+    val keepAutoplayInRepeatOne by AppSettings.keepAutoplayInRepeatOne.collectAsStateWithLifecycle()
     val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
     val independentVolume by AppSettings.independentVolume.collectAsStateWithLifecycle()
     val miniPlayerVideo by AppSettings.miniPlayerVideo.collectAsStateWithLifecycle()
@@ -2140,6 +2142,29 @@ fun SettingsScreen(
                         )
                     },
                     onClick = { AppSettings.setDontRepeatSuggestions(!dontRepeatSuggestions) },
+                )
+            }
+            val keepAutoplayInRepeatOneTitle = stringResource(Res.string.keep_autoplay_in_repeat_one)
+            row(
+                keepAutoplayInRepeatOneTitle,
+                "autoplay", "repeat", "repeat one", "자동 재생", "반복", "1곡 반복",
+                available = mobilePreferences,
+            ) {
+                SettingsRow(
+                    icon = Icons.Rounded.RepeatOne,
+                    title = keepAutoplayInRepeatOneTitle,
+                    subtitle = stringResource(Res.string.keep_autoplay_in_repeat_one_subtitle),
+                    trailing = {
+                        Switch(
+                            checked = keepAutoplayInRepeatOne,
+                            onCheckedChange = AppSettings::setKeepAutoplayInRepeatOne,
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedBorderColor = MaterialTheme.colorScheme.primary,
+                            ),
+                        )
+                    },
+                    onClick = { AppSettings.setKeepAutoplayInRepeatOne(!keepAutoplayInRepeatOne) },
                 )
             }
             if (host.hasBackgroundService) {

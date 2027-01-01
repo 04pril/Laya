@@ -178,6 +178,95 @@ class PartySharingTest {
     }
 
     @Test
+    fun `a restored song left playing is not taken back when its proof arrives mid-song`() {
+        val own = PartyOwnTracks()
+        val party = party("catalogue01")
+        own.follow(party) { emptyList() }
+        val restored = song("restored001").copy(partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED)
+        fun alone(entry: String) =
+            own.leftAlone(party, restored.videoId, entry) { PartySyncLogic.isShareable(restored) }
+
+        assertTrue(alone("entry-9"))
+        UploadedTracks.noteCatalogueEvidence(restored.videoId)
+        try {
+            assertTrue(alone("entry-9"), "the same entry stays the listener's")
+            assertFalse(alone("entry-10"), "started again with proof, it is the party's to hear")
+        } finally {
+            UploadedTracks.forget(restored.videoId)
+        }
+    }
+
+    @Test
+    fun `an entry kept from the party stays out of its queue once proven, the song put on again does not`() {
+        val own = PartyOwnTracks()
+        val first = party("catalogue01")
+        own.follow(first) { emptyList() }
+        fun row(id: String, entry: String) =
+            song(id).copy(queueEntryId = entry, partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED.takeIf { id != "catalogue02" })
+        val played = row("restored001", "entry-played")
+        val queued = row("restored002", "entry-queued")
+        val next = row("catalogue02", "entry-next")
+        fun published(vararg queue: Song) = PartySyncLogic.queueForPartyPublish(
+            queue.toList(), queue.indexOf(next), next.videoId, 0,
+        ) { own.mayShare(it, PartySyncLogic::isShareable) }.first.map { it.videoId }
+
+        assertTrue(own.leftAlone(first, played.videoId, played.queueEntryId, unproven = true) { PartySyncLogic.isShareable(played) })
+        assertEquals(listOf("catalogue02"), published(next, queued))
+        UploadedTracks.noteCatalogueEvidence(played.videoId)
+        UploadedTracks.noteCatalogueEvidence(queued.videoId)
+        try {
+            assertEquals(listOf("catalogue02"), published(played, next, queued))
+            assertEquals(listOf(queued), own.withheld(listOf(queued), emptyList(), PartySyncLogic::isShareable), "it still comes back")
+            val again = row("restored001", "entry-again")
+            assertEquals(listOf("catalogue02", "restored001"), published(played, next, again))
+            own.follow(party(null, code = "XYZ789")) { emptyList() }
+            assertEquals(listOf("restored001", "catalogue02"), published(played, next), "another party was refused nothing")
+        } finally {
+            UploadedTracks.forget(played.videoId)
+            UploadedTracks.forget(queued.videoId)
+        }
+    }
+
+    @Test
+    fun `a restored song put on here stays, though the party has carried it, until the party plays that entry`() {
+        val own = PartyOwnTracks()
+        val earlier = party("catalogue01", "restored001", "catalogue01")
+        own.follow(earlier) { emptyList() }
+        fun alone(party: ListenTogether.State, entry: String) =
+            own.leftAlone(party, "restored001", entry, unproven = true) { false }
+
+        assertTrue(alone(earlier, "entry-9"))
+        assertFalse(alone(party("catalogue01", locked = true), "entry-9"), "the host's lock still wins")
+        assertFalse(alone(party("restored001"), "entry-10"))
+        assertFalse(alone(earlier, "entry-10"), "the party moved on from it, and so does this device")
+    }
+
+    @Test
+    fun `rows queued here that the party is never told of are the ones kept when its order replaces them`() {
+        val own = PartyOwnTracks()
+        own.follow(party("catalogue01", "catalogue01", "local:file:Older.mp3")) { listOf("entry-join") }
+        fun row(id: String, entry: String) = song(id).copy(queueEntryId = entry)
+        val upload = row("upload00001", "entry-upload").copy(videoType = PRIVATELY_OWNED_TRACK)
+        val restored = row("restored001", "entry-restored").copy(partyCatalogueStatus = PartyCatalogueStatus.UNVERIFIED)
+        val queued = listOf(
+            row(file, "entry-file"), upload, restored,
+            row("catalogue02", "entry-public"),
+            row("local:file:Before.mp3", "entry-join"),
+            row("local:file:Older.mp3", "entry-party"),
+        )
+
+        assertEquals(
+            listOf(file, "upload00001", "restored001"),
+            own.withheld(queued, listOf("catalogue02"), PartySyncLogic::isShareable).map { it.videoId },
+        )
+        assertEquals(
+            listOf(file, "upload00001"),
+            own.withheld(queued, listOf("restored001"), PartySyncLogic::isShareable).map { it.videoId },
+            "a row the party has too is in the queue already",
+        )
+    }
+
+    @Test
     fun `a host-locked party takes its guest back from their own file`() {
         val own = PartyOwnTracks()
         own.follow(party("catalogue01")) { emptyList() }

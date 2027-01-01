@@ -28,6 +28,24 @@ class AppSettingsTest {
     }
 
     @Test
+    fun keepAutoplayInRepeatOneDefaultsOffAndRoundTrips() {
+        val store = MapSettings()
+        AppSettings.init(store, AppSettingsHost())
+        assertFalse(AppSettings.keepAutoplayInRepeatOne.value)
+
+        AppSettings.setKeepAutoplayInRepeatOne(true)
+        assertTrue(store.getBoolean("keep_autoplay_in_repeat_one", false))
+
+        AppSettings.init(MapSettings(), AppSettingsHost())
+        assertFalse(AppSettings.keepAutoplayInRepeatOne.value)
+        AppSettings.init(store, AppSettingsHost())
+        assertTrue(AppSettings.keepAutoplayInRepeatOne.value)
+
+        AppSettings.setKeepAutoplayInRepeatOne(false)
+        assertFalse(store.getBoolean("keep_autoplay_in_repeat_one", true))
+    }
+
+    @Test
     fun failedSecretMigrationKeepsLegacyPreferenceUntilWriteSucceeds() {
         val store = MapSettings()
         store.putString("gemini_api_key", "legacy-gemini")

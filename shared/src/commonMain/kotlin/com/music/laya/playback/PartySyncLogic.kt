@@ -97,16 +97,21 @@ class PartyDriftCorrector {
 }
 
 /**
- * Tells the files and uploads a listener put on after joining a party from what was already on this
- * device then, and from what the party itself put here.
+ * Tells the files, uploads and unproven songs a listener put on after joining a party from what was
+ * already on this device then, and from what the party itself put here.
  *
  * Only the first may keep a device off the party's music: leaving the others alone too would strand a
  * listener who joined with a file playing, or who was sent one by an app that still shares them.
  */
 class PartyOwnTracks {
     private var code: String? = null
-    private val atJoin = HashSet<String>()
+
+    /** Entries that were on at join, and those the party has been on since. */
+    private val notStartedHere = HashSet<String>()
     private val fromParty = HashSet<String>()
+
+    /** Entries this party was not told of when it could have been; see [mayShare]. */
+    private val refused = HashSet<String>()
     private var told = false
 
     /**
@@ -117,11 +122,12 @@ class PartyOwnTracks {
     fun follow(party: ListenTogether.State, onPlayer: () -> List<String>?) {
         if (party.code != code) {
             code = null
-            atJoin.clear()
+            notStartedHere.clear()
             fromParty.clear()
+            refused.clear()
             told = false
             if (party.code == null) return
-            atJoin += onPlayer() ?: return
+            notStartedHere += onPlayer() ?: return
             code = party.code
         }
         party.playback.track?.let { fromParty += it.videoId }
@@ -131,13 +137,48 @@ class PartyOwnTracks {
     /**
      * Whether this listener put the entry on since joining. The queue that was on at join stays the one
      * from before however far it has played: moving through it is not starting something new.
+     *
+     * [unproven] is a stored song without catalogue proof. The party's own rows are never that, so its
+     * having carried the same song does not make this row the party's.
      */
-    fun startedHere(videoId: String, entryId: String?): Boolean =
-        code != null && videoId !in fromParty && entryKey(videoId, entryId) !in atJoin
+    fun startedHere(videoId: String, entryId: String?, unproven: Boolean = false): Boolean =
+        code != null && (unproven || videoId !in fromParty) && entryKey(videoId, entryId) !in notStartedHere
+
+    /**
+     * Whether the party may be told of [song]. An entry [shareable] once refused stays the listener's for
+     * the whole party, whatever proof turns up later. Putting the song on again is another entry.
+     */
+    fun mayShare(song: Song, shareable: (Song) -> Boolean): Boolean =
+        mayShare(entryKey(song.videoId, song.queueEntryId)) { shareable(song) }
+
+    private fun mayShare(entry: String, shareable: () -> Boolean): Boolean {
+        if (entry !in refused && shareable()) return true
+        refused += entry
+        return false
+    }
 
     /** Whether the party leaves the playing entry alone. [shareable] is only asked when the rest allows it. */
-    fun leftAlone(party: ListenTogether.State, videoId: String, entryId: String?, shareable: () -> Boolean): Boolean =
-        !party.controlsLocked && startedHere(videoId, entryId) && !shareable()
+    fun leftAlone(
+        party: ListenTogether.State,
+        videoId: String,
+        entryId: String?,
+        unproven: Boolean = false,
+        shareable: () -> Boolean,
+    ): Boolean {
+        val entry = entryKey(videoId, entryId)
+        if (party.playback.track?.videoId == videoId) notStartedHere += entry
+        return !party.controlsLocked && startedHere(videoId, entryId, unproven) && !mayShare(entry, shareable)
+    }
+
+    /**
+     * Of [rows], which the party's order of [partyIds] is about to replace, those this listener queued
+     * since joining and the party is never told of. Nobody else has them, so the device has to keep them.
+     */
+    fun withheld(rows: List<Song>, partyIds: Collection<String>, shareable: (Song) -> Boolean): List<Song> =
+        rows.filter {
+            it.videoId !in partyIds && startedHere(it.videoId, it.queueEntryId, it.isUnproven()) &&
+                !mayShare(it, shareable)
+        }
 
     /** Whether to say now that this is not shared: once each time the listener goes off on their own. */
     fun shouldTell(leftAlone: Boolean): Boolean {
@@ -150,6 +191,9 @@ class PartyOwnTracks {
         fun entryKey(videoId: String, entryId: String?): String = entryId ?: videoId
     }
 }
+
+/** Stored before catalogue proof was kept, so nothing says whether it is everyone's or an upload. */
+fun Song.isUnproven(): Boolean = partyCatalogueStatus == PartyCatalogueStatus.UNVERIFIED
 
 /** The rules a device follows to stay in time with a party, free of any player. */
 object PartySyncLogic {
@@ -205,7 +249,7 @@ object PartySyncLogic {
     fun isPrivateSource(song: Song): Boolean = !isShareableId(song.videoId) || song.isPersonalUpload()
 
     fun isShareable(song: Song): Boolean = !isPrivateSource(song) &&
-        (song.partyCatalogueStatus != PartyCatalogueStatus.UNVERIFIED || UploadedTracks.hasCatalogueEvidence(song.videoId))
+        (!song.isUnproven() || UploadedTracks.hasCatalogueEvidence(song.videoId))
 
     /** A stored YouTube row without evidence is not thereby a private upload. */
     fun restoredCatalogueStatus(videoId: String, stored: PartyCatalogueStatus?): PartyCatalogueStatus? = when {

@@ -57,3 +57,17 @@ enum PlaybackDuration {
         return duration
     }
 }
+
+enum DeckHandoff {
+    /// Whether the deck a track arrives on stopped without anyone pausing it: a stall after its host-time start can
+    /// leave it at rate 0. iOS pauses both decks before it announces an interruption, so only an outgoing deck still
+    /// playing shows that the silence is not meant.
+    static func incomingStalled(
+        wantsPlayback: Bool,
+        interrupted: Bool,
+        incomingPaused: Bool,
+        outgoingPlaying: Bool
+    ) -> Bool {
+        wantsPlayback && !interrupted && incomingPaused && outgoingPlaying
+    }
+}

@@ -227,6 +227,43 @@ class PartyPersonalQueueStashTest {
         assertTrue(restored.wasPlaying)
     }
 
+    private fun row(id: String, tier: QueueTier = QueueTier.USER_QUEUE) =
+        Song(videoId = id, title = id, artist = "Artist", thumbnailUrl = null, queueTier = tier)
+
+    @Test
+    fun `rows a party takes from a listener who joined with nothing come back paused`() {
+        PartyPersonalQueueStash.setAside(listOf(row("content://1")))
+        PartyPersonalQueueStash.setAside(listOf(row("content://2")))
+
+        val restored = requireNotNull(PartyPersonalQueueStash.load())
+        assertEquals(listOf("content://1", "content://2"), restored.songs.map { it.videoId })
+        assertEquals(0, restored.index)
+        assertFalse(restored.wasPlaying)
+    }
+
+    @Test
+    fun `dismissing the player drops the rows set aside but not the queue from before the party`() {
+        PartyPersonalQueueStash.setAside(listOf(row("content://1")))
+        PartyPersonalQueueStash.onDismissed()
+        assertFalse("nothing was the listener's before", PartyPersonalQueueStash.hasStash())
+
+        PartyPersonalQueueStash.stash(
+            songs = listOf(row("past", QueueTier.CONTEXT), row("playing", QueueTier.CONTEXT), row("queued")),
+            index = 1,
+            positionMs = 9000L,
+            wasPlaying = true,
+        )
+        PartyPersonalQueueStash.setAside(listOf(row("content://1")))
+        PartyPersonalQueueStash.setAside(listOf(row("content://2")))
+        PartyPersonalQueueStash.onDismissed()
+
+        val restored = requireNotNull(PartyPersonalQueueStash.load())
+        assertEquals(listOf("past", "playing", "queued"), restored.songs.map { it.videoId })
+        assertEquals(1, restored.index)
+        assertEquals(9000L, restored.positionMs)
+        assertFalse("leaving must not start what was dismissed", restored.wasPlaying)
+    }
+
     private class FakeSharedPreferences : SharedPreferences {
         private val data = mutableMapOf<String, Any?>()
 

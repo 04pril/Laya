@@ -107,6 +107,10 @@ object Innertube {
 
     private const val TAG = "Laya"
 
+    /**
+     * Replaced before and after every identity change: a request that read any
+     * part of the new one, or began in the middle, no longer matches.
+     */
     @Volatile
     private var playlistWriteSession = Any()
 
@@ -115,6 +119,7 @@ object Innertube {
     var cookie: String? = null
         set(value) {
             if (field != value) {
+                playlistWriteSession = Any()
                 // Both belong to the session that just left. A scope kept across
                 // a sign-in would credit the new account's plays to the old one,
                 // and a visitor id minted under the old session is not bound to
@@ -277,6 +282,7 @@ object Innertube {
      * default. Takes effect on the next request — nothing is cached from it.
      */
     fun selectChannel(pageId: String?, dataSyncId: String?, authUser: String? = null) {
+        playlistWriteSession = Any()
         channelOverride = if (hasExplicitChannel(pageId, dataSyncId)) {
             ChannelSelection(pageId, dataSyncId, authUser)
         } else {
@@ -333,6 +339,7 @@ object Innertube {
         clientVersion: String?,
         loggedIn: Boolean,
     ) {
+        playlistWriteSession = Any()
         val version = clientVersion ?: scope?.clientVersion
         if (!loggedIn) {
             Log.w(TAG, "captured page was signed out; not scoping requests to it")
@@ -624,12 +631,16 @@ object Innertube {
      * come back roughly 100 rows at a time. YouTube Music takes the token as
      * query parameters rather than in the body, and answers with a bare
      * continuation envelope carrying the same row renderers.
+     *
+     * [readGuard], asked again for every attempt, says whether [token] still
+     * belongs to whoever the request would be signed as.
      */
-    suspend fun browseContinuation(token: String): JsonObject = postMusic(
+    suspend fun browseContinuation(token: String, readGuard: (() -> Boolean)? = null): JsonObject = postMusic(
         endpoint = "browse",
         // The web client passes the token in the body and the older query-string
         // form is still honoured; both are sent so either is enough.
         query = mapOf("ctoken" to token, "continuation" to token, "type" to "next"),
+        readGuard = readGuard,
     ) {
         put("continuation", token)
     }
@@ -1292,6 +1303,8 @@ object Innertube {
         /** The `hl` to ask in; the app's own language when null. */
         language: String? = null,
         writeGuard: (() -> Boolean)? = null,
+        /** As [writeGuard], without a write's own client and single attempt. */
+        readGuard: (() -> Boolean)? = null,
         bodyExtras: JsonObjectBuilder.() -> Unit,
     ): JsonObject {
         val hl = language ?: currentLanguage
@@ -1353,6 +1366,7 @@ object Innertube {
                     },
                 )
                 check(writeGuard == null || writeGuard()) { "YouTube Music account changed before the playlist write" }
+                check(readGuard == null || readGuard()) { "YouTube Music account changed before the page was requested" }
             }.body<JsonObject>()
         }
 

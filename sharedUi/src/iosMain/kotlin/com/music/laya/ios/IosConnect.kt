@@ -15,6 +15,8 @@ import com.music.laya.connect.ConnectStorageException
 import com.music.laya.connect.ConnectTracks
 import com.music.laya.connect.IosConnectDiscovery
 import com.music.laya.data.listentogether.ListenTogether
+import com.music.laya.data.model.QueueEntryIdentity
+import com.music.laya.data.model.entryIdentityAt
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.sharedui.resources.Res
 import com.music.laya.sharedui.resources.connect_failed
@@ -182,7 +184,7 @@ private class IosConnectPlayer(private val attachedPlayers: StateFlow<IosPlayer?
             positionMs = player.position.positionMs,
             currentDurationMs = player.durationMs,
             shuffle = AppSettings.shuffleEnabled.value,
-        )
+        )?.copy(localEntry = player.queue.entryIdentityAt(player.index))
     }
 
     override fun refusal(): String? = when {
@@ -247,8 +249,9 @@ private class IosConnectPlayer(private val attachedPlayers: StateFlow<IosPlayer?
         }
     }
 
-    override suspend fun pause() {
-        if (refusal() != null) return
+    override suspend fun pause(localEntry: QueueEntryIdentity?) = withContext(Dispatchers.Main.immediate) {
+        val current = attachedPlayers.value?.let { it.queue.entryIdentityAt(it.index) }
+        if (localEntry != null && current != localEntry) return@withContext
         control(ConnectAction.PAUSE, null)
     }
 

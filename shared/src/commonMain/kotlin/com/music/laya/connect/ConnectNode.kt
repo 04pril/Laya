@@ -152,6 +152,9 @@ class ConnectNode internal constructor(
         val peer: ConnectIdentity get() = auth.peer
         val link: ConnectLink get() = auth.link
 
+        /** Whether the last state sent said playing; guarded by the state send lock. */
+        var toldPlaying = false
+
         suspend fun send(message: ConnectMessage): Boolean = try {
             link.send(message)
             true
@@ -255,7 +258,7 @@ class ConnectNode internal constructor(
             scope.launch {
                 while (isActive) {
                     delay(STATE_HEARTBEAT_MS)
-                    broadcastState(playingOnly = true)
+                    broadcastState(heartbeat = true)
                 }
             }
         }
@@ -448,7 +451,7 @@ class ConnectNode internal constructor(
             }
             replaced?.link?.close()
             scope.launch { readLoop(session) }
-            scope.launch { stateSendLock.withLock { session.send(ConnectMessage.State(snapshotOrNull())) } }
+            scope.launch { stateSendLock.withLock { sendState(session, snapshotOrNull()) } }
             return true
         }
 
@@ -593,9 +596,9 @@ class ConnectNode internal constructor(
                         } == true
                         if (shouldStart) job.start() else job.cancel()
                     }
-                    ConnectHandoff.Effect.PauseHere -> {
+                    is ConnectHandoff.Effect.PauseHere -> {
                         try {
-                            player.pause()
+                            player.pause(effect.localEntry)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
@@ -642,16 +645,20 @@ class ConnectNode internal constructor(
             ConnectReason.UNAVAILABLE
         }
 
-        private suspend fun broadcastState(playingOnly: Boolean = false) {
+        private suspend fun broadcastState(heartbeat: Boolean = false) {
             stateSendLock.withLock {
                 val sessions = locked { sessions.values.toList() }.orEmpty()
                 if (sessions.isEmpty()) return
                 val snapshot = snapshotOrNull()
-                if (!playingOnly || snapshot?.isPlaying == true) {
-                    val message = ConnectMessage.State(snapshot)
-                    sessions.forEach { it.send(message) }
-                }
+                sessions
+                    .filter { !heartbeat || snapshot?.isPlaying == true || it.toldPlaying }
+                    .forEach { sendState(it, snapshot) }
             }
+        }
+
+        private suspend fun sendState(session: Session, playback: ConnectPlayback?) {
+            session.toldPlaying = playback?.isPlaying == true
+            session.send(ConnectMessage.State(playback))
         }
 
         private fun commitPairing(peerId: String, link: ConnectLink): Boolean {

@@ -1232,13 +1232,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (spotifyOnly && !SpotifyAccount.mirrorsLikes(track)) return
         val previous = likeStatusOf(videoId)
         if (previous == status) return
+        val listener = LikeState.currentSession().listener
+        val spotifyAccount = com.music.laya.data.canvas.SpotifyToken.accountIdentity()
         LikeState.set(videoId, status)
         val mirrorSpotify = status == LikeStatus.LIKE || (status == LikeStatus.INDIFFERENT && previous == LikeStatus.LIKE)
         viewModelScope.launch {
             if (spotifyOnly) {
-                val sync = if (mirrorSpotify) SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE, track) else SpotifyAccount.LikeSync.OFF
+                val sync = if (mirrorSpotify) SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE, track, spotifyAccount) else SpotifyAccount.LikeSync.OFF
                 if (sync != SpotifyAccount.LikeSync.SYNCED) {
-                    if (LikeState.overrides.value[videoId] == status) LikeState.set(videoId, previous)
+                    LikeState.rollBack(videoId, status, previous, listener)
                     val notice = when (sync) {
                         SpotifyAccount.LikeSync.NO_MATCH -> R.string.spotify_like_no_match
                         SpotifyAccount.LikeSync.PRIVATE -> null
@@ -1249,7 +1251,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val ytDeferred = async { YtMusicRepository.rate(videoId, status) }
-            val spDeferred = if (mirrorSpotify) async { SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE, track) } else null
+            val spDeferred = if (mirrorSpotify) async { SpotifyAccount.syncLike(videoId, status == LikeStatus.LIKE, track, spotifyAccount) } else null
             val ytResult = ytDeferred.await()
             val spSync = spDeferred?.await()
             ytResult.fold(
@@ -1259,14 +1261,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (status == LikeStatus.LIKE) {
                         YtMusicRepository.trackLinks(videoId).getOrNull()?.let(likedDownloads::liked)
                     }
-                    if (status != LikeStatus.LIKE) dropFromLikedLists(videoId)
+                    if (status != LikeStatus.LIKE && listener === LikeState.currentSession().listener) dropFromLikedLists(videoId)
                 },
                 onFailure = {
                     // Keep the heart filled when Spotify accepted the like even though YouTube rejected it.
-                    val keptOnSpotify = status == LikeStatus.LIKE && spSync == SpotifyAccount.LikeSync.SYNCED
-                    if (!keptOnSpotify && LikeState.overrides.value[videoId] == status) {
-                        LikeState.set(videoId, previous)
-                    }
+                    val keptOnSpotify = status == LikeStatus.LIKE && spSync == SpotifyAccount.LikeSync.SYNCED &&
+                        com.music.laya.data.canvas.SpotifyToken.accountIdentity() === spotifyAccount
+                    if (!keptOnSpotify) LikeState.rollBack(videoId, status, previous, listener)
                 },
             )
             val notice = when (spSync) {
@@ -1476,7 +1477,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _songMenu.value = null
         if (videoId == null || !_signedIn.value) return
         songMenuJob = viewModelScope.launch {
+            val session = LikeState.currentSession()
             val menu = YtMusicRepository.songMenu(videoId).getOrNull() ?: return@launch
+            // The menu's tokens and rating are the account's that answered.
+            if (!LikeState.isCurrent(session)) return@launch
             _songMenu.value = menu
             LikeState.rememberStated(videoId, menu.likeStatus)
         }
@@ -2373,7 +2377,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (refreshHome()) _homeChip.value?.let(::selectHomeChip)
                 }
                 Feed.EXPLORE -> fetchExplore()
-                Feed.LIBRARY -> fetchLibrary(identity)
+                Feed.LIBRARY -> fetchLibrary()
                 Feed.MIXES -> fetchMixes(identity)
             }
             _refreshing.value = _refreshing.value - feed
@@ -2630,33 +2634,56 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadLibrary() {
         if (!_signedIn.value) return
-        val identity = listenerKey()
         _library.value = UiState.Loading
-        viewModelScope.launch { fetchLibrary(identity) }
+        viewModelScope.launch { fetchLibrary() }
     }
 
-    private suspend fun fetchLibrary(identity: String?) {
-        val next = YtMusicRepository.library().fold(
-            onSuccess = { page ->
-                // Liked Music is published with just its first page on the tab;
-                // the rest of the collection is synced into LikeState here, in
-                // this ViewModel's scope, so it is cancelled with the screen and
-                // a liked track past the first page still reads as liked.
-                page.likedContinuation?.let { token -> syncLikedMusic(identity, token) }
-                if (page.isEmpty) UiState.Error(text(R.string.library_empty))
-                else UiState.Success(page.copy(likedContinuation = null))
-            },
-            onFailure = { UiState.Error(it.friendly()) },
-        )
-        val direct = com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube || _homeMusicUnavailable.value
-        if (direct && next is UiState.Error) {
-            try {
-                val cards = com.music.laya.data.innertube.RegularYouTube.accountPlaylists()
-                if (identity == listenerKey()) _library.value = UiState.Success(LibraryPage(emptyList(), emptyList(),
-                    listOf(HomeShelf(YtMusicRepository.PLAYLISTS_SHELF, cards))))
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { if (identity == listenerKey()) _library.value = next }
-        } else if (identity == listenerKey()) _library.value = next
+    /**
+     * [LikeState.currentSession] once no login is being validated: until that
+     * settles, requests are signed as an account nobody has switched to yet.
+     */
+    private suspend fun settledSession(): LikeState.Session {
+        var validation = webSessionValidation
+        while (validation != null) {
+            validation.join()
+            validation = webSessionValidation
+        }
+        return LikeState.currentSession()
+    }
+
+    private suspend fun fetchLibrary() {
+        val listener = LikeState.currentSession().listener
+        while (true) {
+            val session = settledSession()
+            // Whoever took over loads their own.
+            if (session.listener !== listener) return
+            val result = YtMusicRepository.library()
+            var next: UiState<LibraryPage> = result.fold(
+                onSuccess = { page ->
+                    if (page.isEmpty) UiState.Error(text(R.string.library_empty))
+                    else UiState.Success(page.copy(likedContinuation = null))
+                },
+                onFailure = { UiState.Error(it.friendly()) },
+            )
+            val direct = com.music.laya.data.settings.IosCustomization.playbackMode.value.usesRegularYouTube || _homeMusicUnavailable.value
+            if (direct && next is UiState.Error) {
+                try {
+                    val cards = com.music.laya.data.innertube.RegularYouTube.accountPlaylists()
+                    next = UiState.Success(LibraryPage(emptyList(), emptyList(),
+                        listOf(HomeShelf(YtMusicRepository.PLAYLISTS_SHELF, cards))))
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { }
+            }
+            // Part of this may have been answered as a login that was then refused.
+            if (!LikeState.isCurrent(session)) continue
+            // Liked Music is published with just its first page on the tab;
+            // the rest of the collection is synced into LikeState here, in
+            // this ViewModel's scope, so it is cancelled with the screen and
+            // a liked track past the first page still reads as liked.
+            result.getOrNull()?.likedContinuation?.let(::syncLikedMusic)
+            _library.value = next
+            return
+        }
     }
 
     /**
@@ -2664,20 +2691,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * page's ids into [LikeState] so every liked track reads as liked.
      *
      * Scoped to [viewModelScope] — a re-fetch of the library cancels and
-     * replaces it, and it dies with the screen. It only ever seeds ids, never
-     * retaining the full songs for pages already behind the tab.
+     * replaces it, a listener switch cancels it ([clearListenerState]), and it
+     * dies with the screen. It only ever seeds ids, never retaining the full
+     * songs for pages already behind the tab.
      *
-     * [identity] is the listener this token belongs to, checked before every
-     * page: [LikeState] is a single shared map, not scoped per account, so a
-     * sync still in flight when the listener switches must stop rather than
-     * go on seeding the old account's likes into the new one's session.
+     * A sync that outlives its session without being cancelled was cut short
+     * by a login that was then refused: [token] still belongs to this
+     * listener, so the chain is read again.
      */
-    private fun syncLikedMusic(identity: String?, token: String) {
+    private fun syncLikedMusic(token: String) {
         likedSyncJob?.cancel()
         likedSyncJob = viewModelScope.launch {
-            YtMusicRepository.syncLikedMusic(token) { next ->
-                if (identity != listenerKey()) null else YtMusicRepository.moreSongs(next).getOrNull()
-            }
+            do {
+                val session = settledSession()
+                YtMusicRepository.syncLikedMusic(token, session)
+            } while (!LikeState.isCurrent(session))
         }
     }
 

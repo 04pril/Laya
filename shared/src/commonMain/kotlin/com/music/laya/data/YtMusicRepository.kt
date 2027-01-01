@@ -654,38 +654,41 @@ object YtMusicRepository {
      * parallel and a feed that fails or is simply empty (a fresh account has
      * no saved albums) is dropped rather than failing the whole page.
      */
-    suspend fun library(): Result<LibraryPage> = call("library") {
-        coroutineScope {
-            // Liked Music is read one page at a time. The first page is what
-            // the Library tab needs to fill and is published straight away;
-            // the rest of the collection is synced into LikeState in the
-            // background, so a liked track past the first page still reads as
-            // liked without holding this page open behind the whole list —
-            // see [syncLikedMusic] and MainViewModel's fetchLibrary.
-            val liked = async { browseSongs(LIKED_MUSIC).getOrNull() }
-            val added = async { runCatching { songsPaged(LIBRARY_SONGS) }.getOrDefault(emptyList()) }
-            val shelves = LIBRARY_FEEDS
-                .map { (title, browseId) ->
-                    async {
-                        HomeShelf(title, runCatching { libraryItemsPaged(browseId) }.getOrDefault(emptyList()))
+    suspend fun library(): Result<LibraryPage> {
+        val session = LikeState.currentSession()
+        return call("library") {
+            coroutineScope {
+                // Liked Music is read one page at a time. The first page is what
+                // the Library tab needs to fill and is published straight away;
+                // the rest of the collection is synced into LikeState in the
+                // background, so a liked track past the first page still reads as
+                // liked without holding this page open behind the whole list —
+                // see [syncLikedMusic] and MainViewModel's fetchLibrary.
+                val liked = async { browseSongs(LIKED_MUSIC).getOrNull() }
+                val added = async { runCatching { songsPaged(LIBRARY_SONGS) }.getOrDefault(emptyList()) }
+                val shelves = LIBRARY_FEEDS
+                    .map { (title, browseId) ->
+                        async {
+                            HomeShelf(title, runCatching { libraryItemsPaged(browseId) }.getOrDefault(emptyList()))
+                        }
                     }
-                }
-                .awaitAll()
-                .filter { it.items.isNotEmpty() }
+                    .awaitAll()
+                    .filter { it.items.isNotEmpty() }
 
-            val likedPage = liked.await()
-            val likedSongs = likedPage?.songs.orEmpty()
-            val likedIds = likedSongs.mapTo(HashSet()) { it.videoId }
-            LikeState.seedLiked(likedIds)
-            LibraryPage(
-                likedSongs = likedSongs,
-                // Thumbs-up'd tracks are also in the library feed; only what
-                // the "Liked Music" list doesn't already cover is worth a
-                // second section.
-                librarySongs = added.await().filterNot { it.videoId in likedIds },
-                shelves = shelves,
-                likedContinuation = likedPage?.continuation,
-            )
+                val likedPage = liked.await()
+                val likedSongs = likedPage?.songs.orEmpty()
+                val likedIds = likedSongs.mapTo(HashSet()) { it.videoId }
+                LikeState.seedLiked(likedIds, session)
+                LibraryPage(
+                    likedSongs = likedSongs,
+                    // Thumbs-up'd tracks are also in the library feed; only what
+                    // the "Liked Music" list doesn't already cover is worth a
+                    // second section.
+                    librarySongs = added.await().filterNot { it.videoId in likedIds },
+                    shelves = shelves,
+                    likedContinuation = likedPage?.continuation,
+                )
+            }
         }
     }
 
@@ -700,7 +703,7 @@ object YtMusicRepository {
      * #219 reported.
      *
      * [loadNext] is injectable so the pagination loop is unit-testable; the
-     * default reads through [moreSongs] and stops on a failed page rather
+     * default reads through [moreLikedSongs] and stops on a failed page rather
      * than surfacing an error for a background sync. Cancellation is
      * cooperative and the caller (a ViewModel scope in the app) decides when
      * this outlives its usefulness.
@@ -709,17 +712,22 @@ object YtMusicRepository {
      * already read, which would otherwise spin forever — rather than a page
      * count, since a genuinely large library is exactly what this exists to
      * keep reading.
+     *
+     * [session] is the one [firstToken] was handed out in. Once it is over the
+     * chain is another account's: no further page is requested, and one
+     * already on its way is dropped.
      */
     suspend fun syncLikedMusic(
         firstToken: String?,
-        loadNext: suspend (String) -> SongPage? = { moreSongs(it).getOrNull() },
+        session: LikeState.Session = LikeState.currentSession(),
+        loadNext: suspend (String) -> SongPage? = { moreLikedSongs(it, session).getOrNull() },
     ) {
         if (firstToken == null) return
         val seen = HashSet<String>()
         var next: String? = firstToken
-        while (next != null && seen.add(next)) {
+        while (next != null && LikeState.isCurrent(session) && seen.add(next)) {
             val page = loadNext(next) ?: return
-            LikeState.seedLiked(page.songs.mapTo(HashSet()) { it.videoId })
+            LikeState.seedLiked(page.songs.mapTo(HashSet()) { it.videoId }, session)
             next = page.continuation
         }
     }
@@ -899,6 +907,12 @@ object YtMusicRepository {
     /** The page [SongPage.continuation] points at. */
     suspend fun moreSongs(token: String): Result<SongPage> = call("browse:more") {
         pageOf(Innertube.browseContinuation(token))
+    }
+
+    /** [moreSongs] for [syncLikedMusic]: [token] is only ever sent as the listener of [session], retries included. */
+    private suspend fun moreLikedSongs(token: String, session: LikeState.Session): Result<SongPage> {
+        val isCurrent = { LikeState.isCurrent(session) }
+        return call("browse:more", isCurrent = isCurrent) { pageOf(Innertube.browseContinuation(token, isCurrent)) }
     }
 
     /**
@@ -1254,7 +1268,13 @@ object YtMusicRepository {
             }
         }
 
-    private suspend fun <T> call(label: String, retry: Boolean = true, block: suspend () -> T): Result<T> =
+    private suspend fun <T> call(
+        label: String,
+        retry: Boolean = true,
+        /** False once the listener a request was made for has left: the refreshed context would be another's. */
+        isCurrent: () -> Boolean = { true },
+        block: suspend () -> T,
+    ): Result<T> =
         withContext(ioDispatcher) {
             runCatching { block() }.recoverCatching { failure ->
                 // Context cookies can rotate while a process is alive. Refresh
@@ -1262,7 +1282,7 @@ object YtMusicRepository {
                 val rejected = failure.message?.contains("401") == true ||
                     failure.message?.contains("403") == true ||
                     failure.message?.contains("rejected", true) == true
-                if (!retry || !rejected || Innertube.cookie == null) throw failure
+                if (!retry || !rejected || Innertube.cookie == null || !isCurrent()) throw failure
                 Log.w(TAG, "$label rejected; refreshing active session context once")
                 Innertube.refreshSessionScope()
                 block()

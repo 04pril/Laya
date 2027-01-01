@@ -3,6 +3,8 @@ package com.music.laya
 import com.music.laya.data.LikeState
 import com.music.laya.data.YtMusicRepository
 import com.music.laya.data.YtMusicRepository.SongPage
+import com.music.laya.data.canvas.SpotifyToken
+import com.music.laya.data.innertube.Innertube
 import com.music.laya.data.innertube.InnertubeParser
 import com.music.laya.data.innertube.UploadedTracks
 import com.music.laya.data.model.LikeStatus
@@ -13,6 +15,7 @@ import com.music.laya.data.spotify.SpotifyAccount
 import com.music.laya.data.spotify.SpotifyAccount.LikeSync
 import com.music.laya.data.spotify.SpotifyLibrary
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -24,6 +27,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -39,9 +43,16 @@ class LikedMusicSyncTest {
     private fun songs(n: Int, offset: Int): List<Song> =
         List(n) { song("v${offset + it}") }
 
+    /** Also loads Innertube and its HTTP client here, outside the timed test. */
+    @Before
+    fun signedOut() {
+        Innertube.cookie = null
+    }
+
     @After
     fun tearDown() {
         LikeState.clear()
+        Innertube.cookie = null
         SpotifyLibrary.auth = null
         AppSettings.spotifyLikeSync.value = false
         AppSettings.spotifySpdcToken.value = ""
@@ -199,6 +210,58 @@ class LikedMusicSyncTest {
         assertEquals(setOf("v0", "v1", "v2"), LikeState.overrides.value.keys)
     }
 
+    /** A profile switch calls [LikeState.clear]; the old and new listeners share its one map. */
+    @Test
+    fun `a page landing after the listener switched is neither seeded nor followed`() = runBlocking {
+        val oldPage = CompletableDeferred<SongPage>()
+        val oldTokens = mutableListOf<String>()
+        val oldSync = launch(start = CoroutineStart.UNDISPATCHED) {
+            YtMusicRepository.syncLikedMusic("old-0") { token ->
+                oldTokens += token
+                if (token == "old-0") oldPage.await() else null
+            }
+        }
+        try {
+            assertEquals("the old page was requested", listOf("old-0"), oldTokens)
+            LikeState.clear()
+            YtMusicRepository.syncLikedMusic("new-0") { SongPage(songs = listOf(song("new")), continuation = null) }
+        } finally {
+            oldPage.complete(SongPage(songs = listOf(song("old")), continuation = "old-1"))
+        }
+        oldSync.join()
+
+        assertEquals(mapOf("new" to LikeStatus.LIKE), LikeState.overrides.value)
+        assertEquals(listOf("old-0"), oldTokens)
+    }
+
+    /** Validating a sign-in signs requests as it, and a refused one restores the cookie without a switch. */
+    @Test
+    fun `a page answered while a refused login was in force is not seeded`() = runBlocking {
+        LikeState.clear()
+        Innertube.cookie = "SAPISID=mine"
+
+        YtMusicRepository.syncLikedMusic("t0") {
+            Innertube.cookie = "SAPISID=refused"
+            Innertube.cookie = "SAPISID=mine"
+            SongPage(songs = songs(3, 0), continuation = null)
+        }
+
+        assertTrue(LikeState.overrides.value.isEmpty())
+    }
+
+    @Test
+    fun `a refused rating is taken back from its own listener only`() {
+        val old = LikeState.currentSession().listener
+        LikeState.set("abc123", LikeStatus.LIKE)
+        assertTrue(LikeState.rollBack("abc123", LikeStatus.LIKE, LikeStatus.INDIFFERENT, old))
+        assertEquals(LikeStatus.INDIFFERENT, LikeState.overrides.value["abc123"])
+
+        LikeState.clear()
+        LikeState.set("abc123", LikeStatus.LIKE)
+        assertFalse(LikeState.rollBack("abc123", LikeStatus.LIKE, LikeStatus.INDIFFERENT, old))
+        assertEquals(LikeStatus.LIKE, LikeState.overrides.value["abc123"])
+    }
+
     // ---- B. Missing like button means no stated rating ----------------------
 
     @Test
@@ -256,6 +319,40 @@ class LikedMusicSyncTest {
         return { requests }
     }
 
+    private suspend fun syncLike(
+        videoId: String,
+        liked: Boolean,
+        song: Song? = null,
+        account: Any? = SpotifyToken.accountIdentity(),
+    ) = SpotifyAccount.syncLike(videoId, liked, song, account)
+
+    /** A catalogue song whose Spotify track is known, so the first token asked for is the one that saves it. */
+    private fun matchedSong(id: String) =
+        song(id).copy(albumId = "MPREb_public", setVideoId = "spotify:track:0123456789ABCDEFGHIJKL")
+
+    @Test
+    fun `a heart tapped before the Spotify account left is not sent for the next sign-in`() = runBlocking {
+        val requests = countSpotifyRequests()
+        val tapped = SpotifyToken.accountIdentity()
+        // The same account signing in again is another sign-in too.
+        SpotifyToken.invalidate()
+
+        val song = matchedSong("accountSw01")
+        assertEquals(LikeSync.OFF, syncLike(song.videoId, liked = true, song = song, account = tapped))
+        assertEquals(0, requests())
+    }
+
+    @Test
+    fun `a Spotify account leaving while its token is fetched ends the like there`() = runBlocking {
+        val requests = countSpotifyRequests()
+        val countOnly = SpotifyLibrary.auth!!
+        SpotifyLibrary.auth = SpotifyLibrary.Auth { SpotifyToken.invalidate(); countOnly.tokens() }
+
+        val song = matchedSong("accountSw02")
+        assertEquals(LikeSync.OFF, syncLike(song.videoId, liked = true, song = song))
+        assertEquals(1, requests())
+    }
+
     @Test
     fun `an upload recorded by the liked check never reaches Spotify, even by id alone`() = runBlocking {
         val requests = countSpotifyRequests()
@@ -263,12 +360,12 @@ class LikedMusicSyncTest {
 
         SpotifyAccount.checkLiked(upload)
 
-        assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike(upload.videoId, liked = true))
-        assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike(upload.videoId, liked = false))
+        assertEquals(LikeSync.PRIVATE, syncLike(upload.videoId, liked = true))
+        assertEquals(LikeSync.PRIVATE, syncLike(upload.videoId, liked = false))
         // A copy of the row that lost the marker, public link and all.
         val unmarked = song(upload.videoId).copy(albumId = "MPREb_public")
         SpotifyAccount.checkLiked(unmarked)
-        assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike(upload.videoId, liked = true, song = unmarked))
+        assertEquals(LikeSync.PRIVATE, syncLike(upload.videoId, liked = true, song = unmarked))
         assertFalse(SpotifyAccount.mirrorsLikes(unmarked))
         assertEquals(0, requests())
     }
@@ -277,11 +374,11 @@ class LikedMusicSyncTest {
     fun `an upload no liked check recorded never reaches Spotify`() = runBlocking {
         val requests = countSpotifyRequests()
         val upload = song("uploadNew01").copy(videoType = PRIVATELY_OWNED_TRACK)
-        assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike(upload.videoId, liked = true, song = upload))
+        assertEquals(LikeSync.PRIVATE, syncLike(upload.videoId, liked = true, song = upload))
 
         UploadedTracks.mark("uploadNew02")
         try {
-            assertEquals(LikeSync.PRIVATE, SpotifyAccount.syncLike("uploadNew02", liked = true))
+            assertEquals(LikeSync.PRIVATE, syncLike("uploadNew02", liked = true))
         } finally {
             UploadedTracks.forget("uploadNew02")
         }
@@ -294,8 +391,8 @@ class LikedMusicSyncTest {
         for (id in listOf("content://media/external/audio/media/7", "local:file:a.mp3", "device-audio:1", "webdav:https://nas/a.mp3")) {
             val file = song(id)
             SpotifyAccount.checkLiked(file)
-            assertEquals(id, LikeSync.PRIVATE, SpotifyAccount.syncLike(id, liked = true))
-            assertEquals(id, LikeSync.PRIVATE, SpotifyAccount.syncLike(id, liked = true, song = file))
+            assertEquals(id, LikeSync.PRIVATE, syncLike(id, liked = true))
+            assertEquals(id, LikeSync.PRIVATE, syncLike(id, liked = true, song = file))
             assertFalse(id, SpotifyAccount.mirrorsLikes(file))
         }
         assertEquals(0, requests())
@@ -307,7 +404,7 @@ class LikedMusicSyncTest {
         val downloaded = song("catalogue01").copy(albumId = "MPREb_public", localUri = "content://media/external/audio/media/8")
         assertTrue(SpotifyAccount.mirrorsLikes(downloaded))
         // Refused for want of a token, which only a request asks for.
-        assertEquals(LikeSync.FAILED, SpotifyAccount.syncLike(downloaded.videoId, liked = true, song = downloaded))
+        assertEquals(LikeSync.FAILED, syncLike(downloaded.videoId, liked = true, song = downloaded))
         assertTrue(requests() > 0)
     }
 

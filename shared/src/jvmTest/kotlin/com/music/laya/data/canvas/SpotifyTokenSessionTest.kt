@@ -93,6 +93,33 @@ class SpotifyTokenSessionTest {
         }
     }
 
+    @Test fun accountChangeStopsPreparingHarvestBeforeItSignsTheBrowserBackIn() = runBlocking {
+        withTokenSession {
+            val preparing = CompletableDeferred<Unit>()
+            val routeReady = CompletableDeferred<Unit>()
+            val browserSignIns = mutableListOf<String>()
+            SpotifyToken.harvester = { cookie ->
+                preparing.complete(Unit)
+                routeReady.await()
+                browserSignIns += cookie
+                harvested("access-a")
+            }
+            val old = async(start = CoroutineStart.UNDISPATCHED) { SpotifyToken.accessToken() }
+            preparing.await()
+
+            AppSettings.spotifySpdcToken.value = ""
+            SpotifyToken.invalidate()
+            AppSettings.spotifySpdcToken.value = "account-a"
+            SpotifyToken.invalidate()
+            routeReady.complete(Unit)
+
+            assertNull(old.await())
+            assertEquals(emptyList<String>(), browserSignIns, "the disconnected session signed the browser back in")
+            assertEquals("access-a", SpotifyToken.accessToken())
+            assertEquals(listOf("account-a"), browserSignIns)
+        }
+    }
+
     @Test fun accountSwitchDiscardsLateClientToken() = runBlocking {
         withTokenSession {
             SpotifyToken.harvester = { harvested("access", "client-id") }

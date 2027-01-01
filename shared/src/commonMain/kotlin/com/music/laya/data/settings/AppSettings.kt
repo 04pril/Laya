@@ -551,6 +551,7 @@ object AppSettings {
 
     /** Once a song has been suggested or played this session, AutoPlay won't offer it again. */
     val dontRepeatSuggestions = MutableStateFlow(false)
+    val keepAutoplayInRepeatOne = MutableStateFlow(false)
 
     const val DEFAULT_AUTOPLAY_QUEUE_SIZE = 10
     val autoplayQueueSizes = listOf(DEFAULT_AUTOPLAY_QUEUE_SIZE, 15, 20, 25, 30)
@@ -1173,6 +1174,7 @@ object AppSettings {
         fastCoverTransition.value = prefs.getBoolean(KEY_FAST_COVER_TRANSITION, false)
         hideAiSongs.value = prefs.getBoolean(KEY_HIDE_AI_SONGS, true)
         dontRepeatSuggestions.value = prefs.getBoolean(KEY_DONT_REPEAT_SUGGESTIONS, false)
+        keepAutoplayInRepeatOne.value = prefs.getBoolean(KEY_KEEP_AUTOPLAY_IN_REPEAT_ONE, false)
         autoplayQueueSize.value = prefs.getInt(KEY_AUTOPLAY_QUEUE_SIZE, DEFAULT_AUTOPLAY_QUEUE_SIZE)
             .takeIf { it in autoplayQueueSizes } ?: DEFAULT_AUTOPLAY_QUEUE_SIZE
         preferMusicOnly.value = prefs.getBoolean(KEY_PREFER_MUSIC_ONLY, true)
@@ -1701,6 +1703,11 @@ object AppSettings {
     fun setDontRepeatSuggestions(value: Boolean) {
         dontRepeatSuggestions.value = value
         prefs.edit().putBoolean(KEY_DONT_REPEAT_SUGGESTIONS, value).apply()
+    }
+
+    fun setKeepAutoplayInRepeatOne(value: Boolean) {
+        keepAutoplayInRepeatOne.value = value
+        prefs.edit().putBoolean(KEY_KEEP_AUTOPLAY_IN_REPEAT_ONE, value).apply()
     }
 
     fun setPreferMusicOnly(value: Boolean) {
@@ -2858,6 +2865,7 @@ object AppSettings {
     private const val KEY_HIDE_AI_SONGS = "hide_ai_songs"
     private const val KEY_LYRICS_CARD_LOGO = "lyrics_card_logo"
     private const val KEY_DONT_REPEAT_SUGGESTIONS = "dont_repeat_suggestions"
+    private const val KEY_KEEP_AUTOPLAY_IN_REPEAT_ONE = "keep_autoplay_in_repeat_one"
     private const val KEY_AUTOPLAY_QUEUE_SIZE = "autoplay_queue_size"
     private const val KEY_PREFER_MUSIC_ONLY = "prefer_music_only"
     private const val KEY_MINI_PLAYER_VIDEO = "mini_player_video"

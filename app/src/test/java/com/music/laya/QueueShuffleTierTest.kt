@@ -11,6 +11,7 @@ import com.music.laya.playback.FullQueuePlan
 import com.music.laya.playback.FullQueueShuffle
 import com.music.laya.playback.QueueShuffle
 import com.music.laya.playback.canonicalIndex
+import com.music.laya.playback.currentQueueEntryIdentity
 import com.music.laya.playback.queueEntryId
 import com.music.laya.playback.queueTier
 import com.music.laya.playback.toMediaItem
@@ -240,6 +241,48 @@ class QueueShuffleTierTest {
 
         assertEquals(listOf("manual", "d", "e", "f"), state.items.map { it.mediaId })
         assertEquals("manual", state.player.currentMediaItem?.mediaId)
+    }
+
+    @Test
+    fun `a full queue fill leaves the playing entry the same one and its duplicate another`() = runBlocking {
+        val songs = listOf(testSong("v", entryId = "duplicate"), testSong("a"), testSong("v", entryId = "playing"), testSong("b"))
+        val plan = FullQueuePlan(songs, index = 2, shuffled = false)
+        val (window, remainder) = withContext(Dispatchers.IO) { plan.items(2, 4) to plan.remainder(4) }
+        val state = MockPlayerState(window.toMutableList())
+        val playing = state.player.currentQueueEntryIdentity()
+
+        plan.appendRemainder(state.player, window, remainder)
+
+        assertEquals(2, state.currentIndex)
+        assertEquals(playing, state.player.currentQueueEntryIdentity())
+        state.currentIndex = 0
+        assertNotEquals(playing, state.player.currentQueueEntryIdentity())
+    }
+
+    @Test
+    fun `a standby takes the rows changed around the playing entry since it copied the queue`() {
+        val last = testSong("last").toMediaItem()
+        val live = MockPlayerState(
+            mutableListOf(
+                testSong("history").toMediaItem(),
+                testSong("video", entryId = "playing").toMediaItem(),
+                testSong("next-audio", entryId = "next").toMediaItem(),
+                last,
+            ),
+            currentIndex = 1,
+        )
+        val standby = MockPlayerState(
+            mutableListOf(
+                testSong("audio", entryId = "playing").toMediaItem(),
+                testSong("next-video", entryId = "next").toMediaItem(),
+                last,
+            ),
+        )
+
+        QueueShuffle.matchRowsAround(standby.player, 0, live.player)
+
+        assertEquals(listOf("history", "audio", "next-audio", "last"), standby.items.map { it.mediaId })
+        assertEquals("audio", standby.player.currentMediaItem?.mediaId)
     }
 
     @Test

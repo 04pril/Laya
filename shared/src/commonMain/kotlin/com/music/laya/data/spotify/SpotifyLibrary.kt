@@ -20,6 +20,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
+import com.music.laya.data.canvas.SpotifyToken
 import com.music.laya.data.settings.AppSettings
 
 /** A Spotify playlist's page id in the detail stack: this plus the playlist id (or [SpotifyLibrary.LIKED_ID]). */
@@ -257,10 +258,14 @@ object SpotifyLibrary {
         }
     }
 
-    /** Any web-player query or mutation, with the signed-in account's token. */
-    internal suspend fun query(op: Op, variables: JsonObject): JsonObject = withContext(ioDispatcher) {
-        gql(op, variables, authHeaders())
+    /** [authHeaders] of [account], a [SpotifyToken.accountIdentity], and never of one signed in since: then it throws. */
+    internal suspend fun authHeaders(account: Any?): Map<String, String> = authHeaders().also {
+        check(SpotifyToken.accountIdentity() === account) { "The Spotify account changed" }
     }
+
+    /** Any web-player query or mutation, with [headers] or else the signed-in account's token. */
+    internal suspend fun query(op: Op, variables: JsonObject, headers: Map<String, String>? = null): JsonObject =
+        withContext(ioDispatcher) { gql(op, variables, headers ?: authHeaders()) }
 
     /** [op] with its live hash; a failure retries once if the web player has since moved to another hash. */
     private fun gql(op: Op, variables: JsonObject, headers: Map<String, String>): JsonObject {

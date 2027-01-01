@@ -27,6 +27,7 @@ import androidx.media3.session.SessionToken
 import com.music.laya.data.model.ArtistRef
 import com.music.laya.data.model.NOTIFICATION_ART_PX
 import com.music.laya.data.model.PlaybackSourceType
+import com.music.laya.data.model.QueueEntryIdentity
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.model.Song
 import com.music.laya.data.model.PartyCatalogueStatus
@@ -189,11 +190,25 @@ fun MediaController.revertToOriginal() {
 /**
  * Asks the service to smoothly transition the playing track to another version/rendition.
  */
-/** [play]: start playback once the version is in place, for a caller that paused while resolving it. */
-fun MediaController.swapToVersion(targetSong: Song, play: Boolean = false) {
+/**
+ * [play]: start playback once the version is in place, for a caller that paused while resolving it.
+ * [from]: the entry it was resolved for; nothing happens once another one is playing.
+ * [lastPause]: the [pauseCount] the caller's own pause made; playback paused again since stays paused.
+ */
+fun MediaController.swapToVersion(
+    targetSong: Song,
+    play: Boolean = false,
+    from: QueueEntryIdentity? = null,
+    lastPause: Int = Int.MAX_VALUE,
+) {
     sendCustomCommand(
         SessionCommand(ACTION_SWAP_VERSION, Bundle.EMPTY),
-        bundleOf(EXTRA_SWAP_MEDIA_ITEM to targetSong.toSongBundle(), EXTRA_SWAP_PLAY to play),
+        bundleOf(
+            EXTRA_SWAP_MEDIA_ITEM to targetSong.toSongBundle(),
+            EXTRA_SWAP_PLAY to play,
+            EXTRA_SWAP_FROM to from?.let { listOf(it).toBundle() },
+            EXTRA_SWAP_LAST_PAUSE to lastPause,
+        ),
     )
 }
 

@@ -56,5 +56,18 @@ fun main() {
     failures.direct += "qobuz"
     failures.clear() // the same entry over again under repeat-one
     check(!failures.begin("second") && failures.direct.isEmpty())
-    println("PASS: iOS start deadline, serving source, recorded catalogue pick, giving up, source blame, and per-entry failures")
+
+    // A seek made while a start or retry is under way wins over the place it began from, 0 included.
+    val seek = LastSeek()
+    seek.record("first", 90_000)
+    val retry = seek.resumePoint("first", at = 30_000)
+    check(retry() == 30_000L) // the earlier seek is not this attempt's
+    seek.record("first", 60_000)
+    check(retry() == 60_000L)
+    seek.record("first", 0)
+    check(retry() == 0L)
+    val elsewhere = seek.resumePoint("first", at = 30_000)
+    seek.record("second", 45_000)
+    check(elsewhere() == 30_000L)
+    println("PASS: iOS start deadline, serving source, recorded catalogue pick, giving up, source blame, per-entry failures, and seeks during a retry")
 }

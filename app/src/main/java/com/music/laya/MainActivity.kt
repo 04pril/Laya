@@ -239,6 +239,8 @@ import com.music.laya.playback.canRevertToOriginal
 import com.music.laya.playback.hasYouTubeOriginal
 import com.music.laya.playback.loadAutoplayTracks
 import com.music.laya.playback.playSongs
+import com.music.laya.playback.currentQueueEntryIdentity
+import com.music.laya.playback.pauseCount
 import com.music.laya.playback.PlaybackTap
 import com.music.laya.playback.playBoundedContext
 import com.music.laya.playback.contextEntryKey
@@ -275,6 +277,7 @@ import com.music.laya.playback.setQueueDragActive
 import com.music.laya.playback.moveQueueEntryToUser
 import com.music.laya.playback.removeQueueEntries
 import com.music.laya.playback.undoQueueRemoval
+import com.music.laya.ui.DevicePlaylistExportViewModel
 import com.music.laya.ui.MainViewModel
 import com.music.laya.ui.asUserPlaylist
 import com.music.laya.ui.isOnDevice
@@ -844,6 +847,7 @@ private fun LayaApp(
         browseActions = target
     }
     val autoplay by AppSettings.autoplay.collectAsStateWithLifecycle()
+    val keepAutoplayInRepeatOne by AppSettings.keepAutoplayInRepeatOne.collectAsStateWithLifecycle()
     val partyState by ListenTogether.state.collectAsStateWithLifecycle()
     // The same answer the playback service acts on, rather than a second one
     // derived here — see [autoplayEnabledFor]. Drawing the local preference in
@@ -1513,13 +1517,13 @@ private fun LayaApp(
      */
     suspend fun switchToMusicOnly(song: Song, pauseWhileResolving: Boolean) {
         val c = controller ?: return
-        val index = c.currentMediaItemIndex
-        if (index !in 0 until c.mediaItemCount ||
-            c.currentMediaItem?.mediaId != song.videoId ||
-            switchingAudioVersion
-        ) return
+        // Not told by its index: a queue just started gets its history added ahead of the playing entry.
+        val entry = c.currentQueueEntryIdentity()
+        if (entry?.mediaId != song.videoId || switchingAudioVersion) return
 
-        val resumeAfterResolution = pauseWhileResolving && c.playWhenReady
+        val held = pauseWhileResolving && c.playWhenReady
+        // The count this hold's own pause makes; a higher one is the listener's, and stands.
+        val lastPause = pauseCount + 1
         switchingAudioVersion = true
         keepVideoId = null
         val holdUntilAligned = AppSettings.smartVersionAlignment.value
@@ -1528,8 +1532,8 @@ private fun LayaApp(
         try {
             TrackLog.d("Player", "audio switch requested for '${song.title}'", song.videoId)
             val audio = runCatching { YtMusicRepository.resolveAudio(song) }.getOrNull()
-            val stillCurrent = c.currentMediaItemIndex == index &&
-                c.currentMediaItem?.mediaId == song.videoId
+            val stillCurrent = c.currentQueueEntryIdentity() == entry
+            val resumeAfterResolution = held && !c.playWhenReady && pauseCount <= lastPause
 
             // The original MediaItem was never removed, so failure only needs
             // to release the loading state and resume it immediately.
@@ -1567,7 +1571,7 @@ private fun LayaApp(
             // that never got this far, where nothing else would release it.
             if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = false
             // Paused above while resolving; the swap keeps that state, so it has to be told to resume.
-            c.swapToVersion(target, play = resumeAfterResolution)
+            c.swapToVersion(target, play = resumeAfterResolution, from = entry, lastPause = lastPause)
         } finally {
             if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = false
             switchingAudioVersion = false
@@ -2916,7 +2920,7 @@ private fun LayaApp(
             repeatMode = player.repeatMode,
             shuffleEnabled = shuffleEnabled,
             autoplayEnabled = autoplayEnabled,
-            autoplayPausedByRepeat = autoplayEnabled && isAutoplayPausedByRepeat(player.repeatMode),
+            autoplayPausedByRepeat = autoplayEnabled && isAutoplayPausedByRepeat(player.repeatMode, keepAutoplayInRepeatOne),
             // Only the heart reads this; with Spotify like sync on it is offered signed out of YouTube too, except on an
             // upload, which Spotify never gets.
             signedIn = (signedIn || (spotifyLikes && viewModel.mirrorsLikes(song))) && !song.isRegularYouTube,
@@ -2935,11 +2939,6 @@ private fun LayaApp(
                     }
                     // Persist the new repeat mode so it survives app restarts.
                     AppSettings.setRepeatMode(next)
-                    // Nothing else to do here: PlaybackService watches the
-                    // repeat mode itself and takes AutoPlay's tracks out of
-                    // the queue for the duration of repeat-all — and, unlike
-                    // this screen, is still around to put them back when the
-                    // loop ends.
                     it.repeatMode = next
                 }
             },
@@ -5221,16 +5220,17 @@ private fun LayaApp(
             )
         }
 
-        var exportingDevicePlaylistId by remember(signedIn, activeAccountId, activeProfileId) {
-            mutableStateOf<String?>(null)
-        }
-        exportingDevicePlaylistId?.let { id ->
-            localPlaylists.firstOrNull { it.browseId == id }?.let { playlist ->
+        val playlistExports = viewModel<DevicePlaylistExportViewModel>().exports
+        LaunchedEffect(homePlaylistProfile) { playlistExports.accountChanged(homePlaylistProfile) }
+        homePlaylistProfile?.let { profile ->
+            playlistExports[profile]?.let { export ->
                 DevicePlaylistExportDialog(
-                    title = playlist.title,
-                    songs = playlist.songs,
-                    isCurrentAccount = viewModel::canExportPlaylist,
-                    onDismiss = { exportingDevicePlaylistId = null },
+                    export = export,
+                    isCurrentAccount = {
+                        viewModel.canExportPlaylist() &&
+                            profile == "${viewModel.activeAccountId.value}:${viewModel.activeProfileId.value}"
+                    },
+                    onDismiss = { playlistExports.close(profile) },
                     onCreated = {
                         viewModel.loadLibrary()
                         viewModel.loadPlaylists()
@@ -5373,10 +5373,10 @@ private fun LayaApp(
                             },
                     )
                 }.takeIf { downloadable },
-                onExportToYtm = devicePlaylist?.takeIf { signedIn }?.let { device ->
+                onExportToYtm = devicePlaylist?.takeIf { homePlaylistProfile != null }?.let { device ->
                     {
                         browseActions = null
-                        exportingDevicePlaylistId = device.browseId
+                        homePlaylistProfile?.let { playlistExports.open(it, device.title, device.songs) }
                     }
                 },
                 // The same link a share off YouTube Music's own overflow

@@ -1,12 +1,19 @@
 package com.music.laya.connect
 
+import com.music.laya.data.model.QueueEntryIdentity
+
 class ConnectHandoff(
     private val newId: () -> String,
     private val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
 ) {
     sealed interface Phase {
         data object Idle : Phase
-        data class Pushing(val id: String, val peer: String, val startedAtMs: Long) : Phase
+        data class Pushing(
+            val id: String,
+            val peer: String,
+            val startedAtMs: Long,
+            val localEntry: QueueEntryIdentity?,
+        ) : Phase
         data class Pulling(val id: String, val peer: String, val startedAtMs: Long) : Phase
     }
 
@@ -19,7 +26,7 @@ class ConnectHandoff(
     sealed interface Effect {
         data class Send(val peer: String, val message: ConnectMessage) : Effect
         data class Apply(val peer: String, val id: String, val playback: ConnectPlayback) : Effect
-        data object PauseHere : Effect
+        data class PauseHere(val localEntry: QueueEntryIdentity? = null) : Effect
         data class Notify(val outcome: Outcome) : Effect
     }
 
@@ -35,7 +42,7 @@ class ConnectHandoff(
         if (busy) return listOf(Effect.Notify(Outcome.Failed(peer, ConnectReason.BUSY)))
         if (playback?.track == null) return listOf(Effect.Notify(Outcome.Failed(peer, ConnectReason.NOTHING_PLAYING)))
         val id = newId()
-        phase = Phase.Pushing(id, peer, nowMs)
+        phase = Phase.Pushing(id, peer, nowMs, playback.localEntry)
         return listOf(Effect.Send(peer, ConnectMessage.Handoff(id, playback)))
     }
 
@@ -94,7 +101,7 @@ class ConnectHandoff(
                 Effect.Send(peer, ConnectMessage.HandoffResult(message.id, ok = false, reason = ConnectReason.NOTHING_PLAYING)),
             )
         }
-        phase = Phase.Pushing(message.id, peer, nowMs)
+        phase = Phase.Pushing(message.id, peer, nowMs, playback.localEntry)
         return listOf(Effect.Send(peer, ConnectMessage.Handoff(message.id, playback)))
     }
 
@@ -109,7 +116,8 @@ class ConnectHandoff(
         phase = Phase.Idle
         val reason = message.reason ?: ConnectReason.FAILED
         return when {
-            current is Phase.Pushing && message.ok -> listOf(Effect.PauseHere, Effect.Notify(Outcome.MovedTo(peer)))
+            current is Phase.Pushing && message.ok ->
+                listOf(Effect.PauseHere(current.localEntry), Effect.Notify(Outcome.MovedTo(peer)))
             else -> listOf(Effect.Notify(Outcome.Failed(peer, reason)))
         }
     }
@@ -117,7 +125,7 @@ class ConnectHandoff(
     fun applied(id: String, ok: Boolean, reason: String? = null): List<Effect> {
         val incoming = applying?.takeIf { it.id == id } ?: return emptyList()
         applying = null
-        if (applyDisconnected) return if (ok) listOf(Effect.PauseHere) else emptyList()
+        if (applyDisconnected) return if (ok) listOf(Effect.PauseHere()) else emptyList()
         val peer = incoming.peer
         val current = phase
         val solicited = current is Phase.Pulling && current.id == id

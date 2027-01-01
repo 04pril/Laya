@@ -34,6 +34,7 @@ import com.music.laya.data.model.Song
 import com.music.laya.data.model.durationMillis
 import com.music.laya.data.model.entryIdentityAt
 import com.music.laya.playback.AutoMixVisualFeed
+import com.music.laya.playback.AutoplayRepeatPolicy
 import com.music.laya.data.model.artworkAt
 import com.music.laya.data.settings.AppSettings
 import com.music.laya.data.settings.IosCustomization
@@ -110,6 +111,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
@@ -307,7 +309,12 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         cancelSleep()
         sleepMinutes = minutes
         sleepDeadline = NSDate().timeIntervalSinceReferenceDate + minutes * 60.0
-        sleepJob = scope.launch { delay(minutes * 60_000L); cancelSleep(); pauseOut() }
+        sleepJob = scope.launch {
+            delay(minutes * 60_000L)
+            cancelSleep()
+            dropPendingStart()
+            pauseOut()
+        }
     }
     fun startSleepAfterTrack() { cancelSleep(); sleepAfterTrack = true; syncTransition() }
     fun cancelSleep() { sleepJob?.cancel(); sleepJob = null; sleepMinutes = null; sleepDeadline = null; sleepAfterTrack = false; syncTransition() }
@@ -317,6 +324,8 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private var upgradeJob: Job? = null
     private var autoplayJob: Job? = null
     private var autoplayEndJob: Job? = null
+    private var repeatAutoplayStash = emptyList<Song>()
+    private var repeatAutoplayStashSeed: String? = null
     private var mixContinuation: String? = null
     private var mixPageJob: Job? = null
     private val loadedMixTokens = mutableSetOf<String>()
@@ -325,6 +334,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     private val offSite = mutableSetOf<String>()
     /** What failed for the queue entry that started last. */
     private val entryFailures = EntryFailures()
+    private val lastSeek = LastSeek()
     private val slowStarts = mutableListOf<Opened>()
     private var patientSlowStart = false
     /** Sources that never started the current track, waiting for another source to play it (see onProgress). */
@@ -434,7 +444,18 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         IosPlayerStore.load()?.let { s ->
             queue = s.songs; index = s.index; pendingMs = s.positionMs; durationMs = s.durationMs
             position.report(s.positionMs)
-            announce() // mini player, lock screen card, Karaoke binding
+            if (!isAutoplayPausedByRepeat() || !updateAutoplayQueue(::stashAutoplayTracks)) announce()
+        }
+        scope.launch {
+            AppSettings.keepAutoplayInRepeatOne.drop(1).collect { keep ->
+                if (AppSettings.repeatMode.value != RepeatModes.ONE) return@collect
+                if (!ListenTogether.state.value.inParty) {
+                    updateAutoplayQueue {
+                        if (keep) restoreAutoplayTracks() else stashAutoplayTracks()
+                    }
+                }
+                if (keep) topUpAutoplay(allowQueued = true) else pauseAutoplayForRepeat()
+            }
         }
         // Same moments Android saves: leaving the foreground (the progress cadence covers the rest).
         listOf("UIApplicationWillResignActiveNotification", "UIApplicationDidEnterBackgroundNotification").forEach {
@@ -620,6 +641,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val request = playbackRequest()
         resetMix(continuation.takeUnless { ListenTogether.state.value.inParty })
         autoplayJob?.cancel()
+        clearAutoplayStash()
         val entries = songs.map { it.withDownloadedUploadMarker().asQueueEntry(QueueTier.CONTEXT) }
         if (AppSettings.shuffleEnabled.value) {
             queue = QueueTimeline.shuffledStartingOrder(entries, startIndex)
@@ -722,6 +744,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         song?.let { TrackLog.d("Laya", "iosPlayback id=${request.id} event=seekRequested targetMs=$ms", about = it.videoId) }
         song?.let { playbackLog.event(it.videoId, "seek requested fromMs=${position.positionMs} toMs=$ms") }
         cancelAutoMixVisual()
+        song?.let { lastSeek.record(versionEntryKey(it), ms) }
         if (pendingMs != null) { pendingMs = ms; position.seeks++; position.report(ms); return }
         if (IosCast.active) { castSeekAt = NSDate().timeIntervalSinceReferenceDate; IosCast.native?.seekTo(ms) } else
         engine.seekTo(ms, request)
@@ -737,9 +760,11 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
 
     private fun enqueue(songs: List<Song>, next: Boolean) = intent {
         if (songs.isEmpty()) return@intent
-        if (queue.isEmpty()) return@intent play(songs, 0)
+        // Songs picked from the player or the queue carry their row's id, and asQueueEntry would keep it.
+        val added = songs.map { it.copy(queueEntryId = null) }
+        if (queue.isEmpty()) return@intent play(added, 0)
         val at = QueueTimeline.findUserQueueInsertionIndex(queue, index, next)
-        queue = queue.toMutableList().apply { addAll(at, songs.map { it.withDownloadedUploadMarker().asQueueEntry(QueueTier.USER_QUEUE) }) }
+        queue = queue.toMutableList().apply { addAll(at, added.map { it.withDownloadedUploadMarker().asQueueEntry(QueueTier.USER_QUEUE) }) }
         queueChanged()
     }
 
@@ -773,6 +798,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         versionSwitching = false; upgrading = false; playingFromSource = false; handing = false
         startJob?.cancel(); cancelNextJob(); upgradeJob?.cancel(); autoplayJob?.cancel()
         cancelAutoplayWait()
+        clearAutoplayStash()
         resetMix()
         playingOpened = null; pendingSwap = null; pendingVersionRevert = null; refusedAutoVersionEntries.clear()
         queuedOpened = null; versionOpened.clear(); offSite.clear(); streams.clear()
@@ -878,12 +904,16 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         if (index !in queue.indices) return@intent
         val head = queue.take(index + 1)
         val upcoming = queue.drop(index + 1)
+        val stashed = repeatAutoplayStash
         val tiers = upcoming.map { it.queueTier }
         val order = if (on) {
-            preShuffle = upcoming.map { it.queueEntryId }
+            preShuffle = (upcoming + stashed).map { it.queueEntryId }
+            repeatAutoplayStash = QueueTimeline.shuffledUpcomingOrder(stashed.map { it.queueTier }).map(stashed::get)
             QueueTimeline.shuffledUpcomingOrder(tiers)
         } else {
             val at = preShuffle.withIndex().associate { (i, id) -> id to i }
+            repeatAutoplayStash = stashed.sortedBy { at[it.queueEntryId] ?: Int.MAX_VALUE }
+            preShuffle = emptyList()
             QueueTimeline.sectionedOrder(upcoming.indices.sortedBy { at[upcoming[it].queueEntryId] ?: Int.MAX_VALUE }, tiers)
         }
         queue = head + order.map { upcoming[it] }
@@ -891,24 +921,51 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     }
 
     fun cycleRepeat() {
-        val previousNext = autoNext()
-        AppSettings.setRepeatMode(when (AppSettings.repeatMode.value) {
+        val previous = AppSettings.repeatMode.value
+        val next = when (previous) {
             RepeatModes.OFF -> RepeatModes.ALL
             RepeatModes.ALL -> RepeatModes.ONE
             else -> RepeatModes.OFF
-        })
-        if (song == null || autoNext() == previousNext) return
+        }
+        val pausesAutoplay = isAutoplayPausedByRepeat(next)
+        val resumesAutoplay = !pausesAutoplay && isAutoplayPausedByRepeat(previous)
+        updateAutoplayQueue {
+            AppSettings.setRepeatMode(next)
+            when {
+                pausesAutoplay -> stashAutoplayTracks()
+                resumesAutoplay -> restoreAutoplayTracks()
+                else -> false
+            }
+        }
+        if (pausesAutoplay) pauseAutoplayForRepeat()
+        if (resumesAutoplay) topUpAutoplay(allowQueued = true)
+    }
+
+    private inline fun updateAutoplayQueue(update: () -> Boolean): Boolean {
+        val previousRepeat = AppSettings.repeatMode.value
+        val previousNext = autoNext()
+        val previousEntry = queue.getOrNull(previousNext)
+        val changed = update()
+        val repeatChanged = AppSettings.repeatMode.value != previousRepeat
+        if (changed) IosPlayerStore.saveQueue(queue, index)
+        if (changed || repeatChanged) announce()
+        if (song == null) return changed
+        if (IosCast.active) {
+            if (changed || repeatChanged) castReconcile()
+            return changed
+        }
+        val next = autoNext()
+        if (next == previousNext && queue.getOrNull(next) == previousEntry) return changed
 
         cancelNextJob()
-        if (IosCast.active) return castReconcile()
-
         // AVQueuePlayer can advance on its own before onEnded sees the new mode.
         // Remove the old successor now, even if it is on the other deck.
         preloaded = -1
         clearPreparations()
         queuedOpened = null
         engine.clearNext(cancelTransition = true)
-        if (pendingMs == null && !handing) preResolveNext()
+        if (pendingMs == null && !handing && autoplayEndJob == null) preResolveNext()
+        return changed
     }
 
     private fun usesRegularYouTube(song: Song): Boolean =
@@ -1015,10 +1072,30 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
     }
 
-    fun setAutoplay(on: Boolean) {
-        if (ListenTogether.state.value.inParty) return ListenTogether.setAutoplay(on)
-        AppSettings.setAutoplay(on)
-        if (on) topUpAutoplay() else autoplayJob?.cancel()
+    fun toggleAutoplay() {
+        val party = ListenTogether.state.value
+        val currentlyEnabled = if (party.inParty) party.playback.autoplayEnabled else AppSettings.autoplay.value
+        val decision = AutoplayRepeatPolicy.resolveToggle(
+            currentlyEnabled, AppSettings.repeatMode.value, AppSettings.keepAutoplayInRepeatOne.value,
+        )
+        if (!party.inParty) AppSettings.setAutoplay(decision.autoplayEnabled)
+        updateAutoplayQueue {
+            if (decision.clearRepeat) AppSettings.setRepeatMode(RepeatModes.OFF)
+            when {
+                !decision.autoplayEnabled -> {
+                    clearAutoplayStash()
+                    dropUpcomingAutoplayTracks().isNotEmpty()
+                }
+                decision.clearRepeat -> restoreAutoplayTracks()
+                else -> false
+            }
+        }
+        if (!decision.autoplayEnabled && cancelAutoplayLoading()) finishAtQueueEnd()
+        if (party.inParty && currentlyEnabled != decision.autoplayEnabled) {
+            ListenTogether.setAutoplay(decision.autoplayEnabled)
+        } else if (decision.autoplayEnabled) {
+            topUpAutoplay(allowQueued = decision.clearRepeat)
+        }
     }
 
     // ---- Listen Together: the party's writes to the engine, which are never intents ----
@@ -1039,6 +1116,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
     /** Puts the party's running order on this device and starts the track at [at]. */
     internal fun partyLoad(tracks: List<PartyTrack>, at: Int) {
         resetMix()
+        clearAutoplayStash()
         queue = tracks.map { it.toQueueSong().let { s -> s.asQueueEntry(s.queueTier) } }
         start(at)
     }
@@ -1051,6 +1129,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val fromMs = positionMs.coerceAtLeast(0)
         if (!play) stopAndDismiss()
         resetMix()
+        clearAutoplayStash()
         preShuffle = emptyList()
         connectCastFailedEntry = null
         if (play) {
@@ -1099,6 +1178,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val head = queue.take(index + 1)
         val have = queue.drop(index + 1)
         if (have.map { it.videoId to (it.queueTier == QueueTier.AUTOPLAY) } == tracks.map { it.videoId to it.fromAutoplay }) return
+        clearAutoplayStash()
         val reuse = have.groupBy { it.videoId }.mapValues { it.value.toMutableList() }
         queue = head + tracks.map { t ->
             reuse[t.videoId]?.takeIf { it.isNotEmpty() }?.removeAt(0)
@@ -1164,15 +1244,71 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         return true
     }
 
+    private fun isAutoplayPausedByRepeat(
+        repeatMode: Int = AppSettings.repeatMode.value,
+        keepInRepeatOne: Boolean = AppSettings.keepAutoplayInRepeatOne.value,
+    ): Boolean = AutoplayRepeatPolicy.isPausedByRepeat(repeatMode, keepInRepeatOne)
+
+    private fun cancelAutoplayLoading(): Boolean {
+        autoplayJob?.cancel()
+        autoplayJob = null
+        return cancelAutoplayWait()
+    }
+
+    private fun pauseAutoplayForRepeat() {
+        if (!cancelAutoplayLoading()) return
+        if (ListenTogether.state.value.inParty) finishAtQueueEnd() else advanceAfterTrackEnd()
+    }
+
+    private fun dropUpcomingAutoplayTracks(): List<Song> {
+        if (ListenTogether.state.value.inParty) return emptyList()
+        val dropped = queue.drop(index + 1).filter { it.fromAutoplay }
+        if (dropped.isNotEmpty()) queue = queue.filterIndexed { i, track -> i <= index || !track.fromAutoplay }
+        return dropped
+    }
+
+    private fun stashAutoplayTracks(): Boolean {
+        if (repeatAutoplayStash.isNotEmpty()) return false
+        val seed = song?.videoId ?: return false
+        val dropped = dropUpcomingAutoplayTracks()
+        if (dropped.isEmpty()) return false
+        repeatAutoplayStash = dropped
+        repeatAutoplayStashSeed = seed
+        return true
+    }
+
+    private fun restoreAutoplayTracks(): Boolean {
+        val stashed = repeatAutoplayStash
+        val seed = repeatAutoplayStashSeed
+        clearAutoplayStash()
+        if (stashed.isEmpty() || ListenTogether.state.value.inParty || !AppSettings.autoplay.value || song?.videoId != seed) return false
+        val room = AppSettings.autoplayQueueSize.value - queue.drop(index + 1).count { it.fromAutoplay }
+        if (room <= 0) return false
+        val present = queue.mapTo(mutableSetOf()) { it.videoId }
+        val flagged = if (AiSongs.hide.value) AiSongs.flagged.value else emptySet()
+        val restored = stashed.asSequence().filter { it.videoId !in flagged && present.add(it.videoId) }.take(room).toList()
+        if (restored.isEmpty()) return false
+        queue = queue + restored
+        return true
+    }
+
+    private fun clearAutoplayStash() {
+        repeatAutoplayStash = emptyList()
+        repeatAutoplayStashSeed = null
+    }
+
+    private fun autoplayQueueLimit(party: ListenTogether.State): Int =
+        if (party.inParty) AppSettings.DEFAULT_AUTOPLAY_QUEUE_SIZE else AppSettings.autoplayQueueSize.value
+
     private fun canTopUpAutoplay(seed: Song, allowQueued: Boolean = false): Boolean {
         if (seed.queueEntryId != song?.queueEntryId || seed.isLocalFile || IosDeviceAudio.isImported(seed.videoId) ||
-            AppSettings.repeatMode.value == RepeatModes.ALL
-        ) return false
-        val upcoming = queue.drop(index + 1)
-        if (upcoming.isNotEmpty() && (!allowQueued || upcoming.any { !it.fromAutoplay } ||
-                upcoming.size >= AppSettings.autoplayQueueSize.value)
+            isAutoplayPausedByRepeat()
         ) return false
         val inParty = ListenTogether.state.value
+        val upcoming = queue.drop(index + 1)
+        if (upcoming.isNotEmpty() && (!allowQueued || upcoming.any { !it.fromAutoplay } ||
+                upcoming.size >= autoplayQueueLimit(inParty))
+        ) return false
         // Only the elected member supplies recommendations to a party.
         return if (inParty.inParty) {
             inParty.playback.autoplayEnabled && inParty.you?.memberId == partyAutoplaySupplier(inParty)
@@ -1188,7 +1324,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             return null
         }
         if (!canTopUpAutoplay(seed, allowQueued)) return null
-        val limit = if (inParty.inParty) AppSettings.DEFAULT_AUTOPLAY_QUEUE_SIZE else AppSettings.autoplayQueueSize.value
+        val limit = autoplayQueueLimit(inParty)
         autoplayJob?.takeIf { it.isActive }?.let { return it }
         val regular = usesRegularYouTube(seed) && !inParty.inParty
         val directFirst = regular && IosNative.host?.savedProxyMode() != IosAppProxyMode.ListsOnly
@@ -2572,7 +2708,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         beginEntry(song)
         ListeningRecorder.onStopped() // as PlaybackService on a transition: repeat-one's second pass must not continue the first
         // YouTube history: close the outgoing play. A retry of the same track mid-way (recover) is not a new play.
-        if (fromMs == 0L || song.videoId != this.song?.videoId) { PlaybackTracker.onTrackChanged(trackedSec); trackedSec = 0 }
+        if ((fromMs == 0L && !recovering) || song.videoId != this.song?.videoId) { PlaybackTracker.onTrackChanged(trackedSec); trackedSec = 0 }
         if (connectQueue != null) queue = connectQueue
         index = i
         NerdStats.onTrackTransition(song.videoId)
@@ -2613,6 +2749,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
         engine.cancelPendingStart()
         engine.clearNext(cancelTransition = true)
+        val resumeAt = lastSeek.resumePoint(versionEntryKey(song), fromMs)
         startJob = scope.launch {
             runCatching {
                 try {
@@ -2623,19 +2760,23 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                 }
             }
                 .onFailure {
-                    if (it is kotlinx.coroutines.CancellationException && !isActive) return@onFailure
+                    // A resolver can fail on its own after the cancel: the track playing by then is not its to recover.
+                    if (!isActive) return@onFailure
                     println("IosPlayer: ${it.message ?: it}")
                     if (it is StreamResolver.PermanentlyUnplayableException) {
                         val ko = com.music.laya.data.settings.IosCustomization.language.value == "ko"
                         val why = it.message?.takeIf { m -> m.isNotBlank() }
                         giveUp(
-                            song, fromMs,
+                            song, resumeAt(),
                             if (ko) "'${song.title}'은(는) 재생할 수 없어요" + (why?.let { w -> ": $w" } ?: "")
                             else "Can't play ${song.title}" + (why?.let { w -> ": $w" } ?: ""),
                         )
-                    } else recover(song, it.message ?: "resolve failed", 0)
+                    } else recover(song, it.message ?: "resolve failed", 0, resumeAt())
                 }
-                .onSuccess { if (fromMs > 0) engine.seekTo(fromMs); announce(); preResolveNext(); topUpAutoplay() }
+                .onSuccess {
+                    resumeAt().takeIf { at -> at > 0 }?.let { at -> engine.seekTo(at) }
+                    announce(); preResolveNext(); topUpAutoplay()
+                }
         }
     }
 
@@ -3054,6 +3195,11 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         saveState()
     }
 
+    private fun advanceAfterTrackEnd() {
+        val next = autoNext()
+        if (next >= 0) start(next, promote = true) else finishAtQueueEnd()
+    }
+
     override fun onEnded() {
         if (IosCast.active || handing) return
         upgradeJob?.cancel()
@@ -3064,10 +3210,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
         song?.let { playbackLog.event(it.videoId, "track ended positionMs=${position.positionMs}") }
         if (sleepAfterTrack) { cancelSleep(); finishAtQueueEnd(); return }
-        fun advance() = autoNext().let {
-            if (it >= 0) start(it, promote = true) else finishAtQueueEnd()
+        if (autoNext() >= 0 || (!continueMix(::advanceAfterTrackEnd) && !continueAutoplay(::advanceAfterTrackEnd))) {
+            advanceAfterTrackEnd()
         }
-        if (autoNext() >= 0 || (!continueMix(::advance) && !continueAutoplay(::advance))) advance()
         party.onLocalIntent()
     }
 
@@ -3169,6 +3314,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             return
         }
         slowStarts += opened
+        val resumeAt = lastSeek.resumePoint(versionEntryKey(failed), at)
         LosslessOutcomes.withdrawDelivery(failed.videoId)
         NerdStats.clearDeclared(failed.videoId)
         playbackLog.event(failed.videoId, "slow FLAC start; trying another source")
@@ -3176,7 +3322,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         upgradeJob?.cancel()
         startJob?.cancel()
         startJob = scope.launch {
-            finishAddonFallback(failed, failed.queueEntryId, opened.sourceName, "slow FLAC start", 0, entryFailures.sources, at, request)
+            finishAddonFallback(failed, failed.queueEntryId, opened.sourceName, "slow FLAC start", 0, entryFailures.sources, resumeAt, request)
         }
     }
 
@@ -3196,7 +3342,9 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             pendingMs = at
             isLoading = false
             isPlaying = false
+            position.report(at)
             saveState()
+            engine.seekTo(at) // nothing is loaded: only the lock screen reads it
             announce()
         }
     }
@@ -3230,7 +3378,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         if (canRetryLoopback && opened != null) {
             loopbackRetryFor = entryKey
             loopbackRetryAtMs = nowMs
-            val at = pendingMs ?: position.positionMs
+            val resumeAt = lastSeek.resumePoint(entryKey, pendingMs ?: position.positionMs)
             val request = startupRequest ?: playbackRequest()
             isLoading = true
             upgradeJob?.cancel()
@@ -3249,18 +3397,18 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
                     TrackLog.w("Laya", "loopback HLS listener dropped; retrying ${opened.sourceName} locally", about = failed.videoId)
                     hand(failed, opened.withUrl(revivedUrl), next = false, request = request)
                     bindKaraoke()
-                    if (at > 0) engine.seekTo(at)
+                    resumeAt().takeIf { it > 0 }?.let { engine.seekTo(it) }
                     preResolveNext()
                     return@launch
                 }
                 if (!allowsAddons(failed) || !offSite.remove(failed.videoId)) {
-                    recover(failed, "$message ($httpStatus)", httpStatus)
+                    recover(failed, "$message ($httpStatus)", httpStatus, resumeAt())
                     return@launch
                 }
                 val via = NerdStats.exactSourceFor(failed.videoId) ?: opened.sourceName
                 val excluded = entryFailures.sources + listOfNotNull(opened.servingConfig())
                 NerdStats.clearDeclared(failed.videoId)
-                finishAddonFallback(failed, failedEntry, via, message, httpStatus, excluded, at, request)
+                finishAddonFallback(failed, failedEntry, via, message, httpStatus, excluded, resumeAt, request)
             }
             return
         }
@@ -3296,13 +3444,13 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         }
         val excluded = if (loopbackDown) entryFailures.sources + listOfNotNull(servedBy) else entryFailures.sources.toSet()
         NerdStats.clearDeclared(failed.videoId)
-        val at = position.positionMs
+        val resumeAt = lastSeek.resumePoint(entryKey, position.positionMs)
         val request = startupRequest ?: playbackRequest()
         isLoading = true
         upgradeJob?.cancel()
         startJob?.cancel()
         startJob = scope.launch {
-            finishAddonFallback(failed, failedEntry, via, message, httpStatus, excluded, at, request)
+            finishAddonFallback(failed, failedEntry, via, message, httpStatus, excluded, resumeAt, request)
         }
     }
 
@@ -3313,12 +3461,10 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         message: String,
         httpStatus: Int,
         excluded: Set<String>,
-        at: Long,
+        resumeAt: () -> Long,
         request: IosPlaybackRequest,
     ) {
         val outcome = SourceResolver.beginLosslessOutcome(failed.videoId, null, speculative = true)
-        val seekRevision = position.seeks
-        fun resumeAt() = if (position.seeks == seekRevision) at else position.positionMs
         runCatching {
             val excludedForStart = excluded + slowStarts.mapNotNull { it.servingConfig() }
             var completed = false
@@ -3354,14 +3500,14 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
             resumeAt().takeIf { it > 0 }?.let { engine.seekTo(it) }
             preResolveNext()
         }.onFailure {
-            if (it is kotlinx.coroutines.CancellationException || IosCast.active || song?.queueEntryId != failedEntry ||
-                song?.videoId != failed.videoId
+            if (it is kotlinx.coroutines.CancellationException || !kotlinx.coroutines.currentCoroutineContext().isActive ||
+                IosCast.active || song?.queueEntryId != failedEntry || song?.videoId != failed.videoId
             ) return@onFailure
             outcome.activate()
             isLoading = false
             TrackLog.w("Laya", "fallback after $via failed (${it::class.simpleName})", about = failed.videoId)
             if (slowStarts.isNotEmpty()) retryWithPatientSource(failed, resumeAt(), request)
-            else if (usesRegularYouTube(failed)) recover(failed, "fallback after $via failed", httpStatus)
+            else if (usesRegularYouTube(failed)) recover(failed, "fallback after $via failed", httpStatus, resumeAt())
             else giveUp(failed, resumeAt())
         }
     }
@@ -3385,7 +3531,7 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
      * A track that broke (a dropped connection, a refused URL) starts again where it stopped, with a fresh
      * URL when the old one was refused. It is never skipped: after [MAX_RECOVERIES] it waits, paused, for Play.
      */
-    private fun recover(failed: Song, reason: String, httpStatus: Int) {
+    private fun recover(failed: Song, reason: String, httpStatus: Int, at: Long = pendingMs ?: position.positionMs) {
         if (IosCast.active) return
         unproven = null // whatever was tried in its place failed as well, so no one source is at fault
         playingOpened?.takeIf { it.first == failed.videoId }?.second?.url?.let { url ->
@@ -3395,7 +3541,6 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val now = NSDate().timeIntervalSinceReferenceDate
         if (recoverFor != failed.videoId || now - recoverAt > 60) { recoverFor = failed.videoId; recoverCount = 0 }
         recoverAt = now
-        val at = pendingMs ?: position.positionMs
         playbackLog.event(failed.videoId, "playback recovery positionMs=$at httpStatus=$httpStatus priorRetries=$recoverCount")
         // Only native playback can confirm the end. durationMs can be the seekbar's estimate.
         if (++recoverCount > MAX_RECOVERIES) {
@@ -3407,10 +3552,11 @@ class IosPlayer(private val engine: AudioEngine, private val scope: CoroutineSco
         val failedEntry = song?.queueEntryId
         val generation = dismissalGeneration
         val request = startupRequest ?: playbackRequest()
+        val resumeAt = lastSeek.resumePoint(versionEntryKey(failed), at)
         startJob = scope.launch {
             delay(recoverCount * 1000L)
             if (!IosCast.active && generation == dismissalGeneration && song?.queueEntryId == failedEntry && song?.videoId == failed.videoId) {
-                start(index, at, request, recovering = true)
+                start(index, resumeAt(), request, recovering = true)
             }
         }
     }

@@ -47,7 +47,7 @@ suspend fun downloadResuming(
                         (end == null || resumedDownloadEnd(0, end, 206, response.header("Content-Range")) != end)
                     ) throw DownloadMismatch()
                     total = end
-                    etag = response.header("ETag")?.trim()?.takeIf { it.startsWith('"') }
+                    etag = response.header("ETag")?.trim()
                 } else {
                     val tag = response.header("ETag")?.trim()
                     if (etag != null && tag != null && tag != etag) throw DownloadMismatch()
@@ -93,7 +93,8 @@ private fun DownloadResponse.fileLength(): Long? {
 private fun resumeHeaders(written: Long, etag: String?): Map<String, String> = buildMap {
     if (written == 0L) return@buildMap
     put("Range", "bytes=$written-")
-    etag?.let { put("If-Range", it) }
+    // If-Range takes only strong tags.
+    etag?.takeIf { it.startsWith('"') }?.let { put("If-Range", it) }
 }
 
 private val RANGE_HEADERS = setOf("range", "if-range")

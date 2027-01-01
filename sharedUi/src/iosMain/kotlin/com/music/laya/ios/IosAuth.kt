@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -56,6 +57,7 @@ import platform.Security.kSecMatchLimit
 import platform.Security.kSecMatchLimitOne
 import platform.Security.kSecReturnData
 import platform.Security.kSecValueData
+import platform.WebKit.WKHTTPCookieStore
 import platform.WebKit.WKWebsiteDataStore
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
@@ -208,7 +210,12 @@ internal object IosAuth {
         val validating: Boolean = false,
         var pendingRefresh: RefreshStage? = null,
     )
+    private val validating = MutableStateFlow(false)
     private var identityRevision = IdentityRevision()
+        set(value) {
+            field = value
+            validating.value = value.validating
+        }
 
     val signedIn = MutableStateFlow(false)
     val account = MutableStateFlow<Account?>(null)
@@ -304,6 +311,21 @@ internal object IosAuth {
         account.value = shown
         signedIn.value = shown != null
         sessionVersion.value++
+    }
+
+    /**
+     * What [read] answers the listener of [version], or null once they have left. Requests are signed as
+     * a sign-in while it is being validated, so this waits for that, and reads again if one was refused
+     * in the meantime.
+     */
+    suspend fun <T : Any> forListener(version: Int, read: suspend (LikeState.Session) -> T): T? {
+        while (true) {
+            validating.first { !it }
+            if (version != sessionVersion.value) return null
+            val session = LikeState.currentSession()
+            val answer = read(session)
+            if (LikeState.isCurrent(session)) return answer
+        }
     }
 
     /** Before the first Innertube call. */
@@ -469,12 +491,12 @@ internal object IosAuth {
 
     private val store get() = WKWebsiteDataStore.defaultDataStore().httpCookieStore
 
-    private suspend fun allCookies(): List<NSHTTPCookie> = withContext(Dispatchers.Main) {
-        suspendCoroutine { c -> store.getAllCookies { c.resume(it.orEmpty().filterIsInstance<NSHTTPCookie>()) } }
+    private suspend fun allCookies(cookieStore: WKHTTPCookieStore = store): List<NSHTTPCookie> = withContext(Dispatchers.Main) {
+        suspendCoroutine { c -> cookieStore.getAllCookies { c.resume(it.orEmpty().filterIsInstance<NSHTTPCookie>()) } }
     }
 
     /** Cookie header the page would send to [host], null if none. */
-    suspend fun cookieHeader(host: String): String? = allCookies().filter {
+    suspend fun cookieHeader(host: String, cookieStore: WKHTTPCookieStore = store): String? = allCookies(cookieStore).filter {
         val domain = it.domain
         if (domain.startsWith('.')) host == domain.drop(1) || host.endsWith(domain) else host == domain
     }.takeIf { it.isNotEmpty() }?.joinToString("; ") { "${it.name}=${it.value}" }

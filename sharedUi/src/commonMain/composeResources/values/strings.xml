@@ -1262,6 +1262,8 @@
     <string name="copy_track_log">Copy track log</string>
     <string name="autoplay_paused_by_repeat">AutoPlay paused while repeat is on</string>
     <string name="autoplay_paused_by_repeat_description">Paused while repeat is on</string>
+    <string name="keep_autoplay_in_repeat_one">Keep AutoPlay during Repeat One</string>
+    <string name="keep_autoplay_in_repeat_one_subtitle">AutoPlay songs stay in the queue during Repeat One. Repeat All still pauses AutoPlay.</string>
     <string name="fast_cover_transition">Fast cover transition</string>
     <string name="fast_cover_transition_subtitle">Shortens track cover changes to 0.3s and shows the current cover immediately on app resume</string>
     <string name="show_add_to_end_of_queue">Show “Add to end of current list”</string>

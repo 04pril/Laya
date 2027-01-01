@@ -112,6 +112,15 @@ class DownloadResumeTest {
     }
 
     @Test
+    fun aChangedWeakEtagIsRefused() = runBlocking<Unit> {
+        assertFailsWith<DownloadMismatch> {
+            download(whole("abcd", true, "ETag" to "W/\"one\""), part("4-9/10", "EFGHIJ", false, "ETag" to "W/\"two\""))
+        }
+
+        assertEquals("abcd", saved.readUtf8())
+    }
+
+    @Test
     fun theSourcesOwnRangeIsLeftOut() = runBlocking<Unit> {
         download(
             whole("abcd", drops = true), part("4-9/10", "efghij"),

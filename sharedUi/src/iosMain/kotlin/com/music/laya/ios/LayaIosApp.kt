@@ -251,6 +251,8 @@ import com.music.laya.ui.screens.LyricsSourcesPage
 import com.music.laya.ui.screens.ListenTogetherScreen
 import com.music.laya.ui.screens.PartyPing
 import com.music.laya.data.listentogether.JamInviteLink
+import com.music.laya.data.listentogether.ListenTogether
+import com.music.laya.playback.AutoplayRepeatPolicy
 import com.music.laya.data.sources.AddonSource
 import com.music.laya.data.sources.SourceKind
 import com.music.laya.data.sources.SourceRegistry
@@ -326,6 +328,9 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     val repeat by AppSettings.repeatMode.collectAsState()
     val shuffle by AppSettings.shuffleEnabled.collectAsState()
     val autoplay by AppSettings.autoplay.collectAsState()
+    val keepAutoplayInRepeatOne by AppSettings.keepAutoplayInRepeatOne.collectAsState()
+    val party by ListenTogether.state.collectAsState()
+    val effectiveAutoplay = if (party.inParty) party.playback.autoplayEnabled else autoplay
     val playbackMode by IosCustomization.playbackMode.collectAsState()
     val regularYouTube = playbackMode.usesRegularYouTube
     val native = IosNative.host
@@ -671,12 +676,11 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
     }
     suspend fun loadLibrary() {
         val session = IosAuth.sessionVersion.value
-        val result = YtMusicRepository.library()
-        if (session != IosAuth.sessionVersion.value) return
+        val result = IosAuth.forListener(session) { YtMusicRepository.library() } ?: return
         library = result.fold(
             onSuccess = { page ->
                 page.likedContinuation?.let { token ->
-                    scope.launch { YtMusicRepository.syncLikedMusic(token) { YtMusicRepository.moreSongs(it).getOrNull() } }
+                    scope.launch { IosAuth.forListener(session) { YtMusicRepository.syncLikedMusic(token, it) } }
                 }
                 val confirmed = page.shelves.firstOrNull { it.title == playlistsShelf }?.items.orEmpty().mapTo(HashSet()) { it.browseId }
                 pendingPlaylists = pendingPlaylists.filterNot { it.browseId in confirmed }
@@ -946,6 +950,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
             pendingRatings.remove(pending)
             return
         }
+        val spotifyAccount = com.music.laya.data.canvas.SpotifyToken.accountIdentity()
         LikeState.set(id, next)
         scope.launch {
             try {
@@ -953,7 +958,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 if (!toYouTube) {
                     // Spotify is the only write here, so the track stays guarded until it answers.
                     // A dislike never reaches Spotify, so without YouTube there is nothing to keep it.
-                    val result = if (requested == LikeStatus.LIKE) SpotifyAccount.syncLike(id, next == LikeStatus.LIKE, track) else null
+                    val result = if (requested == LikeStatus.LIKE) SpotifyAccount.syncLike(id, next == LikeStatus.LIKE, track, spotifyAccount) else null
                     if (session != IosAuth.sessionVersion.value) return@launch
                     if (result != SpotifyAccount.LikeSync.SYNCED) {
                         LikeState.set(id, previous)
@@ -976,7 +981,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                 // A like adds to Spotify's Liked Songs, clearing one removes it; a dislike never reaches Spotify.
                 // Awaited under pendingRatings so rapid taps stay ordered without rolling back YouTube on failure.
                 if (!track.isPersonalUpload() && requested == LikeStatus.LIKE && (next == LikeStatus.LIKE || previous == LikeStatus.LIKE)) {
-                    val sync = runCatching { SpotifyAccount.syncLike(id, next == LikeStatus.LIKE, track) }
+                    val sync = runCatching { SpotifyAccount.syncLike(id, next == LikeStatus.LIKE, track, spotifyAccount) }
                         .getOrElse { if (it is CancellationException) throw it else SpotifyAccount.LikeSync.FAILED }
                     if (session == IosAuth.sessionVersion.value) {
                         when (sync) {
@@ -1161,15 +1166,19 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
         }
 
     // A track's own rating comes from its menu data; the playing track and the long-pressed one are looked up.
+    suspend fun rememberMenuRating(id: String) {
+        val menu = IosAuth.forListener(IosAuth.sessionVersion.value) { YtMusicRepository.songMenu(id) }?.getOrNull()
+        if (menu != null) LikeState.rememberStated(id, menu.likeStatus)
+    }
     LaunchedEffect(player.song?.videoId, player.song?.isRegularYouTube, signedIn) {
         val id = player.song?.takeUnless { it.isRegularYouTube || it.isLocalFile || it.localUri != null ||
             IosDeviceAudio.isImported(it.videoId) }?.videoId ?: return@LaunchedEffect
-        if (signedIn) YtMusicRepository.songMenu(id).getOrNull()?.let { LikeState.rememberStated(id, it.likeStatus) }
+        if (signedIn) rememberMenuRating(id)
     }
     LaunchedEffect(menuSong?.videoId, menuSong?.isRegularYouTube, signedIn) {
         val id = menuSong?.takeUnless { it.isRegularYouTube || it.isLocalFile || it.localUri != null ||
             IosDeviceAudio.isImported(it.videoId) }?.videoId ?: return@LaunchedEffect
-        if (signedIn) YtMusicRepository.songMenu(id).getOrNull()?.let { LikeState.rememberStated(id, it.likeStatus) }
+        if (signedIn) rememberMenuRating(id)
     }
 
     fun openDetail(id: String, title: String, subtitle: String = "", thumb: String? = null, type: BrowseType = BrowseType.OTHER) {
@@ -3672,7 +3681,8 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         hasNext = player.hasNext,
                                         repeatMode = repeat,
                                         shuffleEnabled = shuffle,
-                                        autoplayEnabled = autoplay,
+                                        autoplayEnabled = effectiveAutoplay,
+                                        autoplayPausedByRepeat = effectiveAutoplay && AutoplayRepeatPolicy.isPausedByRepeat(repeat, keepAutoplayInRepeatOne),
                                         signedIn = signedIn || (spotifyLikes && SpotifyAccount.mirrorsLikes(song)),
                                         accountName = account?.name,
                                         likeStatus = if (isLiked(song.videoId)) LikeStatus.LIKE else LikeStatus.INDIFFERENT,
@@ -3685,7 +3695,7 @@ fun LayaIosApp(engine: AudioEngine, onStatusBarLight: (Boolean) -> Unit = {}) {
                                         onSeekFraction = player::seekFraction,
                                         onToggleShuffle = { player.setShuffle(!shuffle) },
                                         onCycleRepeat = player::cycleRepeat,
-                                        onToggleAutoplay = { player.setAutoplay(!autoplay) },
+                                        onToggleAutoplay = player::toggleAutoplay,
                                         onJumpTo = player::jumpTo,
                                         onRemoveFromQueue = player::removeAt,
                                         onMoveInQueue = player::move,

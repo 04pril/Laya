@@ -1,5 +1,7 @@
 package com.music.laya.data.spotify
 
+import com.music.laya.data.LikeState
+import com.music.laya.data.canvas.SpotifyToken
 import com.music.laya.data.innertube.Innertube
 import com.music.laya.data.innertube.InnertubeParser
 import com.music.laya.data.lyrics.param
@@ -197,7 +199,7 @@ object SpotifyAccount {
         _profile.value = null
         AppSettings.spotifyProfileCache = ""
         _playlists.value = emptyList()
-        _likedOnSpotify.value = emptySet()
+        kotlinx.atomicfu.locks.synchronized(likedGuard) { _likedOnSpotify.value = emptySet() }
     }
 
     private fun cachedProfile(): SpotifyProfile? =
@@ -403,6 +405,15 @@ object SpotifyAccount {
     private val _likedOnSpotify = MutableStateFlow<Set<String>>(emptySet())
     /** Video ids Spotify's Liked Songs is known to hold — the desktop's heart reads this; the phones read LikeState. */
     val likedOnSpotify: StateFlow<Set<String>> = _likedOnSpotify.asStateFlow()
+    private val likedGuard = kotlinx.atomicfu.locks.SynchronizedObject()
+
+    /** Records [liked] unless [account], the [SpotifyToken.accountIdentity] it was asked or set for, has left; true if recorded. */
+    private fun recordLiked(videoId: String, liked: Boolean, account: Any?): Boolean =
+        kotlinx.atomicfu.locks.synchronized(likedGuard) {
+            val current = SpotifyToken.accountIdentity() === account
+            if (current) _likedOnSpotify.update { if (liked) it + videoId else it - videoId }
+            current
+        }
 
     private val likeSyncLocks = mutableMapOf<String, kotlinx.coroutines.sync.Mutex>()
     private val likeSyncLocksGuard = kotlinx.atomicfu.locks.SynchronizedObject()
@@ -454,10 +465,12 @@ object SpotifyAccount {
     /**
      * Asks whether Spotify's Liked Songs has [song] (the one now playing), and if so shows it liked: the heart is
      * filled when either service has it. A rating already set this session is left alone, and Spotify is not asked
-     * about an upload or a file (see [mirrorsLikes]).
+     * about an upload or a file (see [mirrorsLikes]). An answer that outlived either service's account is dropped.
      */
     suspend fun checkLiked(song: Song) = withContext(ioDispatcher) {
         if (!likeSyncOn || !isCatalogueId(song.videoId)) return@withContext
+        val account = SpotifyToken.accountIdentity()
+        val listener = LikeState.currentSession()
         val id = try {
             identify(song)?.takeUnless { it.isPersonalUpload() }?.let { matchedId(it) }
         } catch (cancelled: CancellationException) {
@@ -466,20 +479,27 @@ object SpotifyAccount {
             null
         } ?: return@withContext
         val liked = runCatching { isSaved(id) }.getOrNull() ?: return@withContext
-        _likedOnSpotify.update { if (liked) it + song.videoId else it - song.videoId }
-        if (liked) com.music.laya.data.LikeState.rememberStated(song.videoId, com.music.laya.data.model.LikeStatus.LIKE)
+        if (recordLiked(song.videoId, liked, account) && liked) LikeState.seedLiked(setOf(song.videoId), listener)
     }
 
     /**
      * Does to Spotify's Liked Songs what the heart just did on YouTube Music. [song] gives the title and artist to
      * match on; without it, one seen by [checkLiked] or YouTube's own entry for [videoId] is used. An upload or a file
      * is [LikeSync.PRIVATE]: nothing is sent, and a like Spotify already has stays.
+     *
+     * [account] is the [SpotifyToken.accountIdentity] read as the heart was tapped, before anything is waited for.
+     * Once it has left, this is [LikeSync.OFF]: nothing goes to the account signed in since.
      */
-    suspend fun syncLike(videoId: String, liked: Boolean, song: Song? = null): LikeSync = withContext(ioDispatcher) {
+    suspend fun syncLike(
+        videoId: String,
+        liked: Boolean,
+        song: Song? = null,
+        account: Any?,
+    ): LikeSync = withContext(ioDispatcher) {
         if (!likeSyncOn) return@withContext LikeSync.OFF
         if (!isCatalogueId(videoId)) return@withContext LikeSync.PRIVATE
         likeSyncMutex(videoId).withLock {
-            if (!likeSyncOn) return@withLock LikeSync.OFF
+            if (!likeSyncOn || SpotifyToken.accountIdentity() !== account) return@withLock LikeSync.OFF
             val id = try {
                 val track = identify(song ?: Song(videoId, "", "", null))?.takeUnless { it.isPersonalUpload() }
                     ?: return@withLock LikeSync.PRIVATE
@@ -489,12 +509,9 @@ object SpotifyAccount {
             } catch (_: Exception) {
                 return@withLock LikeSync.FAILED
             } ?: return@withLock if (liked) LikeSync.NO_MATCH else LikeSync.SYNCED
-            runCatching { setSaved(listOf(id), saved = liked) }.fold(
-                onSuccess = {
-                    _likedOnSpotify.update { if (liked) it + videoId else it - videoId }
-                    LikeSync.SYNCED
-                },
-                onFailure = { LikeSync.FAILED },
+            runCatching { setSaved(listOf(id), liked, account) }.fold(
+                onSuccess = { if (recordLiked(videoId, liked, account)) LikeSync.SYNCED else LikeSync.OFF },
+                onFailure = { if (SpotifyToken.accountIdentity() === account) LikeSync.FAILED else LikeSync.OFF },
             )
         }
     }
@@ -529,15 +546,22 @@ object SpotifyAccount {
         )
     }
 
-    /** Saves [ids] to, or takes them out of, Liked Songs. */
-    private suspend fun setSaved(ids: List<String>, saved: Boolean) {
+    /** Saves [ids] to, or takes them out of, the Liked Songs of [account]; fails rather than touch another's. */
+    private suspend fun setSaved(ids: List<String>, saved: Boolean, account: Any? = SpotifyToken.accountIdentity()) {
         runCatching {
             SpotifyLibrary.query(
                 if (saved) SAVE else UNSAVE,
                 buildJsonObject { putJsonArray("libraryItemUris") { ids.forEach { add(spotifyTrackUri(it)) } } },
+                SpotifyLibrary.authHeaders(account),
             )
-        }.getOrElse {
-            call(if (saved) "PUT" else "DELETE", "$API/me/tracks", buildJsonObject { putJsonArray("ids") { ids.forEach(::add) } })
+        }.getOrElse { refused ->
+            if (SpotifyToken.accountIdentity() !== account) throw refused
+            call(
+                if (saved) "PUT" else "DELETE",
+                "$API/me/tracks",
+                buildJsonObject { putJsonArray("ids") { ids.forEach(::add) } },
+                SpotifyLibrary.authHeaders(account),
+            )
         }
     }
 
@@ -674,13 +698,25 @@ object SpotifyAccount {
         putJsonObject("updateListAttributes") { putJsonObject("newAttributes") { putJsonObject("values") { put("name", name) } } }
     }
 
-    private suspend fun call(method: String, url: String, body: JsonObject?): HttpResponse =
-        call(method, url, body?.toString()?.encodeToByteArray(), body?.let { "application/json" })
+    private suspend fun call(method: String, url: String, body: JsonObject?, headers: Map<String, String>? = null): HttpResponse =
+        call(method, url, body?.toString()?.encodeToByteArray(), body?.let { "application/json" }, headers)
 
-    private suspend fun call(method: String, url: String, body: ByteArray?, contentType: String?): HttpResponse {
+    private suspend fun call(
+        method: String,
+        url: String,
+        body: ByteArray?,
+        contentType: String?,
+        headers: Map<String, String>? = null,
+    ): HttpResponse {
         // The web player's full header set: with the bearer alone (no Client-Token) Spotify answers every call 429.
         val response = NetHttp.execute(
-            HttpRequest(url = url, method = method, headers = SpotifyLibrary.authHeaders(), body = body, contentType = contentType),
+            HttpRequest(
+                url = url,
+                method = method,
+                headers = headers ?: SpotifyLibrary.authHeaders(),
+                body = body,
+                contentType = contentType,
+            ),
         )
         if (!response.isSuccessful) {
             throw IllegalStateException("Spotify refused the change (${response.code}): ${response.text().take(300)}")

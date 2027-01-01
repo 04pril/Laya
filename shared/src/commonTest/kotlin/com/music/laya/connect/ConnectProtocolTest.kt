@@ -1,6 +1,7 @@
 package com.music.laya.connect
 
 import com.music.laya.data.listentogether.PartyTrack
+import com.music.laya.data.model.QueueEntryIdentity
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -33,6 +34,8 @@ class ConnectProtocolTest {
             ConnectMessage.Bye(ConnectReason.VERSION),
         )
         messages.forEach { assertEquals(it, ConnectCodec.decode(ConnectCodec.encode(it))) }
+        val withLocalEntry = ConnectMessage.Handoff("h1", playback.copy(localEntry = QueueEntryIdentity("v2", "id", 0)))
+        assertEquals(ConnectMessage.Handoff("h1", playback), ConnectCodec.decode(ConnectCodec.encode(withLocalEntry)))
     }
 
     @Test

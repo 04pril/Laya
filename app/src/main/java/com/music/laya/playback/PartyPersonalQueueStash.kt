@@ -82,25 +82,45 @@ object PartyPersonalQueueStash {
 
     /** Adds [songs] to the end of the stashed queue's own section, to come back with it on leaving. */
     fun append(songs: List<Song>) {
-        val stashed = load() ?: return
-        val at = QueueTimeline.findUserQueueInsertionIndex(stashed.songs, stashed.index, isNext = false)
-        stash(
-            songs = stashed.songs.take(at) + songs + stashed.songs.drop(at),
-            index = stashed.index,
-            positionMs = stashed.positionMs,
-            wasPlaying = stashed.wasPlaying,
-        )
+        val stored = read() ?: return
+        val at = QueueTimeline.findUserQueueInsertionIndex(stored.tracks.map(StoredTrack::toSong), stored.index, isNext = false)
+        write(stored.copy(tracks = stored.tracks.take(at) + partyRows(songs) + stored.tracks.drop(at)))
+    }
+
+    /**
+     * [append] for rows the party's order takes off the player, which nothing else keeps: a listener who
+     * joined with no queue to come back to gets these back, paused.
+     */
+    fun setAside(songs: List<Song>) {
+        if (read() != null) append(songs) else write(StoredQueue(partyRows(songs)))
+    }
+
+    private fun partyRows(songs: List<Song>) = songs.map { StoredTrack.from(it).copy(setAside = true) }
+
+    /**
+     * The listener dismissed the player. What was set aside since joining goes with it; their queue from
+     * before the party is still theirs to come back to, but not to start by itself.
+     */
+    fun onDismissed() {
+        val stored = read() ?: return
+        val before = stored.tracks.filterNot { it.setAside }
+        if (before.isEmpty()) clear() else write(stored.copy(tracks = before, wasPlaying = false))
     }
 
     fun stash(songs: List<Song>, index: Int, positionMs: Long, wasPlaying: Boolean) {
         if (!::prefs.isInitialized || songs.isEmpty()) return
-        val safeIndex = index.coerceIn(songs.indices)
-        val stored = StoredQueue(
-            tracks = songs.map { StoredTrack.from(it) },
-            index = safeIndex,
-            positionMs = positionMs.coerceAtLeast(0L),
-            wasPlaying = wasPlaying,
+        write(
+            StoredQueue(
+                tracks = songs.map { StoredTrack.from(it) },
+                index = index.coerceIn(songs.indices),
+                positionMs = positionMs.coerceAtLeast(0L),
+                wasPlaying = wasPlaying,
+            ),
         )
+    }
+
+    private fun write(stored: StoredQueue) {
+        if (!::prefs.isInitialized) return
         val encoded = runCatching {
             json.encodeToString(StoredQueue.serializer(), stored)
         }.getOrNull() ?: return
@@ -112,12 +132,14 @@ object PartyPersonalQueueStash {
         return prefs.contains(KEY_STASH)
     }
 
-    fun load(): Snapshot? {
+    private fun read(): StoredQueue? {
         if (!::prefs.isInitialized) return null
         val raw = prefs.getString(KEY_STASH, null) ?: return null
-        val stored = runCatching { json.decodeFromString<StoredQueue>(raw) }.getOrNull()
-            ?: return null
-        if (stored.tracks.isEmpty()) return null
+        return runCatching { json.decodeFromString<StoredQueue>(raw) }.getOrNull()?.takeIf { it.tracks.isNotEmpty() }
+    }
+
+    fun load(): Snapshot? {
+        val stored = read() ?: return null
         val songs = stored.tracks.map(StoredTrack::toSong)
         return Snapshot(
             songs = songs,
@@ -163,6 +185,8 @@ object PartyPersonalQueueStash {
         /** The listener's own YouTube Music upload. Left out of the JSON when false, so other tracks don't grow. */
         val upload: Boolean = false,
         val partyCatalogueStatus: PartyCatalogueStatus? = null,
+        /** Queued during the party rather than before it. */
+        val setAside: Boolean = false,
     ) {
         fun toSong(): Song {
             val resolvedTier = tier?.let { runCatching { com.music.laya.data.model.QueueTier.valueOf(it) }.getOrNull() }

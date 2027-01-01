@@ -1,8 +1,10 @@
 package com.music.laya.connect
 
 import com.music.laya.data.listentogether.PartyTrack
+import com.music.laya.data.model.QueueEntryIdentity
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 
 const val PROTOCOL_VERSION: Int = 1
@@ -34,6 +36,8 @@ data class ConnectPlayback(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0,
     val shuffle: Boolean = false,
+    /** The current queue entry on the device that took this snapshot; never sent. */
+    @Transient val localEntry: QueueEntryIdentity? = null,
 ) {
     val track: PartyTrack? get() = queue.getOrNull(index)
 

@@ -86,6 +86,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
     /// Last reported playing state; by the time an interruption is announced iOS has already paused.
     private var wasPlaying = false
     private var wantsPlayback = false
+    /// Whether the track is meant to sound now: paused neither by the listener nor by an interruption.
+    private var shouldSound: Bool { wantsPlayback && !pausedByInterruption }
 
     private var nowPlaying: [String: Any] = [:]
     private var artworkTask: URLSessionDataTask?
@@ -659,6 +661,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             updateFadeTimer()
             activateSession()
             beginPlaybackTiming(PlaybackTiming(request: request, path: "promoted-next"))
+            pausedByInterruption = false
             go()
             updateNowPlayingTiming()
             return true
@@ -737,6 +740,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         TidalHlsServer.shared.ensureListeningAsync()
         onMain(playIntent: true) {
             self.activateSession()
+            // iOS may never announce an interruption's end: from here on the listener wants it playing.
+            self.pausedByInterruption = false
             if self.reopening != nil || self.resumeAfterSeek {
                 self.wantsPlayback = true
                 self.resumeAfterSeek = true
@@ -1215,7 +1220,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         guard item === currentItem else { return }
         // AVFoundation reads some fragmented MP4s as twice their length (see ChunkedResourceLoader.durationHint), so
         // the real end arrives as a failure. That is the track ending, not breaking: move on rather than retry it.
-        if player.status == .failed, !wantsPlayback || pausedByInterruption || !atStatedEnd(item) {
+        // Nothing is retried or moved on from while paused: either would start playing. Kotlin keeps the place for Play.
+        if !shouldSound || (player.status == .failed && !atStatedEnd(item)) {
             return reloadDecks(replaceBoth: false)
         }
         if atStatedEnd(item) { return endByHint(item, reason: "failure near end") }
@@ -1489,7 +1495,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             seekingToMs = pendingSeekMs
             return
         }
-        if let old, old !== now, old === currentItem, player.status == .failed {
+        if let old, old !== now, old === currentItem, player.status == .failed || (hasFailed(old) && !shouldSound) {
             return fail(old, message: "Playback deck failed", httpStatus: 0)
         }
         if let old, old !== now, old === currentItem, hasFailed(old) {
@@ -2214,8 +2220,27 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             f.inn.rate = nudge
         }
         // Verdict bits: 1 = the session moves to the incoming track (Android's HANDOFF_AT), 2 = the blend has run its course.
-        if verdict & 1 != 0 && !f.swapped { swapDecks(f) }
+        if verdict & 1 != 0 && !f.swapped {
+            swapDecks(f)
+            guard fade === f else { return }
+            let stalled = incomingStalled(f)
+            nativeLog("Crossfade: handoff \(incomingState(f))\(stalled ? "; restarting the stalled deck" : "")", warn: stalled)
+            if stalled { f.inn.rate = deckRate(f.inn) }
+        }
         if verdict & 2 != 0 || outEnded { finishFade(f) }
+    }
+
+    private func incomingStalled(_ f: Fade) -> Bool {
+        f.inn.currentItem === f.item && DeckHandoff.incomingStalled(
+            wantsPlayback: wantsPlayback,
+            interrupted: pausedByInterruption,
+            incomingPaused: f.inn.timeControlStatus == .paused,
+            outgoingPlaying: f.out.currentItem != nil && f.out.timeControlStatus == .playing
+        )
+    }
+
+    private func incomingState(_ f: Fade) -> String {
+        "status=\(f.inn.timeControlStatus.rawValue) rate=\(f.inn.rate) at=\(f.inn.currentTime().seconds)s volume=\(f.inn.volume)"
     }
 
     /// Halfway, where the two are equally loud: the incoming track becomes the current one for everything else (Android's HANDOFF_AT).
@@ -2241,19 +2266,21 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
             swapDecks(f)
             guard fade === f else { return }
         }
+        let state = incomingState(f)
+        let stalled = incomingStalled(f)
         IosTransition.shared.end()
         f.out.pause()
         f.out.removeAllItems()
         if let old = f.oldItem { dropItem(old) }
         fade = nil
         // The blend's tempo match ends with it, as Android's finish() puts the incoming player back on the listener's speed.
-        if player.timeControlStatus != .paused {
+        if stalled || player.timeControlStatus != .paused {
             player.rate = skipping ? speed * 4 : speed
         }
         placeNext()
         reportProgress()
         updateNowPlayingTiming()
-        nativeLog("Crossfade: done")
+        nativeLog("Crossfade: done \(state)\(stalled ? "; restarting the stalled deck" : "")", warn: stalled)
     }
 
     /// Nothing faded: the parked track starts now, the old one having run out.
@@ -2411,7 +2438,7 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         let item = currentItem
         let seconds = item?.currentTime().seconds ?? .nan
         let position = pendingSeekMs ?? seekingToMs ?? (seconds.isFinite ? Int64(seconds * 1000) : -1)
-        let resume = wantsPlayback && !pausedByInterruption
+        let resume = shouldSound
         if item != nil {
             stopOnMain(replaceDecks: replaceBoth)
         } else {
@@ -2435,7 +2462,8 @@ final class AVAudioEngineImpl: NSObject, AudioEngine {
         case .ended:
             let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
-            if pausedByInterruption {
+            // Play pressed during the interruption (see resume) may not have sounded: it is due now as well.
+            if pausedByInterruption || (wantsPlayback && !wasPlaying) {
                 if options.contains(.shouldResume) {
                     requestPlaying(true)
                 } else if !wasPlaying {

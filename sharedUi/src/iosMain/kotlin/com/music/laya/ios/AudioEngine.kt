@@ -50,6 +50,25 @@ internal class EntryFailures {
     }
 }
 
+/** The last seek asked for, so one made while a start or retry is still looking up or waiting is not lost to it. */
+internal class LastSeek {
+    private var entry: String? = null
+    private var ms = 0L
+    private var count = 0
+
+    fun record(entry: String, ms: Long) {
+        this.entry = entry
+        this.ms = ms
+        count++
+    }
+
+    /** For an attempt at [entry] beginning now from [at]: read when it is ready, the last seek in that entry since, else [at]. */
+    fun resumePoint(entry: String, at: Long): () -> Long {
+        val before = count
+        return { if (count != before && this.entry == entry) ms else at }
+    }
+}
+
 internal enum class SourceFailure {
     /** Our own loopback server went, or no source served it. */
     NOT_ITS_FAULT,

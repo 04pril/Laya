@@ -28,6 +28,8 @@ import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -80,6 +82,8 @@ internal object AndroidSpotifyHarvest {
         }
 
         return try {
+            // The account may have changed while the route was prepared; its cookie must not reach the shared jar.
+            currentCoroutineContext().ensureActive()
             val cookieManager = CookieManager.getInstance().apply {
                 setAcceptCookie(true)
                 setCookie("$SPOTIFY_ORIGIN/", "sp_dc=$cookie; Domain=.spotify.com; Path=/; Secure")
@@ -164,7 +168,17 @@ internal object AndroidSpotifyHarvest {
                 loadUrl("$SPOTIFY_ORIGIN/")
             }
 
-            withTimeoutOrNull(HARVEST_TIMEOUT_MS) { deferred.await() }
+            withTimeoutOrNull(HARVEST_TIMEOUT_MS) {
+                // Immediate: a disconnect cuts the page off before it clears the cookies the page could set again.
+                withContext(Dispatchers.Main.immediate) {
+                    try {
+                        deferred.await()
+                    } catch (cancelled: CancellationException) {
+                        view.cutNetwork()
+                        throw cancelled
+                    }
+                }
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

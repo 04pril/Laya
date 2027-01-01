@@ -1,5 +1,6 @@
 package com.music.laya.connect
 
+import com.music.laya.data.model.QueueEntryIdentity
 import kotlinx.coroutines.flow.Flow
 
 data class ConnectIdentity(
@@ -38,9 +39,11 @@ interface ConnectStore {
 }
 
 interface ConnectPlayer {
+    /** Sets [ConnectPlayback.localEntry] from the whole local queue, not the window sent to a peer. */
     suspend fun snapshot(): ConnectPlayback?
     suspend fun apply(playback: ConnectPlayback): String?
-    suspend fun pause()
+    /** With [localEntry], pauses only while that entry is still current. */
+    suspend fun pause(localEntry: QueueEntryIdentity? = null)
     suspend fun control(action: ConnectAction, positionMs: Long?)
     fun refusal(): String? = null
     suspend fun sendBlocker(): String? = null

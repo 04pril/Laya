@@ -6,9 +6,12 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.music.laya.data.listentogether.ListenTogether
+import com.music.laya.data.model.QueueEntryIdentity
 import com.music.laya.playback.PlaybackService
+import com.music.laya.playback.QueueCoordinator.asQueueEntry
 import com.music.laya.playback.QueueShuffle
 import com.music.laya.playback.beginRadioQueue
+import com.music.laya.playback.currentQueueEntryIdentity
 import com.music.laya.playback.toMediaItem
 import com.music.laya.playback.toQueueSong
 import com.music.laya.playback.toSong
@@ -35,6 +38,9 @@ internal class AndroidConnectPlayer(private val context: Context) : ConnectPlaye
         override fun onEvents(player: Player, events: Player.Events) {
             if (events.containsAny(
                     Player.EVENT_IS_PLAYING_CHANGED,
+                    // Pausing while buffering leaves isPlaying false throughout.
+                    Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                    Player.EVENT_PLAYBACK_STATE_CHANGED,
                     Player.EVENT_MEDIA_ITEM_TRANSITION,
                     Player.EVENT_POSITION_DISCONTINUITY,
                     Player.EVENT_TIMELINE_CHANGED,
@@ -90,7 +96,7 @@ internal class AndroidConnectPlayer(private val context: Context) : ConnectPlaye
             positionMs = player.currentPosition.coerceAtLeast(0),
             currentDurationMs = player.duration.takeIf { it > 0 } ?: 0L,
             shuffle = QueueShuffle.enabled.value,
-        )
+        )?.copy(localEntry = player.currentQueueEntryIdentity())
     }
 
     override suspend fun sendBlocker(): String? = withContext(Dispatchers.Main) {
@@ -106,7 +112,9 @@ internal class AndroidConnectPlayer(private val context: Context) : ConnectPlaye
     override suspend fun apply(playback: ConnectPlayback): String? {
         val safe = ConnectTracks.sanitizeIncoming(playback) ?: return ConnectReason.LOCAL_TRACK
         val target = safe.track?.videoId ?: return ConnectReason.LOCAL_TRACK
-        val items = withContext(Dispatchers.Default) { safe.queue.map { it.toQueueSong().toMediaItem() } }
+        val items = withContext(Dispatchers.Default) {
+            safe.queue.map { it.toQueueSong().let { song -> song.asQueueEntry(song.queueTier).toMediaItem() } }
+        }
         var appliedOnMain = false
         return try {
             withContext(Dispatchers.Main) {
@@ -175,10 +183,11 @@ internal class AndroidConnectPlayer(private val context: Context) : ConnectPlaye
         }
     }
 
-    override suspend fun pause() = withContext(Dispatchers.Main) {
+    override suspend fun pause(localEntry: QueueEntryIdentity?) = withContext(Dispatchers.Main) {
         if (refusal() != null) return@withContext
         val player = controller() ?: return@withContext
         if (refusal() != null) return@withContext
+        if (localEntry != null && player.currentQueueEntryIdentity() != localEntry) return@withContext
         player.pause()
     }
 

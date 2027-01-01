@@ -9,6 +9,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.music.laya.data.model.QueueEntryIdentity
 import com.music.laya.data.model.QueueTier
+import com.music.laya.data.model.queueEntryIdentityAt
 import kotlinx.coroutines.guava.await
 
 /** Removes queue rows by [QueueEntryIdentity]; answers with an [EXTRA_QUEUE_UNDO_TOKEN]. */
@@ -32,6 +33,16 @@ private fun sameEntry(a: MediaItem, b: MediaItem): Boolean =
     a === b || (a.queueEntryId != null && a.queueEntryId == b.queueEntryId && a.mediaId == b.mediaId)
 
 private val Player.items: List<MediaItem> get() = (0 until mediaItemCount).map(::getMediaItemAt)
+
+/** The playing entry, which keeps its identity while rows around it move its index. Null in an empty queue. */
+internal fun Player.currentQueueEntryIdentity(): QueueEntryIdentity? {
+    // Read in place: only the rows ahead of the playing one are looked at.
+    val rows = object : AbstractList<MediaItem>() {
+        override val size get() = mediaItemCount
+        override fun get(index: Int): MediaItem = getMediaItemAt(index)
+    }
+    return queueEntryIdentityAt(rows, currentMediaItemIndex, { it.mediaId }, { it.queueEntryId })
+}
 
 /**
  * The service's half of the queue screen's edits, applied to the session's
@@ -86,14 +97,14 @@ internal class QueueScreenEdits {
     private fun failed() = SessionResult(SessionResult.RESULT_ERROR_UNKNOWN)
 }
 
-private fun List<QueueEntryIdentity>.toBundle(): Bundle = bundleOf(
+internal fun List<QueueEntryIdentity>.toBundle(): Bundle = bundleOf(
     EXTRA_QUEUE_MEDIA_IDS to ArrayList(map { it.mediaId }),
     // ponytail: "" stands for no entry id; real ids are UUIDs, never empty.
     EXTRA_QUEUE_ENTRY_IDS to ArrayList(map { it.queueEntryId.orEmpty() }),
     EXTRA_QUEUE_OCCURRENCES to map { it.occurrence }.toIntArray(),
 )
 
-private fun Bundle.queueEntryIdentities(): List<QueueEntryIdentity>? {
+internal fun Bundle.queueEntryIdentities(): List<QueueEntryIdentity>? {
     val mediaIds = getStringArrayList(EXTRA_QUEUE_MEDIA_IDS) ?: return null
     val entryIds = getStringArrayList(EXTRA_QUEUE_ENTRY_IDS) ?: return null
     val occurrences = getIntArray(EXTRA_QUEUE_OCCURRENCES) ?: return null

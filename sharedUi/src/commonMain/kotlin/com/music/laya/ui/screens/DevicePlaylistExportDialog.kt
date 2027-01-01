@@ -10,12 +10,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -23,16 +19,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import com.music.laya.data.model.Song
-import com.music.laya.data.spotify.DevicePlaylistExport
 import com.music.laya.sharedui.resources.*
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 
-private enum class ExportStep(val heading: StringResource) {
+internal enum class ExportStep(val heading: StringResource) {
     Empty(Res.string.playlist_export_empty),
     Confirm(Res.string.export_to_ytm),
     AccountMismatch(Res.string.playlist_export_not_started),
@@ -42,6 +35,7 @@ private enum class ExportStep(val heading: StringResource) {
     Unconfirmed(Res.string.playlist_export_unconfirmed),
 }
 
+/** An export that ends with this dialog. A screen that can be rebuilt under it passes a retained state instead. */
 @Composable
 fun DevicePlaylistExportDialog(
     title: String,
@@ -50,42 +44,25 @@ fun DevicePlaylistExportDialog(
     onDismiss: () -> Unit,
     onCreated: (String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope { Dispatchers.Main.immediate }
     // Keep the confirmed selection stable even if the parent refreshes its library.
-    val playlistTitle = remember { title }
-    val plan = remember { DevicePlaylistExport.plan(songs) }
-    val eligible = plan.videoIds.size
-    val scope = rememberCoroutineScope()
-    var step by remember { mutableStateOf(if (eligible == 0) ExportStep.Empty else ExportStep.Confirm) }
-    var added by remember { mutableIntStateOf(0) }
-    val creating = step == ExportStep.Creating
-    val dismiss = { if (step != ExportStep.Creating) onDismiss() }
+    val export = remember { DevicePlaylistExportState(title, songs, scope) }
+    DevicePlaylistExportDialog(export, isCurrentAccount, onDismiss, onCreated)
+}
 
-    fun submit() {
-        if (step != ExportStep.Confirm) return
-        step = ExportStep.Creating
-        scope.launch(Dispatchers.Main.immediate) {
-            if (!isCurrentAccount()) {
-                step = ExportStep.AccountMismatch
-                return@launch
-            }
-            val result = try {
-                DevicePlaylistExport.export(playlistTitle, plan)
-            } catch (_: Exception) {
-                ensureActive()
-                step = ExportStep.Unconfirmed
-                return@launch
-            }
-            ensureActive()
-            val id = result.playlistId
-            added = result.added
-            step = when {
-                id == null -> ExportStep.Unconfirmed
-                result.complete -> ExportStep.Created
-                else -> ExportStep.Incomplete
-            }
-            if (id != null && isCurrentAccount()) onCreated(id)
-        }
-    }
+@Composable
+fun DevicePlaylistExportDialog(
+    export: DevicePlaylistExportState,
+    isCurrentAccount: () -> Boolean,
+    onDismiss: () -> Unit,
+    onCreated: (String) -> Unit,
+) {
+    val playlistTitle = export.title
+    val eligible = export.plan.videoIds.size
+    val step = export.step
+    val added = export.added
+    val creating = step == ExportStep.Creating
+    val dismiss = { if (export.step != ExportStep.Creating) onDismiss() }
 
     AlertDialog(
         onDismissRequest = dismiss,
@@ -111,14 +88,16 @@ fun DevicePlaylistExportDialog(
                 }
                 Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 if (step == ExportStep.Confirm || step == ExportStep.Empty) {
-                    Text(stringResource(Res.string.playlist_export_counts, eligible, plan.skipped))
+                    Text(stringResource(Res.string.playlist_export_counts, eligible, export.plan.skipped))
                 }
                 if (creating) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
             if (step == ExportStep.Confirm) {
-                TextButton(onClick = ::submit) { Text(stringResource(Res.string.create_playlist)) }
+                TextButton(onClick = { export.submit(isCurrentAccount, onCreated) }) {
+                    Text(stringResource(Res.string.create_playlist))
+                }
             } else if (!creating) {
                 TextButton(onClick = dismiss) { Text(stringResource(Res.string.close)) }
             }

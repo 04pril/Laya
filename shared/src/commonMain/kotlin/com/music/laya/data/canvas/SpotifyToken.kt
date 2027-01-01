@@ -7,6 +7,12 @@ import com.music.laya.platform.NetHttp
 import com.music.laya.platform.currentTimeMillis
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.concurrent.Volatile
@@ -40,7 +46,10 @@ object SpotifyToken {
     /** What a harvest yields: the bearer, when it dies, and the client id the client token needs. */
     class Harvested(val token: String, val expiresAt: Long, val clientId: String?)
 
-    /** Mints a logged-in web-player token for the `sp_dc` cookie, or null on failure/timeout. Never throws. */
+    /**
+     * Mints a logged-in web-player token for the `sp_dc` cookie, or null on failure/timeout. Never throws, except when
+     * cancelled: [invalidate] cancels it, and it must not touch the browser's session after that.
+     */
     @Volatile var harvester: (suspend (cookie: String) -> Harvested?)? = null
     @Volatile var os = "unknown"
     @Volatile var osVersion = ""
@@ -55,6 +64,8 @@ object SpotifyToken {
     private val accountGuard = SynchronizedObject()
     private val clientTokenGuard = SynchronizedObject()
     private var accountSession: AccountSession? = null
+    // Not part of AccountSession: currentAccount() may replace that before invalidate() runs.
+    private var activeHarvest: Job? = null
     private var cachedSession: SessionInfo? = null
 
     private class AccountSession(val cookieDigest: ByteString) {
@@ -70,8 +81,12 @@ object SpotifyToken {
     private data class SessionInfo(val clientVersion: String, val deviceId: String)
     internal class ClientGrant(val token: String, val ttlSeconds: Long)
 
-    fun invalidate() = synchronized(accountGuard) {
-        accountSession = null
+    fun invalidate() {
+        val stale = synchronized(accountGuard) {
+            accountSession = null
+            activeHarvest
+        }
+        stale?.cancel()
     }
 
     // Called under accountGuard. Object identity also distinguishes sign-ins that reuse a cookie.
@@ -84,6 +99,9 @@ object SpotifyToken {
         return accountSession?.takeIf { it.cookieDigest == digest }
             ?: AccountSession(digest).also { accountSession = it }
     }
+
+    /** The sign-in requests go out as now: another object after [invalidate] or a cookie change, null without a cookie. */
+    fun accountIdentity(): Any? = synchronized(accountGuard) { currentAccount() }
 
     /**
      * The current bearer token, or null when there is no cookie to mint one
@@ -117,7 +135,23 @@ object SpotifyToken {
             }
 
             Log.d(TAG, "harvesting web player token")
-            val harvested = harvest(cookie)
+            val harvested = try {
+                coroutineScope {
+                    val job = coroutineContext.job
+                    synchronized(accountGuard) {
+                        if (currentAccount() !== account) return@coroutineScope null
+                        activeHarvest = job
+                    }
+                    try {
+                        harvest(cookie)
+                    } finally {
+                        synchronized(accountGuard) { activeHarvest = null }
+                    }
+                }
+            } catch (_: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                null
+            }
 
             synchronized(accountGuard) {
                 if (currentAccount() !== account) return@withLock null

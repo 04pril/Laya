@@ -137,6 +137,7 @@ import com.music.laya.data.model.SearchResult
 import com.music.laya.data.model.BrowseItem
 import com.music.laya.data.model.ShelfItem
 import com.music.laya.data.model.artworkAt
+import com.music.laya.data.model.QueueEntryIdentity
 import com.music.laya.data.model.QueueTier
 import com.music.laya.data.sources.SourceRegistry
 import com.music.laya.download.Downloads
@@ -150,6 +151,7 @@ import com.music.laya.data.LosslessMissReason
 import com.music.laya.data.LosslessOutcomes
 import com.music.laya.data.NerdStats
 import com.music.laya.data.TrackLog
+import com.music.laya.connect.ConnectTracks
 import com.music.laya.data.discord.DiscordRPC
 import com.music.laya.data.discord.discordAudioQualityLine
 import com.music.laya.data.innertube.PlaybackTracker
@@ -258,6 +260,22 @@ private const val DIRECT_URGENT_MS = 10_000L
 
 /** Start playing once the swapped-in version is in place: the caller paused while it resolved. */
 const val EXTRA_SWAP_PLAY = "laya.swap.play"
+/** The [pauseCount] that caller's own pause made: a higher one is somebody else's, and stands. */
+const val EXTRA_SWAP_LAST_PAUSE = "laya.swap.last_pause"
+/** The queue entry the version was found for; nothing is swapped once another one is playing. */
+const val EXTRA_SWAP_FROM = "laya.swap.from"
+
+/**
+ * Pauses so far, asked for or imposed; main thread only. A version switch that paused playback to
+ * wait starts it again only while its own pause is the last one.
+ */
+internal var pauseCount = 0
+    private set
+
+/** Counts a pause about to be asked of [player] when it is paused already and will report no change. */
+private fun countRepeatedPause(player: Player) {
+    if (!player.playWhenReady) pauseCount++
+}
 
 /** Session command used by the media notification's and the 4×1 widget's Favorite button. */
 /** How long the service may stay in the foreground, paused, while the watch plays. */
@@ -378,6 +396,7 @@ internal data class ParkedPlayback(
     val errorCodeName: String,
     val reason: ParkedReason = ParkedReason.INTERRUPTED,
     val retryRequested: Boolean = false,
+    val recovered: Boolean = false,
 ) {
     fun awaitsRetry(currentMediaId: String?): Boolean = currentMediaId == mediaId && !retryRequested
 
@@ -385,7 +404,7 @@ internal data class ParkedPlayback(
         if (awaitsRetry(currentMediaId)) copy(retryRequested = true) else null
 
     fun errorFor(currentMediaId: String?): String? =
-        errorCodeName.takeIf { currentMediaId == mediaId }
+        errorCodeName.takeIf { currentMediaId == mediaId && !recovered }
 }
 
 private val parkedPlaybackState = MutableStateFlow<ParkedPlayback?>(null)
@@ -529,18 +548,27 @@ class PlaybackService : MediaLibraryService() {
      * [YtMusicRepository.browseSongs] for Liked Music cached for Android Auto's browse tree.
      */
     private var cachedLiked: Pair<Long, List<Song>>? = null
-    private var cachedLikedCookie: String? = null
+    private var cachedLikedSession: LikeState.Session? = null
     private val likedMutex = Mutex()
     private val LIKED_CACHE_TTL_MS = 60_000L
 
+    /** False while a sign-in is being validated: requests are then signed as a login not saved yet. */
+    private fun requestsUseSavedAccount(): Boolean {
+        val saved = com.music.laya.auth.AuthStore(this).activeSession ?: return false
+        val profile = saved.profiles.firstOrNull { it.profileId == saved.activeProfileId }
+        return com.music.laya.data.innertube.Innertube.playlistWriteIdentityMatches(
+            saved.cookie, profile?.pageId, profile?.dataSyncId, profile?.authUser,
+        )
+    }
+
     private suspend fun cachedLikedSongs(): List<Song> = likedMutex.withLock {
-        val cookie = com.music.laya.data.innertube.Innertube.cookie
-        if (cookie == null) {
+        val session = LikeState.currentSession()
+        if (com.music.laya.data.innertube.Innertube.cookie == null) {
             cachedLiked = null
-            cachedLikedCookie = null
+            cachedLikedSession = null
             return emptyList()
         }
-        if (cachedLikedCookie != null && cachedLikedCookie != cookie) {
+        if (cachedLikedSession?.let(LikeState::isCurrent) != true) {
             cachedLiked = null
         }
         cachedLiked?.let { (at, songs) ->
@@ -566,10 +594,12 @@ class PlaybackService : MediaLibraryService() {
             emptyList()
         }
         if (songs.isNotEmpty()) {
+            // Fetched for a listener who has since left, or as a login that may yet be refused.
+            if (!requestsUseSavedAccount() || !LikeState.isCurrent(session)) return emptyList()
             cachedLiked = SystemClock.elapsedRealtime() to songs
-            cachedLikedCookie = cookie
+            cachedLikedSession = session
             songs.forEach { songCache[it.videoId] = it }
-            LikeState.seedLiked(songs.mapTo(HashSet()) { it.videoId })
+            LikeState.seedLiked(songs.mapTo(HashSet()) { it.videoId }, session)
         }
         songs
     }
@@ -640,8 +670,7 @@ class PlaybackService : MediaLibraryService() {
     private fun snapshotRecents(): List<Song> = cachedRecents?.second.orEmpty()
     private fun snapshotQuickPicks(): List<Song> = cachedQuickPicks?.second.orEmpty()
     private fun snapshotLiked(): List<Song> {
-        val cookie = com.music.laya.data.innertube.Innertube.cookie
-        return if (cookie != null && cookie == cachedLikedCookie) cachedLiked?.second.orEmpty() else emptyList()
+        return if (cachedLikedSession?.let(LikeState::isCurrent) == true) cachedLiked?.second.orEmpty() else emptyList()
     }
     private fun snapshotPlaylistCards(): List<ShelfItem> {
         val cookie = com.music.laya.data.innertube.Innertube.cookie
@@ -1151,8 +1180,8 @@ class PlaybackService : MediaLibraryService() {
     private var persistedQueueStart = 0
 
     /**
-     * What AutoPlay had queued when repeat-all was switched on, held so
-     * switching it off again puts back the same tracks rather than a fresh
+     * What AutoPlay had queued when repeat paused it, held so
+     * resuming puts back the same tracks rather than a fresh
      * mix.
      *
      * Repeat-all loops the queue as it stands, so AutoPlay's endless supply of
@@ -1174,12 +1203,8 @@ class PlaybackService : MediaLibraryService() {
      */
     private var repeatAllStashSeed: String? = null
 
-    /**
-     * The last repeat mode seen, so [onRepeatModeChanged] can tell which
-     * direction the change went in: the callback reports where the player has
-     * arrived, and leaving repeat-all is the half that has to restore.
-     */
-    private var lastRepeatMode = Player.REPEAT_MODE_OFF
+    // The previous effective policy may differ from the current preference.
+    private var autoplayPausedByRepeat = false
 
     /**
      * Every song AutoPlay has offered or played this service instance, kept
@@ -1320,6 +1345,7 @@ class PlaybackService : MediaLibraryService() {
          * on the audio, which is what the media notification shows too.
          */
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) pauseCount++
             sessionPlayIntent?.forwarded(playWhenReady)
             player?.let {
                 PlaybackStartupDiagnostics.log(
@@ -1487,6 +1513,10 @@ class PlaybackService : MediaLibraryService() {
                 about = exoPlayer.currentMediaItem?.mediaId,
                 persistence = StartupPersistence.WINDOW,
             )
+            // A retry that finishes loading while paused never reports isPlaying.
+            if (state == Player.STATE_READY) {
+                parkedPlaybackState.value = parkedPlaybackState.value?.copy(recovered = true)
+            }
             if (state == Player.STATE_ENDED) {
                 SleepTimer.cancel()
                 // The queue ran dry, so no transition will ever close the last
@@ -1517,40 +1547,15 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onRepeatModeChanged(repeatMode: Int) {
-            val previous = lastRepeatMode
-            lastRepeatMode = repeatMode
             speakers.onLocalRepeatChanged(repeatMode)
             player?.let { WearBridge.republish(this@PlaybackService, it) }
             // Repeat-one makes the "next" track this one again.
             player?.let { activeLoudness().nextMediaId = nextMediaIdOf(it) }
-            // Repeat-all loops the queue as it stands; AutoPlay's tracks are the
-            // opposite of that — an endless supply of new ones — so they come
-            // back out first, and native REPEAT_MODE_ALL then wraps a plain
-            // queue exactly as it should. [loadAutoplayForCurrentTrack] leaves
-            // it alone for as long as repeat-all stays on.
-            //
-            // Done here rather than in the UI that used to do it because this is
-            // the only place that sees the *previous* mode, and taking the
-            // tracks back is only half the job: they have to go in again when
-            // the loop ends, or a listener who cycles repeat on and straight
-            // back off is left with a queue that simply stops after the playing
-            // track.
-            when {
-                isAutoplayPausedByRepeat(repeatMode) -> {
-                    stashAutoplayTracks()
-                    // A bounded context may retain physical history before its
-                    // final current item. Materialise the logical next cycle
-                    // before native repeat-all can wrap into that history.
-                    // The scheduler defers this append while crossfade owns
-                    // the players and applies it at settlement.
-                    if (repeatMode == Player.REPEAT_MODE_ALL && boundedContextWindow != null) {
-                        scheduleBoundedContextTopUp()
-                    }
-                }
-                isAutoplayPausedByRepeat(previous) -> restoreAutoplayTracks()
+            updateAutoplayRepeatPause(isAutoplayPausedByRepeat(repeatMode, AppSettings.keepAutoplayInRepeatOne.value))
+            // Materialise the logical next cycle before native repeat-all can wrap into physical history.
+            if (boundedContextWindow != null && repeatMode == Player.REPEAT_MODE_ALL) {
+                scheduleBoundedContextTopUp()
             }
-            // Turning repeat back off can leave the current item at the end
-            // of the queue, which is the same trigger as a normal transition.
             loadAutoplayForCurrentTrack()
         }
 
@@ -2412,10 +2417,8 @@ class PlaybackService : MediaLibraryService() {
             about = restoredMediaId,
             persistence = StartupPersistence.TRIGGER,
         )
+        updateAutoplayRepeatPause(isAutoplayPausedByRepeat(exoPlayer.repeatMode, AppSettings.keepAutoplayInRepeatOne.value))
         if (restored) {
-            if (isAutoplayPausedByRepeat(exoPlayer.repeatMode)) {
-                stashAutoplayTracks()
-            }
             publishWidgetState()
         } else {
             MediaWidgetSnapshot.save(this, MediaWidgetSnapshot.EMPTY)
@@ -2423,7 +2426,6 @@ class PlaybackService : MediaLibraryService() {
         }
         // History pings fire once a track is actually audible — both when
         // playback starts and when the queue moves on while already playing.
-        lastRepeatMode = exoPlayer.repeatMode
         exoPlayer.addListener(playbackListener)
         // After the player exists and before the session is built: the
         // session's wrapper reports the user's actions to it.
@@ -2447,7 +2449,7 @@ class PlaybackService : MediaLibraryService() {
                 }
                 null
             } else player
-        }.also { it.start() }
+        }.also { it.start(::onPartyLeft) }
         // AutoPlay has one shared supplier in a party. The host supplies it
         // while connected; if they disappear, the lowest stable connected member
         // ID takes over. That election is deterministic on every phone, so two
@@ -2472,7 +2474,6 @@ class PlaybackService : MediaLibraryService() {
                 .distinctUntilChanged()
                 .collect { current ->
                     if (previous != current) invalidateSourceReopens()
-                    if (previous.first && !current.first) rebuildBoundedContextAfterParty()
                     previous = current
                 }
         }
@@ -2485,6 +2486,17 @@ class PlaybackService : MediaLibraryService() {
                     dropAutoplayTracksFromQueue(keep = size)
                     loadAutoplayForCurrentTrack()
                 }
+            }
+        }
+        scope.launch {
+            AppSettings.keepAutoplayInRepeatOne.collect { keepInRepeatOne ->
+                val repeatMode = player?.repeatMode ?: return@collect
+                if (repeatMode != Player.REPEAT_MODE_ONE) return@collect
+                val paused = isAutoplayPausedByRepeat(repeatMode, keepInRepeatOne)
+                if (paused == autoplayPausedByRepeat) return@collect
+                updateAutoplayRepeatPause(paused)
+                loadAutoplayForCurrentTrack()
+                refreshCustomLayouts()
             }
         }
         loadAutoplayForCurrentTrack()
@@ -2535,7 +2547,11 @@ class PlaybackService : MediaLibraryService() {
         deferPlayToParty = { partySync?.shouldDeferPlay() == true },
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
         requestParkedPlaybackRetry = { requestParkedPlaybackRetry(player) },
-        onCastTakeover = ::dropParkedPlayback,
+        onCastTakeover = {
+            // A pending local version swap must not wake the phone after the watch or Cast takes over.
+            countRepeatedPause(player)
+            dropParkedPlayback()
+        },
         cast = speakers,
         logTransport = ::logStartupTransport,
     ) { lastPublishedSubtitle }
@@ -2818,12 +2834,32 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun smoothSwapCurrentTrackVersion(
         requestedMediaItem: MediaItem,
+        from: QueueEntryIdentity? = null,
         onSwapCommitted: (() -> Unit)? = null,
     ) {
         val activePlayer = player ?: return
-        val currentIndex = activePlayer.currentMediaItemIndex
-        if (currentIndex !in 0 until activePlayer.mediaItemCount) return
         val currentItem = activePlayer.currentMediaItem ?: return
+        // Not told by its index: a queue just started gets its history added ahead of the playing entry.
+        val entry = activePlayer.currentQueueEntryIdentity()
+        if (from != null && entry != from) {
+            TrackLog.d("Laya", "version swap ignored: another entry is playing", about = currentItem.mediaId)
+            return
+        }
+        // Read again only when the queue or the index has changed: the fade asks on every tick.
+        var checkedTimeline = activePlayer.currentTimeline
+        var checkedIndex = activePlayer.currentMediaItemIndex
+        var onEntry = true
+        fun stillPlaying(): Boolean {
+            if (player !== activePlayer) return false
+            val timeline = activePlayer.currentTimeline
+            val index = activePlayer.currentMediaItemIndex
+            if (timeline !== checkedTimeline || index != checkedIndex) {
+                checkedTimeline = timeline
+                checkedIndex = index
+                onEntry = activePlayer.currentQueueEntryIdentity() == entry
+            }
+            return onEntry
+        }
         // Listen Together plays the one track every member has, and a version
         // swap is a purely local choice about which cut of it to hear — see
         // [ListenTogether]'s own note on why Automix stays off in a party for
@@ -2866,13 +2902,11 @@ class PlaybackService : MediaLibraryService() {
                     0L
                 }
 
-                if (player !== activePlayer ||
-                    activePlayer.currentMediaItemIndex != currentIndex ||
-                    activePlayer.currentMediaItem?.mediaId != sourceSong.videoId
-                ) {
+                if (!stillPlaying()) {
                     swappingMediaId = null
                     return@launch
                 }
+                val currentIndex = activePlayer.currentMediaItemIndex
 
                 val standbyPlayer = spare
                 // Crossfade is unconditional: the setting that used to gate it
@@ -2920,9 +2954,7 @@ class PlaybackService : MediaLibraryService() {
             val timeoutAt = SystemClock.elapsedRealtime() + 7_000L
             var isReady = false
             while (isActive && SystemClock.elapsedRealtime() < timeoutAt) {
-                if (player !== activePlayer ||
-                    activePlayer.currentMediaItemIndex != currentIndex
-                ) {
+                if (!stillPlaying()) {
                     // Active player moved to another track or was changed
                     standbyPlayer.stop()
                     standbyPlayer.clearMediaItems()
@@ -2947,10 +2979,11 @@ class PlaybackService : MediaLibraryService() {
                 standbyPlayer.clearMediaItems()
                 standbyPlayer.volume = 1f
                 swappingMediaId = null
+                if (!stillPlaying()) return@launch
+                val liveIndex = activePlayer.currentMediaItemIndex
                 val pos = (activePlayer.currentPosition + alignmentOffsetMs).coerceAtLeast(0L)
-                activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
-                activePlayer.seekTo(currentIndex, pos)
-                if (wasPlaying) activePlayer.play()
+                activePlayer.replaceMediaItem(liveIndex, targetMediaItem)
+                activePlayer.seekTo(liveIndex, pos)
                 onSwapCommitted?.invoke()
                 onTrackBecameCurrent(
                     targetMediaItem,
@@ -3017,7 +3050,7 @@ class PlaybackService : MediaLibraryService() {
                     val elapsed = SystemClock.elapsedRealtime() - fadeStart
                     val progress = (elapsed.toFloat() / swapCrossfadeMs).coerceIn(0f, 1f)
 
-                    if (player !== activePlayer || activePlayer.currentMediaItemIndex != currentIndex) {
+                    if (!stillPlaying()) {
                         standbyPlayer.stop()
                         standbyPlayer.clearMediaItems()
                         standbyPlayer.volume = 1f
@@ -3044,6 +3077,9 @@ class PlaybackService : MediaLibraryService() {
                     if (progress >= 1f) break
                     delay(16)
                 }
+
+                // The queue may have been filled in or edited around this entry since the standby copied it.
+                QueueShuffle.matchRowsAround(standbyPlayer, currentIndex, activePlayer)
 
                 // Adopt incoming player cleanly
                 adoptPlayerForVersionSwap(outgoing = activePlayer, incoming = standbyPlayer)
@@ -3800,6 +3836,14 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun onPartyLeft() {
+        val exoPlayer = player ?: return
+        rebuildBoundedContextAfterParty()
+        val paused = isAutoplayPausedByRepeat(exoPlayer.repeatMode, AppSettings.keepAutoplayInRepeatOne.value)
+        updateAutoplayRepeatPause(paused, reapply = true)
+        loadAutoplayForCurrentTrack()
+    }
+
     /** Re-establishes the local bounded projection after PartySync gives up ownership. */
     private fun rebuildBoundedContextAfterParty() {
         val exoPlayer = player ?: return
@@ -3852,7 +3896,7 @@ class PlaybackService : MediaLibraryService() {
         val party = ListenTogether.state.value
         val currentlyEnabled = autoplayEnabled(party)
         val repeatMode = exoPlayer?.repeatMode ?: Player.REPEAT_MODE_OFF
-        val decision = resolveAutoplayToggle(currentlyEnabled, repeatMode)
+        val decision = resolveAutoplayToggle(currentlyEnabled, repeatMode, AppSettings.keepAutoplayInRepeatOne.value)
         AppSettings.setAutoplay(decision.autoplayEnabled)
         if (decision.clearRepeat) {
             AppSettings.setRepeatMode(Player.REPEAT_MODE_OFF)
@@ -3905,7 +3949,7 @@ class PlaybackService : MediaLibraryService() {
         val exoPlayer = player ?: return
         val party = ListenTogether.state.value
         if (!autoplayEnabled(party) ||
-            isAutoplayPausedByRepeat(exoPlayer.repeatMode) ||
+            isAutoplayPausedByRepeat(exoPlayer.repeatMode, AppSettings.keepAutoplayInRepeatOne.value) ||
             (party.inParty && autoplaySupplierId(party) != party.you?.memberId)
         ) {
             return
@@ -3936,7 +3980,7 @@ class PlaybackService : MediaLibraryService() {
                 val activePlayer = player ?: return@launch
                 val activeParty = ListenTogether.state.value
                 if (!autoplayEnabled(activeParty) ||
-                    isAutoplayPausedByRepeat(activePlayer.repeatMode) ||
+                    isAutoplayPausedByRepeat(activePlayer.repeatMode, AppSettings.keepAutoplayInRepeatOne.value) ||
                     activePlayer.currentMediaItem?.mediaId != current.videoId ||
                     activePlayer.currentMediaItem?.queueEntryId != current.queueEntryId ||
                     (activeParty.inParty && autoplaySupplierId(activeParty) != activeParty.you?.memberId)
@@ -3963,7 +4007,7 @@ class PlaybackService : MediaLibraryService() {
                 val latestPlayer = player ?: return@launch
                 val latestParty = ListenTogether.state.value
                 if (!autoplayEnabled(latestParty) ||
-                    isAutoplayPausedByRepeat(latestPlayer.repeatMode) ||
+                    isAutoplayPausedByRepeat(latestPlayer.repeatMode, AppSettings.keepAutoplayInRepeatOne.value) ||
                     latestPlayer.currentMediaItem?.mediaId != current.videoId ||
                     latestPlayer.currentMediaItem?.queueEntryId != current.queueEntryId ||
                     (latestParty.inParty && autoplaySupplierId(latestParty) != latestParty.you?.memberId)
@@ -4076,7 +4120,7 @@ class PlaybackService : MediaLibraryService() {
         val exoPlayer = player ?: return
         if (!autoplayQueueNeedsRefresh(
                 enabled = autoplayEnabled(ListenTogether.state.value),
-                repeatAll = isAutoplayPausedByRepeat(exoPlayer.repeatMode),
+                repeatAll = isAutoplayPausedByRepeat(exoPlayer.repeatMode, AppSettings.keepAutoplayInRepeatOne.value),
                 currentIndex = exoPlayer.currentMediaItemIndex,
                 itemCount = exoPlayer.mediaItemCount,
                 loadInProgress = autoplayLoadJob?.isActive == true,
@@ -4199,7 +4243,7 @@ class PlaybackService : MediaLibraryService() {
         return BoundedQueuePlanner.autoplayEligible(
             window = window,
             continuationState = snapshot.continuationState,
-            repeatAll = isAutoplayPausedByRepeat(exoPlayer.repeatMode),
+            repeatAll = isAutoplayPausedByRepeat(exoPlayer.repeatMode, AppSettings.keepAutoplayInRepeatOne.value),
             hasPendingTail = boundedPendingTail.isNotEmpty(),
         )
     }
@@ -4225,14 +4269,24 @@ class PlaybackService : MediaLibraryService() {
         return dropped
     }
 
-    /** Clears the queue's AutoPlay tail for the duration of repeat-all, keeping it to put back. */
+    private fun updateAutoplayRepeatPause(paused: Boolean, reapply: Boolean = false) {
+        val wasPaused = autoplayPausedByRepeat
+        autoplayPausedByRepeat = paused
+        when {
+            paused -> {
+                autoplayLoadJob?.cancel()
+                autoplayLoadJob = null
+                autoplaySeed = null
+                stashAutoplayTracks()
+            }
+            wasPaused || reapply -> restoreAutoplayTracks()
+        }
+    }
+
+    /** Sets aside the personal queue's AutoPlay tail while repeat pauses it. */
     private fun stashAutoplayTracks() {
         val exoPlayer = player ?: return
-        // Only ever taken once per stretch of repeat-all: cycling
-        // OFF -> ALL -> ONE -> OFF sets the mode three times, and the second
-        // and third of those must not overwrite a full stash with the empty
-        // queue tail the first one left behind.
-        if (repeatAllStash.isNotEmpty()) return
+        if (ListenTogether.state.value.inParty || repeatAllStash.isNotEmpty()) return
         val dropped = dropAutoplayTracksFromQueue()
         if (dropped.isEmpty()) return
         repeatAllStash = dropped
@@ -4240,7 +4294,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
-     * Puts the stashed AutoPlay tracks back when repeat-all ends.
+     * Puts the stashed AutoPlay tracks back when repeat stops pausing AutoPlay.
      *
      * Refused, rather than forced, in the cases where the stash no longer
      * describes the queue: AutoPlay switched off while the loop ran, or the
@@ -4248,6 +4302,7 @@ class PlaybackService : MediaLibraryService() {
      * [loadAutoplayForCurrentTrack] to fill the queue the ordinary way.
      */
     private fun restoreAutoplayTracks() {
+        if (ListenTogether.state.value.inParty) return
         val exoPlayer = player ?: return
         val stashed = repeatAllStash
         val seed = repeatAllStashSeed
@@ -4260,14 +4315,13 @@ class PlaybackService : MediaLibraryService() {
         autoplayLoadJob?.cancel()
         autoplayLoadJob = null
         autoplaySeed = null
-        if (stashed.isEmpty() || !autoplayEnabled(ListenTogether.state.value)) return
+        if (stashed.isEmpty() || !AppSettings.autoplay.value) return
         if (exoPlayer.currentMediaItem?.mediaId != seed) return
         // A track the listener queued by hand during the loop is not queued
         // twice for having been in the mix before it.
         val present = (0 until exoPlayer.mediaItemCount)
             .mapTo(mutableSetOf()) { exoPlayer.getMediaItemAt(it).mediaId }
-        val limit = if (ListenTogether.state.value.inParty) PARTY_AUTOPLAY_QUEUE_SIZE else AppSettings.autoplayQueueSize.value
-        val restored = stashed.filter { it.mediaId !in present }.take(limit)
+        val restored = stashed.filter { it.mediaId !in present }.take(AppSettings.autoplayQueueSize.value)
         if (restored.isEmpty()) return
         exoPlayer.addMediaItems(restored)
     }
@@ -4288,25 +4342,24 @@ class PlaybackService : MediaLibraryService() {
             LikeStatus.LIKE
         }
 
+        val listener = LikeState.currentSession().listener
+        val spotifyAccount = com.music.laya.data.canvas.SpotifyToken.accountIdentity()
         // Match the player UI: update both surfaces immediately, then reconcile
         // the optimistic state across YouTube and Spotify in the background.
         LikeState.set(videoId, target)
         refreshCustomLayouts()
         favoriteActionJob = scope.launch {
             if (spotifyOnly) {
-                val sync = SpotifyAccount.syncLike(videoId, target == LikeStatus.LIKE, song)
+                val sync = SpotifyAccount.syncLike(videoId, target == LikeStatus.LIKE, song, spotifyAccount)
                 if (sync != SpotifyAccount.LikeSync.SYNCED) {
-                    if (LikeState.overrides.value[videoId] == target) {
-                        LikeState.set(videoId, previous)
-                        refreshCustomLayouts()
-                    }
+                    if (LikeState.rollBack(videoId, target, previous, listener)) refreshCustomLayouts()
                     TrackLog.w("Laya", "notification Spotify-only like sync: $sync", about = videoId)
                 }
                 return@launch
             }
             val ytDeferred = async { YtMusicRepository.rate(videoId, target) }
             val spDeferred = async {
-                SpotifyAccount.syncLike(videoId, target == LikeStatus.LIKE, song)
+                SpotifyAccount.syncLike(videoId, target == LikeStatus.LIKE, song, spotifyAccount)
             }
             val ytResult = ytDeferred.await()
             val spSync = spDeferred.await()
@@ -4322,11 +4375,9 @@ class PlaybackService : MediaLibraryService() {
                     }
                 }
                 .onFailure {
-                    val keptOnSpotify = target == LikeStatus.LIKE && spSync == SpotifyAccount.LikeSync.SYNCED
-                    if (!keptOnSpotify && LikeState.overrides.value[videoId] == target) {
-                        LikeState.set(videoId, previous)
-                        refreshCustomLayouts()
-                    }
+                    val keptOnSpotify = target == LikeStatus.LIKE && spSync == SpotifyAccount.LikeSync.SYNCED &&
+                        com.music.laya.data.canvas.SpotifyToken.accountIdentity() === spotifyAccount
+                    if (!keptOnSpotify && LikeState.rollBack(videoId, target, previous, listener)) refreshCustomLayouts()
                     TrackLog.w("Laya", "notification favorite failed: ${it.message}", about = videoId)
                 }
         }
@@ -7650,7 +7701,10 @@ class PlaybackService : MediaLibraryService() {
                 if (deadline == null) return@collectLatest
                 val remaining = deadline - SystemClock.elapsedRealtime()
                 if (remaining > 0) delay(remaining)
-                player?.pause()
+                player?.let {
+                    countRepeatedPause(it)
+                    it.pause()
+                }
                 SleepTimer.cancel()
             }
         }
@@ -9580,6 +9634,7 @@ class PlaybackService : MediaLibraryService() {
                 return
             }
             onUserIntent()
+            countRepeatedPause(wrappedPlayer)
             if (cast.active) {
                 logTransport("pause", StartupTransportOutcome.CAST, this)
                 cast.pause()
@@ -9614,6 +9669,7 @@ class PlaybackService : MediaLibraryService() {
                 logTransport(command, StartupTransportOutcome.DEFERRED_PARTY, this)
                 return
             }
+            if (!playWhenReady) countRepeatedPause(wrappedPlayer)
             if (cast.active) {
                 logTransport(command, StartupTransportOutcome.CAST, this)
                 if (playWhenReady) cast.play() else cast.pause()
@@ -9756,8 +9812,11 @@ class PlaybackService : MediaLibraryService() {
             super.replaceMediaItems(fromIndex, toIndex, mediaItems)
         }
 
+        // Only dismissing the player empties the queue from outside; playing
+        // something else replaces it through [setMediaItems].
         override fun clearMediaItems() {
             if (locked()) return
+            PartyPersonalQueueStash.onDismissed()
             onQueueReplacement()
             onUserIntent()
             super.clearMediaItems()
@@ -10043,9 +10102,11 @@ class PlaybackService : MediaLibraryService() {
                         // The swap keeps whatever play state it finds, which is paused
                         // when the caller held playback while the version resolved.
                         val resume = args.getBoolean(EXTRA_SWAP_PLAY, false)
+                        val lastPause = args.getInt(EXTRA_SWAP_LAST_PAUSE, Int.MAX_VALUE)
                         smoothSwapCurrentTrackVersion(
                             targetSong.toMediaItem(),
-                            onSwapCommitted = if (resume) ({ player?.play() }) else null,
+                            from = args.getBundle(EXTRA_SWAP_FROM)?.queueEntryIdentities()?.singleOrNull(),
+                            onSwapCommitted = if (resume) ({ if (pauseCount <= lastPause) player?.play() }) else null,
                         )
                     }
                 }
@@ -10530,6 +10591,9 @@ class PlaybackService : MediaLibraryService() {
                 }
                 val before = resolved.size
                 val produced = mutableListOf<MediaItem>()
+                // The entry id names this row, and the cached song knows only the track.
+                fun fromCache(cached: Song): MediaItem =
+                    (if (trusted) cached.copy(queueEntryId = item.queueEntryId ?: cached.queueEntryId) else cached).toMediaItem()
                 when {
                     !searchQuery.isNullOrBlank() -> {
                         val cached = searchResults[searchQuery]
@@ -10618,7 +10682,7 @@ class PlaybackService : MediaLibraryService() {
                     songCache.containsKey(id) -> {
                         val cached = songCache[id]!!
                         if (trusted || (cached.localUri == null && cached.localPath == null && isSafeUntrustedId(cached.videoId))) {
-                            produced.add(cached.toMediaItem())
+                            produced.add(fromCache(cached))
                         }
                     }
                     item.localConfiguration != null -> {
@@ -10632,7 +10696,7 @@ class PlaybackService : MediaLibraryService() {
                         if (videoId.isNotEmpty() && !videoId.startsWith("http") && (trusted || isSafeUntrustedId(videoId))) {
                             val cached = songCache[videoId]
                             if (cached != null && (trusted || (cached.localUri == null && cached.localPath == null && isSafeUntrustedId(cached.videoId)))) {
-                                produced.add(cached.toMediaItem())
+                                produced.add(fromCache(cached))
                             } else {
                                 produced.add(Song(videoId = videoId, title = item.mediaMetadata.title?.toString() ?: "Track", artist = item.mediaMetadata.artist?.toString() ?: "Artist", thumbnailUrl = null).toMediaItem())
                             }
@@ -10645,7 +10709,7 @@ class PlaybackService : MediaLibraryService() {
                     else -> {
                         val cached = songCache[id]
                         if (cached != null && (trusted || (cached.localUri == null && cached.localPath == null && isSafeUntrustedId(cached.videoId)))) {
-                            produced.add(cached.toMediaItem())
+                            produced.add(fromCache(cached))
                         } else {
                             val song = item.toSong().let { s ->
                                 if (trusted) s else s.copy(

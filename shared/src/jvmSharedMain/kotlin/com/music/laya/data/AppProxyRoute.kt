@@ -42,7 +42,7 @@ data class AppProxyRoute(
     fun javaProxy(): Proxy = when (validated().kind) {
         AppProxyKind.DIRECT -> Proxy.NO_PROXY
         AppProxyKind.HTTP, AppProxyKind.HTTPS, AppProxyKind.WIREGUARD_LOCAL ->
-            Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port))
+            Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(host, port))
         AppProxyKind.SOCKS5 ->
             Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved(host, port))
     }
