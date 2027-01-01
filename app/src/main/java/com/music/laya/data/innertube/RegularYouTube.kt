@@ -45,8 +45,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -150,8 +148,6 @@ internal object RegularYouTube {
         install(HttpTimeout) { requestTimeoutMillis = 12_000 }
     }
 
-    private val playerProfile = YouTubeClient.VISIONOS_0_1.copy(useMusicPlayerEndpoint = false)
-    private val visitorLock = Mutex()
     private val playback = InnerTube(observedClient(catalog = false, onRoute = { path, route ->
         val operation = when (path) {
             "/youtubei/v1/player" -> "player URL"
@@ -170,6 +166,7 @@ internal object RegularYouTube {
         val deviceLocale = deviceLocale()
         locale = YouTubeLocale(gl = deviceLocale.country, hl = deviceLocale.language)
     }
+    private val player = RegularYouTubePlayer(playback)
 
     private data class Resolved(val videoId: String, val audio: RegularYouTubeParser.Audio)
 
@@ -220,9 +217,7 @@ internal object RegularYouTube {
         cached?.audio?.takeIf { matches(it.channelName) }?.channelId?.let { return it }
         val id = (cached?.videoId ?: song.videoId).takeIf(videoIdPattern::matches)
         val channel = if (id == null) null else withTimeoutOrNull(3_000) {
-            val visitor = visitorLock.withLock { playback.visitorData ?: playback.fetchFreshVisitorData() }
-                ?: return@withTimeoutOrNull null
-            val details = playerResponse(id, visitor).obj("videoDetails")
+            val details = player.request(id)?.response?.obj("videoDetails")
             details?.text("channelId")?.takeIf {
                 InnertubeParser.isYouTubeChannelId(it) && details.text("videoId") == id && matches(details.text("author"))
             }
@@ -608,8 +603,7 @@ internal object RegularYouTube {
         }
         return try {
             withTimeoutOrNull(2_000) {
-                val visitor = visitorLock.withLock { playback.visitorData ?: playback.fetchFreshVisitorData() }
-                visitor?.let { musicMetadata(playerResponse(videoId, it)) }
+                player.request(videoId)?.response?.let(::musicMetadata)
             } == true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -636,10 +630,7 @@ internal object RegularYouTube {
                 }
         }) {
             val previous = commit { prepared[id] }
-            val visitor = visitorLock.withLock {
-                playback.visitorData ?: playback.fetchFreshVisitorData()
-            } ?: error("YouTube did not start a guest playback session")
-            val resolved = resolveFresh(song, lowQuality, visitor, previous)
+            val resolved = resolveFresh(song, lowQuality, previous)
             commit { rememberAudio(id, resolved, lowQuality) }
             resolved.audio
         }
@@ -649,11 +640,19 @@ internal object RegularYouTube {
     suspend fun picture(videoId: String, maxHeight: Int): InnerTubeXResolver.VideoStream? {
         val id = preparedAudio(videoId)?.resolved?.videoId ?: savedAlias(videoId) ?: videoId
         if (!videoIdPattern.matches(id)) return null
-        val visitor = visitorLock.withLock {
-            playback.visitorData ?: playback.fetchFreshVisitorData()
-        } ?: return null
-        for (profile in listOf(playerProfile, YouTubeClient.IOS_PRODUCER).distinct()) {
-            val response = playerResponse(id, visitor, profile)
+        var firstFailure: Exception? = null
+        for (profile in listOf(null, YouTubeClient.IOS_PRODUCER)) {
+            val answer = try {
+                player.request(id, profile)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (profile != null) throw (firstFailure ?: failure)
+                firstFailure = failure
+                TrackLog.d("Laya", "Regular YouTube: trying iOS Producer for picture", about = id)
+                continue
+            } ?: break
+            val response = answer.response
             if (response.playability() != "OK" || response.obj("videoDetails")?.text("videoId") != id) continue
             val data = response.obj("streamingData") ?: continue
             val formats = data.array("adaptiveFormats").orEmpty().filterIsInstance<JsonObject>() +
@@ -668,7 +667,7 @@ internal object RegularYouTube {
                 if (url.protocol != URLProtocol.HTTPS || !url.host.endsWith(".googlevideo.com")) return@mapNotNull null
                 InnerTubeXResolver.VideoStream(
                     videoId = videoId, url = raw, width = width, height = height, mimeType = mime,
-                    headers = mapOf(HttpHeaders.UserAgent to profile.userAgent), heights = emptyList(),
+                    headers = mapOf(HttpHeaders.UserAgent to answer.profile.userAgent), heights = emptyList(),
                 )
             }
             val chosen = candidates.filter { it.height <= maxHeight }.maxByOrNull { it.height }
@@ -679,11 +678,12 @@ internal object RegularYouTube {
                 heights = candidates.map { it.height }.distinct().sortedDescending(),
             )
         }
+        firstFailure?.let { throw it }
         return null
     }
 
     private suspend fun PlaybackResolutionFlights.Epoch.resolveFresh(
-        song: Song, lowQuality: Boolean, visitor: String, previous: Prepared?,
+        song: Song, lowQuality: Boolean, previous: Prepared?,
     ): Resolved {
         // An ordinary ID already goes straight to its player. Only the previously matched ID or
         // progressive format needs a shortcut here to avoid running the discovery path again.
@@ -692,11 +692,12 @@ internal object RegularYouTube {
         if (remembered != null && (remembered.videoId != song.videoId || rememberedProgressiveId != null)) {
             val id = remembered.videoId
             val audio = if (rememberedProgressiveId != null) {
-                progressiveAudio(id, visitor)
+                progressiveAudio(id)
             } else {
-                val response = playerResponse(id, visitor)
+                val answer = playerAnswer(id)
+                val response = answer.response
                 if (response.playability() == "OK" && response.obj("videoDetails")?.text("videoId") == id) {
-                    pickAdaptiveAudio(response, lowQuality)
+                    pickAdaptiveAudio(answer, lowQuality)
                 } else null
             }
             if (audio != null && probeAudio(audio, song.videoId)) {
@@ -710,9 +711,10 @@ internal object RegularYouTube {
         // A song whose own video is blocked here was found playing under another ID once: try that first, so only the
         // first play pays for the search (the in-memory cache above is lost when the app closes).
         if (remembered == null) savedAlias(song.videoId)?.let { alias ->
-            val response = playerResponse(alias, visitor)
+            val answer = playerAnswer(alias)
+            val response = answer.response
             val audio = if (response.playability() == "OK" && response.obj("videoDetails")?.text("videoId") == alias) {
-                pickAdaptiveAudio(response, lowQuality)
+                pickAdaptiveAudio(answer, lowQuality)
             } else null
             if (audio != null && probeAudio(audio, song.videoId)) {
                 TrackLog.d("Laya", "Regular YouTube: playing saved replacement $alias", about = song.videoId)
@@ -723,12 +725,12 @@ internal object RegularYouTube {
         }
         val videoId = song.videoId.takeIf(videoIdPattern::matches) ?: matchVideo(song)
             ?: throw StreamResolver.PermanentlyUnplayableException("This track has no verified match on YouTube")
-        val initial = playerResponse(videoId, visitor)
-        val state = initial.playability()
+        val initial = playerAnswer(videoId)
+        val state = initial.response.playability()
         if (state != "OK") TrackLog.d("Laya", "Regular YouTube: player status=${state ?: "missing"}", about = videoId)
-        val response = if (state == "UNPLAYABLE") {
+        val answer = if (state == "UNPLAYABLE") {
             try {
-                val replacement = withTimeoutOrNull(4_000) { findCurrentRecording(initial, videoId, visitor, song.albumName) }
+                val replacement = withTimeoutOrNull(4_000) { findCurrentRecording(initial.response, videoId, song.albumName) }
                 if (replacement == null) TrackLog.d("Laya", "Regular YouTube: no verified current video", about = videoId)
                 replacement ?: initial
             } catch (cancelled: CancellationException) {
@@ -738,16 +740,17 @@ internal object RegularYouTube {
                 initial
             }
         } else initial
-        val selectedId = if (response === initial) videoId
+        val response = answer.response
+        val selectedId = if (answer === initial) videoId
             else response.obj("videoDetails")?.text("videoId") ?: videoId
         val picked = if (response.playability() == "OK") {
-            pickAdaptiveAudio(response, lowQuality)
+            pickAdaptiveAudio(answer, lowQuality)
                 ?: throw StreamResolver.PermanentlyUnplayableException("This video has no available AAC audio stream")
         } else {
             val progressive = if (state == "UNPLAYABLE" && videoId != rememberedProgressiveId &&
-                initial.recording()?.author?.endsWith(" - Topic") == true
+                initial.response.recording()?.author?.endsWith(" - Topic") == true
             ) {
-                withTimeoutOrNull(4_000) { progressiveAudio(videoId, visitor) }
+                withTimeoutOrNull(4_000) { progressiveAudio(videoId) }
             } else null
             progressive ?: throw StreamResolver.PermanentlyUnplayableException(
                 response.obj("playabilityStatus")?.text("reason")?.take(160)
@@ -761,8 +764,8 @@ internal object RegularYouTube {
         return Resolved(selectedId, picked)
     }
 
-    private fun pickAdaptiveAudio(response: JsonObject, lowQuality: Boolean): RegularYouTubeParser.Audio? =
-        RegularYouTubeParser.pickAdaptiveAudio(response, lowQuality, playerProfile)
+    private fun pickAdaptiveAudio(answer: RegularYouTubePlayer.Answer, lowQuality: Boolean): RegularYouTubeParser.Audio? =
+        RegularYouTubeParser.pickAdaptiveAudio(answer.response, lowQuality, answer.profile)
 
     private suspend fun probeAudio(audio: RegularYouTubeParser.Audio, songId: String): Boolean =
         StreamResolver.probePlaybackUrl(audio.url, songId, audio.headers, allowProgressiveMp4 = audio.mime == "video/mp4")
@@ -777,20 +780,19 @@ internal object RegularYouTube {
         return match.videoId
     }
 
-    private suspend fun progressiveAudio(videoId: String, visitor: String): RegularYouTubeParser.Audio? {
-        val profile = YouTubeClient.IOS_PRODUCER
+    private suspend fun progressiveAudio(videoId: String): RegularYouTubeParser.Audio? {
         TrackLog.d("Laya", "Regular YouTube: trying the same video as progressive MP4", about = videoId)
-        return RegularYouTubeParser.pickProgressiveAudio(playerResponse(videoId, visitor, profile), videoId, profile)
+        val answer = player.request(videoId, YouTubeClient.IOS_PRODUCER) ?: return null
+        return RegularYouTubeParser.pickProgressiveAudio(answer.response, videoId, answer.profile)
     }
 
-    private suspend fun playerResponse(
-        videoId: String, visitor: String, profile: YouTubeClient = playerProfile,
-    ): JsonObject = parseResponse(playback.player(profile, videoId, requestVisitorData = visitor))
+    private suspend fun playerAnswer(videoId: String): RegularYouTubePlayer.Answer =
+        player.request(videoId) ?: error("YouTube did not start a guest playback session")
 
     /** A catalogued recording may have a new public video ID on the same official channel. */
     private suspend fun findCurrentRecording(
-        original: JsonObject, id: String, visitor: String, albumName: String?,
-    ): JsonObject? {
+        original: JsonObject, id: String, albumName: String?,
+    ): RegularYouTubePlayer.Answer? {
         val recording = original.recording()?.takeIf { it.author.endsWith(" - Topic") }
         if (recording == null) {
             TrackLog.d("Laya", "Regular YouTube: missing official recording metadata for current video lookup", about = id)
@@ -804,18 +806,19 @@ internal object RegularYouTube {
         // A playable upload of the same song that isn't the identical release (the official video on the artist's own
         // channel, a few seconds longer): kept as a last resort, so a song YouTube blocks in its catalogue form still
         // plays when no lossless source has it, instead of failing outright.
-        var nearMatch: Pair<String, JsonObject>? = null
-        suspend fun verify(candidates: Sequence<String>): JsonObject? {
+        var nearMatch: Pair<String, RegularYouTubePlayer.Answer>? = null
+        suspend fun verify(candidates: Sequence<String>): RegularYouTubePlayer.Answer? {
             for (candidate in candidates.filter { checked.add(it) }.take(MAX_RECORDING_CANDIDATES)) {
-                val latest = playerResponse(candidate, visitor)
+                val answer = playerAnswer(candidate)
+                val latest = answer.response
                 val details = latest.recording()
                 val playable = latest.playability() == "OK" && latest.obj("videoDetails")?.text("videoId") == candidate
                 if (playable && details != null && recording.isSameRelease(details, aliases)) {
                     TrackLog.d("Laya", "Regular YouTube: current public video ID $candidate", about = id)
-                    return latest
+                    return answer
                 }
                 if (playable && details != null && nearMatch == null && recording.isNearMatch(details, aliases, artist)) {
-                    nearMatch = candidate to latest
+                    nearMatch = candidate to answer
                 }
                 TrackLog.d(
                     "Laya",
@@ -826,9 +829,9 @@ internal object RegularYouTube {
             }
             return null
         }
-        fun nearMatchOrNull(): JsonObject? = nearMatch?.let { (candidate, response) ->
+        fun nearMatchOrNull(): RegularYouTubePlayer.Answer? = nearMatch?.let { (candidate, answer) ->
             TrackLog.d("Laya", "Regular YouTube: no identical release; playing near match $candidate", about = id)
-            response
+            answer
         }
         // Use the same guest session that will play the resulting ID.
         val queries = (listOf("$title $artist") + titleParts(title).map { "$it $artist" } +
